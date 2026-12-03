@@ -18,7 +18,7 @@ use reqwest::Client;
 /// 整个 worker 进程的上游请求(发包/刷新/usage)都用这个 client,
 /// 保证同出口一致性(static_flow 的代理一致性铁律,见 IMPROVEMENTS §2.3)。
 pub fn build_client(egress: &EgressConfig, timeout_secs: u64) -> anyhow::Result<Client> {
-    // 0(含 SystemConfig::default() 给的零值)视为未设,回落默认 720s——见
+    // 0(含 SystemConfig::default() 给的零值)视为未设,回落默认(2026-11-24 起 3600s)——见
     // DEFAULT_UPSTREAM_TIMEOUT_SECS。绝不让 timeout(0)（reqwest 语义=瞬时超时）落地。
     let timeout_secs = if timeout_secs == 0 {
         gw_core::config::DEFAULT_UPSTREAM_TIMEOUT_SECS

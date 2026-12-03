@@ -1,36 +1,33 @@
 import { Segment } from '@/components/ui/segment'
 import { useI18n } from '@/lib/i18n'
 
-import { providerTabLabel, type AccountSortKey, type ProviderTab } from '../lib'
+import {
+  providerTabLabel,
+  UNKNOWN_TIER_FILTER,
+  type AccountSortKey,
+  type AccountStatusFilter,
+  type AccountTierOption,
+  type ProviderTab,
+} from '../lib'
 
-export type StatusFilter = 'all' | 'ok' | 'abnormal' | 'disabled'
-export type TierFilter = 'all' | 'PRO' | 'POWER' | 'FREE' | 'OTHER'
+export type StatusFilter = AccountStatusFilter | 'all'
+export type TierFilter = string
 
 interface AccountsFilterBarProps {
-  /** 当前状态筛选值。 */
   statusFilter: StatusFilter
   onStatusChange: (v: StatusFilter) => void
-
-  /** 当前提供方筛选值（'all' = 全部）。 */
   providerFilter: string
   onProviderChange: (v: string) => void
-  /** provider 选项（含计数）。已知 provider 常驻，计数可为 0；见 lib.buildProviderTabs。 */
   providers: ProviderTab[]
-
-  /** 当前订阅档筛选值（'all' = 全部）。 */
   tierFilter: TierFilter
   onTierChange: (v: TierFilter) => void
-  /** 数据中存在的订阅档选项；为空或 provider 不是 kiro/all 时隐藏档位筛选。 */
-  tiers: TierFilter[]
-  /** 当前筛选的 provider 是否属于需要展示档位的范围。 */
+  tiers: AccountTierOption[]
   showTierFilter: boolean
-
-  /** 当前排序键。 */
   sortKey: AccountSortKey
   onSortChange: (v: AccountSortKey) => void
+  statusDisabled?: boolean
 }
 
-/** 账号列表筛选条：状态 / 提供方 / 订阅档 / 排序（均受控，父组件持状态）。 */
 export function AccountsFilterBar({
   statusFilter,
   onStatusChange,
@@ -43,27 +40,31 @@ export function AccountsFilterBar({
   showTierFilter,
   sortKey,
   onSortChange,
+  statusDisabled = false,
 }: AccountsFilterBarProps) {
   const { t } = useI18n()
-
   const statusOptions = [
     { value: 'all' as const, label: t('filter.statusAll') },
     { value: 'ok' as const, label: t('filter.statusOk') },
     { value: 'abnormal' as const, label: t('filter.statusAbnormal') },
+    { value: 'cooling' as const, label: t('filter.statusCooling') },
+    { value: 'exhausted' as const, label: t('filter.statusExhausted') },
     { value: 'disabled' as const, label: t('filter.statusDisabled') },
   ]
-
   const providerOptions = [
     { value: 'all', label: t('filter.providerAll') },
     ...providers.map((p) => ({ value: p.provider, label: `${providerTabLabel(p.provider)} (${p.count})` })),
   ]
-
-  const tierOptions: Array<{ value: TierFilter; label: string }> = [
+  const tierOptions = [
     { value: 'all', label: t('filter.tierAll') },
-    ...tiers.map((tier) => ({ value: tier, label: tier })),
+    ...tiers.map(({ tier, count }) => ({
+      value: tier ?? UNKNOWN_TIER_FILTER,
+      label: `${tier ?? t('filter.tierUnknown')} (${count})`,
+    })),
   ]
-
   const sortOptions: Array<{ value: AccountSortKey; label: string }> = [
+    { value: 'issues_first', label: t('filter.sortIssuesFirst') },
+    { value: 'concurrency_desc', label: t('filter.sortConcurrencyDesc') },
     { value: 'created_desc', label: t('filter.sortCreatedDesc') },
     { value: 'created_asc', label: t('filter.sortCreatedAsc') },
     { value: 'name', label: t('filter.sortName') },
@@ -71,31 +72,24 @@ export function AccountsFilterBar({
   ]
 
   return (
-    <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-      {/* 状态 */}
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{t('filter.status')}</span>
-        <Segment options={statusOptions} value={statusFilter} onChange={onStatusChange} />
+    <div className="grid grid-cols-2 gap-1.5 md:flex md:flex-wrap md:items-center md:gap-x-6 md:gap-y-3">
+      <div className="order-3 flex min-w-0 flex-col gap-1.5 md:order-1 md:flex-row md:items-center md:gap-2">
+        <span className="hidden text-xs font-medium text-muted-foreground md:block">{t('filter.status')}</span>
+        <Segment options={statusOptions} value={statusFilter} onChange={onStatusChange} mobileSelect="always" disabled={statusDisabled} />
       </div>
-
-      {/* 提供方：已知 provider 常驻（含计数 0），故无需再判空 */}
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{t('filter.provider')}</span>
-        <Segment options={providerOptions} value={providerFilter} onChange={onProviderChange} />
+      <div className="order-1 flex min-w-0 flex-col gap-1.5 md:order-2 md:flex-row md:items-center md:gap-2">
+        <span className="hidden text-xs font-medium text-muted-foreground md:block">{t('filter.provider')}</span>
+        <Segment options={providerOptions} value={providerFilter} onChange={onProviderChange} mobileSelect="always" />
       </div>
-
-      {/* 订阅档：仅在 kiro/all 且有可选档位时展示 */}
       {showTierFilter && tiers.length > 0 && (
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">{t('filter.tier')}</span>
-          <Segment options={tierOptions} value={tierFilter} onChange={onTierChange} />
+        <div className="order-2 flex min-w-0 flex-col gap-1.5 md:order-3 md:flex-row md:items-center md:gap-2">
+          <span className="hidden text-xs font-medium text-muted-foreground md:block">{t('filter.tier')}</span>
+          <Segment options={tierOptions} value={tierFilter} onChange={onTierChange} mobileSelect="always" />
         </div>
       )}
-
-      {/* 排序：默认「最新在前」——短命号要按上号时间管，后端返回的是按组+名排序 */}
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{t('filter.sort')}</span>
-        <Segment options={sortOptions} value={sortKey} onChange={onSortChange} />
+      <div className="order-4 flex min-w-0 flex-col gap-1.5 md:flex-row md:items-center md:gap-2">
+        <span className="hidden text-xs font-medium text-muted-foreground md:block">{t('filter.sort')}</span>
+        <Segment options={sortOptions} value={sortKey} onChange={onSortChange} mobileSelect="always" />
       </div>
     </div>
   )

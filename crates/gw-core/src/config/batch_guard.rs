@@ -56,12 +56,25 @@ pub struct BatchGuardConfig {
     pub block_prefixes: Vec<String>,
     /// 命中即放行。
     pub allow_prefixes: Vec<String>,
+    // ── 按终端用户的规则(请求带 `x-gw-end-user` 才生效,逻辑在 gw-app `gates/user_guard.rs`)──
+    /// 单轮量:同一用户窗口内「无工具且 ≤3 条消息」的请求数达到 `volume_threshold` 即判定。
+    pub volume_mode: BatchGuardMode,
+    pub volume_threshold: u32,
+    /// 新会话速率:同一用户窗口内「只有一条 user 消息」的请求数达到 `session_threshold` 即判定。
+    pub session_mode: BatchGuardMode,
+    pub session_threshold: u32,
+    /// 按用户判定(单轮量 / 新会话速率 / 按用户的模板判定)后暂停多久(秒)。拒答暂停另用
+    /// `refusal_guard_pause_secs`。
+    pub user_block_secs: u64,
 }
 
 pub const DEFAULT_WINDOW_SECS: u64 = 600;
 pub const DEFAULT_THRESHOLD: u32 = 40;
 pub const DEFAULT_BLOCK_SECS: u64 = 6 * 3600;
 pub const DEFAULT_PREFIX_CHARS: usize = 80;
+pub const DEFAULT_VOLUME_THRESHOLD: u32 = 60;
+pub const DEFAULT_SESSION_THRESHOLD: u32 = 40;
+pub const DEFAULT_USER_BLOCK_SECS: u64 = 1800;
 
 impl Default for BatchGuardConfig {
     fn default() -> Self {
@@ -73,6 +86,12 @@ impl Default for BatchGuardConfig {
             prefix_chars: DEFAULT_PREFIX_CHARS,
             block_prefixes: Vec::new(),
             allow_prefixes: Vec::new(),
+            // 按用户的两条新规则先 observe:收集按用户的分布再定阈值(计划 11-20)。
+            volume_mode: BatchGuardMode::Observe,
+            volume_threshold: DEFAULT_VOLUME_THRESHOLD,
+            session_mode: BatchGuardMode::Observe,
+            session_threshold: DEFAULT_SESSION_THRESHOLD,
+            user_block_secs: DEFAULT_USER_BLOCK_SECS,
         }
     }
 }
@@ -88,6 +107,9 @@ pub fn validate(cfg: &BatchGuardConfig) -> Result<(), String> {
     check_range("batch_guard_prefix_chars", cfg.prefix_chars as u64, 16, 1000)?;
     check_prefixes("batch_guard_block_prefixes", &cfg.block_prefixes)?;
     check_prefixes("batch_guard_allow_prefixes", &cfg.allow_prefixes)?;
+    check_range("batch_guard_volume_threshold", u64::from(cfg.volume_threshold), 2, 100_000)?;
+    check_range("batch_guard_session_threshold", u64::from(cfg.session_threshold), 2, 100_000)?;
+    check_range("batch_guard_user_block_secs", cfg.user_block_secs, 60, 7 * 86_400)?;
     Ok(())
 }
 
@@ -138,18 +160,27 @@ pub fn validate_setting(key: &str, v: &serde_json::Value) -> Option<Result<serde
         check_prefixes(key, &out).map(|_| serde_json::json!(out))
     };
     Some(match key {
-        "batch_guard_mode" => match v.as_str() {
-            Some(s) => parse_mode(s).map(|m| serde_json::json!(mode_str(m))),
-            None => Err("batch_guard_mode 须为字符串".into()),
-        },
+        "batch_guard_mode" | "batch_guard_volume_mode" | "batch_guard_session_mode" => mode_setting(key, v),
         "batch_guard_window_secs" => num(60, 86_400),
         "batch_guard_threshold" => num(2, 100_000),
         "batch_guard_block_secs" => num(60, 7 * 86_400),
         "batch_guard_prefix_chars" => num(16, 1000),
         "batch_guard_block_prefixes" => list(),
         "batch_guard_allow_prefixes" => list(),
+        "batch_guard_volume_threshold" | "batch_guard_session_threshold" => num(2, 100_000),
+        "batch_guard_user_block_secs" => num(60, 7 * 86_400),
         _ => return None,
     })
+}
+
+/// 模式类热设置的写侧校验(报错点名具体的键)。各 `*_mode` 键共用,拒答记忆那边也用它。
+pub fn mode_setting(key: &str, v: &serde_json::Value) -> Result<serde_json::Value, String> {
+    match v.as_str() {
+        Some(s) => parse_mode(s)
+            .map(|m| serde_json::json!(mode_str(m)))
+            .map_err(|e| e.replace("batch_guard_mode", key)),
+        None => Err(format!("{key} 须为字符串")),
+    }
 }
 
 #[cfg(test)]
@@ -174,10 +205,29 @@ mod tests {
     }
 
     #[test]
+    fn per_user_settings_validate() {
+        assert_eq!(validate_setting("batch_guard_volume_mode", &json!(" ENFORCE ")).unwrap().unwrap(), json!("enforce"));
+        let e = validate_setting("batch_guard_session_mode", &json!("block")).unwrap().unwrap_err();
+        assert!(e.contains("batch_guard_session_mode"), "报错点名具体的键: {e}");
+        assert!(validate_setting("batch_guard_volume_mode", &json!(1)).unwrap().is_err());
+        assert_eq!(validate_setting("batch_guard_volume_threshold", &json!(60)).unwrap().unwrap(), json!(60));
+        assert!(validate_setting("batch_guard_session_threshold", &json!(1)).unwrap().is_err());
+        assert!(validate_setting("batch_guard_user_block_secs", &json!(59)).unwrap().is_err());
+        assert_eq!(validate_setting("batch_guard_user_block_secs", &json!(1800)).unwrap().unwrap(), json!(1800));
+        assert!(validate(&BatchGuardConfig { user_block_secs: 10, ..Default::default() }).is_err());
+        assert!(validate(&BatchGuardConfig { volume_threshold: 0, ..Default::default() }).is_err());
+    }
+
+    #[test]
     fn config_tolerates_partial_yaml_and_case() {
         let c: BatchGuardConfig = serde_json::from_value(json!({"mode": "ENFORCE"})).unwrap();
         assert_eq!(c.mode, BatchGuardMode::Enforce);
         assert_eq!(c.threshold, DEFAULT_THRESHOLD);
         assert_eq!(BatchGuardConfig::default().mode, BatchGuardMode::Observe, "代码默认只观察");
+        let d = BatchGuardConfig::default();
+        assert_eq!((d.volume_mode, d.volume_threshold), (BatchGuardMode::Observe, 60));
+        assert_eq!((d.session_mode, d.session_threshold), (BatchGuardMode::Observe, 40));
+        assert_eq!(d.user_block_secs, 1800);
+        assert!(validate(&d).is_ok());
     }
 }

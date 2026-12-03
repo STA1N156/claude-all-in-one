@@ -13,6 +13,8 @@ path = "src/main.rs"
 # 把 admin-ui/dist 嵌进二进制(单文件部署,运行目录无需携带 dist)。
 # 构建前必须先 `cd admin-ui && bun run build`;默认关闭,保证 fresh clone(无 dist)可编译。
 embed-ui = ["dep:rust-embed", "dep:mime_guess"]
+codex = ["dep:gw-codex", "dep:flate2", "dep:zstd"]
+quick = ["dep:gw-quick"]
 
 [dependencies]
 async-trait.workspace = true
@@ -22,6 +24,9 @@ gw-store.workspace = true
 gw-claude-subprocess.workspace = true
 gw-dario.workspace = true
 gw-cursor.workspace = true
+gw-agy.workspace = true
+gw-codex = { workspace = true, optional = true }
+gw-quick = { workspace = true, optional = true }
 tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
@@ -39,11 +44,17 @@ parking_lot.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 regex.workspace = true
+# 号池熔断邮件告警(worker/alert_email.rs)。
+lettre.workspace = true
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true
+# 暂停时钟(`start_paused`):透明重试测试要越过 10 秒窥探窗,不能真等。
+tokio = { workspace = true, features = ["test-util"] }
 # admin 端点测试:Router::oneshot + 读响应体。
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

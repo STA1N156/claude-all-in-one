@@ -11,6 +11,8 @@ use gw_cursor::{cli, run};
 
 const TIMEZONE: &str = "Asia/Shanghai";
 const CWD: &str = "/";
+/// 探针环境块的家目录(生产按号人设派生,见 gw_cursor::workspace)。
+const PROBE_HOME: &str = "/home/probe";
 const MODEL: &str = "default";
 const SYSTEM: &str = "";
 
@@ -33,7 +35,7 @@ fn main() {
         cli::CliTurn::Opening,
         &[],
     );
-    let env = cli::build_context_frame_cli(SYSTEM, token, conv, TIMEZONE, CWD, &[]);
+    let env = cli::build_context_frame_cli(SYSTEM, token, conv, TIMEZONE, &gw_cursor::workspace::CliPaths::new(PROBE_HOME, Some(CWD)), &[]);
 
     std::fs::write("/tmp/ours-frame0.bin", &frame0).unwrap();
     std::fs::write("/tmp/ours-env.bin", &env).unwrap();

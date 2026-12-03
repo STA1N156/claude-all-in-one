@@ -17,7 +17,7 @@ export default defineConfig({
     proxy: {
       // Proxy admin API calls to a locally running gateway during development.
       '/admin/api': {
-        target: 'http://127.0.0.1:8990',
+        target: process.env.CAIO_ADMIN_API_TARGET ?? 'http://127.0.0.1:8990',
         changeOrigin: true,
       },
     },

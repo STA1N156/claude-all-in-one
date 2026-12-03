@@ -5,40 +5,15 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 缓存里一个号的 client(一条连接池),带代际号(见 [`ConnHandle::evict`])。
+/// 缓存里一个号的 client(一条连接池),带代际号与连接活性(见 [`crate::ConnLive`])。
 pub(crate) struct CachedClient {
     pub(crate) client: reqwest::Client,
     pub(crate) gen: u64,
+    pub(crate) live: Arc<crate::ConnLive>,
 }
 
 /// 代际号发号器:每新建一个号的 client 取一个,全进程唯一递增。
 static CLIENT_GEN: AtomicU64 = AtomicU64::new(1);
-
-/// 一次请求用的是哪个号的哪一代连接。流里出现连接卡死时,据此把这个号的旧连接从缓存里
-/// 丢掉,下一个请求重建(见 `provider::heal_stalled_connection`)。
-pub(crate) struct ConnHandle {
-    map: Arc<Mutex<HashMap<String, CachedClient>>>,
-    key: String,
-    gen: u64,
-    pub(crate) account_id: String,
-}
-
-impl ConnHandle {
-    /// 丢弃这个号缓存的连接(出口不变,下一个请求按同一个代理重建)。返回是否真的丢了。
-    ///
-    /// **只在缓存里仍是本请求用的那一代时才丢**:一条坏连接上往往有好几个请求同时卡住,
-    /// 第一个丢掉后已经重建的新连接,不能被后面陆续超时的旧请求再丢一遍。
-    pub(crate) fn evict(&self) -> bool {
-        let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        match m.get(&self.key) {
-            Some(c) if c.gen == self.gen => {
-                m.remove(&self.key);
-                true
-            }
-            _ => false,
-        }
-    }
-}
 
 impl CursorProvider {
     pub fn new(cfg: CursorConfig) -> Self {
@@ -74,6 +49,7 @@ impl CursorProvider {
             nozdr_consented: Mutex::new(std::collections::HashSet::new()),
             shadow: Arc::new(DescriptorShadow::default()),
             sections: Arc::new(ContentSections::default()),
+            image_cfg: std::sync::RwLock::new(gw_core::config::ImageConfig::default()),
         }
     }
 
@@ -112,12 +88,12 @@ impl CursorProvider {
         self.client_and_handle(account).map(|(c, _)| c)
     }
 
-    /// 同 [`Self::client_for`],另外交出这次用的连接句柄(配了代理的号才有;默认出口没有),
-    /// 供 `chat()` 在连接卡死时把它丢掉重建。
+    /// 同 [`Self::client_for`],另外交出这次用的那一代连接的活性对象(配了代理的号才有;
+    /// 默认出口没有),流循环据此早判连接卡死、同连接请求一起收口(见 [`crate::ConnLive`])。
     pub(super) fn client_and_handle(
         &self,
         account: &Account,
-    ) -> Result<(reqwest::Client, Option<ConnHandle>), UpstreamError> {
+    ) -> Result<(reqwest::Client, Option<Arc<crate::ConnLive>>), UpstreamError> {
         let proxy = account
             .extra_str("proxy")
             .map(str::trim)
@@ -131,18 +107,12 @@ impl CursorProvider {
         // 只有两个小号的出口 7 为 0,重启重建连接后立刻归零);多号令牌走同一条连接也比
         // 只共用 IP 多一个关联维度。
         let key = proxy_client_key(&account.account_id, url);
-        let handle = |gen: u64| ConnHandle {
-            map: self.proxy_clients.clone(),
-            key: key.clone(),
-            gen,
-            account_id: account.account_id.clone(),
-        };
         // poison 用 into_inner 恢复:这把锁只护一张纯缓存,毒化不代表数据不可用,
         // 而 unwrap 会让此后每个请求都 panic(对齐 gw-dario 的写法)。
         {
             let cache = self.proxy_clients.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(c) = cache.get(&key) {
-                return Ok((c.client.clone(), Some(handle(c.gen))));
+                return Ok((c.client.clone(), Some(c.live.clone())));
             }
         }
         match build_proxy_client(url) {
@@ -150,8 +120,12 @@ impl CursorProvider {
                 let gen = CLIENT_GEN.fetch_add(1, Ordering::Relaxed);
                 let mut cache = self.proxy_clients.lock().unwrap_or_else(|p| p.into_inner());
                 // 并发下别的请求可能刚建好同一个号的:用先进缓存的那个,两边拿到同一条连接。
-                let e = cache.entry(key.clone()).or_insert(CachedClient { client: c, gen });
-                Ok((e.client.clone(), Some(handle(e.gen))))
+                let e = cache.entry(key.clone()).or_insert_with(|| CachedClient {
+                    client: c,
+                    gen,
+                    live: crate::ConnLive::new(&account.account_id, gen, &self.proxy_clients, &key),
+                });
+                Ok((e.client.clone(), Some(e.live.clone())))
             }
             Err(e) => {
                 tracing::error!(%url, account = %account.account_id,

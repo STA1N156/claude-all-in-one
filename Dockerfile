@@ -25,7 +25,8 @@ COPY --from=frontend /ui/dist ./admin-ui/dist
 # 放在 COPY 之后:它每个提交都变,放前面会让依赖缓存层白白失效。
 ARG GW_BUILD_COMMIT=unknown
 ENV GW_BUILD_COMMIT=${GW_BUILD_COMMIT}
-RUN cargo build --release -p gw-app --features embed-ui
+ARG CARGO_FEATURES=embed-ui,codex,quick
+RUN cargo build --release -p gw-app --features ${CARGO_FEATURES}
 
 # --- 2.5 cursor-agent CLI(gw-cursor 的 CLI 驱动拿它当上游,见 crates/gw-cursor/src/clidrv.rs) ---
 FROM debian:bookworm-slim AS cursorcli

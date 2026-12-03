@@ -5,6 +5,7 @@
 //! - [`AccountsConfig`]  账号(按组分配到 worker)
 //! - [`SystemConfig`]    运行开关(缓存/empty-fallback 等热调参数)
 
+pub mod agy_prompt;
 pub mod automode;
 pub mod batch_guard;
 pub mod dario_cc;
@@ -145,9 +146,12 @@ impl AccountsConfig {
 /// 上游流式请求总超时(秒)的默认值。reqwest `.timeout()` 覆盖**整请求**含读完整个
 /// 流式 body;Opus 大上下文常跑 300~700s,旧硬编码 300s 会被 reqwest 在 body 读取期
 /// 腰斩,表现为 502「读取上游流失败: error decoding response body」(2026-06-16 实测:
-/// caio 当天 33 次 stream_io 失败几乎全卡 `duration_ms≈300003`)。对齐 kiro.rs
-/// `api_timeout_secs=720`(其在同上游同模型下基本不触顶)。0 视为未设,回落本默认。
-pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 720;
+/// caio 当天 33 次 stream_io 失败几乎全卡 `duration_ms≈300003`)。0 视为未设,回落本默认。
+///
+/// 2026-11-24 由 720s 抬到 **3600s**:官方 Kiro CLI 3.5.0 的 `api.timeout` 默认 3600s,
+/// 720s 会把还在持续出字的长输出/长子代理任务确定性截断(断流排查)。总超时只兜底
+/// 「整请求跑太久」;「上游长时间没动静」由 worker 的空闲超时单独管,两者互不替代。
+pub const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 3600;
 
 fn default_upstream_timeout_secs() -> u64 {
     DEFAULT_UPSTREAM_TIMEOUT_SECS
@@ -165,6 +169,13 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 fn default_max_request_body_bytes() -> usize {
     DEFAULT_MAX_REQUEST_BODY_BYTES
 }
+
+/// `/v1/responses`(OpenAI 原生 Responses,主要是 Codex)单独的入站上限默认值:64MB。
+///
+/// Codex 经 NewAPI 转来时每轮整段重发历史,长会话带截图常超过通用上限 32MB
+/// (2026-11-20 yapi 用户 gpt-6.1-sol 连撞两次 413)。OpenAI 文档写单请求图片总量上限 50MB,
+/// 取 64MB 留余量,再大交给上游自己报错。只放宽这一个入口,其它入口仍按通用上限。
+pub const DEFAULT_MAX_RESPONSES_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// 报文环境信息标准化配置(见 [`crate::envnorm`])。
 ///
@@ -297,6 +308,73 @@ impl Default for ThinkingConfig {
 /// `cursor_tool_loop_nudge` 的长度上限(字符)。admin 写侧与 gw-cursor 应用侧共用这一个值。
 pub const CURSOR_TOOL_LOOP_NUDGE_MAX_CHARS: usize = 1000;
 
+/// `cursor_cache_floor_ratio` 的内置默认:0 = 不设下限(设置里没有这个键时用它)。
+///
+/// 2026-11-11 02:06 曾默认 0.85 兜子代理互相覆盖的问题;用户反馈隔很久才来的请求、大量一次性
+/// 小请求(真实上游是重写缓存)也被按 85% 命中收,收入大幅缩水。随后模拟器改成每会话存多段前缀
+/// (`gw-cursor::cache_sim::MAX_PREFIXES_PER_KEY`)从根上解决子代理问题,下限默认回到 0,热设置保留备用。
+pub const CURSOR_CACHE_FLOOR_RATIO_DEFAULT: f64 = 0.0;
+
+/// 校验 `cursor_cache_floor_ratio`(admin 写侧与 gw-cursor 应用侧同一套规则):有限数,0~1。
+pub fn validate_cursor_cache_floor_ratio(v: f64) -> Result<(), String> {
+    if v.is_finite() && (0.0..=1.0).contains(&v) {
+        Ok(())
+    } else {
+        Err(format!("cursor_cache_floor_ratio={v} 不在 0~1"))
+    }
+}
+
+/// `cursor_context_report_mult` 的内置默认:1 = 不放大(设置里没有这个键时用它)。
+pub const CURSOR_CONTEXT_REPORT_MULT_DEFAULT: f64 = 1.0;
+/// `cursor_context_report_mult` 的上限。
+pub const CURSOR_CONTEXT_REPORT_MULT_MAX: f64 = 4.0;
+
+/// 校验 `cursor_context_report_mult`(admin 写侧与 gw-cursor 应用侧同一套规则):有限数,1~4。
+pub fn validate_cursor_context_report_mult(v: f64) -> Result<(), String> {
+    if v.is_finite() && (1.0..=CURSOR_CONTEXT_REPORT_MULT_MAX).contains(&v) {
+        Ok(())
+    } else {
+        Err(format!("cursor_context_report_mult={v} 不在 1~{CURSOR_CONTEXT_REPORT_MULT_MAX}"))
+    }
+}
+
+/// `cursor_thinking_mult` 单条倍数上限。admin 写侧与 gw-cursor 应用侧共用。
+pub const CURSOR_THINKING_MULT_MAX: f64 = 50.0;
+/// `cursor_thinking_mult` 规则条数上限。
+pub const CURSOR_THINKING_MULT_MAX_RULES: usize = 32;
+
+/// cursor 思考系数的一条规则(见 [`SystemConfig::cursor_thinking_mult`])。
+///
+/// 不加 `deny_unknown_fields`:理由同 [`KiroExtraModelSpec`](worker 读侧要宽容)。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingMultRule {
+    /// 模型名关键字:客户端模型名(小写)**包含**它即命中,如 `fable`、`claude`。
+    pub model: String,
+    /// 倍数:计费思考 token = 思考摘要 token × 它。
+    pub mult: f64,
+}
+
+/// 校验 `cursor_thinking_mult`(admin 写侧与 gw-cursor 应用侧同一套规则)。
+pub fn validate_cursor_thinking_mult(rules: &[ThinkingMultRule]) -> Result<(), String> {
+    if rules.len() > CURSOR_THINKING_MULT_MAX_RULES {
+        return Err(format!("规则 {} 条,上限 {CURSOR_THINKING_MULT_MAX_RULES}", rules.len()));
+    }
+    for (i, r) in rules.iter().enumerate() {
+        if r.model.trim().is_empty() {
+            return Err(format!("第 {} 条的 model 为空", i + 1));
+        }
+        if !r.mult.is_finite() || r.mult < 0.0 || r.mult > CURSOR_THINKING_MULT_MAX {
+            return Err(format!(
+                "第 {} 条({})的 mult={} 不在 0~{CURSOR_THINKING_MULT_MAX}",
+                i + 1,
+                r.model,
+                r.mult
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemConfig {
     #[serde(default)]
@@ -322,6 +400,11 @@ pub struct SystemConfig {
     /// 经 [`effective_max_request_body_bytes`](Self::effective_max_request_body_bytes) 回落默认。
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
+    /// `/v1/responses` 入口单独的入站上限(字节),启动期参数。0 = 用
+    /// [`DEFAULT_MAX_RESPONSES_BODY_BYTES`];有效值不低于通用上限,见
+    /// [`effective_max_responses_body_bytes`](Self::effective_max_responses_body_bytes)。
+    #[serde(default)]
+    pub max_responses_body_bytes: usize,
     /// dario sidecar(claude-dario provider)连接参数。
     /// **启动期参数**:worker 启动时一次性注入 provider 工厂;改后需重启相关 worker。
     #[serde(default)]
@@ -381,6 +464,28 @@ pub struct SystemConfig {
     /// (后者让上游每轮整段重写提示缓存)。默认关。**只影响 cursor 家族。**
     #[serde(default)]
     pub cursor_blob_history: bool,
+    /// **cursor 思考系数**:上游没给用量、输出靠自估时,思考摘要 token × 倍数计进输出
+    /// (Claude 给 Cursor 的思考是摘要,完整思考数拿不到)。按顺序匹配客户端模型名,
+    /// 第一条命中的生效,都不命中 = 1 倍。**空 = gw-cursor 内置默认**(fable 2.67、其余 Claude 4)。
+    /// 上游给了用量(`1.14`)时不用它。热配置,30 秒生效。**只影响 cursor 家族。**
+    #[serde(default)]
+    pub cursor_thinking_mult: Vec<ThinkingMultRule>,
+    /// **cursor 模拟缓存命中的下限**(占总输入的比例,0~1)。上游没给缓存数、用模拟值时,
+    /// 模拟命中低于它就按它上报。None = [`CURSOR_CACHE_FLOOR_RATIO_DEFAULT`](0,不设下限)。只管下限,
+    /// 不接 kiro 那套倍率/上限(`cache_read_multiplier` / `cache_cap_ratio`),也不读
+    /// `cache_floor_ratio`(那个只给 kiro)。热配置,30 秒生效。**只影响 cursor 家族。**
+    #[serde(default)]
+    pub cursor_cache_floor_ratio: Option<f64>,
+    /// **cursor 报给客户端的上下文放大倍数**(1~4)。上游没给用量、输入靠估算时,把估算的总上下文
+    /// 乘这个倍数再报给客户端,多出来的部分记成缓存读取(计费最便宜的一档)。
+    ///
+    /// 为什么(2026-11-11):估算按「ASCII 4 字符/token、图片不计」,对上 Cursor 账单真实上下文
+    /// 只有约一半(中位 1.9 倍)。Claude Code 按回包用量决定何时自动压缩,于是一直以为还有空间,
+    /// 会话涨过 Cursor 的 1M 上限后服务端每轮总结 1~2 分钟,模型只剩摘要、每轮重新规划。
+    /// 放大后客户端在安全范围内自己压缩。None = [`CURSOR_CONTEXT_REPORT_MULT_DEFAULT`](1,不放大)。
+    /// 只改给客户端的线上用量,caio 入库用量不变。热配置,30 秒生效。**只影响 cursor 家族。**
+    #[serde(default)]
+    pub cursor_context_report_mult: Option<f64>,
     /// dario 的 CC 模板数据(dario 产物里的 `dist/cc-template-data.json`,只读挂进 worker-dario)。
     /// 翻译成 Claude Code 报文时用其中的版本、身份行、CC 工具定义与字段顺序 —— 跟着 dario 升级走,
     /// 不在 caio 里硬编码。空 / 读不到 = 不翻译(行为同 `dario_cc_translate=off`)。
@@ -403,6 +508,28 @@ pub struct SystemConfig {
     /// 详见 [`crate::config::pool_breaker`]。放**顶层**,老镜像忽略它。
     #[serde(default)]
     pub pool_breaker: crate::config::pool_breaker::PoolBreakerConfig,
+    /// Antigravity (`agy`) CLI 二进制路径(空 = 自动按环境变量 `AGY_BINARY_PATH` / `/usr/local/bin/agy` / `~/.local/bin/agy` 探测)。
+    #[serde(default)]
+    pub agy_binary_path: String,
+    /// 热追加的 Antigravity Gemini 模型列表(默认空 = 内置 3.8 Flash 系列 + 账号实时 `availableModels` 动态并集)。
+    #[serde(default)]
+    pub agy_extra_models: Vec<String>,
+    /// Antigravity 是否放行原生 `search_web` 联网搜索(`None` = 默认开启 `true`)。
+    #[serde(default)]
+    pub agy_web_search: Option<bool>,
+    /// Antigravity 工具调用挂流续跑开关(`None` = 默认开启 `true`,挂起回环 `POST /mcp` 零历史重传)。
+    #[serde(default)]
+    pub agy_hold_tool_streams: Option<bool>,
+    /// Antigravity 自定义工具引导词覆盖(空 = 内置 `DEFAULT_TOOL_GUARD`)。
+    #[serde(default)]
+    pub agy_tool_guard: String,
+    /// Antigravity 工具回路折叠提醒覆盖(空 = 内置 `DEFAULT_TOOL_LOOP_NUDGE`)。
+    #[serde(default)]
+    pub agy_tool_loop_nudge: String,
+    /// Antigravity 客户端系统提示改写规则(空 = gw-agy 内置默认;`off`/`[]` = 关闭;其余 = 规则 JSON)。
+    /// 格式与校验见 [`crate::config::agy_prompt`]。
+    #[serde(default)]
+    pub agy_prompt_rewrites: String,
 }
 
 /// 一个热追加的 cursor 模型条目(见 [`SystemConfig::cursor_extra_models`])。
@@ -450,9 +577,19 @@ pub struct KiroExtraModelSpec {
     /// 只派给付费档(FREE 号不派)。**默认 true**:新模型通常 FREE 目录里没有,放开要显式写 false。
     #[serde(default = "default_kiro_extra_pro_only")]
     pub pro_only: bool,
+    /// 只派给模型白名单里**显式写了它**的号(`extra.model_allowlist` 列了该模型;不限 = 没报名)。
+    /// **默认 true**:热追加的都是新模型,号池里多数号(个人号、企业号)目录里没有它 ——
+    /// 2026-11-28 fable-5.2 按「claude 系默认供应」派给新导入的不限号,只会吃
+    /// INVALID_MODEL_ID 再换号。等确认全池都有了,显式写 false 放开成默认供应。
+    #[serde(default = "default_kiro_extra_allowlist_only")]
+    pub allowlist_only: bool,
 }
 
 fn default_kiro_extra_pro_only() -> bool {
+    true
+}
+
+fn default_kiro_extra_allowlist_only() -> bool {
     true
 }
 
@@ -467,6 +604,7 @@ pub const KIRO_EXTRA_MODEL_KEYS: &[&str] = &[
     "effort_levels",
     "default_effort",
     "pro_only",
+    "allowlist_only",
 ];
 
 impl SystemConfig {
@@ -479,6 +617,16 @@ impl SystemConfig {
         } else {
             self.max_request_body_bytes
         }
+    }
+
+    /// `/v1/responses` 入口的有效上限:配置值(0 回落默认 64MB),且不低于通用上限。
+    pub fn effective_max_responses_body_bytes(&self) -> usize {
+        let configured = if self.max_responses_body_bytes == 0 {
+            DEFAULT_MAX_RESPONSES_BODY_BYTES
+        } else {
+            self.max_responses_body_bytes
+        };
+        configured.max(self.effective_max_request_body_bytes())
     }
 }
 
@@ -860,6 +1008,15 @@ pub struct SchedulerConfig {
     /// 关掉能进一步压低换会话率,代价是高优先层的便宜号被利用得慢一些。
     #[serde(default = "default_affinity_migrate_up")]
     pub affinity_migrate_up: bool,
+    /// **codex 过载避让窗口**(秒;`0` = 关闭)。只对 codex worker 生效(startup 按 provider
+    /// 打开),Kiro/agy 等忽略本值。
+    ///
+    /// 2026-12-01 实测:上游流内 `server_is_overloaded` 是**按号**给的(同一小时 5 个号过载率
+    /// 4%、其余 56%,retry-after 300~375s),而旧选号按 LRU 均匀挑,过载会话解绑后照样
+    /// 落回正在过载的号。开启后,新会话(含过载解绑后的重试)优先挑窗口内**没报过过载**
+    /// 的号;都报过就挑次数最少的。只是偏好、不封禁:并发满或全部过载时照常回落。
+    #[serde(default = "default_codex_overload_steer_secs")]
+    pub codex_overload_steer_secs: u64,
     /// worker 后台配额轮询开关(默认开)。复刻真实 Kiro IDE 每 ~5min 一次 getUsageLimits 的
     /// ambient 流量(防封)+ 让配额面板无人看 dashboard 时也新鲜。与冷却阈值同放 SchedulerConfig
     /// 是为复用既有 30s 热应用路径——admin 设置面板可即时启停轮询,无需重启(对抗审查 Architect#5)。
@@ -1145,6 +1302,10 @@ fn default_affinity_hold_ms() -> u64 {
 fn default_affinity_migrate_up() -> bool {
     true
 }
+/// 默认 300 秒:对齐上游过载回包里的 retry-after(300~375s)。
+fn default_codex_overload_steer_secs() -> u64 {
+    300
+}
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -1160,6 +1321,7 @@ impl Default for SchedulerConfig {
             affinity_ttl_secs: default_affinity_ttl_secs(),
             affinity_hold_ms: default_affinity_hold_ms(),
             affinity_migrate_up: default_affinity_migrate_up(),
+            codex_overload_steer_secs: default_codex_overload_steer_secs(),
             quota_poll_enabled: default_quota_poll_enabled(),
             max_switch_attempts: default_max_switch_attempts(),
             queue_wait_ms: default_queue_wait_ms(),
@@ -1271,6 +1433,26 @@ impl Default for CacheConfig {
     }
 }
 
+/// Codex(GPT)模型的 API 标准价(美元 / 百万 token),热设置 `codex_prices` 的值。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodexPriceSpec {
+    pub input: f64,
+    pub cached_input: f64,
+    pub output: f64,
+    /// 长上下文档单价。OpenAI 官方:单次请求输入超过 272K token 时**整条请求**按长上下文价计
+    /// (输入/缓存 ×2、输出 ×1.5,各模型以价目表为准)。`None` = 该模型没有长上下文档,一律按上面的价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<CodexPriceTier>,
+}
+
+/// 一档单价(美元 / 百万 token)。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodexPriceTier {
+    pub input: f64,
+    pub cached_input: f64,
+    pub output: f64,
+}
+
 // ───────────────────────── 热调设置 overlay(DB 持久) ─────────────────────────
 
 /// DB 持久的**热调设置 overlay**:叠在 `system.yaml`([`SystemConfig`])基线之上。
@@ -1310,6 +1492,9 @@ pub struct SystemSettings {
     /// 导入/新建/rebalance handler 直接读的分配源。空/None = 不自动分配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_pool: Option<Vec<String>>,
+    /// Codex 模型每百万 token 的 input/cached_input/output 美元价格；空表表示成本记 0。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_prices: Option<std::collections::BTreeMap<String, CodexPriceSpec>>,
     // —— cache ——
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_enabled: Option<bool>,
@@ -1387,6 +1572,10 @@ pub struct SystemSettings {
     /// 已钉扎会话是否允许跨层向上迁移(None = 用 yaml 基线默认 true)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_migrate_up: Option<bool>,
+    /// codex 过载避让窗口热调(秒;None = 用 yaml 基线默认 300;0 = 关闭)。
+    /// 详见 [`SchedulerConfig::codex_overload_steer_secs`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_overload_steer_secs: Option<u64>,
     /// worker 后台配额轮询热开关(None = 用 yaml 基线默认 true)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_poll_enabled: Option<bool>,
@@ -1517,6 +1706,17 @@ pub struct SystemSettings {
     pub batch_guard_block_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_guard_allow_prefixes: Option<Vec<String>>,
+    /// 按终端用户的单轮量 / 新会话速率规则与暂停时长(请求带 `x-gw-end-user` 才生效)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_volume_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_volume_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_session_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_user_block_secs: Option<u64>,
     /// 拒答记忆:`off` / `observe`(只记录) / `enforce`(钉号 + 本地拒答)。详见 [`crate::config::refusal_guard`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_guard_mode: Option<String>,
@@ -1524,6 +1724,31 @@ pub struct SystemSettings {
     pub refusal_guard_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_guard_ttl_secs: Option<u64>,
+    /// 拒答暂停(按终端用户):`off` / `observe` / `enforce`(默认 enforce)、阈值、计数窗口、暂停时长。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_storm_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_storm_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_storm_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_pause_secs: Option<u64>,
+    /// 会话级拒答拦截(不看模型):`off` / `observe` / `enforce`(默认 enforce)、阈值、拦截时长。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_conv_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_conv_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_conv_ttl_secs: Option<u64>,
+    /// 号级拒答冷却(见 [`crate::config::refusal_guard::RefusalGuardConfig::account_mode`])。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_account_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_account_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_account_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_account_cooldown_secs: Option<u64>,
     /// 号池熔断:`off` / `observe`(只记录) / `enforce`(暂停接单)。详见 [`crate::config::pool_breaker`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_breaker_mode: Option<String>,
@@ -1541,6 +1766,32 @@ pub struct SystemSettings {
     /// 自造会话状态开关(None = 用 yaml 基线,基线默认关)。详见 [`SystemConfig::cursor_blob_history`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_blob_history: Option<bool>,
+    /// cursor 思考系数(整表替换;None = 用 yaml 基线,基线空 = 内置默认)。
+    /// 详见 [`SystemConfig::cursor_thinking_mult`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_thinking_mult: Option<Vec<ThinkingMultRule>>,
+    /// cursor 模拟缓存命中下限(None = 用 yaml 基线,基线没有 = 内置默认 0)。
+    /// 详见 [`SystemConfig::cursor_cache_floor_ratio`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_cache_floor_ratio: Option<f64>,
+    /// cursor 报给客户端的上下文放大倍数(None = 用 yaml 基线,基线没有 = 内置默认 1)。
+    /// 详见 [`SystemConfig::cursor_context_report_mult`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_context_report_mult: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_extra_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_web_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_hold_tool_streams: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_tool_guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_tool_loop_nudge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_prompt_rewrites: Option<String>,
     /// 兜住本版本**不认识**的 overlay key(新镜像写、旧镜像读的滚动升级窗口)。
     ///
     /// 存在的唯一理由是让「一个陌生 key」不再作废整份 overlay。它有两个消费者:
@@ -1599,6 +1850,7 @@ impl SystemSettings {
         if let Some(v) = self.affinity_ttl_secs { base.scheduler.affinity_ttl_secs = v; }
         if let Some(v) = self.affinity_hold_ms { base.scheduler.affinity_hold_ms = v; }
         if let Some(v) = self.affinity_migrate_up { base.scheduler.affinity_migrate_up = v; }
+        if let Some(v) = self.codex_overload_steer_secs { base.scheduler.codex_overload_steer_secs = v; }
         if let Some(v) = self.quota_poll_enabled { base.scheduler.quota_poll_enabled = v; }
         if let Some(v) = self.warmup_enabled { base.scheduler.warmup_enabled = v; }
         if let Some(v) = self.warmup_phase1_hours { base.scheduler.warmup_phase1_hours = v; }
@@ -1684,6 +1936,15 @@ impl SystemSettings {
         if let Some(v) = self.batch_guard_prefix_chars { base.batch_guard.prefix_chars = v; }
         if let Some(v) = &self.batch_guard_block_prefixes { base.batch_guard.block_prefixes = v.clone(); }
         if let Some(v) = &self.batch_guard_allow_prefixes { base.batch_guard.allow_prefixes = v.clone(); }
+        if let Some(m) = self.batch_guard_volume_mode.as_deref().and_then(|v| crate::config::batch_guard::parse_mode(v).ok()) {
+            base.batch_guard.volume_mode = m;
+        }
+        if let Some(v) = self.batch_guard_volume_threshold { base.batch_guard.volume_threshold = v; }
+        if let Some(m) = self.batch_guard_session_mode.as_deref().and_then(|v| crate::config::batch_guard::parse_mode(v).ok()) {
+            base.batch_guard.session_mode = m;
+        }
+        if let Some(v) = self.batch_guard_session_threshold { base.batch_guard.session_threshold = v; }
+        if let Some(v) = self.batch_guard_user_block_secs { base.batch_guard.user_block_secs = v; }
         // 拒答记忆:同批量拦截的口径(非法 mode 忽略,数值由 worker 侧 set_config 把关)。
         if let Some(v) = &self.refusal_guard_mode {
             if let Ok(m) = crate::config::batch_guard::parse_mode(v) {
@@ -1692,6 +1953,23 @@ impl SystemSettings {
         }
         if let Some(v) = self.refusal_guard_retries { base.refusal_guard.retries = v; }
         if let Some(v) = self.refusal_guard_ttl_secs { base.refusal_guard.ttl_secs = v; }
+        if let Some(m) = self.refusal_guard_storm_mode.as_deref().and_then(|v| crate::config::batch_guard::parse_mode(v).ok()) {
+            base.refusal_guard.storm_mode = m;
+        }
+        if let Some(v) = self.refusal_guard_storm_threshold { base.refusal_guard.storm_threshold = v; }
+        if let Some(v) = self.refusal_guard_storm_window_secs { base.refusal_guard.storm_window_secs = v; }
+        if let Some(v) = self.refusal_guard_pause_secs { base.refusal_guard.pause_secs = v; }
+        if let Some(m) = self.refusal_guard_conv_mode.as_deref().and_then(|v| crate::config::batch_guard::parse_mode(v).ok()) {
+            base.refusal_guard.conv_mode = m;
+        }
+        if let Some(v) = self.refusal_guard_conv_threshold { base.refusal_guard.conv_threshold = v; }
+        if let Some(v) = self.refusal_guard_conv_ttl_secs { base.refusal_guard.conv_ttl_secs = v; }
+        if let Some(m) = self.refusal_guard_account_mode.as_deref().and_then(|v| crate::config::batch_guard::parse_mode(v).ok()) {
+            base.refusal_guard.account_mode = m;
+        }
+        if let Some(v) = self.refusal_guard_account_threshold { base.refusal_guard.account_threshold = v; }
+        if let Some(v) = self.refusal_guard_account_window_secs { base.refusal_guard.account_window_secs = v; }
+        if let Some(v) = self.refusal_guard_account_cooldown_secs { base.refusal_guard.account_cooldown_secs = v; }
         // 号池熔断:同批量拦截的口径(非法 mode 忽略,数值由 worker 侧 set_config 把关)。
         if let Some(v) = &self.pool_breaker_mode {
             if let Ok(m) = crate::config::batch_guard::parse_mode(v) {
@@ -1703,8 +1981,38 @@ impl SystemSettings {
         if let Some(v) = self.cursor_hold_tool_streams {
             base.cursor_hold_tool_streams = v;
         }
+        if let Some(v) = &self.cursor_thinking_mult {
+            base.cursor_thinking_mult = v.clone();
+        }
+        if let Some(v) = self.cursor_cache_floor_ratio {
+            base.cursor_cache_floor_ratio = Some(v);
+        }
+        if let Some(v) = self.cursor_context_report_mult {
+            base.cursor_context_report_mult = Some(v);
+        }
         if let Some(v) = self.cursor_blob_history {
             base.cursor_blob_history = v;
+        }
+        if let Some(v) = &self.agy_binary_path {
+            base.agy_binary_path = v.clone();
+        }
+        if let Some(v) = &self.agy_extra_models {
+            base.agy_extra_models = v.clone();
+        }
+        if let Some(v) = self.agy_web_search {
+            base.agy_web_search = Some(v);
+        }
+        if let Some(v) = self.agy_hold_tool_streams {
+            base.agy_hold_tool_streams = Some(v);
+        }
+        if let Some(v) = &self.agy_tool_guard {
+            base.agy_tool_guard = v.clone();
+        }
+        if let Some(v) = &self.agy_tool_loop_nudge {
+            base.agy_tool_loop_nudge = v.clone();
+        }
+        if let Some(v) = &self.agy_prompt_rewrites {
+            base.agy_prompt_rewrites = v.clone();
         }
     }
 
@@ -1717,6 +2025,7 @@ impl SystemSettings {
             // 调用方(settings::effective)从 overlay 原样回灌。
             egress_pool: None,
             cache_enabled: Some(cfg.cache.enabled),
+            codex_prices: None,
             cache_read_multiplier: Some(cfg.cache.read_multiplier),
             cache_cap_ratio: Some(cfg.cache.cap_ratio),
             cache_floor_ratio: Some(cfg.cache.floor_ratio),
@@ -1746,6 +2055,7 @@ impl SystemSettings {
             affinity_ttl_secs: Some(cfg.scheduler.affinity_ttl_secs),
             affinity_hold_ms: Some(cfg.scheduler.affinity_hold_ms),
             affinity_migrate_up: Some(cfg.scheduler.affinity_migrate_up),
+            codex_overload_steer_secs: Some(cfg.scheduler.codex_overload_steer_secs),
             quota_poll_enabled: Some(cfg.scheduler.quota_poll_enabled),
             warmup_enabled: Some(cfg.scheduler.warmup_enabled),
             warmup_phase1_hours: Some(cfg.scheduler.warmup_phase1_hours),
@@ -1797,14 +2107,48 @@ impl SystemSettings {
             batch_guard_prefix_chars: Some(cfg.batch_guard.prefix_chars),
             batch_guard_block_prefixes: Some(cfg.batch_guard.block_prefixes.clone()),
             batch_guard_allow_prefixes: Some(cfg.batch_guard.allow_prefixes.clone()),
+            batch_guard_volume_mode: Some(crate::config::batch_guard::mode_str(cfg.batch_guard.volume_mode).to_string()),
+            batch_guard_volume_threshold: Some(cfg.batch_guard.volume_threshold),
+            batch_guard_session_mode: Some(crate::config::batch_guard::mode_str(cfg.batch_guard.session_mode).to_string()),
+            batch_guard_session_threshold: Some(cfg.batch_guard.session_threshold),
+            batch_guard_user_block_secs: Some(cfg.batch_guard.user_block_secs),
             refusal_guard_mode: Some(crate::config::batch_guard::mode_str(cfg.refusal_guard.mode).to_string()),
             refusal_guard_retries: Some(cfg.refusal_guard.retries),
             refusal_guard_ttl_secs: Some(cfg.refusal_guard.ttl_secs),
+            refusal_guard_storm_mode: Some(crate::config::batch_guard::mode_str(cfg.refusal_guard.storm_mode).to_string()),
+            refusal_guard_storm_threshold: Some(cfg.refusal_guard.storm_threshold),
+            refusal_guard_storm_window_secs: Some(cfg.refusal_guard.storm_window_secs),
+            refusal_guard_pause_secs: Some(cfg.refusal_guard.pause_secs),
+            refusal_guard_conv_mode: Some(crate::config::batch_guard::mode_str(cfg.refusal_guard.conv_mode).to_string()),
+            refusal_guard_conv_threshold: Some(cfg.refusal_guard.conv_threshold),
+            refusal_guard_conv_ttl_secs: Some(cfg.refusal_guard.conv_ttl_secs),
+            refusal_guard_account_mode: Some(crate::config::batch_guard::mode_str(cfg.refusal_guard.account_mode).to_string()),
+            refusal_guard_account_threshold: Some(cfg.refusal_guard.account_threshold),
+            refusal_guard_account_window_secs: Some(cfg.refusal_guard.account_window_secs),
+            refusal_guard_account_cooldown_secs: Some(cfg.refusal_guard.account_cooldown_secs),
             pool_breaker_mode: Some(crate::config::batch_guard::mode_str(cfg.pool_breaker.mode).to_string()),
             pool_breaker_window_secs: Some(cfg.pool_breaker.window_secs),
             pool_breaker_threshold: Some(cfg.pool_breaker.threshold),
             cursor_hold_tool_streams: Some(cfg.cursor_hold_tool_streams),
             cursor_blob_history: Some(cfg.cursor_blob_history),
+            cursor_thinking_mult: Some(cfg.cursor_thinking_mult.clone()),
+            // 总带上有效值(没配 = 内置默认):overlay 删掉这个键时 worker 能回到默认,而不是停在上次的热值。
+            cursor_cache_floor_ratio: Some(
+                cfg.cursor_cache_floor_ratio.unwrap_or(CURSOR_CACHE_FLOOR_RATIO_DEFAULT),
+            ),
+            // 同上:总带有效值,overlay 删键后 worker 回到 1 倍。
+            cursor_context_report_mult: Some(
+                cfg.cursor_context_report_mult.unwrap_or(CURSOR_CONTEXT_REPORT_MULT_DEFAULT),
+            ),
+            agy_binary_path: Some(cfg.agy_binary_path.clone()),
+            agy_extra_models: Some(cfg.agy_extra_models.clone()),
+            agy_web_search: Some(cfg.agy_web_search.unwrap_or(true)),
+            agy_hold_tool_streams: Some(cfg.agy_hold_tool_streams.unwrap_or(true)),
+            agy_tool_guard: Some(cfg.agy_tool_guard.clone()),
+            agy_tool_loop_nudge: Some(cfg.agy_tool_loop_nudge.clone()),
+            // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认规则。
+            agy_prompt_rewrites: Some(cfg.agy_prompt_rewrites.clone()),
+            // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认文字。
             // 全量视图由本进程的有效配置构造,按定义不含未知 key。
             unknown: Default::default(),
         }
@@ -1932,6 +2276,18 @@ workers:
             EgressConfig::Proxy { url, .. } => assert_eq!(url, "socks5://127.0.0.1:1080"),
             _ => panic!("expected proxy"),
         }
+    }
+
+    #[test]
+    fn responses_body_limit_defaults_to_64mb_and_never_below_general() {
+        let d = SystemConfig::default();
+        assert_eq!(d.effective_max_responses_body_bytes(), 64 * 1024 * 1024);
+        let big_general = SystemConfig { max_request_body_bytes: 100 * 1024 * 1024, ..Default::default() };
+        assert_eq!(big_general.effective_max_responses_body_bytes(), 100 * 1024 * 1024, "不低于通用上限");
+        let explicit = SystemConfig { max_responses_body_bytes: 80 * 1024 * 1024, ..Default::default() };
+        assert_eq!(explicit.effective_max_responses_body_bytes(), 80 * 1024 * 1024);
+        let parsed: SystemConfig = serde_yaml::from_str("max_request_body_bytes: 33554432").unwrap();
+        assert_eq!(parsed.effective_max_responses_body_bytes(), 64 * 1024 * 1024, "老配置不写也生效");
     }
 
     #[test]
@@ -2198,6 +2554,36 @@ workers:
     }
 
     #[test]
+    fn settings_per_user_guard_keys_apply_and_echo() {
+        let s: SystemSettings = serde_json::from_value(serde_json::json!({
+            "batch_guard_volume_mode": "enforce", "batch_guard_volume_threshold": 80,
+            "batch_guard_session_mode": "off", "batch_guard_session_threshold": 50,
+            "batch_guard_user_block_secs": 600,
+            "refusal_guard_storm_mode": "observe", "refusal_guard_storm_threshold": 20,
+            "refusal_guard_storm_window_secs": 300, "refusal_guard_pause_secs": 900,
+        }))
+        .unwrap();
+        assert!(s.unknown.is_empty(), "新键都是已知键: {:?}", s.unknown);
+        let mut base = SystemConfig::default();
+        s.apply_to(&mut base);
+        use crate::config::batch_guard::BatchGuardMode as M;
+        let b = &base.batch_guard;
+        assert_eq!((b.volume_mode, b.volume_threshold, b.session_mode, b.session_threshold), (M::Enforce, 80, M::Off, 50));
+        assert_eq!(b.user_block_secs, 600);
+        assert_eq!((base.refusal_guard.storm_mode, base.refusal_guard.storm_threshold), (M::Observe, 20));
+        assert_eq!((base.refusal_guard.storm_window_secs, base.refusal_guard.pause_secs), (300, 900));
+        // GET 回显有效值(没写过的键回显默认)。
+        let echo = serde_json::to_value(SystemSettings::from_effective(&SystemConfig::default(), None)).unwrap();
+        assert_eq!(echo["batch_guard_volume_mode"], "observe");
+        assert_eq!(echo["batch_guard_session_threshold"], 40);
+        assert_eq!(echo["batch_guard_user_block_secs"], 1800);
+        assert_eq!(echo["refusal_guard_storm_mode"], "enforce");
+        assert_eq!(echo["refusal_guard_storm_threshold"], 3);
+        assert_eq!(echo["refusal_guard_pause_secs"], 600);
+        assert_eq!(echo["refusal_guard_storm_window_secs"], 600);
+    }
+
+    #[test]
     fn settings_from_effective_is_identity_under_apply_to() {
         // from_effective(默认配置) 再 apply_to 回默认配置,应得到同一份配置。
         let base = SystemConfig::default();
@@ -2252,6 +2638,14 @@ workers:
         assert_eq!(SystemConfig::default().thinking.default_effort, DEFAULT_THINKING_EFFORT);
         assert_eq!(ThinkingConfig::default().default_effort, DEFAULT_THINKING_EFFORT);
         assert_eq!(DEFAULT_THINKING_EFFORT.as_str(), "high");
+    }
+
+    #[test]
+    fn upstream_timeout_defaults_to_one_hour() {
+        // 2026-11-24:对齐官方 Kiro CLI 3.5.0 api.timeout=3600s,720s 会截断长输出。
+        let cfg: SystemConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.upstream_timeout_secs, 3600);
+        assert_eq!(DEFAULT_UPSTREAM_TIMEOUT_SECS, 3600);
     }
 
     #[test]
@@ -2346,6 +2740,7 @@ workers:
         let full = SystemSettings::from_effective(&base, None);
         assert_eq!(full.history_thinking_turns, Some(-1));
     }
+
 
 
     #[test]

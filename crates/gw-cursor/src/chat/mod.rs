@@ -72,6 +72,9 @@ pub struct RunCtx {
     /// 账号 id:模拟缓存的会话键要按账号隔离(上游缓存按号隔离,换号 = 整段重写,
     /// 2026-11-10 账单实证),见 [`crate::cache_sim`]。
     pub account_id: String,
+    /// CLI 形态环境块里的家目录(按号人设派生,同号固定,见 [`crate::workspace::home_for`])。
+    /// 工作目录、项目目录都挂在它下面;服务端暂存文件的认定也只看它。
+    pub home_dir: String,
     /// 本次请求处在会话的哪个阶段。由 [`crate::ConvRegistry`] 判定:
     /// 服务端已有这个会话(且还是同一个号)→ [`Phase::Continuation`],否则降级回
     /// [`Phase::Opening`] 把历史整个重铺。
@@ -111,6 +114,10 @@ pub struct RunCtx {
     pub wire_descriptor_replay: bool,
     /// 内容分节库:应答服务端 `4.2` 点名(见 [`crate::ContentSections`])。
     pub sections: std::sync::Arc<crate::ContentSections>,
+    /// 本请求用的那一代连接的活性(配了代理的号才有,见 [`crate::ConnLive`]):
+    /// 流循环据此早判连接卡死、收到同连接其他请求的死讯就立刻收口。
+    /// 续跑挂起流时用挂起流自己那条连接的,不用这个。
+    pub conn: Option<std::sync::Arc<crate::ConnLive>>,
 }
 
 /// 模拟缓存([`crate::cache_sim`])的会话键:账号 + 稳定会话 ID(见 [`RunCtx::sim_conversation_id`])。
@@ -193,6 +200,10 @@ pub async fn chat_stream(
             .and_then(|c| c.get("effort"))
             .and_then(|e| e.as_str()),
     );
+    // 能开 fast 的型号默认开(用户 2026-11-10 定,接受上游 2 倍价;清单见 crate::fast_mode)。
+    if crate::fast_mode::apply_fast_pref(&mut model) {
+        tracing::debug!(model = %model.name, "cursor:已按默认开 fast");
+    }
     let catalog = crate::models::catalog();
     // 工具回路的中间轮:本轮 user 消息只有 tool_result,折完就没有问题了 ——
     // 必须把用户的请求复述回本轮,否则模型会重复调同一个工具(见 fold_history)。
@@ -210,7 +221,13 @@ pub async fn chat_stream(
     let raw_turns = to_turns_with_media(turn_body, Some(&media_placeholders));
     let mut tools = to_tools(&req.body);
     // 兼容转换表按**调用方声明的** tools 生成(别名判定也看它,不看补位后的)。
-    let xlate = BuiltinXlate::from_tools(&tools);
+    // 环境块路径:家目录按号、工作目录取客户端报的(见 crate::workspace)。转换表据此认出
+    // 服务端暂存文件(agent-tools/…),不把它翻成客户端读写。
+    let cli_paths = crate::workspace::CliPaths::new(
+        &ctx.home_dir,
+        crate::workspace::client_cwd(&req.body).as_deref(),
+    );
+    let xlate = BuiltinXlate::from_tools(&tools).with_scratch(cli_paths.clone());
     // write 别名补位:调用方没有写文件工具时,给上游广告补一个 `write`
     // (grok 创建文件执念调它,清单没有就会调未注册名 → 上游静默挂起)。
     // 护栏清单/mcp_tools/IDE 工具表都从这份补位后的 tools 出 —— 模型看得到、
@@ -243,9 +260,9 @@ pub async fn chat_stream(
     // 自造会话状态能接的请求(见 crate::blobhist):工具调用/结果按结构写进历史,
     // 带工具块的普通提问轮也不必退回 IDE 形态整段折叠。
     let blob_eligible = crate::blobhist::enabled() && crate::blobhist::eligible(turn_body);
-    // 末条消息带图:描述符续轮只发本轮文字、挂流续跑回传只带文字,都会丢图 →
-    // 这一轮一律走自造会话状态重建(图片编进 blob)。
-    let last_has_images = crate::blobhist::last_message_has_images(turn_body);
+    // 末条消息带图片/文档:描述符续轮只发本轮文字,会丢媒体 → 不走描述符续轮。
+    // (挂流续跑另由 held::tool_result_images 判定能否随结果回传,见下方 resume_images。)
+    let last_has_media = crate::blobhist::last_message_has_media(turn_body);
     let cli_mode = ctx.profile.is_cli()
         && ((images.is_empty() && docs.is_empty()) || blob_eligible)
         && (!body_has_tool_blocks(&req.body) || tool_result_turn || blob_eligible)
@@ -261,7 +278,7 @@ pub async fn chat_stream(
     // 如 `default`/`grok-4.6`):提交侧存的就是 `req.model`(见 `stream_to_anthropic`
     // 的 `model_name` 参数)。两边用不同的名 = lookup 永远 miss,而且是静默的。
     let cli_descriptor: Option<Vec<u8>> =
-        if cli_mode && ctx.phase.is_continuation() && ctx.wire_descriptor_replay && !last_has_images {
+        if cli_mode && ctx.phase.is_continuation() && ctx.wire_descriptor_replay && !last_has_media {
             ctx.shadow.lookup(
                 &ctx.conversation_id,
                 &ctx.account_id,
@@ -288,6 +305,16 @@ pub async fn chat_stream(
     // 不再把整段历史折成一条(那会让上游每轮整段重写缓存),而是按客户端完整历史
     // 重建服务端同款的消息 blob 列表放进会话状态 `.1`。重建不了(有媒体 / prefill /
     // 开关关)就照旧折叠。
+    // 带签名思考的复用 / 采集作用域(见 crate::signed_turns):稳定会话 ID + 号 + Anthropic 侧
+    // 模型名。同一会话内才复用(不同会话里一模一样的短回复不会串思考),同号同模型才复用。
+    let sign_scope = std::sync::Arc::new(crate::signed_turns::Scope {
+        session: ctx.sim_conversation_id.clone(),
+        account: ctx.account_id.clone(),
+        model: req.model.clone(),
+        // 每个冷启动的 Run 一个唯一 ID:同一 Cursor 会话的下一轮、并发重试都是新的 Run,
+        // 上一个 Run 没收尾的「查说明」步骤不会拼进来(续跑段沿用挂起时的作用域,见下)。
+        run: uuid::Uuid::new_v4().to_string(),
+    });
     let rebuilt: Option<crate::blobhist::Rebuilt> =
         if cli_mode && !cli_continuation && crate::blobhist::enabled() {
             // 末条没有文字时(只有工具结果 / 只有图片)本轮用户消息:工具回路提醒 + 原始请求。
@@ -299,7 +326,7 @@ pub async fn chat_stream(
                 }
                 None => tool_loop_nudge().to_string(),
             };
-            crate::blobhist::rebuild(turn_body, Some(fallback))
+            crate::blobhist::rebuild(turn_body, Some(fallback), Some(&sign_scope))
         } else {
             None
         };
@@ -307,11 +334,20 @@ pub async fn chat_stream(
     // 封顶、不按字节,大图会话每请求灌几百 MB 会撑爆内存,且插入在全局锁下扫描(代码审查)。
     // 之后若走续轮描述符而服务端又来要这些 blob,交不出 → 本轮重铺(再走重建),不影响正确性。
     if let Some(r) = &rebuilt {
+        let (sign_entries, sign_bytes) = crate::signed_turns::stats();
         tracing::info!(
             conversation_id = %ctx.conversation_id,
             account = %ctx.account_id,
             messages = r.messages,
             blob_bytes = r.bytes,
+            // 带签名思考复用:assistant 条数 / 原样复用 / 换号没用上 / 换模型没用上(见 signed_turns)。
+            sign_assistants = r.reuse.assistants,
+            sign_reused = r.reuse.reused,
+            sign_other_account = r.reuse.other_account,
+            sign_other_model = r.reuse.other_model,
+            sign_ambiguous = r.reuse.ambiguous,
+            sign_entries,
+            sign_mb = sign_bytes / (1 << 20),
             "cursor Run:自造会话状态(消息 blob 历史),不折叠重铺"
         );
     }
@@ -355,7 +391,9 @@ pub async fn chat_stream(
     // 文档路径要**写进用户文本**。真客户端就是这么干的(实测:文本 =
     // "<路径> <问题>"),因为 `1.2.1.2.20` 只是按路径索引的内容登记表 ——
     // prompt 里不提路径,模型根本不知道有附件,只会说"我来找这个文件"。
-    let turns = if docs.is_empty() {
+    // 走自造会话状态时跳过:文档已在历史原位写成文字层(blobhist::document_text,本轮新带的也在),
+    // 这里再拼会把整个历史里所有 PDF 的全文每轮多发一遍(docs 是从整段历史收的)。
+    let turns = if docs.is_empty() || rebuilt.is_some() {
         turns
     } else {
         let mut t = turns;
@@ -432,20 +470,20 @@ pub async fn chat_stream(
     let sim_key = sim_session_key(&ctx);
     let sim_fps =
         crate::cache_sim::fingerprints_from_context(&system, &tools, &raw_turns, est_text_tokens);
-    let (sim, sim_gen) = crate::cache_sim::peek(&sim_key, &req.model, &sim_fps);
+    let sim = crate::cache_sim::peek(&sim_key, &req.model, &sim_fps);
     let sim_cache_read = sim.cache_read_tokens as u64;
     let outcome = outcome.map(|h| {
         let key = sim_key.clone();
         let model = req.model.clone();
         let fps = sim_fps.clone();
-        // 先 commit 再通知调用方:两方看到的是同一份终态。commit 带代际 CAS:
-        // 同会话并发请求后完成的那个会被拒(宁可少记一轮,不乱序覆盖)。
+        // 先 commit 再通知调用方:两方看到的是同一份终态。同会话并发请求各自提交:
+        // 接着哪段聊就替换哪段,否则新增一段(见 cache_sim::commit_at)。
         // 注意内建工具截断路径同样走 h(true):截的是**响应**,请求轮本身服务端
         // 已处理(模型已出字),ConvRegistry 在同路径 confirm 是既有语义,
         // 模拟缓存与它保持一致,不另开三态。
         std::sync::Arc::new(move |ok: bool| {
             if ok {
-                crate::cache_sim::commit(&key, &model, fps.clone(), sim_gen);
+                crate::cache_sim::commit(&key, &model, fps.clone());
             }
             h(ok);
         }) as OutcomeHook
@@ -457,9 +495,15 @@ pub async fn chat_stream(
         (crate::held::enabled() && cli_mode && ctx.keep_stream_open).then(|| ctx.account_id.clone());
     // 工具结果轮:按带回的结果 id 取挂起的流,在原流上回结果、接着读,不重发历史。
     // 取不到(没挂、id 对不上、过期、换了号)或回结果失败 → 落到下面的冷启动重铺。
-    // 工具结果带图:续跑只能回传文字(会丢图),不走续跑;把挂起的那条流当场释放,
+    // 工具结果带图:自带读文件 / MCP 的结果能把图一起回传(见 held::encode_result_with_images),照常续跑。
+    // 末条有续跑带不了的媒体(工具结果之外的图片、文档等)时才不走续跑,把挂起的流当场释放,
     // 免得它空等到闲置超时(本轮改走自造会话状态重建,图片编进 blob)。
-    if let (Some(acc), true) = (hold_account.as_ref(), tool_result_turn && last_has_images) {
+    // 2026-11-11 前带图一律重建:2700 条的会话每读一张图,服务端就总结压缩 2 分钟,图在压缩里丢了。
+    // 2026-11-11 修:原先前面还挡了一道「末条带图片」才取附件,只认 image —— 只有 PDF 的
+    // 工具结果拿到空表,续跑只回传文字,PDF 被静默丢掉。tool_result_images 自己就会判:
+    // 没媒体给空表、能回传的给附件、回传不了的给 None(去重建),不需要前置判断。
+    let resume_images = crate::held::resume_media(&req.body, tool_result_turn);
+    if let (Some(acc), true) = (hold_account.as_ref(), tool_result_turn && resume_images.is_none()) {
         if let Some(results) = crate::held::tool_results(&req.body) {
             let ids: Vec<&str> = results.iter().map(|(id, ..)| id.as_str()).collect();
             if crate::held::registry().take(acc, &ids).is_some() {
@@ -471,30 +515,55 @@ pub async fn chat_stream(
             }
         }
     }
-    if let (Some(acc), true) = (hold_account.as_ref(), tool_result_turn && !last_has_images) {
+    if let (Some(acc), Some(resume_images)) =
+        (hold_account.as_ref(), resume_images.as_ref().filter(|_| tool_result_turn))
+    {
         if let Some(results) = crate::held::tool_results(&req.body) {
             let ids: Vec<&str> = results.iter().map(|(id, ..)| id.as_str()).collect();
+            // 挂起流所在的连接已判卡死时 take 直接放掉它、返回 None,走冷启动重铺(见 held::take)。
             match crate::held::registry().take(acc, &ids) {
                 Some(run) => {
                     let held_for = run.held_for();
                     let held_conv = run.conversation_id.clone();
                     let sink: BodyKeepalive = Some(run.body.clone());
                     let mut sent = true;
+                    // 先把全部结果编好再发:任何一条编不出(带不了图 / grep 结果解析不了)就一帧都不发,
+                    // 整轮改走冷启动重铺。边编边发会让上游先收到半套结果、随后这条流被丢掉(代码审查)。
+                    let mut encoded: Vec<Vec<u8>> = Vec::new();
                     for (tid, text, is_error) in &results {
                         let Some(p) = run.pending.iter().find(|p| &p.tool_use_id == tid) else {
                             sent = false;
                             break;
                         };
-                        // 按上游在等的种类编码(MCP / 自带读文件 / 终端 / 流式终端,可能多帧)。
-                        for payload in crate::held::encode_result(p, text, *is_error) {
+                        // 按上游在等的种类编码(MCP / 自带读文件 / 流式终端 / grep,可能多帧);
+                        // 带图的结果一起回传,这种结果带不了图(终端)就改走冷启动重铺。
+                        let images = resume_images.get(tid).map(Vec::as_slice).unwrap_or(&[]);
+                        let Some(frames) = crate::held::encode_result_with_images(p, text, *is_error, images) else {
+                            tracing::info!(
+                                tool_use_id = %tid,
+                                images = images.len(),
+                                "cursor Run:这种工具结果编不出上游认的格式(带不了图 / grep 结果解析不了),改走冷启动重铺"
+                            );
+                            sent = false;
+                            break;
+                        };
+                        if !images.is_empty() {
+                            tracing::info!(
+                                tool_use_id = %tid,
+                                images = images.len(),
+                                bytes = images.iter().map(|i| i.data.len()).sum::<usize>(),
+                                "cursor Run:续跑回传带图的工具结果(不重建历史)"
+                            );
+                        }
+                        encoded.extend(frames);
+                    }
+                    if sent {
+                        for payload in encoded {
                             if let Err(e) = wire_send_frame(&sink, wire::frame(&payload)).await {
                                 tracing::warn!(error = e, "cursor Run:续跑回传工具结果失败,改走冷启动重铺");
                                 sent = false;
                                 break;
                             }
-                        }
-                        if !sent {
-                            break;
                         }
                     }
                     if sent {
@@ -508,7 +577,13 @@ pub async fn chat_stream(
                         );
                         // 计费按客户端发来的**完整上下文**估(见下方冷启动处的说明),不按续跑段实际上传的那点。
                         let usage_fallback = billing_estimate(&system, &raw_turns, &turns, &tools);
-                        let crate::held::HeldRun { byte_stream, decoder, body, heartbeat, .. } = run;
+                        // 模拟命中套下限(见 cache_sim 的 cursor_floor);基准与冷启动处同一个总输入估算。
+                        let sim_cache_read = crate::cache_sim::floored_cache_read(
+                            usage_fallback.input_tokens,
+                            sim_cache_read,
+                            crate::cache_sim::cursor_floor(),
+                        );
+                        let crate::held::HeldRun { byte_stream, decoder, body, heartbeat, capture: held_capture, conn: held_conn, .. } = run;
                         return Ok(Box::pin(stream_to_anthropic_with(
                             byte_stream,
                             req.model.clone(),
@@ -527,6 +602,9 @@ pub async fn chat_stream(
                                 sections: ctx.sections.clone(),
                                 mcp_tools: tools.clone(),
                                 overlay: None,
+                                // 续跑段:查说明 → 收尾的几步可能跨段到达,沿用挂起那段的作用域
+                                // (同一个 Run、同一会话/号/模型);旧挂起没带就退回本请求的。
+                                capture: held_capture.or_else(|| Some(sign_scope.clone())),
                             }),
                             Some(crate::ShadowFeed {
                                 map: ctx.shadow.clone(),
@@ -540,6 +618,8 @@ pub async fn chat_stream(
                                     heartbeat,
                                     answered_ids: ids.iter().map(|s| s.to_string()).collect(),
                                 }),
+                                // 续跑段读的是挂起流自己那条连接,活性也认它那一代。
+                                conn: held_conn,
                             },
                         )));
                     }
@@ -606,7 +686,7 @@ pub async fn chat_stream(
             &ctx.token,
             &ctx.conversation_id,
             &ctx.timezone,
-            "/",
+            &cli_paths,
             // 裸名工具进 RequestContext 的 `.7`/`.34`(全名变体只是帧0 的路由别名)。
             &tools,
         );
@@ -743,8 +823,31 @@ pub async fn chat_stream(
     //
     // 两份取大:PDF 文字层只拼进了 `turns`(`raw_turns` 里是媒体占位),带文档的折叠请求
     // 以 `turns` 为准;自造历史/续轮时 `turns` 只剩本轮,以 `raw_turns` 为准(审查指出)。
-    let usage_fallback = billing_estimate(&system, &raw_turns, &turns, &tools);
-    Ok(Box::pin(stream_to_anthropic_with(
+    let mut usage_fallback = billing_estimate(&system, &raw_turns, &turns, &tools);
+    // 复用了带签名思考:上游上下文多了这些思考(客户端消息里只有无签名的回声,估算不计),
+    // 按同一估算器补进输入。缓存口径:最新一条是这一请求才第一次带上的,按未命中(缓存写)算;
+    // 更早的在上一请求里已经发过,按模拟命中占历史的比例折算成缓存读(模拟只命中一部分
+    // 历史时,不把它们全算成读)。
+    let mut sim_cache_read = sim_cache_read;
+    let reused_signed = rebuilt.as_ref().map_or(0, |r| r.reuse.reused);
+    if let Some(r) = &rebuilt {
+        let tokens: Vec<u64> = r.reuse.thinking.iter().map(|t| est_text_tokens(t)).collect();
+        let base_input = usage_fallback.input_tokens;
+        usage_fallback.input_tokens += tokens.iter().sum::<u64>();
+        let older: u64 = tokens.iter().rev().skip(1).sum();
+        if sim_cache_read > 0 && base_input > 0 {
+            let covered = sim_cache_read.min(base_input) as u128;
+            sim_cache_read += (older as u128 * covered / base_input as u128) as u64;
+        }
+    }
+    // 模拟命中套下限(热设置 cursor_cache_floor_ratio,默认 0 = 不设;见 cache_sim 的 cursor_floor)。
+    // 放在补签名思考之后:基准是最终的总输入估算。上游若自报了缓存数,收尾处照旧用上游的。
+    let sim_cache_read = crate::cache_sim::floored_cache_read(
+        usage_fallback.input_tokens,
+        sim_cache_read,
+        crate::cache_sim::cursor_floor(),
+    );
+    let stream = Box::pin(stream_to_anthropic_with(
         resp.bytes_stream(),
         model_name,
         want_thinking,
@@ -766,9 +869,10 @@ pub async fn chat_stream(
                 sections: ctx.sections.clone(),
                 mcp_tools: tools.clone(),
                 overlay: rebuilt.as_ref().map(|r| r.blobs.clone()),
+                capture: Some(sign_scope.clone()),
             })
         } else {
-            ide_kv_upload(ctx.keep_stream_open, &ctx.sections, &tools)
+            ide_kv_upload(ctx.keep_stream_open, &ctx.sections, &tools, &sign_scope)
         },
         // 描述符只存在于 CLI 形态(IDE 形态没有顶层 `.3`)。**IDE 路径不挂**
         // (codex 审查 #6):否则生产默认形态也要逐帧扫 `.3`/`4.2`、写 info 日志、
@@ -787,8 +891,55 @@ pub async fn chat_stream(
         HoldOpts {
             account_id: hold_account,
             resume: None,
+            conn: ctx.conn.clone(),
         },
-    )))
+    ));
+    Ok(if reused_signed > 0 {
+        heal_signed_rejection(stream, ctx.sim_conversation_id.clone(), reused_signed)
+    } else {
+        stream
+    })
+}
+
+/// 复用了带签名思考的请求被提供方拒绝:清掉本会话的旧签名,并把错误改判成可重试。
+///
+/// Cursor 不告诉是哪一块被拒,签名坏了与消息结构不合规在这里长得一样,只能整批放弃
+/// 本会话此前的签名(之后新采集的照常复用,见 `crate::signed_turns::purge_session`)。
+/// 不清的话每次重建都带着坏签名、每次都被拒,会话永远成功不了,也采集不到新签名。
+///
+/// 改判成 `ServerError` + 连带标记:客户端收到可重试的错误(重试时本会话已没有旧签名,
+/// 请求不带签名),且不扣号的健康(号本身没问题)。原样回 BadRequest 的话客户端原样重发,
+/// 还会再被拒。
+///
+/// **只认出字前的拒绝**:已经下发过内容块之后才被拒,说明开头带的签名已被接受,问题
+/// 不在它们;这时照原样报错,不清表、不改判(改判成可重试会让客户端重跑、重复副作用)。
+pub(super) fn heal_signed_rejection(stream: ChatStream, session: String, reused: usize) -> ChatStream {
+    use futures::StreamExt;
+    let mut saw_output = false;
+    Box::pin(stream.map(move |item| match item {
+        Ok(StreamItem::Sse(ev)) => {
+            if matches!(ev.event.as_str(), "content_block_start" | "content_block_delta") {
+                saw_output = true;
+            }
+            Ok(StreamItem::Sse(ev))
+        }
+        Err(e) if !saw_output && is_provider_rejection(&e) => {
+            let purged = crate::signed_turns::purge_session(&session);
+            tracing::warn!(
+                session = %session,
+                reused,
+                purged,
+                error = %e.message,
+                "cursor:复用了带签名思考的请求被提供方拒绝,已清掉本会话旧签名,换号重试"
+            );
+            Err(UpstreamError::new(
+                UpstreamErrorKind::ServerError,
+                format!("复用的思考签名被提供方拒绝,已清掉本会话旧签名 | {}", e.message),
+            )
+            .as_collateral_failure())
+        }
+        other => other,
+    }))
 }
 
 /// IDE 形态(带图片/文档时的回退路径)也要应答服务端的 KV 子协议。
@@ -806,12 +957,14 @@ fn ide_kv_upload(
     keep_stream_open: bool,
     sections: &std::sync::Arc<crate::ContentSections>,
     tools: &[run::ToolDef],
+    sign_scope: &std::sync::Arc<crate::signed_turns::Scope>,
 ) -> Option<WireUpload> {
     keep_stream_open.then(|| WireUpload {
         deferred: Vec::new(),
         sections: sections.clone(),
         mcp_tools: tools.to_vec(),
         overlay: None,
+        capture: Some(sign_scope.clone()),
     })
 }
 
@@ -835,6 +988,8 @@ pub(crate) struct WireUpload {
     pub mcp_tools: Vec<run::ToolDef>,
     /// 本请求自造会话状态引用的 blob(见 crate::blobhist),点名时优先从这里交。
     pub overlay: Option<std::sync::Arc<std::collections::HashMap<[u8; 32], Vec<u8>>>>,
+    /// 采集带签名思考的 assistant blob 的作用域(见 crate::signed_turns)。
+    pub capture: Option<std::sync::Arc<crate::signed_turns::Scope>>,
 }
 
 /// 往请求体通道发一帧的**上限**(codex 终审 #3)。

@@ -5,24 +5,31 @@
 //! 选号走组内 v52 会话亲和调度(见 [`scheduler`]):同会话钉同账号,最大化 Kiro
 //! prefix cache 命中(缓存按上游账号隔离)。
 
+mod alert_email;
 mod gates;
 pub(crate) mod pool_breaker;
 mod cost_index;
 mod scheduler;
 pub(crate) use scheduler::PREFERRED_LOAD_KEY;
 mod chat;
+mod native;
 mod control;
+mod account_ops;
 mod errors;
 mod request_log;
 mod response;
 mod startup;
 
 use chat::*;
+use native::*;
 use control::*;
 use errors::*;
 use request_log::*;
 use response::*;
-use gates::{batch_guard_gate, pool_breaker_gate, refusal_guard_gate, refusal_guard_record, refusal_repeat_response, request_screen_gate};
+use gates::{
+    batch_guard_gate, conv_refusal_gate, pool_breaker_gate, refusal_guard_gate, refusal_guard_record, refusal_repeat_response,
+    request_screen_gate, user_guard_gate,
+};
 
 pub use startup::run;
 
@@ -41,7 +48,8 @@ use gw_core::config::{AccountsConfig, InstancesConfig, SystemConfig};
 use gw_core::error::{UpstreamError, UpstreamErrorKind};
 use gw_core::openai::{Wire, WireFrame};
 use gw_core::provider::{
-    AccountQuota, CallCtx, ChatRequest, ChatUsage, Provider, SseEvent, StreamItem,
+    AccountQuota, CallCtx, ChatRequest, ChatUsage, NativeItem, NativeRequest, NativeStream,
+    Provider, SseEvent, StreamItem,
 };
 use gw_core::store::{RequestLog, UsageRecord, UsageSink};
 use gw_store::SqliteStore;
@@ -113,6 +121,9 @@ struct WorkerState {
     provider: Arc<dyn Provider>,
     /// 设置热调的可观测状态,见 [`SettingsSync`]。`/health` 直接回显。
     settings_sync: parking_lot::RwLock<SettingsSync>,
+    /// 原生 Responses 请求解压后的体积上限,与 `/v1/responses` 入站 DefaultBodyLimit 同源
+    /// (`effective_max_responses_body_bytes`,只用于原生链路)。
+    max_body_bytes: usize,
     /// 组内账号 v52 会话亲和调度器(选号 + 并发 + 冷却/禁用生命周期 + 凭证真值)。
     scheduler: AccountScheduler,
     /// per-account 刷新单飞锁:同一账号同时只允许一个 in-flight refresh(契约 H4)。
@@ -162,6 +173,19 @@ struct WorkerState {
 const QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// 配额刷新最大并发(stampede 护栏):上百账号同时被查看也只 N 个在打上游。
 const QUOTA_MAX_CONCURRENCY: usize = 3;
+/// 额度窗口冷却提前解除的门槛:**每个**窗口的已用比例都低于它才算额度已恢复。
+/// 留 10% 余量而不是贴着 100%:刚用满的号上游统计可能略滞后(显示 97%),贴线判会
+/// 放回去→再撞满→再冷却,每分钟来回一次。
+const QUOTA_LIFT_MAX_PERCENT: f64 = 90.0;
+
+/// 配额是否明显有余量(用于提前解除额度窗口冷却)。没有分窗口数据的配额(如 Kiro 月度积分)
+/// 一律不算——那类号不会进额度窗口冷却,也不该被这里放出来。
+fn quota_has_headroom(q: &AccountQuota) -> bool {
+    !q.windows.is_empty()
+        && q.windows
+            .iter()
+            .all(|w| w.percent_used.is_finite() && w.percent_used < QUOTA_LIFT_MAX_PERCENT)
+}
 
 /// 后台配额轮询一轮间隔下/上限(秒)。🟢 对齐 static_flow(240–300s + 抖动)。
 /// worker 自身每轮兜底刷新一遍账号配额,不依赖 /health 被打。
@@ -433,7 +457,15 @@ impl WorkerState {
             Ok(p) => p,
             Err(_) => return, // 信号量被关闭(停机),放弃。
         };
+        let started = std::time::Instant::now();
+        // 开始时记下 worker 配额缓存代际:期间该号用过重置卡,这份结果就不写缓存(见 account_ops)。
+        let epoch = account_ops::quota_epoch(account_id);
         let result = self.try_fetch_quota(account_id).await;
+        if let Ok(Some(q)) = &result {
+            if quota_has_headroom(q) {
+                self.scheduler.lift_quota_window(account_id, started);
+            }
+        }
         // 顺手回填订阅档位:getUsageLimits 的 subscriptionTitle 是模型能力过滤
         // (FREE 不给 opus)的数据源——只导了 rt 的账号缺 subscription_title,
         // 首次配额查询后在此收敛。
@@ -468,10 +500,8 @@ impl WorkerState {
                 None
             }
         };
-        // 写时刻(成功 Some / 失败或无 None),fresh 判定据此节流。
-        self.quota_cache
-            .lock()
-            .insert(account_id.to_string(), (value, std::time::Instant::now()));
+        // 写时刻(成功 Some / 失败或无 None),fresh 判定据此节流。代际变了(期间用过卡)不写。
+        account_ops::store_worker_quota_if_current(self, account_id, epoch, value);
     }
 
     /// 配额发现字段与认证刷新共用账号锁和待写增量入口。
@@ -533,7 +563,7 @@ impl WorkerState {
     }
 
     /// 预热订阅档位:对缺 `subscription_title` 的账号后台拉一次配额(getUsageLimits
-    /// 只读,安全)。它是模型能力过滤的数据源——不预热的话,只导了 rt 的 FREE 号在
+    /// 只读,安全;**quick 例外**:它的 account_quota 是记忆复查,会关记忆开关/清空条目)。它是模型能力过滤的数据源——不预热的话,只导了 rt 的 FREE 号在
     /// 冷启动期间会被「未知放行」接 opus 然后 403(审查②R Architect#3)。
     /// 受 quota_sem(并发 3)+ TTL 节流,账号多也不会打爆;完整导入(KiroManager)
     /// 的账号自带该字段,不产生任何调用。
@@ -550,7 +580,7 @@ impl WorkerState {
     /// 账号周期性创建上万个仅挂在 semaphore 上的 task,对抗审查 Architect#1)。
     ///
     /// 对**未禁用**且**距上次尝试 ≥ `QUOTA_POLL_MIN_SECS`** 的账号顺序刷新一次 getUsageLimits
-    /// (只读,安全):
+    /// (只读,安全;**例外 quick**:它的 account_quota 是记忆复查,可能关记忆开关、清空记忆条目):
     /// - **跳过 disabled 账号**(人工隔离 / invalid_refresh_token / quota_exhausted / 配置禁用):
     ///   禁用即"不再使用",不该对其周期性打上游/试刷 token(对抗审查 Skeptic#4 / Architect#2 /
     ///   Minimalist#2)。
@@ -735,6 +765,27 @@ impl WorkerState {
     }
 }
 
+/// 单个额度窗口 → JSON。折算用的三个字段只在 provider 声明了时才输出。
+fn window_to_json(w: &gw_core::provider::QuotaWindow) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "label": w.label,
+        "percent_used": w.percent_used,
+        "reset_at": w.reset_at,
+    });
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(secs) = w.window_secs {
+            obj.insert("window_secs".into(), secs.into());
+        }
+        if !w.model_prefixes.is_empty() {
+            obj.insert("model_prefixes".into(), w.model_prefixes.clone().into());
+        }
+        if !w.exclude_prefixes.is_empty() {
+            obj.insert("exclude_prefixes".into(), w.exclude_prefixes.clone().into());
+        }
+    }
+    v
+}
+
 /// 配额 → JSON(null = 尚无缓存/查询中或查询失败,前端显示 —)。
 fn quota_to_json(q: Option<AccountQuota>) -> serde_json::Value {
     match q {
@@ -749,11 +800,9 @@ fn quota_to_json(q: Option<AccountQuota>) -> serde_json::Value {
             // 光看 used/limit 是一片空白,分不清"降级"和"查询失败"。
             "plan_tier": q.plan_tier,
             // 多窗口利用率(dario 的 5h/7d);Kiro 为空数组,前端据此分流显示。
-            "windows": q.windows.iter().map(|w| serde_json::json!({
-                "label": w.label,
-                "percent_used": w.percent_used,
-                "reset_at": w.reset_at,
-            })).collect::<Vec<_>>(),
+            // agy 额外声明窗口长度与所管模型前缀,admin 据此按 API 标准价折算窗口用量;
+            // 没声明的 provider 不带这几个键(前端按缺省处理)。
+            "windows": q.windows.iter().map(window_to_json).collect::<Vec<_>>(),
             // 超额(on-demand)额度:null = 该 provider 无此概念 / 未查到,前端显示 —。
             "on_demand": q.on_demand.as_ref().map(|od| serde_json::json!({
                 "enabled": od.enabled,
@@ -761,6 +810,8 @@ fn quota_to_json(q: Option<AccountQuota>) -> serde_json::Value {
                 "used": od.used,
                 "unlimited": od.unlimited,
             })),
+            // 可用重置卡张数(Codex);null = 该 provider 无此概念 / 上游没给。
+            "reset_credits": q.reset_credits,
         }),
         None => serde_json::Value::Null,
     }
@@ -826,7 +877,7 @@ fn has_fresh_token(provider: &dyn Provider, account: &Account) -> bool {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            exp - now > 60 // 留 60s 余量提前刷新
+            exp - now > provider.refresh_lead_secs() as i64
         }
         None => true, // 无过期信息 → 当作有效,靠 403 兜底
     }
@@ -1030,3 +1081,33 @@ mod error_shape_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod quota_lift_tests {
+    use super::*;
+
+    fn quota(pcts: &[f64]) -> AccountQuota {
+        let mut q = AccountQuota::from_used_limit(0.0, 100.0);
+        q.windows = pcts
+            .iter()
+            .map(|p| gw_core::provider::QuotaWindow {
+                label: "w".into(),
+                percent_used: *p,
+                reset_at: None,
+                window_secs: None,
+                model_prefixes: vec![],
+                exclude_prefixes: vec![],
+            })
+            .collect();
+        q
+    }
+
+    #[test]
+    fn 每个窗口都低于门槛才算额度恢复() {
+        assert!(quota_has_headroom(&quota(&[0.0, 64.5])));
+        assert!(!quota_has_headroom(&quota(&[0.0, 100.0])), "周额度仍满");
+        assert!(!quota_has_headroom(&quota(&[97.0])), "贴线不算,防来回");
+        assert!(!quota_has_headroom(&quota(&[f64::NAN])));
+        assert!(!quota_has_headroom(&quota(&[])), "没有分窗口数据不算");
+    }
+}

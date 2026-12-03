@@ -93,6 +93,9 @@ pub struct UsageByAccount {
 #[derive(Debug, Clone)]
 pub struct UsageRecord {
     pub client_key_id: String,
+    /// 下游标注的终端用户(`x-gw-end-user`,如 `yapi:u123`;没带 = 空串)。所有下游用户共用
+    /// 一个客户 key 时,按它才分得清是谁在用。
+    pub end_user: String,
     pub account_id: String,
     pub model: String,
     pub input_tokens: u64,
@@ -328,6 +331,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 pub struct RequestLog {
     pub client_key_id: String,
+    /// 下游标注的终端用户(同 [`UsageRecord::end_user`])。
+    pub end_user: String,
     pub account_id: String,
     pub model: String,
     /// 客户端是否请求流式。
@@ -368,6 +373,8 @@ pub struct RequestLogRow {
     pub id: i64,
     pub created_at: i64,
     pub client_key_id: String,
+    /// 下游标注的终端用户(旧日志 / 没带 = 空串)。
+    pub end_user: String,
     pub account_id: String,
     pub model: String,
     pub stream: bool,

@@ -49,6 +49,8 @@ const SYSTEM: &str = "";
 
 const TIMEZONE: &str = "Asia/Shanghai";
 const CWD: &str = "/";
+/// 探针环境块的家目录(生产按号人设派生,见 gw_cursor::workspace)。
+const PROBE_HOME: &str = "/home/probe";
 const MODEL: &str = "default";
 
 /// 暗号:turn1 让模型记,turn2 问回来。用它排除「接受描述符但静默失忆」。
@@ -200,7 +202,7 @@ async fn run_turn(
 
     let frame0 =
         cli::build_frame0_cli(prompt, &model, &catalog, conversation_id, &turn_id, phase, tools);
-    let context = cli::build_context_frame_cli(SYSTEM, token, conversation_id, TIMEZONE, CWD, &[]);
+    let context = cli::build_context_frame_cli(SYSTEM, token, conversation_id, TIMEZONE, &gw_cursor::workspace::CliPaths::new(PROBE_HOME, Some(CWD)), &[]);
     rep.frame0_bytes = frame0.len();
 
     // ── 反应式发送:帧0 单发,其余交给 WireDriver ────────────────────────────
@@ -629,6 +631,10 @@ async fn main() {
     }
     if mode == "sigcheck" {
         sigcheck().await;
+        return;
+    }
+    if mode == "fastcheck" {
+        fastcheck().await;
         return;
     }
     if mode == "template-check" || mode == "template" {
@@ -1402,7 +1408,7 @@ async fn kvdump() {
     let catalog = cli::cli_catalog_lan();
     let prompt = "请先认真思考:17 × 23 等于多少?在思考里写出计算过程,正文只回复最终数字。";
     let frame0 = cli::build_frame0_cli(prompt, &model, &catalog, &conversation_id, &turn_id, cli::CliTurn::Opening, &[]);
-    let context = cli::build_context_frame_cli(SYSTEM, &token, &conversation_id, TIMEZONE, CWD, &[]);
+    let context = cli::build_context_frame_cli(SYSTEM, &token, &conversation_id, TIMEZONE, &gw_cursor::workspace::CliPaths::new(PROBE_HOME, Some(CWD)), &[]);
     let framed: Vec<Vec<u8>> = cli::cli_request_frames(&frame0, &context)
         .iter()
         .map(|(p, c)| if *c { wire::frame_compressed(p).expect("gzip") } else { wire::frame(p) })
@@ -1426,7 +1432,7 @@ async fn one_turn(
     let turn_id = uuid::Uuid::new_v4().to_string();
     let catalog = cli::cli_catalog_lan();
     let frame0 = cli::build_frame0_cli(prompt, model, &catalog, conversation_id, &turn_id, phase, &[]);
-    let context = cli::build_context_frame_cli(SYSTEM, token, conversation_id, TIMEZONE, CWD, &[]);
+    let context = cli::build_context_frame_cli(SYSTEM, token, conversation_id, TIMEZONE, &gw_cursor::workspace::CliPaths::new(PROBE_HOME, Some(CWD)), &[]);
     let framed: Vec<Vec<u8>> = cli::cli_request_frames(&frame0, &context)
         .iter()
         .map(|(p, c)| if *c { wire::frame_compressed(p).expect("gzip") } else { wire::frame(p) })
@@ -1739,4 +1745,45 @@ async fn sigcheck() {
             r.http_status, r.saw_finish, r.demanded, r.unavailable, r.transport_error, r.text, r.thinking.chars().count()
         );
     }
+}
+
+/// `probe_wire_v2 fastcheck`:**1 个请求**,验某个型号带某组参数(典型:`fast=true`)上游收不收。
+/// 环境变量:PROBE_TOKEN_FILE、PROBE_PROXY、PROBE_MODEL、PROBE_PARAMS(`k=v;k=v`,可空)。
+/// 参数写错上游回 `ERROR_BAD_MODEL_NAME: Invalid parameters`;收了的话再用账单接口看计费型号是不是 `-fast`。
+async fn fastcheck() {
+    let Ok(tok_path) = std::env::var("PROBE_TOKEN_FILE") else {
+        eprintln!("缺 PROBE_TOKEN_FILE");
+        return;
+    };
+    let token = match std::fs::read_to_string(&tok_path) {
+        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => {
+            eprintln!("令牌文件读不到");
+            return;
+        }
+    };
+    let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+    b = match std::env::var("PROBE_PROXY").ok().filter(|p| !p.is_empty()) {
+        Some(p) => b.proxy(reqwest::Proxy::all(&p).expect("PROBE_PROXY 无效")),
+        None => b.no_proxy(),
+    };
+    let client = b.build().expect("client");
+    let name = std::env::var("PROBE_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into());
+    let raw = std::env::var("PROBE_PARAMS").unwrap_or_default();
+    let params: Vec<(String, String)> = raw
+        .split(';')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let pr: Vec<(&str, &str)> = params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let model = run::Model::with_params(&name, &pr);
+    eprintln!("[模型] {} params={:?}", model.name, model.params);
+    let sections = std::sync::Arc::new(gw_cursor::ContentSections::default());
+    sections.load_model_library(&name);
+    let conv = uuid::Uuid::new_v4().to_string();
+    let r = one_turn(&client, &token, &sections, &conv, &model, "fastcheck", "只回复两个字母 OK,不要别的。", cli::CliTurn::Opening).await;
+    eprintln!(
+        "=== fastcheck http={:?} 收尾={} 停滞={} 传输错误={:?} 正文={:?} 用量={:?}",
+        r.http_status, r.saw_finish, r.stalled, r.transport_error, r.text, r.usage
+    );
 }

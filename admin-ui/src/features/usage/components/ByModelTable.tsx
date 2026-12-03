@@ -1,5 +1,6 @@
 import { Cpu } from 'lucide-react'
 
+import { ResponsiveTable } from '@/components/ui/responsive-table'
 import { TD, TR } from '@/components/ui/table'
 import { useI18n } from '@/lib/i18n'
 import { formatCompact, formatInt, formatUsd } from '@/lib/utils'
@@ -94,6 +95,31 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
         { label: t('table.cost'), right: true },
       ]}
       rows={rows}
+      responsive={<ResponsiveTable
+        rows={sorted}
+        rowKey={(row) => row.model}
+        loading={loading}
+        desktopRows={rows}
+        desktopColumns={[
+          { id: 'model', label: t('table.model'), render: () => null },
+          { id: 'requests', label: t('table.requests'), right: true, render: () => null },
+          { id: 'input', label: t('table.input'), right: true, render: () => null },
+          { id: 'output', label: t('table.output'), right: true, render: () => null },
+          { id: 'cache', label: t('table.cacheRead'), right: true, render: () => null },
+          { id: 'credit', label: t('table.credit'), right: true, render: () => null },
+          { id: 'perCreditIn', label: t('table.perCreditIn'), right: true, render: () => null },
+          { id: 'cost', label: t('table.cost'), right: true, render: () => null },
+        ]}
+        columns={[
+          { id: 'model', label: t('table.model'), priority: 'primary', render: (row) => <span className="font-mono text-xs">{row.model}</span> },
+          { id: 'requests', label: t('table.requests'), render: (row) => formatInt(row.requests) },
+          { id: 'input', label: t('table.input'), render: (row) => formatInt(Math.max(0, row.input_tokens - (basis === 'billed' ? row.cache_read_tokens : row.real_cache_read_tokens))) },
+          { id: 'output', label: t('table.output'), render: (row) => formatInt(row.output_tokens) },
+          { id: 'cache', label: t('table.cacheRead'), render: (row) => formatInt(basis === 'billed' ? row.cache_read_tokens : row.real_cache_read_tokens) },
+          { id: 'credit', label: t('table.credit'), render: (row) => row.metering_credit.toFixed(2) },
+          { id: 'cost', label: t('table.cost'), render: (row) => formatUsd(basis === 'billed' ? row.cost_billed_usd : row.cost_real_usd) },
+        ]}
+      />}
     />
   )
 }

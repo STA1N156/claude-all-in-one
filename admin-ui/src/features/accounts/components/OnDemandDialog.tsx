@@ -65,7 +65,7 @@ export function OnDemandDialog({ open, row, current, onClose }: OnDemandDialogPr
       open={open}
       onClose={onClose}
       title={`${t('accounts.onDemand.title')} · ${row?.account_id ?? ''}`}
-      className="max-w-md"
+      className="md:max-w-md"
     >
       {/* 当前状态：已用超额 / 上限。运维改额度前要先看到现状。 */}
       <div className="mt-3 rounded-lg bg-muted/50 px-3 py-2 text-sm">

@@ -203,7 +203,7 @@ pub(super) async fn messages(
     handle_chat(st, headers, body, Wire::Anthropic).await
 }
 
-/// `POST /v1/chat/completions` —— OpenAI ChatCompletions 入口(**仅 cursor 家族挂载**)。
+/// `POST /v1/chat/completions` —— OpenAI ChatCompletions 入口(**仅 `openai_wire` 上游挂载**)。
 ///
 /// 入站转成 Anthropic body 后走的就是 [`messages`] 那条链路,一个分支都不分:
 /// 选号、会话亲和、租约、重试、计费、请求日志全部共用。
@@ -215,12 +215,15 @@ pub(super) async fn chat_completions(
     openai_entry(st, headers, body, gw_core::openai::chat_req::convert_request).await
 }
 
-/// `POST /v1/responses` —— OpenAI Responses 入口(**仅 cursor 家族挂载**)。
+/// `POST /v1/responses` —— OpenAI Responses 入口(**仅 `openai_wire` 上游挂载**)。
 pub(super) async fn responses(
     State(st): State<Arc<WorkerState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    if st.provider.native_responses() {
+        return native_entry(st, headers, body).await;
+    }
     openai_entry(st, headers, body, gw_core::openai::resp_req::convert_request).await
 }
 
@@ -287,6 +290,9 @@ pub(super) async fn handle_chat(
     wire: Wire,
 ) -> axum::response::Response {
     let mut req = ChatRequest::from_anthropic_body(body);
+    // 终端用户(下游 `x-gw-end-user`,已清洗;没带 = 空串):批量检测按它分开计数,请求日志 /
+    // 用量按它落库。不进上游报文。
+    req.end_user = crate::end_user_from_headers(&headers);
     // 请求日志(#③)采集:进入即计时。报文序列化(client/kiro)推迟到收尾的 blocking 任务里做,
     // 不在热路径(handler 入口)同步跑(审查 Skeptic#1)。
     let started_at = std::time::Instant::now();
@@ -370,9 +376,19 @@ pub(super) async fn handle_chat(
     if let Some(resp) = batch_guard_gate(&st, &req, &client_key, wire, started_at) {
         return resp;
     }
+    // 按终端用户的批量检测(见 gates::user_guard):单轮量 / 新会话速率 / 拒答暂停。只看带
+    // `x-gw-end-user` 的请求;同在选号之前。拒答暂停命中后暂停该用户全部请求。
+    if let Some(resp) = user_guard_gate(&st, &req, &client_key, wire, started_at) {
+        return resp;
+    }
     // 逐条筛查(见 gates::request_screen):测试探针 / 超大输入。同在选号之前,跟随
     // batch_guard_mode。10-14 上线、10-23 重建时丢失、10-28 补回。
     if let Some(resp) = request_screen_gate(&st, &req, &client_key, wire, started_at) {
+        return resp;
+    }
+    // 会话级拒答拦截(见 gates::conv_refusal):同一会话被上游拒答够次数 → 任何模型都本地回拒答。
+    // 拒答记忆按模型精确匹配、换模型就放行;11-29 有人换着模型重发被拒的会话,打掉 10 个企业号。
+    if let Some(resp) = conv_refusal_gate(&st, &req, &client_key, wire, started_at) {
         return resp;
     }
     // 拒答记忆(见 gates::refusal_guard):同一条请求被上游分类器拒答过 → 超次数本地回拒答;
@@ -426,6 +442,7 @@ pub(super) async fn handle_chat(
         ci_wait_deadline: Some(retry_started + st.scheduler.cost_index_max_wait()),
     };
     let mut attempts = 0;
+    let unroutable_seen = std::sync::atomic::AtomicBool::new(false);
     loop {
         attempts += 1;
         // 1. 按会话亲和取并发租约(持有到流结束)。合格账号须支持本次模型
@@ -444,6 +461,10 @@ pub(super) async fn handle_chat(
                     if !st.provider.account_supports_model(a, &req.model)
                         || st.scheduler.is_model_unavailable(&a.account_id, &req.model)
                     {
+                        return false;
+                    }
+                    if !st.provider.account_routable(a) {
+                        unroutable_seen.store(true, std::sync::atomic::Ordering::Relaxed);
                         return false;
                     }
                     true
@@ -495,6 +516,7 @@ pub(super) async fn handle_chat(
                         continue;
                     }
                 }
+                let e = remap_unroutable(e, unroutable_seen.load(std::sync::atomic::Ordering::Relaxed));
                 let code = acquire_error_status(&e);
                 // 内部原因(哪一档耗尽 / 组里压根没成员)只进日志:它描述的是账号池形态,
                 // 对客户既没用又泄底。客户端只拿到"换模型"还是"稍后重试"。
@@ -518,12 +540,7 @@ pub(super) async fn handle_chat(
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(account = %account_id, kind = ?e.kind, "凭证刷新失败: {e}");
-                st.scheduler.report_failure_with_detail(
-                    &account_id,
-                    e.kind,
-                    suspend_gen,
-                    &e.to_string().chars().take(300).collect::<String>(),
-                );
+                st.scheduler.report_upstream_failure(&account_id, &e, suspend_gen);
                 drop(lease);
                 if !e.kind.worth_switching_account()
                     || retry_started.elapsed() >= RETRY_DEADLINE
@@ -587,6 +604,9 @@ pub(super) async fn handle_chat(
             // (审查 Skeptic#3/Architect#2)。故 apikey 的 403 **不走**同号刷新重试,直接落到下方
             // 通用失败分支:report_failure(TokenInvalid) 禁用该号 + 换号(误伤可 admin reset 复活)。
             Err(e) if e.delivery.may_have_executed() => {
+                // 这条分支以前不落日志:上游已收下请求后回的错(如谷歌 INVALID_ARGUMENT)
+                // 原文只剩对外的中性文案,排查时什么都看不到(2026-11-28 工具 schema 400)。
+                tracing::warn!(account = %account_id, kind = ?e.kind, "chat 失败(上游已受理): {e}");
                 return fail_pre_first_byte(&st, lease, &req, &client_key, &ctx.account,
                     started_at, wire, &e, None, true);
             }
@@ -759,12 +779,7 @@ pub(super) async fn handle_chat(
                                 tracing::warn!(account = %account_id, kind = ?e2.kind, "刷新后重试仍失败: {e2}");
                                 // 连带回声不扣账号健康(口径同 should_report_inference_failure)。
                                 if !e2.collateral_failure {
-                                    st.scheduler.report_failure_with_detail(
-                                        &account_id,
-                                        e2.kind,
-                                        suspend_gen,
-                                        &e2.to_string().chars().take(300).collect::<String>(),
-                                    );
+                                    st.scheduler.report_upstream_failure(&account_id, &e2, suspend_gen);
                                 }
                                 drop(lease);
                                 if e2.delivery.may_have_executed()
@@ -781,12 +796,7 @@ pub(super) async fn handle_chat(
                     Err(re) => {
                         // 刷新失败:invalid_grant→永久禁用;transient→换号重试。
                         tracing::warn!(account = %account_id, kind = ?re.kind, "同号刷新失败: {re}");
-                        st.scheduler.report_failure_with_detail(
-                            &account_id,
-                            re.kind,
-                            suspend_gen,
-                            &re.to_string().chars().take(300).collect::<String>(),
-                        );
+                        st.scheduler.report_upstream_failure(&account_id, &re, suspend_gen);
                         drop(lease);
                         if !re.kind.worth_switching_account()
                             || retry_started.elapsed() >= RETRY_DEADLINE
@@ -803,12 +813,7 @@ pub(super) async fn handle_chat(
                 tracing::warn!(account = %account_id, kind = ?kind, "chat 失败: {e}");
                 // 连带回声不扣账号健康(口径同 should_report_inference_failure)。
                 if !e.collateral_failure {
-                    st.scheduler.report_failure_with_detail(
-                        &account_id,
-                        kind,
-                        suspend_gen,
-                        &e.to_string().chars().take(300).collect::<String>(),
-                    );
+                    st.scheduler.report_upstream_failure(&account_id, &e, suspend_gen);
                 }
                 // 该号对本模型不可用(INVALID_MODEL_ID):记 (号,模型) 不可用,后续选号跳过它、
                 // 路由到有该模型的号(该号**不禁用**,仍服务其它模型)。
@@ -871,12 +876,7 @@ pub(super) fn fail_pre_first_byte(
     report_failure: bool,
 ) -> axum::response::Response {
     if report_failure && should_report_inference_failure(st.provider.as_ref(), account, e) {
-        st.scheduler.report_failure_with_detail(
-            lease.account_id(),
-            e.kind,
-            lease.suspend_gen,
-            &e.to_string().chars().take(300).collect::<String>(),
-        );
+        st.scheduler.report_upstream_failure(lease.account_id(), e, lease.suspend_gen);
     }
     if let (Some(sink), Some(u)) = (st.usage_sink.clone(), usage.clone()) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -884,9 +884,10 @@ pub(super) fn fail_pre_first_byte(
             let account_id = account.account_id.clone();
             let model = req.model.clone();
             let client_key = client_key.to_string();
+            let end_user = req.end_user.clone();
             handle.spawn(async move {
                 let _guard = guard;
-                finalize_usage(Some(&sink), &account_id, &model, &client_key, Some(&u), false)
+                finalize_usage(Some(&sink), &account_id, &model, &client_key, &end_user, Some(&u), false)
                     .await;
             });
         }

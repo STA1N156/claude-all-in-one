@@ -47,10 +47,58 @@ pub(crate) fn account_proxy(extra_json: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// 「正在干活」的判定窗口:窗口内成功服务过请求,或窗口内刚导入。
+const EGRESS_LIVE_WINDOW_SECS: i64 = 6 * 3600;
+
+/// 出口均衡的计数口径:每个池 URL 上**正在干活**的号数。
+///
+/// 只看 `disabled` 不够:2026-11-17 实测老出口每个挂着 ~150 个库里未禁用、实际是降级
+/// FREE / 额度跑干的僵尸号(24h 内真接活的只有 4~10 个),于是新号全被挤到 5 个新出口,
+/// 最晚加入的 155 一个就分走 38 个、扛了约三分之一的真实流量。现在的口径:
+/// 未禁用 **且**(窗口内成功服务过请求 **或** 窗口内刚导入)。
+/// 禁用号照旧不计(2026-09-07 毒 IP 事故:死号把出口显得"最空"不是问题,问题是
+/// 把它们算成占位);usage 查询失败时退回旧口径(只看未禁用)并告警,不阻断上号。
+fn egress_live_counts(
+    store: &gw_store::SqliteStore,
+    rows: &[gw_core::store::AccountRow],
+    pool: &[String],
+) -> Vec<(String, usize)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let since = now - EGRESS_LIVE_WINDOW_SECS;
+    let served = match store.accounts_served_since(since) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("出口均衡:读取近期用量失败,退回按未禁用计数: {e}");
+            None
+        }
+    };
+    let mut counts: Vec<(String, usize)> = pool.iter().map(|u| (u.clone(), 0usize)).collect();
+    for row in rows {
+        if row.disabled {
+            continue;
+        }
+        let live = match &served {
+            Some(s) => s.contains(&row.account_id) || row.created_at >= since,
+            None => true,
+        };
+        if !live {
+            continue;
+        }
+        if let Some(p) = account_proxy(&row.extra) {
+            if let Some(c) = counts.iter_mut().find(|(u, _)| *u == p) {
+                c.1 += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// 出口池「最少使用」分配器:把新号粘到当前分配最少的池 URL,使账号均衡铺满 N 个出口 IP
-/// (每号固定一个,粘性)。计数初值 = 现有**正常(未禁用)**账号分配到各池 URL 的数量
-/// —— 禁用号不产生真实流量,计入会把均衡算歪(2026-09-07 毒 IP 事故);每分配一次
-/// 本地计数 +1,保证同一批导入内也均匀(而非全堆到第一个)。
+/// (每号固定一个,粘性)。计数初值见 [`egress_live_counts`](只算正在干活的号);
+/// 每分配一次本地计数 +1,保证同一批导入内也均匀(而非全堆到第一个)。
 pub(crate) struct EgressAssigner {
     /// (池 URL, 当前已分配账号数)。
     counts: Vec<(String, usize)>,
@@ -63,22 +111,12 @@ impl EgressAssigner {
         if pool.is_empty() {
             return None;
         }
-        let mut counts: Vec<(String, usize)> = pool.into_iter().map(|u| (u, 0usize)).collect();
-        if let Ok(rows) = store.list_accounts() {
-            for row in &rows {
-                // 只统计正常号(未禁用)。禁用的号不产生真实流量,计入会把「最少使用」
-                // 算歪:2026-09-07 事故——13129 上的号被封光后,该出口在统计里显得
-                // 最空,新上的 4 个 kiro 号被自动均衡全部分到毒 IP,瞬间全灭。
-                if row.disabled {
-                    continue;
-                }
-                if let Some(p) = account_proxy(&row.extra) {
-                    if let Some(c) = counts.iter_mut().find(|(u, _)| *u == p) {
-                        c.1 += 1;
-                    }
-                }
-            }
-        }
+        let rows = store.list_accounts().unwrap_or_default();
+        let counts = egress_live_counts(store, &rows, &pool);
+        tracing::info!(
+            distribution = ?counts.iter().map(|(u, c)| (redact_proxy_url(u), *c)).collect::<Vec<_>>(),
+            "出口均衡:各出口正在干活的号数"
+        );
         Some(Self { counts })
     }
 
@@ -154,7 +192,7 @@ impl EgressPicker {
 }
 
 /// account_id 规则:1–64 个 URL-safe 字符(进路径段)。
-fn validate_account_id(id: &str) -> Result<(), &'static str> {
+pub(super) fn validate_account_id(id: &str) -> Result<(), &'static str> {
     if id.is_empty() || id.len() > 64 {
         return Err("account_id 长度须在 1–64 字符之间");
     }
@@ -375,6 +413,8 @@ pub fn router() -> Router<AdminState> {
         .route("/accounts/{id}/models", post(models_account))
         .route("/accounts/{id}/models/local", get(models_local_account))
         .route("/accounts/{id}/probe", post(probe_account))
+        .route("/accounts/{id}/reset-credit", post(super::account_ops::reset_credit_account))
+        .route("/accounts/{id}/test-chat", post(super::account_ops::test_chat_account))
         .route("/models/catalog", get(model_catalog))
 }
 
@@ -1258,6 +1298,28 @@ fn build_login_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
     Ok(b.build()?)
 }
 
+#[cfg(feature = "codex")]
+fn parse_codex_import(input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+    gw_codex::import::looks_like_codex_import(input)
+        .then(|| gw_codex::import::import_accounts(input).map_err(|error| error.to_string()))
+}
+
+#[cfg(not(feature = "codex"))]
+fn parse_codex_import(_input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+    None
+}
+
+#[cfg(feature = "quick")]
+fn parse_quick_import(input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+    gw_quick::import::looks_like_quick_import(input)
+        .then(|| gw_quick::import::import_accounts(input).map_err(|error| error.to_string()))
+}
+
+#[cfg(not(feature = "quick"))]
+fn parse_quick_import(_input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+    None
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ImportBody {
     /// 目标组(账号挂到哪个 worker 组);非空时必须真实存在。
@@ -1372,16 +1434,98 @@ async fn import_accounts(
         return resp;
     }
 
-    // 宽松解析:容忍从富文本/网页复制粘贴带入的非标准空白(nbsp 等),否则 serde
-    // 严格解析会直接报错(用户粘贴上号工具原文常踩此坑)。
-    let root: serde_json::Value = match gw_kiro::import::parse_import_json(&body.json) {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
-    };
+    struct UnifiedImportRow {
+        account_id: String,
+        provider: &'static str,
+        max_concurrency: i64,
+        has_machine_id: bool,
+        extra: serde_json::Map<String, serde_json::Value>,
+    }
 
-    let imported = match gw_kiro::import::parse_accounts_export(&root) {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    let quick_import = parse_quick_import(&body.json);
+    let codex_import = parse_codex_import(&body.json);
+    let imported: Vec<UnifiedImportRow> = if let Some(rows) = quick_import {
+        match rows {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|account| UnifiedImportRow {
+                    account_id: account.account_id,
+                    provider: "quick",
+                    max_concurrency: i64::from(account.max_concurrency),
+                    has_machine_id: false,
+                    extra: account.extra.into_iter().collect(),
+                })
+                .collect(),
+            Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+        }
+    } else if let Some(rows) = codex_import {
+        match rows {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|account| UnifiedImportRow {
+                    account_id: account.account_id,
+                    provider: "codex",
+                    max_concurrency: i64::from(account.max_concurrency),
+                    has_machine_id: false,
+                    extra: account.extra.into_iter().collect(),
+                })
+                .collect(),
+            Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+        }
+    } else if gw_agy::import::looks_like_agy_text(&body.json) {
+        match gw_agy::import::parse_agy_text(&body.json) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| UnifiedImportRow {
+                    account_id: r.account_id,
+                    provider: "agy",
+                    max_concurrency: r.max_concurrency,
+                    has_machine_id: false,
+                    extra: r.extra,
+                })
+                .collect(),
+            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+        }
+    } else {
+        // 宽松解析:容忍从富文本/网页复制粘贴带入的非标准空白(nbsp 等),否则 serde
+        // 严格解析会直接报错(用户粘贴上号工具原文常踩此坑)。
+        let root: serde_json::Value = match gw_kiro::import::parse_import_json(&body.json) {
+            Ok(v) => v,
+            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+        };
+
+        if gw_agy::import::looks_like_agy_export(&root) {
+            match gw_agy::import::parse_agy_export(&root) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| UnifiedImportRow {
+                        account_id: r.account_id,
+                        provider: "agy",
+                        max_concurrency: r.max_concurrency,
+                        has_machine_id: false,
+                        extra: r.extra,
+                    })
+                    .collect(),
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            }
+        } else {
+            match gw_kiro::import::parse_accounts_export(&root) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| {
+                        let has_machine_id = r.has_machine_id();
+                        UnifiedImportRow {
+                            account_id: r.account_id,
+                            provider: "kiro",
+                            max_concurrency: 2,
+                            has_machine_id,
+                            extra: r.extra,
+                        }
+                    })
+                    .collect(),
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            }
+        }
     };
 
     // 批量代理写入边界校验一次(非空则必须合法,fail-closed),归一为 trim 后的值。
@@ -1435,7 +1579,7 @@ async fn import_accounts(
             }));
             continue;
         }
-        let has_mid = imp.has_machine_id();
+        let has_mid = imp.has_machine_id;
         let mut target_id = imp.account_id.clone();
         // 孪生标记:写进 extra.twin_of,worker 侧据此借源号的 token 链自愈。
         // **只用于同一上游账号的第二条链**,不同上游账号派生新 ID 时必须留空。
@@ -1535,15 +1679,48 @@ async fn import_accounts(
             }
             if let Some(bp) = &batch_proxy {
                 new_extra.insert("proxy".into(), serde_json::json!(bp));
+            } else if let Some(embedded_p) = new_extra
+                .get("proxy")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                // 导入包自带按号独立代理(如 sub2api proxy_key):校验归一后原样保留
+                match validate_proxy_url(&embedded_p) {
+                    Ok(valid) => {
+                        new_extra.insert("proxy".into(), serde_json::json!(valid));
+                    }
+                    Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                }
             } else if let Some(url) = egress_picker.next() {
                 // 选定网关 / 自动均衡:写 extra.proxy(自动模式每号挑最少使用,粘性铺满)。
                 new_extra.insert("proxy".into(), serde_json::json!(url));
+            }
+            if imp.provider == "codex"
+                && !new_extra
+                    .get("proxy")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|value| !value.trim().is_empty())
+            {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": "Codex 账号必须配置代理(批量代理 > 记录代理 > 自动分配)"
+                }));
+                continue;
             }
             let extra_json = match serde_json::to_string(&new_extra) {
                 Ok(s) => s,
                 Err(e) => return internal_error(e),
             };
-            match st.store.create_account(&target_id, group, "kiro", 2, &extra_json) {
+            match st.store.create_account(
+                &target_id,
+                group,
+                imp.provider,
+                imp.max_concurrency,
+                &extra_json,
+            ) {
                 Ok(true) => {
                     created += 1;
                     // 同一份文件里同一个真号出现两次(导出工具偶发)时,第二条要能认出来。
@@ -1565,6 +1742,15 @@ async fn import_accounts(
             }
             continue;
         };
+
+        if imp.provider == "codex" && account_proxy(&row.extra).is_none() {
+            skipped += 1;
+            items.push(serde_json::json!({
+                "account_id": target_id, "action": "skipped",
+                "reason": "现有 Codex 账号没有代理，请先配置代理后再导入"
+            }));
+            continue;
+        }
 
         // 已存在账号:智能合并。
         let existing_extra: serde_json::Map<String, serde_json::Value> =
@@ -1683,25 +1869,19 @@ async fn rebalance_egress(
         Ok(r) => r,
         Err(e) => return internal_error(e),
     };
-    // 计数基线:已固定在池内的**正常**账号计入(保持均衡);禁用号不产生真实流量,
-    // 不计入 —— 与 EgressAssigner 同口径(2026-09-07 毒 IP 事故的根因就是死号
-    // 把出口显得"最空",新号被均衡到毒 IP)。
-    let mut counts: Vec<(String, usize)> = pool.iter().map(|u| (u.clone(), 0usize)).collect();
+    // 计数基线:已固定在池内、**正在干活**的号计入(与 EgressAssigner 同口径,见
+    // [`egress_live_counts`]);全量重铺时从零开始。
+    let mut counts: Vec<(String, usize)> = if body.only_unassigned {
+        egress_live_counts(&st.store, &rows, &pool)
+    } else {
+        pool.iter().map(|u| (u.clone(), 0usize)).collect()
+    };
     let mut to_assign: Vec<String> = Vec::new();
     for row in &rows {
         let cur = account_proxy(&row.extra);
-        let in_pool = cur.as_deref().map(|p| pool.iter().any(|u| u == p)).unwrap_or(false);
         if body.only_unassigned {
-            if in_pool {
-                // 已在池内:正常号才计数,不动。
-                if !row.disabled {
-                    if let Some(p) = &cur {
-                        if let Some(c) = counts.iter_mut().find(|(u, _)| u == p) {
-                            c.1 += 1;
-                        }
-                    }
-                }
-            } else if cur.is_none() {
+            // 已在池内的不动(已计入基线);有非池专属代理的尊重不动;无代理的待分配。
+            if cur.is_none() {
                 // 无代理:待分配。
                 to_assign.push(row.account_id.clone());
             }
@@ -2130,10 +2310,16 @@ async fn refresh_account(
     if let Err(msg) = validate_account_id(&id) {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
+    // 长超时 client:worker 侧要真走代理打上游刷新 token(及 agy 首次握手),2s 的 st.http
+    // 会把正常代理延迟误判成 worker 离线(同 quota_account / models_account)。
+    let http = match control_plane_http() {
+        Ok(c) => c,
+        Err(e) => return internal_error(anyhow::anyhow!("扇出 http 客户端构造失败: {e}")),
+    };
     let mut first_error: Option<(u16, String)> = None;
     for w in st.workers.iter() {
         let url = format!("http://{}/accounts/{}/refresh", w.listen, id);
-        let resp = match st.http.post(&url).send().await {
+        let resp = match http.post(&url).send().await {
             Ok(resp) => resp,
             Err(e) => {
                 tracing::debug!(instance = w.instance, "refresh 扇出失败(worker 离线?): {e}");
@@ -3309,6 +3495,67 @@ mod tests {
             a.next().as_deref(),
             Some("http://egress-a"),
             "禁用号必须不计入出口分布"
+        );
+    }
+
+    /// 2026-11-17 回归:库里没禁用、但早已不接活的僵尸号(降级 FREE / 额度跑干)不能算出口占位。
+    /// A 上挂 3 个老僵尸号,B 上 1 个正在接活的号 + 1 个刚导入还没接活的号 → A=0、B=2,新号必须分 A。
+    #[tokio::test]
+    async fn egress_live_counts_ignore_idle_zombies() {
+        use gw_core::store::{UsageRecord, UsageSink};
+        let (_app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        let pool = vec!["http://egress-a".to_string(), "http://egress-b".to_string()];
+        for id in ["zombie-1", "zombie-2", "zombie-3"] {
+            store.create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#).unwrap();
+        }
+        store.create_account("worker-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#).unwrap();
+        store.create_account("fresh-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#).unwrap();
+        // 僵尸号很早以前也有过用量,但不在窗口内(失败记录不算干活)。
+        store
+            .record(UsageRecord {
+                client_key_id: String::new(),
+                end_user: String::new(),
+                account_id: "worker-1".into(),
+                model: "m".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        store
+            .record(UsageRecord {
+                client_key_id: String::new(),
+                end_user: String::new(),
+                account_id: "zombie-1".into(),
+                model: "m".into(),
+                input_tokens: 1,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: false,
+            })
+            .await
+            .unwrap();
+        // 把除 fresh-1 外的号「导入时间」拨回很久以前(rows 是传入的快照,直接改)。
+        let mut rows = store.list_accounts().unwrap();
+        for r in rows.iter_mut() {
+            if r.account_id != "fresh-1" {
+                r.created_at = 0;
+            }
+        }
+        let counts = super::egress_live_counts(&store, &rows, &pool);
+        assert_eq!(
+            counts,
+            vec![("http://egress-a".to_string(), 0), ("http://egress-b".to_string(), 2)],
+            "僵尸号不计;接活的号与刚导入的号计入"
         );
     }
 

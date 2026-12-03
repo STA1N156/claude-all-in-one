@@ -1,0 +1,190 @@
+import type { SystemSettings, SystemSettingsPatch } from './types'
+
+export type SettingFieldType = 'boolean' | 'number' | 'text' | 'json' | 'stringList' | 'select' | 'promptRewrites'
+
+export interface SettingField {
+  key: string
+  name: string
+  type: SettingFieldType
+  description: string
+  min?: number
+  max?: number
+  integer?: boolean
+  maxChars?: number
+  options?: string[]
+  raw?: boolean
+}
+
+export type SettingDraft = Record<string, string | boolean>
+
+const modeOptions = ['off', 'observe', 'enforce']
+const mode = (key: string, name: string, description: string): SettingField => ({ key, name, description, type: 'select', options: modeOptions })
+const integer = (key: string, name: string, description: string, min: number, max: number): SettingField => ({ key, name, description, type: 'number', integer: true, min, max })
+
+export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
+  kiro: [
+    { key: 'kiro_extra_models', name: '追加模型', type: 'json', description: 'Kiro 模型对象数组；每条继承 like 指定的内置模型，空数组表示不追加。' },
+  ],
+  dario: [
+    { key: 'dario_cc_translate', name: 'Claude Code 报文翻译', type: 'select', options: ['off', 'observe', 'on'], description: 'off 关闭，observe 只记录，on 实际翻译；空串由后端按 off 处理。' },
+  ],
+  codex: [
+    { key: 'codex_prices', name: '模型价格表', type: 'json', description: '按模型配置每百万 token 的 input / cached_input / output 美元价格；空表表示成本记 0。' },
+  ],
+  cursor: [
+    { key: 'cursor_extra_models', name: '追加模型目录', type: 'json', description: 'Cursor 模型对象数组，同名条目整体覆盖内置项；menu=false 仅作探测位。' },
+    { key: 'cursor_tool_guard', name: '工具护栏策略句', type: 'text', maxChars: 2000, description: '追加到系统提示的工具收口策略，空串恢复内置默认，最长 2000 字符。' },
+    { key: 'cursor_tool_loop_nudge', name: '工具回路提醒', type: 'text', maxChars: 1000, description: '工具结果后的中间轮提醒正文，空串恢复内置默认，最长 1000 字符。' },
+    { key: 'cursor_hold_tool_streams', name: '挂流续跑', type: 'boolean', description: '工具调用轮保持上游流，客户端带结果回来时在原流续跑。' },
+    { key: 'cursor_blob_history', name: '自造会话状态', type: 'boolean', description: 'CLI 缺少续轮描述符时，按完整历史重建服务端消息 blob。' },
+    { key: 'cursor_thinking_mult', name: '思考系数规则', type: 'json', description: '形如 [{"model":"关键字","mult":4}]，最多 32 条，mult 为 0–50。' },
+    { key: 'cursor_cache_floor_ratio', name: '模拟缓存命中下限', type: 'number', min: 0, max: 1, description: '有限数 0–1，只影响 Cursor 模拟缓存的上报下限。' },
+    { key: 'cursor_context_report_mult', name: '上下文上报倍数', type: 'number', min: 1, max: 4, description: '有限数 1–4，只改发给客户端的上下文用量，不改入库用量。' },
+  ],
+  agy: [
+    { key: 'agy_binary_path', name: 'CLI 二进制路径', type: 'text', description: '空串表示按环境变量和常见安装路径自动探测。' },
+    { key: 'agy_extra_models', name: '追加模型', type: 'stringList', description: '每行一个 Gemini 模型 ID，与内置目录及账号动态模型取并集。' },
+    { key: 'agy_web_search', name: '联网搜索', type: 'boolean', description: '是否放行原生 search_web 工具。' },
+    { key: 'agy_hold_tool_streams', name: '工具调用挂流续跑', type: 'boolean', description: '挂起工具回环，避免每轮重传历史。' },
+    { key: 'agy_tool_guard', name: '工具引导词', type: 'text', description: '自定义工具引导词，空串恢复内置默认。' },
+    { key: 'agy_tool_loop_nudge', name: '工具回路折叠提醒', type: 'text', description: '自定义工具回路提醒，空串恢复内置默认。' },
+    { key: 'agy_prompt_rewrites', name: '客户端系统提示改写', type: 'promptRewrites', description: '空串=内置默认；off 或 []=关闭；否则为 [{name,pattern,replace,enabled}] 规则数组，最多 64 条。' },
+  ],
+}
+
+export const GUARD_SETTING_FIELDS: SettingField[] = [
+  integer('batch_guard_volume_threshold', '单轮量阈值', '同一终端用户窗口内短请求达到该数量即判定。', 2, 100000),
+  mode('batch_guard_volume_mode', '单轮量模式', '按终端用户的短请求批量检测模式。'),
+  integer('batch_guard_session_threshold', '新会话阈值', '同一终端用户窗口内新会话请求达到该数量即判定。', 2, 100000),
+  mode('batch_guard_session_mode', '新会话模式', '按终端用户的新会话速率检测模式。'),
+  integer('batch_guard_user_block_secs', '用户暂停秒数', '按用户判定后的暂停时长，60–604800 秒。', 60, 604800),
+  mode('refusal_guard_mode', '拒答记忆模式', 'off 关闭，observe 只记录，enforce 钉号并在超次数后本地拒答。'),
+  integer('refusal_guard_retries', '拒答重试次数', '首次拒答后允许再发上游的次数，0–5。', 0, 5),
+  integer('refusal_guard_ttl_secs', '拒答记忆秒数', '拒答记录保留时长，300–86400 秒。', 300, 86400),
+  mode('refusal_guard_storm_mode', '拒答暂停模式', '按终端用户的拒答风暴暂停模式。'),
+  integer('refusal_guard_storm_threshold', '拒答风暴阈值', '窗口内拒答达到该次数即暂停，1–1000。', 1, 1000),
+  integer('refusal_guard_storm_window_secs', '拒答统计窗口', '拒答风暴统计窗口，60–86400 秒。', 60, 86400),
+  integer('refusal_guard_pause_secs', '拒答暂停秒数', '拒答风暴后的用户暂停时长，60–86400 秒。', 60, 86400),
+]
+
+export function hasOwn(settings: SystemSettings, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(settings, key)
+}
+
+export function visibleSettingFields(settings: SystemSettings, fields: SettingField[]): SettingField[] {
+  return fields.filter((field) => hasOwn(settings, field.key))
+}
+
+export function rawProviderFields(settings: SystemSettings, prefix: string, described: SettingField[]): SettingField[] {
+  const known = new Set(described.map((field) => field.key))
+  return Object.keys(settings).filter((key) => key.startsWith(prefix) && !known.has(key)).sort().map((key) => ({
+    key, name: key, type: 'json', raw: true, description: '后端已返回、前端尚未写描述的原始 JSON 值。',
+  }))
+}
+
+export function initialSettingText(field: SettingField, value: unknown): string {
+  if (field.type === 'json') return JSON.stringify(value ?? null, null, 2)
+  if (field.type === 'stringList') return Array.isArray(value) ? value.join('\n') : ''
+  return value == null ? '' : String(value)
+}
+
+export function createSettingDraft(settings: SystemSettings, fields: SettingField[]): SettingDraft {
+  return Object.fromEntries(fields.map((field) => {
+    const value = (settings as unknown as Record<string, unknown>)[field.key]
+    return [field.key, field.type === 'boolean' ? value === true : initialSettingText(field, value)]
+  }))
+}
+
+function validatePromptRewrites(raw: string, warnings: string[]): string | null {
+  const text = raw.trim()
+  if (text === '' || text.toLowerCase() === 'off') return null
+  let rules: unknown
+  try { rules = JSON.parse(text) } catch { return '须为空串、off 或合法 JSON 规则数组' }
+  if (!Array.isArray(rules)) return '须为规则数组'
+  if (rules.length > 64) return '最多 64 条规则'
+  const names = new Set<string>()
+  const bytes = (value: string) => new TextEncoder().encode(value).length
+  for (const [index, item] of rules.entries()) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return `第 ${index + 1} 条须为对象`
+    const rule = item as Record<string, unknown>
+    if (typeof rule.name !== 'string' || rule.name.trim() === '' || bytes(rule.name) > 64) return `第 ${index + 1} 条 name 须为 1–64 字节`
+    const name = rule.name.trim()
+    if (names.has(name)) return `规则名 ${name} 重复`
+    names.add(name)
+    if (typeof rule.pattern !== 'string' || rule.pattern === '' || bytes(rule.pattern) > 1000) return `第 ${index + 1} 条 pattern 须为 1–1000 字节`
+    if (rule.replace !== undefined && (typeof rule.replace !== 'string' || bytes(rule.replace) > 1000)) return `第 ${index + 1} 条 replace 最长 1000 字节`
+    if (rule.enabled !== undefined && typeof rule.enabled !== 'boolean') return `第 ${index + 1} 条 enabled 须为布尔值`
+    try { if (new RegExp(rule.pattern).test('')) return `第 ${index + 1} 条 pattern 不能匹配空串` } catch {
+      warnings.push(`第 ${index + 1} 条正则前端无法预检，保存时以后端校验为准`)
+    }
+  }
+  return null
+}
+
+function validateThinkingMult(value: unknown): string | null {
+  if (!Array.isArray(value) || value.length > 32) return '须为最多 32 条的规则数组'
+  for (const [index, item] of value.entries()) {
+    if (typeof item !== 'object' || item === null) return `第 ${index + 1} 条须为对象`
+    const rule = item as Record<string, unknown>
+    if (typeof rule.model !== 'string' || rule.model.trim() === '') return `第 ${index + 1} 条 model 为空`
+    if (typeof rule.mult !== 'number' || !Number.isFinite(rule.mult) || rule.mult < 0 || rule.mult > 50) return `第 ${index + 1} 条 mult 须在 0–50`
+  }
+  return null
+}
+
+export function buildSettingPatch(fields: SettingField[], draft: SettingDraft, original: SystemSettings): { patch: SystemSettingsPatch; errors: Record<string, string>; warnings: Record<string, string> } {
+  const patch: SystemSettingsPatch = {}
+  const errors: Record<string, string> = {}
+  const warnings: Record<string, string> = {}
+  const source = original as unknown as Record<string, unknown>
+  for (const field of fields) {
+    if (!hasOwn(original, field.key)) continue
+    const before = source[field.key]
+    const value = draft[field.key]
+    if (field.type === 'boolean') {
+      if (value !== (before === true)) (patch as Record<string, unknown>)[field.key] = value === true
+      continue
+    }
+    const text = typeof value === 'string' ? value : ''
+    if (field.type === 'text' || field.type === 'select') {
+      if (field.maxChars !== undefined && [...text.trim()].length > field.maxChars) { errors[field.key] = `最长 ${field.maxChars} 字符`; continue }
+      if (field.options && !field.options.includes(text)) { errors[field.key] = `可选值：${field.options.join(' / ')}`; continue }
+      if (text !== initialSettingText(field, before)) (patch as Record<string, unknown>)[field.key] = text
+      continue
+    }
+    if (field.type === 'number') {
+      if (text === initialSettingText(field, before)) continue
+      const parsed = Number(text)
+      if (text.trim() === '' || !Number.isFinite(parsed) || (field.integer && !Number.isInteger(parsed)) || (field.min !== undefined && parsed < field.min) || (field.max !== undefined && parsed > field.max)) {
+        errors[field.key] = `须为${field.integer ? '整数' : '数字'}${field.min !== undefined || field.max !== undefined ? `，范围 ${field.min ?? ''}–${field.max ?? ''}` : ''}`
+      } else (patch as Record<string, unknown>)[field.key] = parsed
+      continue
+    }
+    if (field.type === 'stringList') {
+      const parsed = text.split('\n').map((line) => line.trim()).filter(Boolean)
+      if (JSON.stringify(parsed) !== JSON.stringify(before ?? [])) (patch as Record<string, unknown>)[field.key] = parsed
+      continue
+    }
+    if (field.type === 'promptRewrites') {
+      if (text === initialSettingText(field, before)) continue
+      const regexWarnings: string[] = []
+      const error = validatePromptRewrites(text, regexWarnings)
+      if (error) errors[field.key] = error
+      else {
+        if (regexWarnings.length > 0) warnings[field.key] = regexWarnings.join('；')
+        ;(patch as Record<string, unknown>)[field.key] = text.trim()
+      }
+      continue
+    }
+    if (text === initialSettingText(field, before)) continue
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (field.key === 'cursor_thinking_mult') {
+        const error = validateThinkingMult(parsed)
+        if (error) { errors[field.key] = error; continue }
+      }
+      if (JSON.stringify(parsed) !== JSON.stringify(before ?? null)) (patch as Record<string, unknown>)[field.key] = parsed
+    } catch { errors[field.key] = 'JSON 解析失败，请检查括号、引号与逗号' }
+  }
+  return { patch, errors, warnings }
+}

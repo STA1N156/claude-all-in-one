@@ -4,7 +4,7 @@
 //! 多进程(router + 多 worker)并发读、控制面写少。
 //! usage / 状态机 / request_cache 在 P2/P4 按 IMPROVEMENTS.md 补。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ use rusqlite::types::Value;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
+mod refusal_reviews;
+pub use refusal_reviews::RefusalReviewRow;
 
 /// [`SqliteStore::delete_group`] 的结果。删除会把引用该组的 key 打回"未分组",
 /// 而未分组会被 router 回落到主组,所以某些情况必须拒绝而不是照删(见该函数文档)。
@@ -102,7 +104,8 @@ CREATE TABLE IF NOT EXISTS usage_records (
     real_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     metering_credit        REAL    NOT NULL DEFAULT 0,
     success       INTEGER NOT NULL DEFAULT 1,
-    created_at    INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+    created_at    INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    end_user      TEXT    NOT NULL DEFAULT ''
 );
 -- 时间序(全局/按模型时间窗聚合的基础);account/client 维度各带 created_at 便于钉维度后排序。
 CREATE INDEX IF NOT EXISTS idx_usage_created  ON usage_records(created_at);
@@ -179,7 +182,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
     metering_credit       REAL    NOT NULL DEFAULT 0,
     client_payload TEXT   NOT NULL DEFAULT '',
     kiro_payload   TEXT   NOT NULL DEFAULT '',
-    response_payload TEXT NOT NULL DEFAULT ''
+    response_payload TEXT NOT NULL DEFAULT '',
+    end_user       TEXT   NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_reqlog_created ON request_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, created_at);
@@ -220,7 +224,7 @@ CREATE TABLE IF NOT EXISTS account_lifecycle (
 
 /// 请求日志报文 gzip 压缩后入库(BLOB)——全文不截断,文本压 5-10 倍。压缩失败极罕见
 /// (内存),退回原文 UTF-8 字节(读侧按 gzip magic 区分,兼容)。
-fn gzip_text(s: &str) -> Vec<u8> {
+pub fn gzip_text(s: &str) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     if enc.write_all(s.as_bytes()).is_ok() {
         if let Ok(buf) = enc.finish() {
@@ -232,7 +236,7 @@ fn gzip_text(s: &str) -> Vec<u8> {
 
 /// 读侧还原报文:gzip(magic `1f 8b`)→ 解压;否则按**旧明文行**(本特性前存的 TEXT)
 /// 当 UTF-8 处理。解压失败兜底 lossy,绝不 panic。
-fn ungzip_text(bytes: Vec<u8>) -> String {
+pub fn ungzip_text(bytes: Vec<u8>) -> String {
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         let mut out = String::new();
         if GzDecoder::new(&bytes[..]).read_to_string(&mut out).is_ok() {
@@ -303,6 +307,7 @@ impl SqliteStore {
     /// 建表 + 增量列迁移(新旧库统一走这里)。
     fn setup_schema(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(refusal_reviews::REFUSAL_REVIEWS_SCHEMA)?;
         // api_keys 增量列(SQLite 不支持 ALTER COLUMN,只能 ADD COLUMN;
         // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列,故逐列探测)。
         Self::ensure_column(conn, "api_keys", "group_name", "group_name TEXT NOT NULL DEFAULT ''")?;
@@ -341,6 +346,11 @@ impl SqliteStore {
             "metering_credit",
             "metering_credit REAL NOT NULL DEFAULT 0",
         )?;
+        // 终端用户(下游 `x-gw-end-user`,如 `yapi:u123`;2026-11-20)。存量库热升级,历史行回填空串。
+        // 刻意不建索引:usage_records 从不裁剪、行数大,启动时建索引会长时间持写锁;按用户查走全表扫
+        // 或先按 created_at 缩范围(已有索引)。
+        Self::ensure_column(conn, "usage_records", "end_user", "end_user TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(conn, "request_logs", "end_user", "end_user TEXT NOT NULL DEFAULT ''")?;
         // 账号累计成功/失败请求计数(监控用,非计费)。additive:老库升级即补 0,现有号从 0 起算。
         Self::ensure_column(
             conn,
@@ -1104,7 +1114,10 @@ impl SqliteStore {
     const REQLOG_ROW_COLS: &'static str = "id, created_at, client_key_id, account_id, model, \
          stream, success, status_code, error_kind, duration_ms, ttfb_ms, input_tokens, \
          output_tokens, cache_read_tokens, cache_creation_tokens, reported_tokens, \
-         real_cache_read_tokens, metering_credit";
+         real_cache_read_tokens, metering_credit, end_user";
+    /// [`Self::REQLOG_ROW_COLS`] 的列数。详情查询在它后面接三列报文,按这个偏移取 ——
+    /// 写死下标的话,行列表每加一列报文就整体错位(单测钉住两者一致)。
+    const REQLOG_ROW_NCOLS: usize = 19;
 
     /// 追加请求日志,cap > 0 时只保留最新 cap 条。
     pub fn insert_request_log(&self, log: &RequestLog, cap: u64) -> anyhow::Result<()> {
@@ -1115,8 +1128,8 @@ impl SqliteStore {
              (client_key_id, account_id, model, stream, success, status_code, error_kind, \
               duration_ms, ttfb_ms, input_tokens, output_tokens, cache_read_tokens, \
               cache_creation_tokens, reported_tokens, real_cache_read_tokens, metering_credit, \
-              client_payload, kiro_payload, response_payload) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+              client_payload, kiro_payload, response_payload, end_user) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             rusqlite::params![
                 log.client_key_id,
                 log.account_id,
@@ -1137,6 +1150,7 @@ impl SqliteStore {
                 gzip_text(&log.client_payload),
                 gzip_text(&log.kiro_payload),
                 gzip_text(&log.response_payload),
+                log.end_user,
             ],
         )?;
         let max_id = tx.last_insert_rowid();
@@ -1237,9 +1251,9 @@ impl SqliteStore {
             // 报文以 gzip BLOB 入库(旧明文行兼容),读时按动态 Value 还原。
             Ok(RequestLogDetail {
                 row: Self::row_to_reqlog_row(r)?,
-                client_payload: value_to_payload(r.get::<_, Value>(18)?),
-                kiro_payload: value_to_payload(r.get::<_, Value>(19)?),
-                response_payload: value_to_payload(r.get::<_, Value>(20)?),
+                client_payload: value_to_payload(r.get::<_, Value>(Self::REQLOG_ROW_NCOLS)?),
+                kiro_payload: value_to_payload(r.get::<_, Value>(Self::REQLOG_ROW_NCOLS + 1)?),
+                response_payload: value_to_payload(r.get::<_, Value>(Self::REQLOG_ROW_NCOLS + 2)?),
                 blobs: Vec::new(),
             })
         }) {
@@ -1296,6 +1310,7 @@ impl SqliteStore {
             reported_tokens: r.get(15)?,
             real_cache_read_tokens: r.get(16)?,
             metering_credit: r.get(17)?,
+            end_user: r.get(18)?,
         })
     }
 
@@ -1699,6 +1714,48 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// 单个上游账号在 `[since, until)`(unix 秒)内按模型聚合 —— 额度窗口按 API 标准价折算用。
+    /// 走 `idx_usage_account(account_id, created_at)`,只扫该号窗口内的行。
+    ///
+    /// 同一模型再按「单条输入是否超过 `long_input_above`」拆成两行(返回元组的 `bool` = 长上下文):
+    /// OpenAI 对输入超过 272K 的请求**整条**按长上下文价计,聚合后就分不出来了,只能在这里分桶。
+    /// `input_tokens` 是总上下文(含缓存命中),与官方「input tokens」口径一致。
+    pub fn usage_by_model_for_account(
+        &self,
+        account_id: &str,
+        since: i64,
+        until: i64,
+        long_input_above: u64,
+    ) -> anyhow::Result<Vec<(bool, UsageByModel)>> {
+        let conn = self.stats_conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT model, input_tokens > ?4, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
+             COALESCE(SUM(real_cache_read_tokens),0), COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
+             FROM usage_records WHERE account_id = ?1 AND created_at >= ?2 AND created_at < ?3 \
+             GROUP BY model, input_tokens > ?4",
+        )?;
+        let threshold = i64::try_from(long_input_above).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(rusqlite::params![account_id, since, until, threshold], |r| {
+                Ok((
+                    r.get::<_, i64>(1)? != 0,
+                    UsageByModel {
+                        model: r.get(0)?,
+                        requests: r.get::<_, i64>(2)? as u64,
+                        input_tokens: r.get::<_, i64>(3)? as u64,
+                        output_tokens: r.get::<_, i64>(4)? as u64,
+                        cache_read_tokens: r.get::<_, i64>(5)? as u64,
+                        cache_creation_tokens: r.get::<_, i64>(6)? as u64,
+                        real_cache_read_tokens: r.get::<_, i64>(7)? as u64,
+                        metering_credit: r.get::<_, f64>(8)?,
+                    },
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 按客户 apikey(client_key_id)聚合(请求数降序,按筛选——通常不传 key)。
     pub fn usage_by_key(&self, filter: &UsageFilter) -> anyhow::Result<Vec<UsageByKey>> {
         let (where_, params) = Self::filter_where(filter);
@@ -1727,6 +1784,21 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// `since`(unix 秒)以来**成功**服务过请求的账号集合。出口均衡用它判断「正在干活的号」:
+    /// 库里没禁用的号大量是降级 FREE / 额度跑干的僵尸号,只看 `disabled` 会把它们当成
+    /// 出口占位(2026-11-17:老出口每个挂 ~150 个僵尸号,新号全挤到最新加入的出口)。
+    /// 走 `idx_usage_created` 只扫窗口内的行。
+    pub fn accounts_served_since(&self, since: i64) -> anyhow::Result<HashSet<String>> {
+        let conn = self.stats_conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT account_id FROM usage_records WHERE created_at >= ?1 AND success = 1",
+        )?;
+        let ids = stmt
+            .query_map([since], |r| r.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        Ok(ids)
     }
 
     /// 按上游账号聚合(积分降序,按筛选)—— 每个号消耗了多少积分。
@@ -1833,8 +1905,8 @@ impl UsageSink for SqliteStore {
             "INSERT INTO usage_records \
              (client_key_id, account_id, model, input_tokens, output_tokens, \
               cache_read_tokens, cache_creation_tokens, real_cache_read_tokens, \
-              metering_credit, success) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              metering_credit, success, end_user) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 usage.client_key_id,
                 usage.account_id,
@@ -1847,6 +1919,7 @@ impl UsageSink for SqliteStore {
                 // credit 非负兜底:异常负值不污染"每积分成本"分母。
                 usage.metering_credit.max(0.0),
                 usage.success as i64,
+                usage.end_user,
             ],
         )?;
         // 限额计量:把本次消耗累加到 key 的 used_tokens(v1 口径 = input+output;
@@ -2129,6 +2202,7 @@ mod tests {
         store
             .record(UsageRecord {
                 client_key_id: "sk-cust".into(),
+                end_user: String::new(),
                 account_id: "acct-7".into(),
                 model: "claude-sonnet-4-5".into(),
                 input_tokens: 1200,
@@ -2186,6 +2260,7 @@ mod tests {
             store
                 .record(UsageRecord {
                     client_key_id: "sk-cust".into(),
+                    end_user: String::new(),
                     account_id: "a".into(),
                     model: "claude-opus-4-8".into(),
                     input_tokens: 10,
@@ -2221,6 +2296,7 @@ mod tests {
         store
             .record(UsageRecord {
                 client_key_id: String::new(),
+                end_user: String::new(),
                 account_id: "a".into(),
                 model: "m".into(),
                 input_tokens: 1,
@@ -2243,6 +2319,7 @@ mod tests {
         store
             .record(UsageRecord {
                 client_key_id: String::new(),
+                end_user: String::new(),
                 account_id: "acct-fail".into(),
                 model: "m".into(),
                 input_tokens: 0,
@@ -2271,6 +2348,7 @@ mod tests {
         store
             .record(UsageRecord {
                 client_key_id: key.into(),
+                end_user: String::new(),
                 account_id: "a".into(),
                 model: model.into(),
                 input_tokens: inp,
@@ -2332,6 +2410,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_by_model_for_account_filters_account_and_time() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (acct, model, input) in [("a1", "gemini-4-neon", 100), ("a1", "gemini-4-neon", 200), ("a1", "gemini-4-argon", 50), ("a2", "gemini-4-neon", 999)] {
+            store
+                .record(UsageRecord {
+                    client_key_id: "k".into(),
+                    end_user: String::new(),
+                    account_id: acct.into(),
+                    model: model.into(),
+                    input_tokens: input,
+                    output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    real_cache_read_tokens: 0,
+                    metering_credit: 0.0,
+                    success: true,
+                })
+                .await
+                .unwrap();
+        }
+        let mut rows = store.usage_by_model_for_account("a1", 0, i64::MAX, u64::MAX).unwrap();
+        rows.sort_by(|a, b| a.1.model.cmp(&b.1.model));
+        let got: Vec<(bool, &str, u64, u64)> =
+            rows.iter().map(|(long, r)| (*long, r.model.as_str(), r.requests, r.input_tokens)).collect();
+        assert_eq!(got, vec![(false, "gemini-4-argon", 1, 50), (false, "gemini-4-neon", 2, 300)], "只算 a1");
+        assert!(store.usage_by_model_for_account("a1", 9_999_999_999, i64::MAX, u64::MAX).unwrap().is_empty());
+        assert!(store.usage_by_model_for_account("a1", 0, 1, u64::MAX).unwrap().is_empty(), "until 不含");
+        // 按单条输入是否超过阈值分桶:neon 的 100 / 200 两条在阈值 150 处被拆开。
+        let mut split = store.usage_by_model_for_account("a1", 0, i64::MAX, 150).unwrap();
+        split.sort_by(|a, b| (a.1.model.as_str(), a.0).cmp(&(b.1.model.as_str(), b.0)));
+        let got: Vec<(bool, &str, u64)> = split.iter().map(|(long, r)| (*long, r.model.as_str(), r.input_tokens)).collect();
+        assert_eq!(got, vec![(false, "gemini-4-argon", 50), (false, "gemini-4-neon", 100), (true, "gemini-4-neon", 200)]);
+    }
+
+    #[tokio::test]
     async fn usage_by_key_groups() {
         let store = SqliteStore::open_in_memory().unwrap();
         rec(&store, "k1", "m1", 100, 10, true).await;
@@ -2350,6 +2463,7 @@ mod tests {
         store
             .record(UsageRecord {
                 client_key_id: key.into(),
+                end_user: String::new(),
                 account_id: acct.into(),
                 model: "claude-opus-5-5".into(),
                 input_tokens: 1000,
@@ -2932,6 +3046,7 @@ groups:
         store
             .record(UsageRecord {
                 client_key_id: String::new(),
+                end_user: String::new(),
                 account_id: "big".into(),
                 model: "m".into(),
                 input_tokens: u64::MAX,
@@ -2958,6 +3073,7 @@ groups:
     fn mk_log(account: &str, model: &str, success: bool) -> RequestLog {
         RequestLog {
             client_key_id: "k1".into(),
+            end_user: "yapi:u123".into(),
             account_id: account.into(),
             model: model.into(),
             stream: true,
@@ -2990,6 +3106,11 @@ groups:
     }
 
     #[test]
+    fn reqlog_row_ncols_matches_column_list() {
+        assert_eq!(SqliteStore::REQLOG_ROW_COLS.split(',').count(), SqliteStore::REQLOG_ROW_NCOLS);
+    }
+
+    #[test]
     fn request_log_roundtrip_and_detail() {
         let store = SqliteStore::open_in_memory().unwrap();
         store.insert_request_log(&mk_log("kiro-1", "claude-opus-4-8", true), 2000).unwrap();
@@ -3003,6 +3124,7 @@ groups:
         assert_eq!(row.model, "claude-opus-4-8");
         assert!(row.stream && row.success);
         assert_eq!(row.reported_tokens, 999);
+        assert_eq!(row.end_user, "yapi:u123", "终端用户列往返");
         // 真/credit 列往返:真实命中 + Kiro 原生计费(f64)正确存读。
         assert_eq!(row.real_cache_read_tokens, 3);
         assert!((row.metering_credit - 0.4321).abs() < 1e-9);
@@ -3011,6 +3133,7 @@ groups:
         let detail = store.get_request_log(row.id).unwrap().expect("应存在");
         assert!(detail.kiro_payload.contains("for-kiro-1"));
         assert!(detail.client_payload.contains("\"orig\":true"));
+        assert_eq!(detail.row.end_user, "yapi:u123");
         // 模型回复(response_payload)gzip 往返无损。
         assert!(detail.response_payload.contains("\"role\":\"assistant\""));
         // 不存在的 id → None。
@@ -3212,6 +3335,64 @@ groups:
             vec![("power".to_string(), 0), ("promax".to_string(), 100)],
             "回填后组内排序必须与升级前的 extra.priority 一致"
         );
+    }
+
+    /// 存量库热升级:旧 request_logs / usage_records 没有 end_user 列 → 补列、旧行回填空串,
+    /// 新写入带上终端用户。生产库是老库,这条挂了就等于上线即炸。
+    #[tokio::test]
+    async fn schema_upgrade_adds_end_user_columns_on_legacy_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_records (id INTEGER PRIMARY KEY, client_key_id TEXT NOT NULL DEFAULT '', \
+             account_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', \
+             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, \
+             cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0, \
+             success INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO usage_records (client_key_id, account_id) VALUES ('sk-old', 'a');
+             CREATE TABLE request_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL DEFAULT 0, \
+             client_key_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', \
+             model TEXT NOT NULL DEFAULT '', stream INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 1, \
+             status_code INTEGER, error_kind TEXT, duration_ms INTEGER, ttfb_ms INTEGER, \
+             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, \
+             cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0, \
+             reported_tokens INTEGER NOT NULL DEFAULT 0, client_payload TEXT NOT NULL DEFAULT '', \
+             kiro_payload TEXT NOT NULL DEFAULT '');
+             INSERT INTO request_logs (client_key_id) VALUES ('sk-old');",
+        )
+        .unwrap();
+        SqliteStore::setup_schema(&conn).unwrap();
+        SqliteStore::setup_schema(&conn).unwrap();
+        for table in ["usage_records", "request_logs"] {
+            let v: String = conn
+                .query_row(&format!("SELECT end_user FROM {table} WHERE client_key_id='sk-old'"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, "", "{table}:旧行回填空串");
+        }
+
+        // 新库:用量与请求日志都带终端用户落库。
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .record(UsageRecord {
+                client_key_id: "sk-shared".into(),
+                end_user: "yapi:u123".into(),
+                account_id: "a".into(),
+                model: "m".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        let v: String = store
+            .conn
+            .lock()
+            .query_row("SELECT end_user FROM usage_records WHERE client_key_id='sk-shared'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, "yapi:u123");
     }
 
     /// suspend 生命周期往返:条件写(含退役置 disabled)→ 读回 → 人工恢复

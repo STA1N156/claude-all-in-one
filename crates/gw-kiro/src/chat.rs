@@ -963,6 +963,22 @@ fn parse_refusal(v: &serde_json::Value) -> Option<Refusal> {
     })
 }
 
+/// 拒答说明是不是「该号对这个模型的访问被暂时限制」(2026-11-29 Kiro 新政策:反复违规
+/// → 暂时禁用该模型、屡犯删号)。实测文案(经客户端翻译):「由于内容拒绝过多,您对该模型的
+/// 访问已被暂时限制。」—— 外壳仍是 `stopReason=CONTENT_FILTERED`,但它说的是**号**的状态,
+/// 不是本次请求内容:当成普通拒答会把无辜请求记成违规(会话级拦截、拒答暂停都会冤枉人),
+/// 号也会被继续派单。识别出来改按 ModelNotAvailable:标记 (号,模型) 不可用、换号。
+fn is_model_restriction(explanation: &str) -> bool {
+    let e = explanation.to_ascii_lowercase();
+    explanation.contains("暂时限制")
+        || explanation.contains("拒绝过多")
+        || e.contains("temporarily restricted")
+        || e.contains("access to this model is restricted")
+        || e.contains("temporarily limited")
+        || e.contains("temporarily suspended")
+        || (e.contains("too many") && e.contains("refus"))
+}
+
 /// 用 async-stream 风格手写状态机(不引入 async-stream crate:用 channel + task)。
 fn async_stream_like(
     events: crate::stream::EventStream,
@@ -1023,6 +1039,8 @@ fn async_stream_like(
         let mut saw_terminal = false;
         // 上游内容安全分类器拒答(metadataEvent.stopDetails.refusal),收尾时决定形态。
         let mut refusal: Option<Refusal> = None;
+        // 开头正文扣留:识别「号被限制使用模型」的正文形态提示(见 crate::restriction_text)。
+        let mut opening = crate::restriction_text::OpeningHold::new();
         let window = crate::converter::get_context_window_size(&model);
         futures::pin_mut!(events);
 
@@ -1069,6 +1087,14 @@ fn async_stream_like(
                 }
                 _ => {}
             }
+            // 上游保活:不是内容,也不算「见过上游真实数据」(否则只收过保活就 EOF 会被误报成
+            // 掐流);只告诉 worker 上游还活着,刷新它的上游空闲计时(2026-11-24)。
+            if frame.event_type() == Some(crate::stream::KEEPALIVE_EVENT) {
+                if tx.send(Ok(StreamItem::UpstreamKeepAlive)).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             // 走到这里 = 真实解出的上游事件帧(exception/error 帧已在上面
             // 提前 return/continue;ContentLengthExceeded 虽 continue 跳过本行,
             // 但它会置 stop_reason,按终止信号处理,不影响判定)。
@@ -1078,15 +1104,25 @@ fn async_stream_like(
                 Some("assistantResponseEvent") => {
                     if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
                         if let Some(text) = v.get("content").and_then(|c| c.as_str()) {
-                            for ev in tracker.on_text(text) {
-                                if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                    return;
+                            if let Some(out) = opening.push(text) {
+                                for ev in tracker.on_text(&out) {
+                                    if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 Some("reasoningContentEvent") => {
+                    let held = opening.release();
+                    if !held.is_empty() {
+                        for ev in tracker.on_text(&held) {
+                            if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
                         let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
                         let sig = v.get("signature").and_then(|s| s.as_str());
@@ -1129,6 +1165,14 @@ fn async_stream_like(
                     }
                 }
                 Some("toolUseEvent") => {
+                    let held = opening.release();
+                    if !held.is_empty() {
+                        for ev in tracker.on_text(&held) {
+                            if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     // 上游 payload(camelCase):{name, toolUseId,
                     // input(String,默认"",可增量部分 JSON), stop(bool,默认 false)}。
                     if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
@@ -1245,6 +1289,29 @@ fn async_stream_like(
             let _ = tx.send(Ok(StreamItem::UpstreamCut)).await;
         }
 
+        // 扣住的开头就是「号被限制使用模型」提示:不下发,按模型不可用处理(标记号+模型、换号),
+        // 不当成功计费、不记违规。必须在 answered / finish 之前判。
+        if opening.is_restriction() {
+            tracing::warn!(model = %model, held = %opening.held_preview(),
+                "上游以正文返回「号被限制使用此模型」,按模型不可用处理(换号,不下发)");
+            let _ = tx
+                .send(Err(UpstreamError::new(
+                    UpstreamErrorKind::ModelNotAvailable,
+                    "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)",
+                )
+                .with_status(400)))
+                .await;
+            return;
+        }
+        let held = opening.release();
+        if !held.is_empty() {
+            for ev in tracker.on_text(&held) {
+                if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
+                    return;
+                }
+            }
+        }
+
         // 拒答判定要的「是否已有答案」必须在 finish() 之前取:thinking-only 兜底会补一个空格
         // 正文(text_opened 置真),output 又把推理也算进去 —— 两者都不代表客户拿到了答案。
         let answered = tracker.text_opened || tracker.has_tool_use;
@@ -1259,7 +1326,20 @@ fn async_stream_like(
         // 需要的是那句拒答原因,而不是一条空消息(判据 `answered` 见 finish() 之前)。
         // 必须排在空响应检测之前:否则零产出拒答又会落回笼统的 EmptyResponse。
         if let Some(r) = &refusal {
-            tracing::warn!(model = %model, category = %r.category, answered, "上游分类器拒答");
+            // 说明原文是上游给的(不是客户内容),记下来:11-29 追查时它是唯一线索、却没落日志。
+            let explanation: String = r.explanation.chars().take(300).collect();
+            tracing::warn!(model = %model, category = %r.category, answered, explanation = %explanation, "上游分类器拒答");
+            if !answered && is_model_restriction(&r.explanation) {
+                tracing::warn!(model = %model, "上游:该号因拒答过多被暂时限制使用此模型,按模型不可用处理(换号,不记违规)");
+                let _ = tx
+                    .send(Err(UpstreamError::new(
+                        UpstreamErrorKind::ModelNotAvailable,
+                        format!("kiro 模型访问被暂时限制(拒答过多): {} {}", r.category, explanation),
+                    )
+                    .with_status(400)))
+                    .await;
+                return;
+            }
             if !answered {
                 let _ = tx
                     .send(Err(UpstreamError::content_filtered(&r.category, &r.explanation)))
@@ -2186,6 +2266,45 @@ mod tests {
         futures::StreamExt::collect::<Vec<_>>(s).await
     }
 
+    /// 2026-11-24:`kiro:keep_alive` 不再当噪声丢掉,而是变成 `UpstreamKeepAlive` 告诉 worker
+    /// 上游还活着;它不产生任何客户端可见的 SSE,也不影响正文/收尾。
+    #[tokio::test]
+    async fn responses_keep_alive_becomes_upstream_keepalive_signal_only() {
+        let items = run_responses_stream(concat!(
+            "data: {\"type\":\"response.created\"}\n\n",
+            "data: {\"type\":\"kiro:keep_alive\"}\n\n",
+            "data: {\"type\":\"kiro:keep_alive\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+            "data: {\"type\":\"kiro:keep_alive\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{}}}\n\n",
+        ))
+        .await;
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        let kas = items.iter().filter(|i| matches!(i, Ok(StreamItem::UpstreamKeepAlive))).count();
+        assert_eq!(kas, 3, "每个上游保活都要报给 worker");
+        let evs = sse_events(&items);
+        let text: String = evs
+            .iter()
+            .filter(|e| e.event == "content_block_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "OK", "保活不能混进正文");
+        assert!(evs.iter().any(|e| e.event == "message_stop"));
+        assert!(!items.iter().any(|i| matches!(i, Ok(StreamItem::UpstreamCut))));
+    }
+
+    /// 只收过保活就 EOF:保活不算「见过上游真实数据」,不能被误报成静默掐流。
+    #[tokio::test]
+    async fn responses_keep_alive_only_then_eof_is_not_upstream_cut() {
+        let items = run_responses_stream(concat!(
+            "data: {\"type\":\"kiro:keep_alive\"}\n\n",
+            "data: {\"type\":\"kiro:keep_alive\"}\n\n",
+        ))
+        .await;
+        assert!(items.iter().any(|i| matches!(i, Ok(StreamItem::UpstreamKeepAlive))));
+        assert!(!items.iter().any(|i| matches!(i, Ok(StreamItem::UpstreamCut))), "{items:?}");
+    }
+
     #[tokio::test]
     async fn responses_text_turn_reaches_anthropic_finale_with_credits() {
         let items = run_responses_stream(concat!(
@@ -2296,6 +2415,60 @@ mod tests {
         assert!(!items.iter().any(|i| matches!(i, Ok(StreamItem::UpstreamCut))), "拒答有终止帧,不算掐流");
     }
 
+    const RESTRICTED_TEXT: &str = "Your access to this model is restricted. You can continue using other available models. Contact support if you believe this is a mistake.";
+
+    #[tokio::test]
+    async fn 正文形态的号被限制提示_不下发_报模型不可用() {
+        // 12-03 实测形态:提示作为正文分片流下来,随后 metadataEvent 带 CONTENT_FILTERED。
+        for with_refusal_meta in [false, true] {
+            let mut frames = vec![
+                es_frame(
+                    &[(":message-type", "event"), (":event-type", "assistantResponseEvent")],
+                    br#"{"content":"Your access to this model"}"#,
+                ),
+                es_frame(
+                    &[(":message-type", "event"), (":event-type", "assistantResponseEvent")],
+                    format!(r#"{{"content":"{}"}}"#, &RESTRICTED_TEXT["Your access to this model".len()..]).as_bytes(),
+                ),
+            ];
+            if with_refusal_meta {
+                frames.push(es_frame(
+                    &[(":message-type", "event"), (":event-type", "metadataEvent")],
+                    br#"{"stopReason":"CONTENT_FILTERED"}"#,
+                ));
+            }
+            let items = run_stream(frames, false).await;
+            let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
+            assert_eq!(err.kind, UpstreamErrorKind::ModelNotAvailable, "meta={with_refusal_meta}");
+            let evs = sse_events(&items);
+            assert!(
+                !evs.iter().any(|e| e.event == "content_block_delta" || e.event == "content_block_start"),
+                "提示原文不能下发给客户: {evs:?}"
+            );
+            assert!(!items.iter().any(|i| matches!(i, Ok(StreamItem::Usage(_)))), "不能计费");
+        }
+    }
+
+    #[tokio::test]
+    async fn 以同一单词开头的正常回答_完整下发() {
+        let f1 = es_frame(
+            &[(":message-type", "event"), (":event-type", "assistantResponseEvent")],
+            br#"{"content":"Your"}"#,
+        );
+        let f2 = es_frame(
+            &[(":message-type", "event"), (":event-type", "assistantResponseEvent")],
+            br#"{"content":" tests pass now."}"#,
+        );
+        let items = run_stream(vec![f1, f2], false).await;
+        assert!(items.iter().all(|i| i.is_ok()));
+        let text: String = sse_events(&items)
+            .iter()
+            .filter(|e| e.event == "content_block_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(text, "Your tests pass now.");
+    }
+
     #[tokio::test]
     async fn refusal_after_answer_finishes_with_stop_reason_refusal() {
         let f1 = es_frame(
@@ -2350,6 +2523,16 @@ mod tests {
         assert!(parse_refusal(&serde_json::json!({"stopReason":"end_turn"})).is_none());
         assert!(parse_refusal(&serde_json::json!({})).is_none());
         assert!(parse_refusal(&serde_json::json!({"stopDetails":{"refusal":null}})).is_none());
+    }
+
+    #[test]
+    fn model_restriction_wording() {
+        assert!(is_model_restriction("由于内容拒绝过多,您对该模型的访问已被暂时限制。"));
+        assert!(is_model_restriction("Your access to this model has been temporarily restricted due to too many content refusals."));
+        assert!(is_model_restriction("Too many refusals"));
+        assert!(is_model_restriction("Your access to this model is restricted. You can continue using other available models."));
+        assert!(!is_model_restriction("The selected model cannot continue this conversation."));
+        assert!(!is_model_restriction(""));
     }
 
     #[tokio::test]

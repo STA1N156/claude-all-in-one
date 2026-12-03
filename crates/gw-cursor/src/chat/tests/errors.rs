@@ -292,3 +292,154 @@ fn integrity_and_bad_model_take_priority_over_provider() {
     // 走的是模型名非法的原分支,不是提供方拒绝的文案
     assert!(!e.client_message().contains("模型提供方拒绝"), "{}", e.client_message());
 }
+
+/// 复用了带签名思考的请求被提供方 400:清掉本会话旧签名,错误改判成可重试的 ServerError
+/// 并带连带标记(不扣号的健康);别的错误原样放过。不清的话每次重建都带着坏签名、永远成功不了。
+#[tokio::test]
+async fn 复用签名被拒时清掉本会话旧签名并改判可重试() {
+    use futures::StreamExt;
+    let t = run::parse_trailer(run::tests::PROVIDER_400_TRAILER).unwrap();
+    let rejected = trailer_to_error(&t);
+    assert!(is_provider_rejection(&rejected), "真实提供方 400 尾帧要能认出来");
+    assert!(!is_provider_rejection(&UpstreamError::bad_request("别的坏请求")));
+
+    let scope = crate::signed_turns::Scope {
+        session: "heal-signed".into(),
+        account: "acc".into(),
+        model: "claude-opus-5-5".into(),
+        run: "heal-signed".into(),
+    };
+    let blob = serde_json::to_vec(&json!({
+        "role": "assistant",
+        "content": [{"type": "reasoning", "text": "想", "signature": "SIG"}, {"type": "text", "text": "旧回复"}]
+    }))
+    .unwrap();
+    assert!(crate::signed_turns::capture(&scope, &blob));
+
+    let s: ChatStream = Box::pin(futures::stream::iter(vec![Err(rejected)]));
+    let items = heal_signed_rejection(s, scope.session.clone(), 1).collect::<Vec<_>>().await;
+    let [Err(e)] = items.as_slice() else { panic!("应恰好一个错误") };
+    assert_eq!(e.kind, UpstreamErrorKind::ServerError, "改判成可重试");
+    assert!(e.collateral_failure, "号没问题,不扣健康");
+    let msg = json!([{"type": "text", "text": "旧回复"}]);
+    assert!(
+        matches!(crate::signed_turns::lookup(&scope, &msg), crate::signed_turns::Lookup::Miss),
+        "本会话旧签名要清掉"
+    );
+
+    // 别的错误原样放过,也不清表。
+    assert!(crate::signed_turns::capture(&scope, &blob));
+    let other = UpstreamError::new(UpstreamErrorKind::ServerError, "连接没收到任何字节");
+    let s: ChatStream = Box::pin(futures::stream::iter(vec![Err(other)]));
+    let items = heal_signed_rejection(s, scope.session.clone(), 1).collect::<Vec<_>>().await;
+    let [Err(e)] = items.as_slice() else { panic!("应恰好一个错误") };
+    assert!(!e.collateral_failure);
+    assert!(matches!(crate::signed_turns::lookup(&scope, &msg), crate::signed_turns::Lookup::Hit { .. }));
+}
+
+/// 已经下发过内容块之后才被拒:开头带的签名已被接受,问题不在它们 → 照原样报错,不清表、不改判
+/// (改判成可重试会让客户端重跑、重复副作用)。
+#[tokio::test]
+async fn 出字之后被拒不清表不改判() {
+    use futures::StreamExt;
+    let t = run::parse_trailer(run::tests::PROVIDER_400_TRAILER).unwrap();
+    let scope = crate::signed_turns::Scope {
+        session: "heal-after-output".into(),
+        account: "acc".into(),
+        model: "m".into(),
+        run: "heal-after-output".into(),
+    };
+    let blob = serde_json::to_vec(&json!({
+        "role": "assistant",
+        "content": [{"type": "reasoning", "text": "想", "signature": "SIG"}, {"type": "text", "text": "出字后被拒"}]
+    }))
+    .unwrap();
+    assert!(crate::signed_turns::capture(&scope, &blob));
+    let delta = StreamItem::Sse(SseEvent {
+        event: "content_block_delta".into(),
+        data: json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "半句"}}),
+    });
+    let s: ChatStream = Box::pin(futures::stream::iter(vec![Ok(delta), Err(trailer_to_error(&t))]));
+    let items = heal_signed_rejection(s, scope.session.clone(), 1).collect::<Vec<_>>().await;
+    let Err(e) = &items[1] else { panic!("第二项应是错误") };
+    assert_eq!(e.kind, UpstreamErrorKind::BadRequest, "出字后照原样");
+    assert!(!e.collateral_failure);
+    let msg = json!([{"type": "text", "text": "出字后被拒"}]);
+    assert!(matches!(crate::signed_turns::lookup(&scope, &msg), crate::signed_turns::Lookup::Hit { .. }), "不清表");
+}
+
+/// 2026-11-10 22:56~22:59 生产:Cursor 计费服务超时,4 个号 3 分钟内被判额度耗尽禁用,
+/// 停了约 20 分钟。文案明说「通常是临时的」—— 不能禁号,换号重试。
+#[test]
+fn 计费服务超时不是额度耗尽() {
+    let t = run::TrailerError {
+        code: "resource_exhausted".into(),
+        debug_error: "ERROR_USAGE_PRICING_REQUIRED".into(),
+        detail: "We couldn't confirm your billing status because one of our billing services didn't \
+                 respond in time. This is usually temporary. Please try again in a moment. If it keeps \
+                 happening, contact support and include the request ID."
+            .into(),
+        ..Default::default()
+    };
+    let e = trailer_to_error(&t);
+    assert_eq!(e.kind, UpstreamErrorKind::ServerError, "{e:?}");
+    // 文案落在 title 里也认。
+    let t2 = run::TrailerError { title: t.detail.clone(), detail: String::new(), ..t.clone() };
+    assert_eq!(trailer_to_error(&t2).kind, UpstreamErrorKind::ServerError);
+    // 弯引号写法也认。
+    let t3 = run::TrailerError { detail: t.detail.replace('\'', "\u{2019}"), ..t.clone() };
+    assert_eq!(trailer_to_error(&t3).kind, UpstreamErrorKind::ServerError);
+}
+
+/// 对照:同一个 debug_error 的真没额度(11-10 10:11 实物 "Ask a team admin to add credits")照旧禁号。
+#[test]
+fn 真没额度仍判额度耗尽() {
+    let t = run::TrailerError {
+        code: "resource_exhausted".into(),
+        debug_error: "ERROR_USAGE_PRICING_REQUIRED".into(),
+        detail: "Ask a team admin to add credits".into(),
+        ..Default::default()
+    };
+    assert_eq!(trailer_to_error(&t).kind, UpstreamErrorKind::QuotaExhausted);
+}
+
+/// 2026-11-11 02:54 生产原样尾帧:`resource_exhausted` + `ERROR_NETWORK_ERROR`(Cursor 连不上模型
+/// 提供方,`isRetryable: true`)被判额度耗尽,FAQPHQV7 被禁用。不能禁号。
+#[test]
+fn 连不上提供方的网络错误不是额度耗尽() {
+    let raw = r#"{"error":{"code":"resource_exhausted","message":"Error","details":[{"type":"aiserver.v1.ErrorDetails","debug":{"error":"ERROR_NETWORK_ERROR","details":{"title":"Network Error","detail":"We're having trouble connecting to the model provider. This might be temporary - please try again in a moment.","isRetryable":true},"isExpected":true}}]}}"#;
+    let t = run::parse_trailer(raw).unwrap();
+    assert_eq!(t.is_retryable, Some(true));
+    let e = trailer_to_error(&t);
+    assert_ne!(e.kind, UpstreamErrorKind::QuotaExhausted, "{e:?}");
+    assert!(e.kind.spares_account_health() || e.kind == UpstreamErrorKind::ServerError, "{e:?}");
+}
+
+/// 通用保险:`resource_exhausted` 只要上游标了可重试,或文案说是临时的,就不判额度耗尽
+/// (以后再冒出新的 debug_error 名字也兜得住)。
+#[test]
+fn 可重试或临时的资源耗尽一律不禁号() {
+    let retryable = run::TrailerError {
+        code: "resource_exhausted".into(),
+        debug_error: "ERROR_SOMETHING_NEW".into(),
+        detail: "Some new wording".into(),
+        is_retryable: Some(true),
+        ..Default::default()
+    };
+    assert_ne!(trailer_to_error(&retryable).kind, UpstreamErrorKind::QuotaExhausted);
+    let temporary = run::TrailerError {
+        code: "resource_exhausted".into(),
+        debug_error: "ERROR_SOMETHING_NEW".into(),
+        detail: "This is usually temporary. Please try again in a moment.".into(),
+        ..Default::default()
+    };
+    assert_ne!(trailer_to_error(&temporary).kind, UpstreamErrorKind::QuotaExhausted);
+    // 对照:没标可重试、也没说临时的,照旧判额度耗尽。
+    let plain = run::TrailerError {
+        code: "resource_exhausted".into(),
+        debug_error: "ERROR_SOMETHING_NEW".into(),
+        detail: "You have reached your limit".into(),
+        ..Default::default()
+    };
+    assert_eq!(trailer_to_error(&plain).kind, UpstreamErrorKind::QuotaExhausted);
+}

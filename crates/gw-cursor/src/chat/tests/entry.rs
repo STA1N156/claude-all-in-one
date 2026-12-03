@@ -34,12 +34,19 @@ fn 空会话id不记纠偏标记() {
 #[test]
 fn ide路径挂kv应答且不带推迟帧() {
     let sections = std::sync::Arc::new(crate::ContentSections::default());
-    let up = ide_kv_upload(true, &sections, &[]).expect("保持流打开时必须挂");
+    let scope = std::sync::Arc::new(crate::signed_turns::Scope {
+        session: "s".into(),
+        account: "a".into(),
+        model: "m".into(),
+        run: "s".into(),
+    });
+    let up = ide_kv_upload(true, &sections, &[], &scope).expect("保持流打开时必须挂");
+    assert_eq!(up.capture.as_deref(), Some(&*scope), "IDE 路径同样采集带签名思考");
     assert!(up.deferred.is_empty());
     assert!(up.mcp_tools.is_empty());
     assert!(
         std::sync::Arc::ptr_eq(&up.sections, &sections),
         "节库要与会话共用"
     );
-    assert!(ide_kv_upload(false, &sections, &[]).is_none());
+    assert!(ide_kv_upload(false, &sections, &[], &scope).is_none());
 }

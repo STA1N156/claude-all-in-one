@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, KeyRound, MousePointer2, Upload, Users } from 'lucide-react'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ErrorNote } from '@/components/ui/error-note'
 import { cn } from '@/lib/utils'
@@ -8,11 +9,14 @@ import { AccountsTable } from '@/features/accounts/components/AccountsTable'
 import type { RuntimeQueryState } from '@/features/accounts/components/AccountTableRow'
 import { AccountModelsDialog } from '@/features/accounts/components/AccountModelsDialog'
 import { OnDemandDialog } from '@/features/accounts/components/OnDemandDialog'
+import { ResetCreditDialog } from '@/features/accounts/components/ResetCreditDialog'
+import { TestChatDialog } from '@/features/accounts/components/TestChatDialog'
 import {
   AccountsFilterBar,
   type StatusFilter,
   type TierFilter,
 } from '@/features/accounts/components/AccountsFilterBar'
+import { AccountsHealthBar } from '@/features/accounts/components/AccountsHealthBar'
 import {
   AccountsPagination,
   type PageSize,
@@ -31,23 +35,32 @@ import {
 } from '@/features/accounts/hooks'
 import type { RefreshAccountResult } from '@/features/accounts/api'
 import {
-  accountStatusBucket,
+  ACCOUNT_SORT_KEYS,
   buildProviderTabs,
-  deriveAccountStatus,
-  deriveTier,
   formatCredits,
+  buildTierOptions,
+  countAccountHealth,
+  matchesAccountHealth,
+  matchesAccountStatus,
+  matchesTierFilter,
   mergeRuntimeByAccount,
+  providerTabLabel,
   quotaKindForProvider,
   sortAccounts,
+  UNKNOWN_TIER_FILTER,
+  type AccountConcurrencyFilter,
   type AccountSortKey,
 } from '@/features/accounts/lib'
 import type { AccountRow } from '@/features/accounts/types'
 import { useGroups } from '@/features/groups/hooks'
-import { useAccountCreditTotals } from '@/features/usage/hooks'
+import { planWindowCosts } from '@/features/accounts/window-cost'
+import { useAccountCreditTotals, useWindowCosts } from '@/features/usage/hooks'
 import { useI18n } from '@/lib/i18n'
+import { useMediaQuery } from '@/lib/useMediaQuery'
 
 export default function AccountsPage() {
   const { t } = useI18n()
+  const isDesktop = useMediaQuery('(min-width: 768px)')
 
   const accountsQuery = useAccounts()
   // worker 运行态 15s 轮询；失败不致命（状态列降级展示）
@@ -67,6 +80,8 @@ export default function AccountsPage() {
   const [modelsAccountId, setModelsAccountId] = useState<string | null>(null)
   // 超额设置弹窗的目标账号 id（跟随列表数据取行，行被删则自动关闭）。
   const [onDemandId, setOnDemandId] = useState<string | null>(null)
+  const [testChatId, setTestChatId] = useState<string | null>(null)
+  const [resetCreditId, setResetCreditId] = useState<string | null>(null)
   // 刷新 token 成功的轻量反馈（无 toast 库）：账号 + 新有效期。本地态而非派生自
   // refreshMutation.isSuccess——后者会在其它 mutation 成功后残留旧账号（审查 3 名 reviewer）。
   // 任一操作（含再次刷新）开始即清空，做到注释承诺的"下次操作自动消失"。
@@ -76,14 +91,25 @@ export default function AccountsPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [providerFilter, setProviderFilter] = useState<string>('all')
   const [tierFilter, setTierFilter] = useState<TierFilter>('all')
+  const [concurrencyFilter, setConcurrencyFilter] = useState<AccountConcurrencyFilter | 'all'>('all')
 
-  // 排序状态。默认「最新在前」:Kiro 短命号(ksk_ 寿命二三十分钟、成批死亡)只能按
-  // 上号时间管理,而后端固定返回「按组+账号名」——那个顺序里新号会散落在各处。
-  const [sortKey, setSortKey] = useState<AccountSortKey>('created_desc')
+  // 排序选择只存在本机；隐私模式或禁用存储时静默回落，不影响列表。
+  const [sortKey, setSortKey] = useState<AccountSortKey>(() => {
+    try {
+      const saved = window.localStorage.getItem('caioAccountsSort')
+      if (saved && ACCOUNT_SORT_KEYS.includes(saved as AccountSortKey)) return saved as AccountSortKey
+    } catch {}
+    return 'created_desc'
+  })
+  const handleSortChange = (key: AccountSortKey) => {
+    try { window.localStorage.setItem('caioAccountsSort', key) } catch {}
+    setSortKey(key)
+  }
 
   // 分页状态
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState<PageSize>(20)
+  const [pageSizeChoice, setPageSizeChoice] = useState<PageSize | null>(null)
+  const pageSize = pageSizeChoice ?? (isDesktop ? 20 : 50)
 
   const groupColors = useMemo(() => {
     const map = new Map<string, string>()
@@ -95,15 +121,36 @@ export default function AccountsPage() {
     () => mergeRuntimeByAccount(runtimeQuery.data),
     [runtimeQuery.data],
   )
+  // 轮询失败但还有旧数据时继续按旧数据展示（配合下方警示条）；完全没数据才降级
+  const runtimeState: RuntimeQueryState = runtimeQuery.isPending
+    ? 'loading'
+    : runtimeQuery.isError && runtimeQuery.data === undefined
+      ? 'error'
+      : 'ready'
 
   // provider 筛选项：已知 provider 常驻（计数 0 也列），kiro→ccmax→cursor→未知
   const providers = useMemo(() => buildProviderTabs(accountsQuery.data), [accountsQuery.data])
 
-  // 检查是否有 kiro 账号（决定是否展示档位筛选）
-  const hasKiroAccounts = useMemo(
-    () => (accountsQuery.data ?? []).some((row) => row.provider === 'kiro'),
-    [accountsQuery.data],
+  const providerRows = useMemo(
+    () => (accountsQuery.data ?? []).filter((row) => providerFilter === 'all' || row.provider === providerFilter),
+    [accountsQuery.data, providerFilter],
   )
+  const tierRows = useMemo(
+    () => providerRows.filter((row) => matchesTierFilter(row, runtimeByAccount.get(row.account_id), tierFilter)),
+    [providerRows, runtimeByAccount, tierFilter],
+  )
+  const healthCounts = useMemo(
+    () => countAccountHealth(tierRows, runtimeByAccount, runtimeState, {
+      status: statusFilter,
+      concurrency: concurrencyFilter,
+    }),
+    [tierRows, runtimeByAccount, runtimeState, statusFilter, concurrencyFilter],
+  )
+  const tierOptions = useMemo(
+    () => buildTierOptions(accountsQuery.data ?? [], runtimeByAccount, providerFilter),
+    [accountsQuery.data, runtimeByAccount, providerFilter],
+  )
+  const showTierFilter = providerRows.length > 0
 
   const totalQuota = useMemo(() => {
     let limit = 0, remaining = 0, count = 0, pending = 0
@@ -126,50 +173,25 @@ export default function AccountsPage() {
   const quotaReady = accountsQuery.isSuccess && runtimeQuery.isSuccess
     && (totalQuota.count > 0 || totalQuota.pending === 0)
 
-  // 在 kiro/all 且有 kiro 账号时展示档位筛选
-  const showTierFilter =
-    hasKiroAccounts && (providerFilter === 'kiro' || providerFilter === 'all')
-
-  // 数据中出现过的档位（去重有序）
-  const distinctTiers = useMemo((): TierFilter[] => {
-    const set = new Set<TierFilter>()
-    for (const row of accountsQuery.data ?? []) {
-      if (row.provider !== 'kiro') continue
-      const tier = deriveTier(row, runtimeByAccount.get(row.account_id))
-      if (tier !== null) set.add(tier)
-    }
-    // 有序：PRO / POWER / FREE / OTHER
-    const order: TierFilter[] = ['PRO', 'POWER', 'FREE', 'OTHER']
-    return order.filter((t) => set.has(t))
-  }, [accountsQuery.data, runtimeByAccount])
+  const hasKiroAccounts = (accountsQuery.data ?? []).some((row) => row.provider === 'kiro')
 
   // 当 provider filter 变动后，如果当前 tierFilter 在新 provider 下不再可见，重置
   useEffect(() => {
-    if (!showTierFilter) setTierFilter('all')
-  }, [showTierFilter])
+    if (tierFilter === 'all') return
+    const available = tierOptions.some(({ tier }) => (tier ?? UNKNOWN_TIER_FILTER) === tierFilter)
+    if (!showTierFilter || !available) setTierFilter('all')
+  }, [showTierFilter, tierFilter, tierOptions])
+
+  const runtimeFiltersPaused = runtimeState !== 'ready'
+  const effectiveStatusFilter = runtimeFiltersPaused ? 'all' : statusFilter
+  const effectiveConcurrencyFilter = runtimeFiltersPaused ? 'all' : concurrencyFilter
 
   // 筛选后行 → 排序 → 分页行
   const filteredRows = useMemo(() => {
-    const all = accountsQuery.data ?? []
-    const kept = all.filter((row) => {
-      // provider 筛选
-      if (providerFilter !== 'all' && row.provider !== providerFilter) return false
-
-      // 档位筛选（只对 kiro 账号生效）
-      if (tierFilter !== 'all' && row.provider === 'kiro') {
-        const tier = deriveTier(row, runtimeByAccount.get(row.account_id))
-        if (tier !== tierFilter) return false
-      }
-
-      // 状态筛选
-      if (statusFilter !== 'all') {
-        const runtime = runtimeByAccount.get(row.account_id)
-        const displayStatus = deriveAccountStatus(row, runtime)
-        const bucket = accountStatusBucket(displayStatus)
-        if (bucket !== statusFilter) return false
-      }
-
-      return true
+    const kept = tierRows.filter((row) => {
+      const runtime = runtimeByAccount.get(row.account_id)
+      return matchesAccountStatus(row, runtime, effectiveStatusFilter, runtimeState)
+        && matchesAccountHealth(row, runtime, effectiveConcurrencyFilter, runtimeState)
     })
     // 排序放在筛选之后、分页之前:先筛后排才能让「第 1 页」始终是当前筛选下最新的号。
     // RPM 排序要运行态;其余排序键不看第三个参数。
@@ -177,13 +199,49 @@ export default function AccountsPage() {
     for (const [id, entry] of runtimeByAccount) {
       if (typeof entry.status.rpm_used === 'number') rpmById.set(id, entry.status.rpm_used)
     }
-    return sortAccounts(kept, sortKey, rpmById)
-  }, [accountsQuery.data, providerFilter, tierFilter, statusFilter, runtimeByAccount, sortKey])
+    return sortAccounts(kept, sortKey, rpmById, runtimeByAccount, runtimeState)
+  }, [tierRows, effectiveConcurrencyFilter, effectiveStatusFilter, runtimeByAccount, runtimeState, sortKey])
+
+  const activeFilters: string[] = []
+  if (providerFilter !== 'all') activeFilters.push(`${t('filter.provider')}：${providerTabLabel(providerFilter)}`)
+  if (tierFilter !== 'all') {
+    activeFilters.push(`${t('filter.tier')}：${tierFilter === UNKNOWN_TIER_FILTER ? t('filter.tierUnknown') : tierFilter}`)
+  }
+  if (!runtimeFiltersPaused && statusFilter !== 'all') {
+    const statusLabels = {
+      ok: t('filter.statusOk'),
+      abnormal: t('filter.statusAbnormal'),
+      cooling: t('filter.statusCooling'),
+      exhausted: t('filter.statusExhausted'),
+      disabled: t('filter.statusDisabled'),
+    }
+    activeFilters.push(`${t('filter.status')}：${statusLabels[statusFilter]}`)
+  }
+  if (!runtimeFiltersPaused && concurrencyFilter !== 'all') {
+    activeFilters.push(`${t('table.concurrency')}：${t(concurrencyFilter === 'full' ? 'accounts.health.full' : 'accounts.health.concurrencyAnomaly')}`)
+  }
+  const clearFilters = () => {
+    setProviderFilter('all')
+    setStatusFilter('all')
+    setConcurrencyFilter('all')
+    setTierFilter('all')
+  }
+  const filteredEmpty = (accountsQuery.data?.length ?? 0) > 0 && filteredRows.length === 0 && activeFilters.length > 0
+    ? (
+      <div className="space-y-3 px-3" data-filtered-empty>
+        <p>{t('accounts.filteredEmpty')}</p>
+        <ul className="flex flex-wrap items-center justify-center gap-1.5 text-xs" aria-label={t('accounts.activeFilters')}>
+          {activeFilters.map((filter) => <li key={filter} className="rounded-full bg-muted px-2.5 py-1">{filter}</li>)}
+        </ul>
+        <Button variant="outline" size="sm" data-clear-filters onClick={clearFilters}>{t('accounts.clearFilters')}</Button>
+      </div>
+    )
+    : undefined
 
   // 任一筛选/排序变化时重置到第 1 页
   useEffect(() => {
     setPage(1)
-  }, [statusFilter, providerFilter, tierFilter, sortKey, pageSize])
+  }, [statusFilter, providerFilter, tierFilter, concurrencyFilter, sortKey, pageSize])
 
   // 页码在渲染期钳到有效范围(不写回 state):筛选变化或 15s 运行态轮询令结果集缩小时,
   // 避免停留在越界的空白页(审查 H1/M1)。故意不走 setPage——否则每次运行态轮询都会把
@@ -230,12 +288,18 @@ export default function AccountsPage() {
     [creditTotalsQuery.data],
   )
 
-  // 轮询失败但还有旧数据时继续按旧数据展示（配合下方警示条）；完全没数据才降级
-  const runtimeState: RuntimeQueryState = runtimeQuery.isPending
-    ? 'loading'
-    : runtimeQuery.isError && runtimeQuery.data === undefined
-      ? 'error'
-      : 'ready'
+  // 额度窗口按 API 标准价折算:本页声明了(或能从标签推断出)窗口范围的号(目前是 agy),
+  // 60s 一刷,不跟 15s 运行态轮询。窗口一重置起点就变,查询键随之换。
+  const windowCostPlan = useMemo(() => {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const accounts = pagedRows.flatMap((r) => {
+      const rt = runtimeByAccount.get(r.account_id)
+      const windows = rt?.online ? rt.status.quota?.windows : undefined
+      return windows && windows.length > 0 ? [{ accountId: r.account_id, windows }] : []
+    })
+    return planWindowCosts(accounts, nowSec)
+  }, [pagedRows, runtimeByAccount])
+  const windowCostsQuery = useWindowCosts(windowCostPlan.keys, windowCostPlan.requests)
 
   // 编辑对话框跟随列表数据（refetch 后行被删则自动关闭）
   const editingRow =
@@ -260,6 +324,14 @@ export default function AccountsPage() {
   const onDemandCurrent = onDemandRuntime?.online
     ? onDemandRuntime.status.quota?.on_demand
     : undefined
+
+  // 对话测试 / 重置卡弹窗同样跟随列表数据;重置卡的「当前」取 runtime 配额缓存。
+  const rowById = (id: string | null) =>
+    id !== null ? (accountsQuery.data?.find((row) => row.account_id === id) ?? null) : null
+  const testChatRow = rowById(testChatId)
+  const resetCreditRow = rowById(resetCreditId)
+  const resetCreditRuntime = resetCreditId !== null ? runtimeByAccount.get(resetCreditId) : undefined
+  const resetCreditCurrent = resetCreditRuntime?.online ? resetCreditRuntime.status.quota : undefined
 
   // 当前有 mutation 进行中的 account_id —— 只置灰对应行的按钮
   const busyId = updateMutation.isPending
@@ -300,16 +372,29 @@ export default function AccountsPage() {
           ? refreshMutation.error
           : null
 
+  const queueInstances = (runtimeQuery.data ?? []).filter((instance) => instance.online && instance.queue)
+  const queueWaiting = queueInstances.reduce((sum, item) => sum + (item.queue?.waiting ?? 0), 0)
+  const queueCapacity = queueInstances.reduce((sum, item) => sum + (item.queue?.capacity ?? 0), 0)
+
   return (
-    <div className="space-y-6">
-      {/* Page header */}
-      <header className="flex flex-wrap items-end justify-between gap-4">
+    <div className="-mt-1 space-y-2 md:mt-0 md:space-y-6">
+      <header className="flex items-center justify-between gap-3 md:items-end md:gap-4">
         <div>
-          <p className="eyebrow">Accounts</p>
-          <h1 className="mt-2 font-display text-4xl font-black tracking-[-0.04em]">{t('accounts.title')}</h1>
-          <p className="mt-2 text-sm text-muted-foreground">{t('accounts.subtitle')}</p>
+          <p className="eyebrow hidden md:block">Accounts</p>
+          <h1 className="font-display text-2xl font-black tracking-[-0.04em] md:mt-2 md:text-4xl">{t('accounts.title')}</h1>
+          <p className="mt-2 hidden text-sm text-muted-foreground md:block">{t('accounts.subtitle')}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <details className="relative md:hidden">
+          <summary className="flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-full border px-3 text-sm font-medium">
+            {t('accounts.add')}
+          </summary>
+          <div className="absolute right-0 top-11 z-40 w-44 rounded-xl border bg-popover p-1.5 shadow-xl" onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>
+            <Button variant="ghost" className="w-full justify-start" onClick={() => setImportOpen(true)}><Upload className="h-4 w-4" />{t('accounts.import')}</Button>
+            <Button variant="ghost" className="w-full justify-start" onClick={() => setOauthOpen(true)}><KeyRound className="h-4 w-4" />{t('accounts.oauth')}</Button>
+            <Button variant="ghost" className="w-full justify-start" onClick={() => setCursorOpen(true)}><MousePointer2 className="h-4 w-4" />{t('accounts.cursor')}</Button>
+          </div>
+        </details>
+        <div className="hidden flex-wrap items-center gap-2 md:flex">
           <Button variant="outline" onClick={() => setImportOpen(true)}>
             <Upload className="h-4 w-4" />
             {t('accounts.import')}
@@ -353,6 +438,24 @@ export default function AccountsPage() {
           )}
         </section>
       )}
+      <AccountsHealthBar
+        counts={healthCounts}
+        statusValue={statusFilter}
+        concurrencyValue={concurrencyFilter}
+        onStatusChange={setStatusFilter}
+        onConcurrencyChange={setConcurrencyFilter}
+        disabled={runtimeFiltersPaused}
+        queue={!isDesktop && queueInstances.length > 0 ? (
+          <Badge variant="muted" className="shrink-0" data-mobile-queue>
+            {t('accounts.queue.short')} {queueWaiting}/{queueCapacity}
+          </Badge>
+        ) : undefined}
+      />
+      {runtimeFiltersPaused && (
+        <p className="px-1 text-xs text-muted-foreground" data-runtime-filter-hint>
+          {t(runtimeState === 'loading' ? 'accounts.runtimeLoading' : 'accounts.runtimeUnavailable')}
+        </p>
+      )}
 
       {accountsQuery.isError && <ErrorNote error={accountsQuery.error} />}
       {/* 启停/删除/刷新失败时的提示（下一次操作发起时自动清除） */}
@@ -377,49 +480,40 @@ export default function AccountsPage() {
           所以这个比值是真实拥挤度 —— 不会因为库里躺着一堆额度跑干的号而虚高。
           waiting 触到 capacity 时新请求立刻 503（不再排进来陪跑到超时）。
           旧 worker 不返回 queue 字段 → 整块不渲染，而不是显示 0/0 误导。 */}
-      {(() => {
-        const instances = (runtimeQuery.data ?? []).filter((i) => i.online && i.queue)
-        if (instances.length === 0) return null
-        return (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-1 text-xs">
-            {instances.map((i) => {
-              const q = i.queue!
-              const full = q.capacity > 0 && q.waiting >= q.capacity
+      {queueInstances.length > 0 && (
+        <details className="hidden rounded-xl border bg-card/60 px-3 py-2 text-xs md:block md:rounded-2xl md:px-4 md:py-3">
+          <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2">
+            <Users className="h-4 w-4 text-muted-foreground" />
+            <span className="font-medium">{t('accounts.queue.title')}</span>
+            <span className={cn('tabular-nums', queueWaiting >= queueCapacity && queueCapacity > 0 && 'text-destructive')}>{queueWaiting} / {queueCapacity}</span>
+            <span className="text-muted-foreground">· {queueInstances.length} workers</span>
+          </summary>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {queueInstances.map((item) => {
+              const q = item.queue!
               return (
-                <span key={i.instance} className="flex items-center gap-1.5">
-                  <Users className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  <span className="text-muted-foreground">
-                    {t('accounts.queue.title')}
-                    {instances.length > 1 && ` · ${i.group}`}
-                  </span>
-                  <span
-                    className={cn('tabular-nums font-medium', full && 'text-destructive')}
-                    title={t('accounts.queue.statHint')}
-                  >
-                    {q.waiting} / {q.capacity}
-                  </span>
-                  <span className="text-muted-foreground">
-                    ({t('accounts.queue.enabledAccounts', { n: q.enabled_accounts })})
-                  </span>
-                  {/* 累计值:waiting 几乎恒为 0,只有累计数能说明机制有没有真的在工作。 */}
-                  <span className="text-muted-foreground" title={t('accounts.queue.totalsHint')}>
-                    {t('accounts.queue.totals', {
-                      queued: q.queued_total ?? 0,
-                      paced: q.paced_total ?? 0,
-                    })}
-                  </span>
-                </span>
+                <div key={item.instance} className="rounded-xl bg-muted/50 p-3">
+                  <div className="font-medium">{item.group} · {q.waiting}/{q.capacity}</div>
+                  <div className="mt-1 text-muted-foreground">{t('accounts.queue.enabledAccounts', { n: q.enabled_accounts })}</div>
+                  <div className="mt-1 text-muted-foreground" title={t('accounts.queue.totalsHint')}>{t('accounts.queue.totals', { queued: q.queued_total ?? 0, paced: q.paced_total ?? 0 })}</div>
+                </div>
               )
             })}
           </div>
-        )
-      })()}
+        </details>
+      )}
 
-      {/* runtime 失败不致命：账号列表照常展示，但要明示状态列不可信 */}
+      {/* 有旧数据时继续展示并标明快照时间；完全没有数据才按未知降级。 */}
       {runtimeQuery.isError && (
         <div className="flex items-center gap-1.5 px-1 text-xs text-warning">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          <span>{t('accounts.runtimeLoadFailed')}</span>
+          <span>{runtimeQuery.data !== undefined
+            ? t('accounts.runtimeStale', {
+              time: new Date(runtimeQuery.dataUpdatedAt).toLocaleTimeString('zh-CN', {
+                hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+              }),
+            })
+            : t('accounts.runtimeLoadFailed')}</span>
         </div>
       )}
 
@@ -432,21 +526,25 @@ export default function AccountsPage() {
         providers={providers}
         tierFilter={tierFilter}
         onTierChange={setTierFilter}
-        tiers={distinctTiers}
+        tiers={tierOptions}
         showTierFilter={showTierFilter}
         sortKey={sortKey}
-        onSortChange={setSortKey}
+        onSortChange={handleSortChange}
+        statusDisabled={runtimeFiltersPaused}
       />
 
       <AccountsTable
         data={pagedRows}
         loading={accountsQuery.isPending}
+        empty={filteredEmpty}
         runtimeByAccount={runtimeByAccount}
         runtimeState={runtimeState}
         groupColors={groupColors}
+        providerFilter={providerFilter}
         quotaKind={quotaKind}
         showOnDemand={showOnDemand}
         loggedCreditsByAccount={loggedCreditsByAccount}
+        windowCosts={windowCostsQuery.data}
         busyId={busyId}
         onToggleDisabled={handleToggleDisabled}
         onEdit={(row) => setEditingId(row.account_id)}
@@ -455,6 +553,8 @@ export default function AccountsPage() {
         onRefresh={handleRefresh}
         onViewModels={(row) => setModelsAccountId(row.account_id)}
         onEditOnDemand={(row) => setOnDemandId(row.account_id)}
+        onTestChat={(row) => setTestChatId(row.account_id)}
+        onResetCredit={(row) => setResetCreditId(row.account_id)}
       />
 
       {/* 分页控件 */}
@@ -464,7 +564,7 @@ export default function AccountsPage() {
         total={filteredRows.length}
         onPageChange={setPage}
         onPageSizeChange={(size) => {
-          setPageSize(size)
+          setPageSizeChoice(size)
           setPage(1)
         }}
       />
@@ -487,6 +587,13 @@ export default function AccountsPage() {
         row={onDemandRow}
         current={onDemandCurrent}
         onClose={() => setOnDemandId(null)}
+      />
+      <TestChatDialog open={testChatRow !== null} row={testChatRow} onClose={() => setTestChatId(null)} />
+      <ResetCreditDialog
+        open={resetCreditRow !== null}
+        row={resetCreditRow}
+        current={resetCreditCurrent}
+        onClose={() => setResetCreditId(null)}
       />
     </div>
   )

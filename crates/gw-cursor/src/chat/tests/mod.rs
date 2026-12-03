@@ -1,11 +1,13 @@
 use super::*;
 
 mod builtin;
+mod conn;
 mod entry;
 mod errors;
 mod guard;
 mod history;
 mod media;
+mod scratch;
 mod session;
 mod stream;
 mod system;
@@ -21,6 +23,7 @@ fn ctx() -> RunCtx {
         timezone: "Asia/Shanghai".into(),
         conversation_id: "conv-1".into(),
         sim_conversation_id: "conv-1".into(),
+        home_dir: "/home/alex".into(),
         account_id: "acc-1".into(),
         shape: RunShape::default(),
         context_frames: true,
@@ -34,6 +37,7 @@ fn ctx() -> RunCtx {
         shadow_fps_full: Vec::new(),
         wire_descriptor_replay: true,
         sections: std::sync::Arc::new(crate::ContentSections::default()),
+        conn: None,
     }
 }
 
@@ -425,6 +429,7 @@ fn grep_call(path: Option<&str>, glob: Option<&str>) -> run::BuiltinCall {
         pattern: "it's".into(),
         path: path.map(Into::into),
         glob: glob.map(Into::into),
+        opts: Default::default(),
     }
 }
 

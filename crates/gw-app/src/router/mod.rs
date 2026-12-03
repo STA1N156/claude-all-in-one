@@ -24,7 +24,7 @@ use gw_store::SqliteStore;
 use parking_lot::Mutex;
 
 use crate::admin::{self, AdminState};
-use crate::{CLIENT_KEY_HEADER, GROUP_HEADER};
+use crate::{CLIENT_KEY_HEADER, END_USER_HEADER, GROUP_HEADER};
 
 /// 一个 worker 的转发目标。
 #[derive(Clone)]
@@ -334,6 +334,10 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
             // router 的运行态;数据面则在其上按组过滤路由。
             all_worker_cfgs.clone(),
             system.clone(),
+        )
+        // 拒答证据与控制面库同级(worker 端 gates::refusal_evidence 同一规则)。
+        .with_evidence_dir(
+            db_path.parent().unwrap_or_else(|| Path::new(".")).join("refusal-evidence"),
         )),
         (Some(_), None) => {
             tracing::warn!("配置了 admin_token 但控制面库不可用,admin 未启用");
@@ -354,6 +358,7 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
     });
 
     let max_body = system.effective_max_request_body_bytes();
+    let responses_max_body = system.effective_max_responses_body_bytes();
     let mut app = Router::new()
         .route("/v1/messages", post(forward))
         .route("/v1/messages/count_tokens", post(count_tokens))
@@ -361,7 +366,12 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
         // (转换要双向,出站得反解 SSE —— 放这里没有任何好处)。
         // 这两条路径在非 cursor 的 worker 上不存在,worker 会回 404,原样透回客户端。
         .route("/v1/chat/completions", post(forward_openai_chat))
-        .route("/v1/responses", post(forward_openai_responses))
+        // /v1/responses(主要是 Codex)单独放宽:内层的 DefaultBodyLimit 覆盖外层全局值。
+        .route(
+            "/v1/responses",
+            post(forward_openai_responses)
+                .layer(axum::extract::DefaultBodyLimit::max(responses_max_body)),
+        )
         .route("/v1/models", get(forward_models))
         .route("/health", get(health))
         .with_state(state);
@@ -395,10 +405,16 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
     // 下游 worker 内容感知护栏(出站 24MB 裁剪/压缩或清晰报错)。有界值(非 disable)防 DoS。
     // **挂在 nest 之后**:axum 的 .layer() 只包住调用时已存在的路由,放这里才能同时覆盖
     // /v1/messages 与 /admin/api(大 JSON 导入),否则 admin 仍受默认 2MB(Skeptic 审查)。
-    let app = app.layer(axum::extract::DefaultBodyLimit::max(max_body));
+    let app = app
+        .layer(axum::extract::DefaultBodyLimit::max(max_body))
+        .layer(axum::middleware::from_fn_with_state(
+            BodyLimits { general: max_body, responses: responses_max_body },
+            friendly_payload_too_large,
+        ));
     tracing::info!(
         max_request_body_bytes = max_body,
-        "router 入站体积上限(全路由生效;需改请改 system.yaml 后重启)"
+        max_responses_body_bytes = responses_max_body,
+        "router 入站体积上限(/v1/responses 单独放宽;需改请改 system.yaml 后重启)"
     );
 
     let listener = tokio::net::TcpListener::bind(&instances.router.listen).await?;
@@ -509,7 +525,7 @@ async fn forward_to(
 
     // ② 在该分组的 worker 子集内选号(会话亲和)。子集为空 = 该组无对应 worker:
     // 明确 503,而非静默把请求错喂给别组 worker(此前数据面无组逻辑的根因)。
-    let session_id = parse_session_id(&body, path);
+    let session_id = parse_session_id_with_headers(&headers, &body, path);
     let target = pick_worker(&st, session_id.as_deref(), group);
     let Some(target) = target else {
         tracing::warn!(group, "请求命中无可用 worker 的分组,拒绝");
@@ -556,11 +572,11 @@ async fn forward_to(
                     None => {
                         tracing::warn!(group, path, tried = ?tried,
                             "该分组没有支持本协议的 worker");
-                        return proxy_response(resp);
+                        return proxy_response(resp, path);
                     }
                 }
             }
-            Ok(resp) => return proxy_response(resp),
+            Ok(resp) => return proxy_response(resp, path),
             Err(e) => {
                 tracing::error!(instance = target.instance, "转发到 worker 失败: {e}");
                 if !e.is_connect() {
@@ -619,8 +635,38 @@ async fn send_messages_to_worker(
     if let Some(ac) = headers.get(axum::http::header::ACCEPT) {
         req = req.header(axum::http::header::ACCEPT, ac);
     }
+    if path == PATH_OPENAI_RESPONSES {
+        for name in [
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "originator",
+            "version",
+            "user-agent",
+            "openai-beta",
+            "content-encoding",
+        ] {
+            if let Some(value) = headers.get(name) {
+                req = req.header(name, value);
+            }
+        }
+        for (name, value) in headers {
+            if name.as_str().starts_with("x-codex-") {
+                req = req.header(name, value);
+            }
+        }
+    }
     if let Some(k) = client_key {
         req = req.header(CLIENT_KEY_HEADER, k);
+    }
+    // 终端用户(下游 new-api 覆盖写的 `x-gw-end-user`):所有端点都转,worker 据此按用户做批量
+    // 检测、落库。不合规的值不转(worker 侧也会再洗一遍)。
+    if let Some(u) = headers
+        .get(END_USER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::sanitize_end_user)
+    {
+        req = req.header(END_USER_HEADER, u);
     }
     // 请求所属分组:worker 据此取成员视图。这是**白名单转发**——客户端自己带的
     // x-gw-group 到不了 worker,伪造不出本分组以外的账号。
@@ -631,11 +677,22 @@ async fn send_messages_to_worker(
 }
 
 /// worker 响应 → 客户端响应(状态码 + content-type + 流式透传响应体)。
-fn proxy_response(resp: reqwest::Response) -> axum::response::Response {
+fn proxy_response(resp: reqwest::Response, path: &str) -> axum::response::Response {
     let status = resp.status();
     let mut builder = axum::response::Response::builder().status(status);
     if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
         builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if path == PATH_OPENAI_RESPONSES {
+        for (name, value) in resp.headers() {
+            let lower = name.as_str();
+            if lower.starts_with("x-codex-")
+                || lower == "x-request-id"
+                || lower.starts_with("openai-")
+            {
+                builder = builder.header(name, value);
+            }
+        }
     }
     let body = axum::body::Body::from_stream(resp.bytes_stream());
     builder
@@ -649,6 +706,61 @@ fn proxy_response(resp: reqwest::Response) -> axum::response::Response {
 /// 但 OpenAI SDK / NewAPI 会按 `{"error":{...}}` schema 解码 —— 拿到纯文本就只能报
 /// 一个「无法解析上游响应」,把「池子暂时没号」这个明确原因彻底盖掉
 /// (对抗评审 Minimalist#4)。文案仍是同一句中性话,不泄露分组名/账号池形态。
+/// 各入口的入站体积上限(用于 413 文案)。
+#[derive(Clone, Copy)]
+struct BodyLimits {
+    general: usize,
+    responses: usize,
+}
+
+/// 把框架层的 413(axum `DefaultBodyLimit` 拒绝时回的是纯文本)换成各线缆的标准错误 JSON,
+/// 文案说明大小、上限和怎么办。NewAPI 解析不了纯文本,只会给用户看
+/// 「bad response status code 413」(2026-11-20 yapi 用户撞上)。worker 回的 413 若不是 JSON 也一并换。
+async fn friendly_payload_too_large(
+    State(limits): State<BodyLimits>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_owned();
+    let declared = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let resp = next.run(req).await;
+    if resp.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("json"));
+    if is_json || !path.starts_with("/v1/") {
+        return resp;
+    }
+    let limit = if path == PATH_OPENAI_RESPONSES { limits.responses } else { limits.general };
+    payload_too_large_response(&path, limit, declared)
+}
+
+fn payload_too_large_response(path: &str, limit: usize, declared: Option<u64>) -> axum::response::Response {
+    let message = crate::payload_too_large_message(limit, declared);
+    let code = StatusCode::PAYLOAD_TOO_LARGE;
+    if path.starts_with(PATH_MESSAGES) {
+        // Anthropic 官方 413 的错误类型就是 request_too_large。
+        let body = serde_json::json!({
+            "type": "error",
+            "error": {"type": "request_too_large", "message": message}
+        });
+        return (code, Json(body)).into_response();
+    }
+    (
+        code,
+        Json(gw_core::openai::openai_error_body(code.as_u16(), &message, None, Some("request_too_large"))),
+    )
+        .into_response()
+}
+
 fn wire_unavailable(path: &str, code: StatusCode) -> axum::response::Response {
     if path == PATH_MESSAGES {
         // Anthropic 路径**逐字节**保持旧行为(纯文本)。
@@ -923,6 +1035,34 @@ fn least_loaded_locked(
 /// 于是 OpenAI 专用的锚根本轮不到执行 —— 走哪条路取决于客户端恰好带了哪些字段,
 /// 这种「靠形状猜协议」的行为在客户端换个 SDK 时就会静默改变(对抗评审 Architect#7)。
 /// 路径是权威的:router 自己就是按路径挂的 handler。
+fn parse_session_id_with_headers(
+    headers: &HeaderMap,
+    body: &Bytes,
+    path: &str,
+) -> Option<String> {
+    if path == PATH_OPENAI_RESPONSES {
+        if let Some(session) = headers
+            .get("session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(session.to_owned());
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(key) = value
+                .get("prompt_cache_key")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    parse_session_id(body, path)
+}
+
 fn parse_session_id(body: &Bytes, path: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     if path != PATH_MESSAGES {
@@ -1070,6 +1210,7 @@ mod tests {
     struct ReplayWorker {
         url: String,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        request: Arc<Mutex<Vec<u8>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -1084,6 +1225,8 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = calls.clone();
+            let request = Arc::new(Mutex::new(Vec::new()));
+            let captured = request.clone();
             let task = tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut data = Vec::new();
@@ -1102,17 +1245,122 @@ mod tests {
                         }
                     }
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *captured.lock() = data;
                     socket.write_all(response).await.unwrap();
                     socket.shutdown().await.unwrap();
                 }
             });
-            Self { url, calls, task }
+            Self { url, calls, request, task }
         }
 
         fn count(&self) -> usize { self.calls.load(std::sync::atomic::Ordering::SeqCst) }
+        fn request_text(&self) -> String { String::from_utf8_lossy(&self.request.lock()).into_owned() }
     }
 
     const REPLAY_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    #[test]
+    fn responses_affinity_prefers_session_header_then_prompt_cache_key() {
+        let body = Bytes::from(
+            serde_json::json!({"model":"m","prompt_cache_key":"cache-key","input":"hello"})
+                .to_string(),
+        );
+        let headers = hdr(&[("session-id", "session-header")]);
+        assert_eq!(
+            parse_session_id_with_headers(&headers, &body, PATH_OPENAI_RESPONSES).as_deref(),
+            Some("session-header")
+        );
+        assert_eq!(
+            parse_session_id_with_headers(&HeaderMap::new(), &body, PATH_OPENAI_RESPONSES)
+                .as_deref(),
+            Some("cache-key")
+        );
+        assert!(parse_session_id_with_headers(
+            &HeaderMap::new(),
+            &Bytes::from(r#"{"model":"m","input":"hello"}"#),
+            PATH_OPENAI_RESPONSES,
+        )
+        .is_some());
+    }
+
+    #[tokio::test]
+    async fn responses_forwards_native_headers_and_returns_response_headers() {
+        let worker = ReplayWorker::start(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-codex-request-id: codex-id\r\nx-request-id: request-id\r\nopenai-processing-ms: 12\r\nx-secret: no\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let mut state = mk_state(1);
+        state.workers[0].base_url = worker.url.clone();
+        let body = Bytes::from(r#"{"model":"gpt-test","input":[]}"#);
+        let headers = hdr(&[
+            ("session-id", "session"),
+            ("thread-id", "thread"),
+            ("x-client-request-id", "client-request"),
+            ("x-codex-test", "codex-header"),
+            ("originator", "codex_cli_rs"),
+            ("version", "0.170.0"),
+            ("user-agent", "codex-test"),
+            ("openai-beta", "responses=v1"),
+            ("accept", "text/event-stream"),
+            ("content-encoding", "identity"),
+            ("authorization", "must-not-forward"),
+        ]);
+        let response = forward_to(
+            Arc::new(state),
+            headers,
+            body.clone(),
+            PATH_OPENAI_RESPONSES,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-codex-request-id"], "codex-id");
+        assert_eq!(response.headers()["x-request-id"], "request-id");
+        assert_eq!(response.headers()["openai-processing-ms"], "12");
+        assert!(!response.headers().contains_key("x-secret"));
+        let sent = worker.request_text().to_ascii_lowercase();
+        for expected in [
+            "session-id: session",
+            "thread-id: thread",
+            "x-client-request-id: client-request",
+            "x-codex-test: codex-header",
+            "originator: codex_cli_rs",
+            "version: 0.170.0",
+            "user-agent: codex-test",
+            "openai-beta: responses=v1",
+            "accept: text/event-stream",
+            "content-encoding: identity",
+        ] {
+            assert!(sent.contains(expected), "缺少请求头 {expected}: {sent}");
+        }
+        assert!(!sent.contains("authorization:"));
+        assert!(sent.ends_with(&String::from_utf8_lossy(&body).to_ascii_lowercase()));
+    }
+
+    /// 终端用户头:三个端点都转给 worker;不合规的值不转。
+    #[tokio::test]
+    async fn end_user_header_is_forwarded_on_every_endpoint() {
+        for path in [PATH_MESSAGES, PATH_OPENAI_CHAT, PATH_OPENAI_RESPONSES] {
+            for (value, forwarded) in [("yapi:u123", true), ("bad value!", false)] {
+                let worker = ReplayWorker::start(REPLAY_OK).await;
+                let mut state = mk_state(1);
+                state.workers[0].base_url = worker.url.clone();
+                let body = Bytes::from(serde_json::json!({"model": "m", "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}], "input": "hi"}).to_string());
+                let headers = hdr(&[(END_USER_HEADER, value)]);
+                let response = forward_to(Arc::new(state), headers, body, path).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                let sent = worker.request_text().to_ascii_lowercase();
+                assert_eq!(
+                    sent.contains(&format!("{END_USER_HEADER}: {value}")),
+                    forwarded,
+                    "{path} {value:?}: {sent}"
+                );
+                if !forwarded {
+                    assert!(!sent.contains(END_USER_HEADER), "{path}: 不合规的值一个字节都不转");
+                }
+            }
+        }
+    }
 
     async fn replay_probe(path: &'static str, response: &'static [u8], may_retry: bool, body_error: bool) {
         let a = ReplayWorker::start(response).await;
@@ -1343,6 +1591,61 @@ mod tests {
             .to_string(),
         );
         assert_eq!(parse_session_id(&body, PATH_MESSAGES), Some("sess-xyz".into()));
+    }
+
+    /// /v1/responses 单独放宽上限、413 回可读 JSON(2026-11-20 yapi 用户只看到「bad response status code 413」)。
+    #[tokio::test]
+    async fn responses_route_has_larger_limit_and_413_is_readable_json() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        async fn echo_bytes(body: Bytes) -> String {
+            body.len().to_string()
+        }
+        // 与生产同形:全局通用上限 + /v1/responses 内层放宽 + 最外层友好 413。
+        let (general, responses) = (64usize, 256usize);
+        let app: Router = Router::new()
+            .route(PATH_MESSAGES, post(echo_bytes))
+            .route(
+                PATH_OPENAI_RESPONSES,
+                post(echo_bytes).layer(axum::extract::DefaultBodyLimit::max(responses)),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(general))
+            .layer(axum::middleware::from_fn_with_state(
+                BodyLimits { general, responses },
+                friendly_payload_too_large,
+            ));
+        let send = |uri: &'static str, n: usize| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-length", n.to_string())
+                    .body(Body::from("x".repeat(n)))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // /v1/responses:超过通用上限但在自己的上限内 → 放行。
+        assert_eq!(send(PATH_OPENAI_RESPONSES, 200).await.0, StatusCode::OK);
+        // /v1/responses 超过自己的上限 → OpenAI 形状的 JSON,带中文说明。
+        let (st, body) = send(PATH_OPENAI_RESPONSES, 300).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("413 必须是 JSON");
+        assert_eq!(v["error"]["code"], "request_too_large");
+        assert!(v["error"]["message"].as_str().unwrap().contains("压缩会话"), "{body}");
+        // /v1/messages 仍按通用上限 → Anthropic 形状。
+        let (st, body) = send(PATH_MESSAGES, 100).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("413 必须是 JSON");
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "request_too_large");
+        assert_eq!(send(PATH_MESSAGES, 60).await.0, StatusCode::OK);
     }
 
     /// 用与生产 router/worker 同形的 layer(读 SystemConfig 的有效上限)验证 DefaultBodyLimit

@@ -54,6 +54,9 @@ struct Tuning {
     affinity_hold: Duration,
     /// 已钉扎会话是否允许跨层向上迁移(false = 一旦钉住就不再因优先级换号)。
     affinity_migrate_up: bool,
+    /// codex 过载避让窗口(`ZERO` = 关)。只在 [`AccountScheduler::with_overload_steering`]
+    /// 打开后生效,见 [`gw_core::config::SchedulerConfig::codex_overload_steer_secs`]。
+    overload_steer: Duration,
     /// 429 限流冷却时长(到期自愈)。
     rate_limit_cooldown: Duration,
     /// 账号被上游临时封禁的**基准**冷却时长(默认 1h,比限流长——别频繁重戳封禁号)。
@@ -132,8 +135,10 @@ struct WarmupTuning {
 /// 限了反而砸自己的服务质量。
 const WARMUP_MIN_RANK: i64 = 100;
 
-/// cursor 号的 provider 名(暖机豁免用,见 `CredentialState::warmup_cap`)。
+/// cursor / agy / codex 号的 provider 名(暖机豁免用,见 `CredentialState::warmup_cap`)。
 const CURSOR_PROVIDER: &str = "cursor";
+const AGY_PROVIDER: &str = "agy";
+const CODEX_PROVIDER: &str = "codex";
 
 /// 暖机阶段 + 该期的 RPM 上限;`None` = 不暖机(开关关 / 高优 / 已毕业 / 号龄未知)。
 ///
@@ -183,6 +188,7 @@ impl From<&SchedulerConfig> for Tuning {
             affinity_ttl: Duration::from_secs(c.affinity_ttl_secs.max(1)),
             affinity_hold: Duration::from_millis(c.affinity_hold_ms),
             affinity_migrate_up: c.affinity_migrate_up,
+            overload_steer: Duration::from_secs(c.codex_overload_steer_secs),
             rate_limit_cooldown: Duration::from_secs(c.rate_limit_cooldown_secs.max(1)),
             suspended_cooldown: Duration::from_secs(c.suspended_cooldown_secs.max(1)),
             suspended_backoff_cap: Duration::from_secs(c.suspended_backoff_cap_secs.max(1)),
@@ -223,8 +229,11 @@ impl From<&SchedulerConfig> for Tuning {
 enum DisabledReason {
     /// 连续 API 失败达阈值(全灭时可自愈重置)。
     TooManyFailures,
-    /// 额度耗尽(QuotaExhausted,持久,不自动恢复)。
+    /// 额度耗尽(QuotaExhausted,持久,不自动恢复)。上游没给重置时刻时用(Kiro 月度积分等)。
     QuotaExhausted,
+    /// 额度**窗口**用完(5 小时 / 周):上游给了重置时刻,冷却到那时自动恢复。
+    /// 2026-11-19:agy 号 5 小时窗口用完被打成永久的 `QuotaExhausted`,窗口重置后仍禁着。
+    QuotaWindow,
     /// 429 限流,冷却到期自愈。
     RateLimited,
     /// 账号被上游临时封禁/暂停(TEMPORARILY_SUSPENDED),较长冷却到期自愈。
@@ -238,6 +247,9 @@ enum DisabledReason {
     EmptyResponse,
     /// refresh_token 永久失效(invalid_grant),持久。
     InvalidRefreshToken,
+    /// 号级拒答冷却(2026-12-03):短时间内被上游拒答太多次,先歇一歇再用,到期自愈。
+    /// Kiro 对拒答过多的号会收回模型 / 删号,但次数阈值未知(见 `gates::account_refusal`)。
+    RefusalCooldown,
 }
 
 impl DisabledReason {
@@ -248,6 +260,8 @@ impl DisabledReason {
             DisabledReason::RateLimited
                 | DisabledReason::TemporarilySuspended
                 | DisabledReason::EmptyResponse
+                | DisabledReason::QuotaWindow
+                | DisabledReason::RefusalCooldown
         )
     }
 }
@@ -374,6 +388,22 @@ fn suspended_backoff(tuning: &Tuning, account_id: &str, strikes: u32) -> Duratio
 }
 
 /// 墙钟 Unix 秒(retry_at 落库用;冷却计时本身仍用单调时钟 Instant)。
+/// 额度窗口重置时刻 → 冷却时长。重置时刻在 [`QUOTA_WINDOW_MAX`] 以内才算「窗口」(5 小时 / 周),
+/// 多留 [`QUOTA_WINDOW_MARGIN`] 防两边时钟差;已过期(时钟差)按余量短冷却;没给或远得离谱 → `None`
+/// (按永久耗尽处理,与 Kiro 月度积分一致)。
+fn quota_window_cooldown(resets_at: Option<i64>, now_unix: i64) -> Option<Duration> {
+    let left = resets_at? - now_unix;
+    if left > QUOTA_WINDOW_MAX.as_secs() as i64 {
+        return None;
+    }
+    Some(Duration::from_secs(left.max(0) as u64) + QUOTA_WINDOW_MARGIN)
+}
+
+/// 额度窗口最长多久(周窗口 7 天,留 1 天余量)。
+const QUOTA_WINDOW_MAX: Duration = Duration::from_secs(8 * 86_400);
+/// 冷却到重置时刻后再多等的余量。
+const QUOTA_WINDOW_MARGIN: Duration = Duration::from_secs(60);
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -407,6 +437,9 @@ struct CredentialState {
     extra_revision: u64,
     /// 冷却到期时刻(仅 cooldown 类有效);到点后选号前 sweep 自愈。
     disabled_until: Option<Instant>,
+    /// 进入额度窗口冷却(`QuotaWindow`)的时刻。额度轮询只认**此后才发出**的查询结果来提前解除,
+    /// 防止冷却前就在途的旧查询(还显示没用满)把刚用满的号放回去。
+    quota_window_since: Option<Instant>,
     /// 连续 API 失败次数(成功清零;达 tuning.max_failures 禁用)。
     failure_count: u32,
     /// 会话亲和 LRU:最后被选中的时刻(选中即更新,新会话按"最久未用优先"分配)。
@@ -463,6 +496,9 @@ struct CredentialState {
     /// 软冷却截止时刻:期间该号**不接新会话**(已有亲和仍粘着;normal 全空时
     /// fail-open 仍可用,见 select_id 的 normal/draining 拆分)。
     drain_until: Option<Instant>,
+    /// 上游显式过载(`Overloaded`)的时刻(升序,封顶 [`OVERLOADS_CAP`] 条)。只在开了过载避让
+    /// 的 worker 上记,见 [`AccountScheduler::report_overload`];与 `cuts` 同代际,一起清。
+    overloads: std::collections::VecDeque<Instant>,
     /// 软冷却代际:reset / 配置重启用 / 移除后重新加入时换发新号并清空
     /// cuts/drain_until。lease 选号时快照;迟到的旧代际上报一律丢弃,
     /// 防止老流的 Drop 把前兆记到「救回来」的新运行态上(codex 对抗评审#7)。
@@ -500,6 +536,7 @@ impl CredentialState {
             extra_revision: 0,
             disabled_reason: None,
             disabled_until: None,
+            quota_window_since: None,
             failure_count: 0,
             last_selected_at: None,
             paced_until: None,
@@ -515,6 +552,7 @@ impl CredentialState {
             rpm_seq: 0,
             cuts: std::collections::VecDeque::new(),
             drain_until: None,
+            overloads: std::collections::VecDeque::new(),
             epoch: next_cut_epoch(),
             last_429_at: None,
             last_start_at: None,
@@ -617,7 +655,10 @@ impl CredentialState {
         now_unix: i64,
         group: Option<&str>,
     ) -> Option<(u8, u32)> {
-        if self.account.provider == CURSOR_PROVIDER {
+        if matches!(
+            self.account.provider.as_str(),
+            CURSOR_PROVIDER | AGY_PROVIDER | CODEX_PROVIDER
+        ) {
             return None;
         }
         warmup_phase_cap(self.account.created_at, rank, w, now_unix, group)
@@ -717,6 +758,8 @@ pub struct AccountStatusSnapshot {
     /// 账号整体状态正常但模型被逐一点名时(上游"半死":配额能读、模型全拒),
     /// 面板能直接看出来,而不是显示"正常"却不吃流量(2026-08-10 排障实录)。
     pub model_unavailable: Vec<ModelUnavailableMark>,
+    /// 过载避让窗口内上游报过载的次数(没开避让的 worker 恒 0)。巡检据此看哪些是「热号」。
+    pub recent_overloads: usize,
 }
 
 /// 一条 `(账号,模型)` 不可用标记的对外快照(见 [`AccountScheduler::model_unavailable`])。
@@ -897,6 +940,9 @@ const MODEL_OVERLOAD_WINDOW: Duration = Duration::from_secs(60);
 
 /// upstream_cut 滑窗条数硬上限(个位数):窗口剪枝之外的第二道有界护栏。
 const CUTS_CAP: usize = 8;
+
+/// 每号保留的过载时刻条数上限。选号只关心「窗口内有没有、有几次」,32 足够分档。
+const OVERLOADS_CAP: usize = 32;
 
 /// 软冷却代际发号器(进程内单调递增)。新 entry、reset、配置重启用都取新号:
 /// 「移除再加入」会得到全新 entry,若代际从 0 重启,旧 lease 的快照就可能撞上
@@ -1273,6 +1319,8 @@ pub struct AccountScheduler {
     /// (单元测试、cursor/dario worker)。只有生产 kiro worker 构造时经
     /// [`Self::with_cost_index`] 注入 —— 所以既有调度测试一行不改、行为不变。
     cost_index: Option<Arc<dyn Fn(&Account) -> PriceClass + Send + Sync>>,
+    /// 是否启用过载避让(只有 codex worker 在 startup 打开)。窗口长度在 tuning 里可热调。
+    overload_steering: bool,
     /// 最优控制调度器共享状态(线程热度表 / 池级 429 率 / 耗时中位数)。锁序 `entries → ci`,
     /// 且不与任何号的在途表嵌套。
     ci: Mutex<ci::CiState>,
@@ -1323,6 +1371,7 @@ impl AccountScheduler {
             suspend_lifecycle_enabled,
             lifecycle_store: RwLock::new(None),
             cost_index: None,
+            overload_steering: false,
             ci: Mutex::new(ci::CiState::new(Instant::now())),
             ci_decisions: std::sync::atomic::AtomicU64::new(0),
             ci_warm: std::sync::atomic::AtomicU64::new(0),
@@ -1343,6 +1392,72 @@ impl AccountScheduler {
     ) -> Self {
         self.cost_index = Some(Arc::new(classify));
         self
+    }
+
+    /// 打开**过载避让**(codex 专属):新会话优先挑窗口内没报过上游过载的号。
+    /// 只作用于旧版亲和选号(`select_id`);窗口长度见 tuning `overload_steer`(热调,0 = 关)。
+    pub fn with_overload_steering(mut self) -> Self {
+        self.overload_steering = true;
+        self
+    }
+
+    /// 当前生效的过载避让窗口;`None` = 本 worker 没开或热设置为 0。
+    fn overload_window(&self) -> Option<Duration> {
+        if !self.overload_steering {
+            return None;
+        }
+        let w = self.tuning.read().overload_steer;
+        (!w.is_zero()).then_some(w)
+    }
+
+    /// 记一次上游**显式过载**(`Overloaded`)。没开过载避让时什么都不做。
+    ///
+    /// 不碰 failure_count / disabled / 冷却:过载不是号坏了,只影响**新会话**挑号的先后。
+    /// 不带代际参数:过载回包在请求内同步上报,不存在「老流 Drop 迟到」的问题;
+    /// reset / 重启用时随 `cuts` 一起清空。
+    pub fn report_overload(&self, id: &str) {
+        let Some(window) = self.overload_window() else { return };
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else { return };
+        while e.overloads.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            e.overloads.pop_front();
+        }
+        e.overloads.push_back(now);
+        while e.overloads.len() > OVERLOADS_CAP {
+            e.overloads.pop_front();
+        }
+    }
+
+    /// 窗口内过载次数(纯读,不剪枝)。
+    fn overloads_within(e: &CredentialState, now: Instant, window: Duration) -> usize {
+        e.overloads
+            .iter()
+            .rev()
+            .take_while(|t| now.duration_since(**t) < window)
+            .count()
+    }
+
+    /// 过载避让分档:从 `ids` 里留下窗口内过载次数**最少**的那一档(有干净号就只剩干净号)。
+    /// 返回空 = 不需要收窄(全部同档,或入参为空)。
+    fn steer_by_overloads(
+        entries: &HashMap<String, CredentialState>,
+        ids: &[String],
+        now: Instant,
+        window: Duration,
+    ) -> Vec<String> {
+        let counted: Vec<(&String, usize)> = ids
+            .iter()
+            .map(|id| (id, entries.get(id).map_or(0, |e| Self::overloads_within(e, now, window))))
+            .collect();
+        let Some(min) = counted.iter().map(|(_, n)| *n).min() else { return Vec::new() };
+        let kept: Vec<String> =
+            counted.iter().filter(|(_, n)| *n == min).map(|(id, _)| (*id).clone()).collect();
+        if kept.len() == ids.len() {
+            Vec::new()
+        } else {
+            kept
+        }
     }
 
     /// 是否具备最优控制调度能力(具备即维护线程热度表与池级 429 率,与当前算法无关)。
@@ -1987,6 +2102,8 @@ impl AccountScheduler {
         view: Option<&GroupView>,
     ) -> Option<(String, Option<u64>)> {
         let warmup = self.tuning.read().warmup.clone();
+        // 在拿 entries 锁之前读(与 warmup 同),不在持锁时再借 tuning。
+        let overload_window = self.overload_window();
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
         Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
@@ -2030,6 +2147,16 @@ impl AccountScheduler {
             &eligible
         } else {
             &normal
+        };
+        // ── codex 过载避让:新会话(含过载解绑后的重试、溢出临时挑号)只在窗口内过载次数
+        // 最少的那一档里按 LRU 挑。两档都来自合格集,只是偏好;已钉住且可用的会话不受影响。
+        let steered;
+        let pool: &[String] = match overload_window {
+            Some(window) => {
+                steered = Self::steer_by_overloads(&entries, pool, now, window);
+                if steered.is_empty() { pool } else { &steered }
+            }
+            None => pool,
         };
 
         let chosen = match session_key {
@@ -3413,6 +3540,7 @@ impl AccountScheduler {
                             e.epoch = next_cut_epoch();
                             e.cuts.clear();
                             e.drain_until = None;
+                            e.overloads.clear();
                             // 同步落库清零行兜底(任何绕过 restore_account 的启用路径
                             // 都不该让陈旧的 retry_at/retired 行在重启后复活旧退避)。
                             // 带当前 epoch:若是经 restore 的恢复,其 epoch 已递增,
@@ -3628,6 +3756,7 @@ impl AccountScheduler {
     }
 
     pub fn status_snapshot(&self) -> Vec<AccountStatusSnapshot> {
+        let overload_window = self.overload_window();
         let now = Instant::now();
         // 快照无视图(全池观测),暖机 rank 按 default_rank 口径(取舍见
         // effective_rpm_limit 注释);rpm_limit 字段报的是**有效**上限(含暖机 min)。
@@ -3647,8 +3776,10 @@ impl AccountScheduler {
                     Some(DisabledReason::SuspendedRetired) => "suspended_retired",
                     Some(DisabledReason::EmptyResponse) => "empty_response",
                     Some(DisabledReason::QuotaExhausted) => "quota_exhausted",
+                    Some(DisabledReason::QuotaWindow) => "quota_window",
                     Some(DisabledReason::InvalidRefreshToken) => "invalid_refresh_token",
                     Some(DisabledReason::TooManyFailures) => "too_many_failures",
+                    Some(DisabledReason::RefusalCooldown) => "refusal_cooldown",
                     None if e.disabled => "config",
                     None => "",
                 };
@@ -3676,6 +3807,8 @@ impl AccountScheduler {
                     model_unavailable: marks_by_account
                         .remove(&e.account.account_id)
                         .unwrap_or_default(),
+                    recent_overloads: overload_window
+                        .map_or(0, |w| Self::overloads_within(e, now, w)),
                 }
             })
             .collect();
@@ -3756,12 +3889,40 @@ impl AccountScheduler {
         e.epoch = next_cut_epoch();
         e.cuts.clear();
         e.drain_until = None;
+        e.overloads.clear();
         // (账号,模型) 不可用标记一并清:否则 reset 返回成功、面板显示已启用,
         // 号却仍被 INVALID_MODEL_ID 标记逐模型挡在选号池外直到 6h TTL 自然过期
         // (与上面清 RPM 窗口同款理由)。锁顺序 entries → model_unavailable,与
         // eligible_ids → supports 谓词一致。
         self.model_unavailable.lock().retain(|(a, _), _| a.as_str() != id);
         tracing::info!(account = %id, "admin reset:清运行时禁用与计数(含节流/RPM 窗口/模型不可用标记)");
+        true
+    }
+
+    /// 额度提前恢复时解除额度窗口冷却(2026-11-26)。
+    ///
+    /// 额度窗口冷却按用满时上游给的重置时刻算,但上游会提前重置(11-26 谷歌整体重置,169 个
+    /// agy 号额度已归零仍要再冷 4 天多)。额度轮询看到额度已明显没用满时调用本方法。
+    ///
+    /// 只解除 `QuotaWindow` 一类(其他原因的禁用与配置层禁用都不碰),且要求查询是在进入冷却
+    /// **之后**发出的(`observed_at` = 查询发出时刻)。返回是否解除。
+    pub fn lift_quota_window(&self, id: &str, observed_at: Instant) -> bool {
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else { return false };
+        if e.config_disabled || e.disabled_reason != Some(DisabledReason::QuotaWindow) {
+            return false;
+        }
+        if e.quota_window_since.is_some_and(|since| observed_at <= since) {
+            return false;
+        }
+        let left = e
+            .disabled_until
+            .map(|until| until.saturating_duration_since(Instant::now()).as_secs());
+        e.disabled = false;
+        e.disabled_reason = None;
+        e.disabled_until = None;
+        e.quota_window_since = None;
+        tracing::info!(account = %id, cooldown_left_secs = ?left, "额度已恢复,提前解除额度窗口冷却");
         true
     }
 
@@ -3974,6 +4135,24 @@ impl AccountScheduler {
         gen: u64,
         detail: &str,
     ) {
+        self.report_failure_full(id, kind, gen, detail, None);
+    }
+
+    /// 按上游错误原样上报:与 [`Self::report_failure_with_detail`] 相同,另外带上
+    /// [`UpstreamError::quota_resets_at`](额度窗口的重置时刻),让窗口额度用完的号到点自动恢复。
+    pub fn report_upstream_failure(&self, id: &str, err: &gw_core::error::UpstreamError, gen: u64) {
+        let detail: String = err.to_string().chars().take(300).collect();
+        self.report_failure_full(id, err.kind, gen, &detail, err.quota_resets_at);
+    }
+
+    fn report_failure_full(
+        &self,
+        id: &str,
+        kind: UpstreamErrorKind,
+        gen: u64,
+        detail: &str,
+        quota_resets_at: Option<i64>,
+    ) {
         let now = Instant::now();
         let tuning = self.tuning.read().clone();
         let mut flush: Option<(String, gw_core::store::SuspendLifecycle, bool)> = None;
@@ -4136,12 +4315,22 @@ impl AccountScheduler {
                     }
                 }
             }
-            UpstreamErrorKind::QuotaExhausted => {
-                e.disabled = true;
-                e.disabled_reason = Some(DisabledReason::QuotaExhausted);
-                e.disabled_until = None;
-                tracing::warn!(account = %id, "额度耗尽,禁用");
-            }
+            UpstreamErrorKind::QuotaExhausted => match quota_window_cooldown(quota_resets_at, unix_now()) {
+                Some(cd) => {
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::QuotaWindow);
+                    e.disabled_until = Some(now + cd);
+                    e.quota_window_since = Some(now);
+                    tracing::warn!(account = %id, resets_at = ?quota_resets_at,
+                        "额度窗口用完,冷却 {}s 到上游重置时刻后自动恢复", cd.as_secs());
+                }
+                None => {
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::QuotaExhausted);
+                    e.disabled_until = None;
+                    tracing::warn!(account = %id, "额度耗尽,禁用");
+                }
+            },
             UpstreamErrorKind::TokenInvalid => {
                 // refresh_token 永久失效:立即禁用(worker 区分 access vs refresh 失效;
                 // 这里收到的是已判定的永久失效)。
@@ -4229,6 +4418,47 @@ impl AccountScheduler {
     /// 标记 `(账号, 模型)` 不可用(收到 `INVALID_MODEL_ID` = `ModelNotAvailable` 时调用)。
     /// 后续选号把该 `(号,模型)` 从合格集剔除(见 [`Self::is_model_unavailable`]),路由到
     /// 有该模型的号,而**不禁用**该号(它仍服务其它模型)。
+    /// 解除会话 `session_key` 与账号 `account_id` 的亲和(该号上游过载时调用,2026-11-24 codex)。
+    ///
+    /// - 该号是会话的 primary:整条亲和作废(伙伴随之作废),下次该会话按常规重新选号;
+    /// - 该号只是溢出伙伴:只清伙伴位,主线不动;
+    /// - 其它情况不动。返回是否真的改了亲和。
+    ///
+    /// 不碰账号本身的健康/冷却:过载是上游容量问题,号没坏(见 `Overloaded` 不扣健康)。
+    pub fn release_affinity(&self, session_key: &str, account_id: &str) -> bool {
+        let mut map = self.affinity.lock();
+        let Some(ent) = map.get_mut(session_key) else {
+            return false;
+        };
+        if ent.primary == account_id {
+            map.remove(session_key);
+            return true;
+        }
+        if ent.overflow.as_deref() == Some(account_id) {
+            ent.overflow = None;
+            return true;
+        }
+        false
+    }
+
+    /// 号级拒答冷却:把在役的号冷却 `cooldown`(到期由 heal_cooldowns 自动恢复)。
+    /// 已禁用 / 冷却中的号不动(不延长别的原因的禁用,也不把持久禁用改成会自愈的冷却)。
+    /// 返回是否真的冷却了。
+    pub fn cool_for_refusals(&self, account_id: &str, cooldown: Duration) -> bool {
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(account_id) else {
+            return false;
+        };
+        if e.disabled {
+            return false;
+        }
+        e.disabled = true;
+        e.disabled_reason = Some(DisabledReason::RefusalCooldown);
+        e.disabled_until = Some(Instant::now() + cooldown);
+        e.paced_until = None;
+        true
+    }
+
     pub fn mark_model_unavailable(&self, account_id: &str, model: &str) {
         self.model_unavailable
             .lock()
@@ -4543,6 +4773,153 @@ mod tests {
         assert_eq!(s.affinity.lock().get("s").unwrap().overflow.as_deref(), Some("b"));
     }
 
+    /// 上游过载放弃会话亲和(2026-11-24 codex):只解除「这个会话 ↔ 过载的这个号」的绑定,
+    /// 客户端重试时重新选号;别的会话、同会话绑在别的号上的亲和都不动。
+    #[tokio::test]
+    async fn release_affinity_unbinds_only_the_overloaded_account() {
+        let s = sched(vec![acct("a", 1, Some(1)), acct("b", 3, Some(1)), acct("c", 4, Some(1))]);
+        let first = s.acquire(Some("s")).await.unwrap();
+        let primary = first.account_id().to_string();
+        let _other = s.acquire(Some("t")).await.unwrap();
+        drop(first);
+        // 别的号:不动
+        let not_primary = ["a", "b", "c"].into_iter().find(|id| *id != primary).unwrap();
+        assert!(!s.release_affinity("s", not_primary), "不是该会话绑定的号,不该解绑");
+        assert_eq!(s.affinity.lock().get("s").unwrap().primary, primary);
+        // 过载的正是 primary:整条亲和作废,其它会话不受影响
+        assert!(s.release_affinity("s", &primary));
+        assert!(s.affinity.lock().get("s").is_none());
+        assert!(s.affinity.lock().get("t").is_some(), "别的会话的亲和不能被连坐");
+        // 溢出伙伴过载:只清伙伴位,主号保留
+        let _hold = s.acquire(Some("u")).await.unwrap();
+        let ent = s.affinity.lock().get("u").cloned().unwrap();
+        s.affinity.lock().get_mut("u").unwrap().overflow = Some("z".into());
+        assert!(s.release_affinity("u", "z"));
+        let after = s.affinity.lock().get("u").cloned().unwrap();
+        assert_eq!(after.primary, ent.primary);
+        assert!(after.overflow.is_none());
+        // 没有亲和的会话:无事发生
+        assert!(!s.release_affinity("nobody", "a"));
+    }
+
+    // ── codex 过载避让(overload steering)──
+
+    /// 开了避让的调度器(窗口取默认 300s)。
+    fn steering_sched(accounts: Vec<Arc<Account>>) -> AccountScheduler {
+        sched(accounts).with_overload_steering()
+    }
+
+    /// 无会话挑号 N 次,统计各号被选中的次数(每次立刻放回许可)。
+    async fn pick_counts(s: &AccountScheduler, n: usize) -> HashMap<String, usize> {
+        let mut c = HashMap::new();
+        for _ in 0..n {
+            let l = s.acquire(None).await.unwrap();
+            *c.entry(l.account_id().to_string()).or_default() += 1;
+        }
+        c
+    }
+
+    #[tokio::test]
+    async fn overload_steering_prefers_accounts_without_recent_overloads() {
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1)), acct("c", 2, Some(1))]);
+        s.report_overload("a");
+        s.report_overload("b");
+        let c = pick_counts(&s, 6).await;
+        assert_eq!(c.get("c"), Some(&6), "有干净号时新会话只挑干净号: {c:?}");
+        // 新会话(带会话键)同样只落干净号
+        let l = s.acquire(Some("new-session")).await.unwrap();
+        assert_eq!(l.account_id(), "c");
+    }
+
+    #[tokio::test]
+    async fn overload_steering_all_hot_picks_fewest_overloads() {
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1)), acct("c", 2, Some(1))]);
+        for _ in 0..3 {
+            s.report_overload("a");
+        }
+        s.report_overload("b");
+        s.report_overload("c");
+        s.report_overload("c");
+        let c = pick_counts(&s, 4).await;
+        assert_eq!(c.get("b"), Some(&4), "全热时挑过载次数最少的: {c:?}");
+    }
+
+    #[tokio::test]
+    async fn overload_steering_falls_back_when_clean_account_is_busy() {
+        // c 干净但并发 1:占满后必须回落到热号,不能让请求挂住。
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("c", 1, Some(1))]);
+        s.report_overload("a");
+        let first = s.acquire(None).await.unwrap();
+        assert_eq!(first.account_id(), "c");
+        let second = s.acquire(None).await.unwrap();
+        assert_eq!(second.account_id(), "a", "干净号满了要回落到热号");
+    }
+
+    #[tokio::test]
+    async fn overload_steering_keeps_existing_affinity() {
+        // 会话已钉在 a 上、a 可用:即使 a 后来报过过载(别的会话),本会话照常粘着。
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1))]);
+        s.affinity.lock().insert(
+            "s".into(),
+            AffinityEntry { primary: "a".into(), overflow: None, last_access: Instant::now(), last_upgrade: None },
+        );
+        s.report_overload("a");
+        let l = s.acquire(Some("s")).await.unwrap();
+        assert_eq!(l.account_id(), "a", "已钉住且可用的会话不迁走(缓存还热)");
+    }
+
+    #[tokio::test]
+    async fn overload_steering_off_by_default_and_when_window_zero() {
+        // 没开避让(非 codex worker):报过载不记、选号不变、快照恒 0。
+        let plain = sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1))]);
+        plain.report_overload("a");
+        assert!(plain.entries.lock().get("a").unwrap().overloads.is_empty());
+        assert!(plain.status_snapshot().iter().all(|x| x.recent_overloads == 0));
+        let c = pick_counts(&plain, 4).await;
+        assert_eq!((c.get("a"), c.get("b")), (Some(&2), Some(&2)), "LRU 轮流: {c:?}");
+
+        // 开了但热设置为 0:同样关闭。
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1))]);
+        s.update_tuning(&SchedulerConfig { codex_overload_steer_secs: 0, ..SchedulerConfig::default() });
+        s.report_overload("a");
+        assert!(s.overload_window().is_none());
+        let c = pick_counts(&s, 4).await;
+        assert_eq!((c.get("a"), c.get("b")), (Some(&2), Some(&2)), "窗口 0 = 关: {c:?}");
+    }
+
+    #[tokio::test]
+    async fn overload_steering_window_expires_and_reset_clears() {
+        let s = steering_sched(vec![acct("a", 2, Some(1)), acct("b", 2, Some(1))]);
+        // 人为放一条窗口外的旧记录:不算数
+        s.entries
+            .lock()
+            .get_mut("a")
+            .unwrap()
+            .overloads
+            .push_back(Instant::now() - Duration::from_secs(301));
+        let snap = s.status_snapshot();
+        assert_eq!(snap.iter().find(|x| x.account_id == "a").unwrap().recent_overloads, 0);
+        let c = pick_counts(&s, 4).await;
+        assert_eq!((c.get("a"), c.get("b")), (Some(&2), Some(&2)), "过期记录不影响: {c:?}");
+
+        s.report_overload("a");
+        s.report_overload("a");
+        let snap = s.status_snapshot();
+        assert_eq!(snap.iter().find(|x| x.account_id == "a").unwrap().recent_overloads, 2);
+        assert!(s.reset_account("a"));
+        assert!(s.entries.lock().get("a").unwrap().overloads.is_empty(), "admin reset 一并清空");
+    }
+
+    #[tokio::test]
+    async fn overload_record_is_capped() {
+        let s = steering_sched(vec![acct("a", 1, Some(1))]);
+        for _ in 0..(OVERLOADS_CAP + 10) {
+            s.report_overload("a");
+        }
+        assert_eq!(s.entries.lock().get("a").unwrap().overloads.len(), OVERLOADS_CAP);
+        s.report_overload("unknown"); // 不存在的号:无事发生
+    }
+
     // ── 溢出观测(affinity_spill_total)──
     //
     // primary + 固定伙伴 = 2 个号。双双并发满时本轮临时用第三个号 —— 只计数,不拦截。
@@ -4734,6 +5111,77 @@ mod tests {
             "b",
             "改钉后应稳定粘在新 primary 上"
         );
+    }
+
+    /// 2026-11-19 线上:agy 号 5 小时窗口用完被打成永久 `QuotaExhausted`,窗口重置后仍禁着。
+    /// 上游给了重置时刻 → 标 `quota_window`、冷却到重置时刻 + 余量,到点由 heal 自动恢复。
+    #[tokio::test]
+    async fn quota_window_with_reset_time_heals_at_reset() {
+        let s = sched(vec![acct("a", 4, Some(1)), acct("b", 4, Some(1))]);
+        let err = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Resets in 1h17m52s")
+            .with_quota_resets_at(unix_now() + 4672);
+        s.report_upstream_failure("a", &err, 0);
+        let snap = s.status_snapshot();
+        let a = snap.iter().find(|x| x.account_id == "a").unwrap();
+        assert!(a.disabled);
+        assert_eq!(a.reason, "quota_window");
+        assert!((4672..=4672 + 61).contains(&a.cooldown_remaining_secs), "剩余 {}s", a.cooldown_remaining_secs);
+        assert_eq!(s.acquire(Some("s")).await.unwrap().account_id(), "b", "冷却中跳过 a");
+
+        // 到点:heal 之后重新可选。
+        let later = Instant::now() + Duration::from_secs(4672 + 61);
+        AccountScheduler::heal_cooldowns(&mut s.entries.lock(), later, false);
+        let a = s.status_snapshot().into_iter().find(|x| x.account_id == "a").unwrap();
+        assert!(!a.disabled, "过了重置时刻应自动恢复");
+    }
+
+    /// 上游提前重置额度(2026-11-26 谷歌):冷却开始后发出的查询看到额度已恢复 → 提前解除;
+    /// 冷却前就在途的旧查询不算;其他原因的禁用、配置层禁用都不碰。
+    #[tokio::test]
+    async fn quota_window_lifts_early_when_quota_restored() {
+        let s = sched(vec![acct("a", 4, Some(1)), acct("b", 4, Some(1)), acct("c", 4, Some(1))]);
+        let before = Instant::now();
+        let week = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "weekly")
+            .with_quota_resets_at(unix_now() + 4 * 86_400);
+        s.report_upstream_failure("a", &week, 0);
+        assert!(!s.lift_quota_window("a", before), "冷却前发出的旧查询不能解除");
+        assert!(s.status_snapshot().iter().any(|x| x.account_id == "a" && x.disabled));
+
+        assert!(s.lift_quota_window("a", Instant::now() + Duration::from_millis(1)));
+        let a = s.status_snapshot().into_iter().find(|x| x.account_id == "a").unwrap();
+        assert!(!a.disabled && a.cooldown_remaining_secs == 0, "{} {}", a.disabled, a.reason);
+        assert!(!s.lift_quota_window("a", Instant::now()), "已解除的号再调用无事发生");
+
+        // 别的禁用原因不动。
+        s.report_failure("b", UpstreamErrorKind::TokenInvalid);
+        assert!(!s.lift_quota_window("b", Instant::now() + Duration::from_secs(1)));
+        assert!(s.status_snapshot().iter().any(|x| x.account_id == "b" && x.disabled));
+        assert!(!s.lift_quota_window("ghost", Instant::now()));
+    }
+
+    /// 没给重置时刻(Kiro 月度积分)或远到不像窗口:仍是永久的 `quota_exhausted`,heal 不动它。
+    #[test]
+    fn quota_exhausted_without_window_stays_permanent() {
+        let s = sched(vec![acct("a", 4, Some(1)), acct("b", 4, Some(1))]);
+        s.report_upstream_failure("a", &gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "x"), 0);
+        let far = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "x")
+            .with_quota_resets_at(unix_now() + 30 * 86_400);
+        s.report_upstream_failure("b", &far, 0);
+        AccountScheduler::heal_cooldowns(&mut s.entries.lock(), Instant::now() + Duration::from_secs(40 * 86_400), false);
+        for id in ["a", "b"] {
+            let x = s.status_snapshot().into_iter().find(|x| x.account_id == id).unwrap();
+            assert!(x.disabled && x.reason == "quota_exhausted", "{id}: {} {}", x.disabled, x.reason);
+        }
+    }
+
+    #[test]
+    fn quota_window_cooldown_bounds() {
+        let now = 1_800_000_000;
+        assert_eq!(quota_window_cooldown(None, now), None);
+        assert_eq!(quota_window_cooldown(Some(now + 3600), now), Some(Duration::from_secs(3600) + QUOTA_WINDOW_MARGIN));
+        assert_eq!(quota_window_cooldown(Some(now - 5), now), Some(QUOTA_WINDOW_MARGIN), "已过(时钟差)按余量短冷却");
+        assert!(quota_window_cooldown(Some(now + 7 * 86_400), now).is_some(), "周窗口算");
+        assert_eq!(quota_window_cooldown(Some(now + 9 * 86_400), now), None, "超过 8 天不算窗口");
     }
 
     #[tokio::test]

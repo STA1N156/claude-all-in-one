@@ -39,7 +39,7 @@ use crate::account::Account;
 use crate::config::EnvNormalizeConfig;
 
 /// 可开关的线路(provider family)。
-pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor"];
+pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor", "agy", "codex"];
 
 /// 一套标准人设:同一个号在各平台大类下呈现的系统版本,以及 git 用户名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -20,6 +20,7 @@ interface UsageTableCardProps {
   actions?: ReactNode
   /** Optional content under the table (e.g. a "show all" toggle). */
   footer?: ReactNode
+  responsive?: ReactNode
 }
 
 /** Shared glass card + table shell for the by-model / by-key usage tables. */
@@ -32,6 +33,7 @@ export function UsageTableCard({
   rows,
   actions,
   footer,
+  responsive,
 }: UsageTableCardProps) {
   const { t } = useI18n()
 
@@ -47,7 +49,7 @@ export function UsageTableCard({
           {!loading && count !== undefined && <Badge variant="muted">{count}</Badge>}
         </div>
       </div>
-      <Table>
+      {responsive ?? <Table>
         <THead>
           <tr>
             {columns.map((column) => (
@@ -81,7 +83,7 @@ export function UsageTableCard({
             rows
           )}
         </TBody>
-      </Table>
+      </Table>}
       {footer}
     </Card>
   )

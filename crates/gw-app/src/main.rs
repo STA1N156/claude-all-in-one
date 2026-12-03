@@ -35,8 +35,55 @@ pub const CLIENT_KEY_HEADER: &str = "x-gw-client-key";
 /// 头缺席 = 未分组请求(worker 用全量池,与本次重构之前逐字节相同)。
 pub const GROUP_HEADER: &str = "x-gw-group";
 
+/// 请求头:下游(yapi / DOG 的 new-api)标注的**终端用户**,形如 `yapi:u123`。
+///
+/// 所有下游用户共用同一个 caio 客户 key,按 key 统计分不清是谁在跑批量;有了它,worker 的
+/// 批量检测按 (客户 key, 终端用户) 分开计数(见 `worker::gates::user_guard`),请求日志 /
+/// 用量也按它落库。由下游覆盖写(客户端自带的同名头在下游被丢弃);router 所有端点都转给
+/// worker,两边都只认 [`sanitize_end_user`] 放行的值。不进上游报文。
+pub const END_USER_HEADER: &str = "x-gw-end-user";
+/// 终端用户标识最长多少字节。
+const END_USER_MAX_LEN: usize = 64;
+
+/// 终端用户标识清洗:只收 `[A-Za-z0-9:._-]{1,64}`,否则 `None`(当作没带)。
+/// 不做裁剪 / 改写:改写过的值会和下游记的对不上。
+pub fn sanitize_end_user(raw: &str) -> Option<&str> {
+    let ok = !raw.is_empty()
+        && raw.len() <= END_USER_MAX_LEN
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+    ok.then_some(raw)
+}
+
+/// 从请求头取终端用户(清洗后);没带或非法 → 空串。非法值只打 debug(下游配错时可查)。
+pub fn end_user_from_headers(headers: &axum::http::HeaderMap) -> String {
+    let Some(raw) = headers.get(END_USER_HEADER) else {
+        return String::new();
+    };
+    match raw.to_str().ok().and_then(sanitize_end_user) {
+        Some(v) => v.to_string(),
+        None => {
+            tracing::debug!(len = raw.len(), "终端用户头不合规,按没带处理");
+            String::new()
+        }
+    }
+}
+
 /// worker 明确未处理该协议入口；只由本地入口拒绝响应设置，router 不向客户透传。
 pub(crate) const ENDPOINT_UNAVAILABLE_HEADER: &str = "x-gw-endpoint-unavailable";
+
+/// 请求体超过入站上限时给客户端看的中文说明(router 与 worker 共用)。
+/// `declared` 是请求头里的 Content-Length(没有就不写大小)。
+pub(crate) fn payload_too_large_message(limit_bytes: usize, declared: Option<u64>) -> String {
+    let mb = |bytes: f64| bytes / 1024.0 / 1024.0;
+    let size = declared
+        .map(|bytes| format!("约 {:.1} MB,", mb(bytes as f64)))
+        .unwrap_or_default();
+    format!(
+        "请求体{size}超过本通道单次请求上限 {:.0} MB(通常是会话里累积了大量图片或文件)。\
+         请压缩会话(如 /compact)、删掉部分图片或新开会话后重试。",
+        mb(limit_bytes as f64)
+    )
+}
 
 /// 优雅停机信号:SIGTERM(docker stop / systemd)或 Ctrl-C。
 /// 触发后 axum 停止接收新连接,在途请求(含流式 SSE)自然跑完;不设排空上限——
@@ -150,5 +197,32 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod end_user_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_accepts_only_the_allowed_charset_and_length() {
+        for ok in ["yapi:u123", "dog:42", "a", "user.name_x-1:2", &"a".repeat(64)] {
+            assert_eq!(sanitize_end_user(ok), Some(ok), "应放行 {ok:?}");
+        }
+        for bad in ["", " yapi:1", "yapi 1", "yapi/1", "用户:1", "a\nb", "yapi:1;drop", &"a".repeat(65)] {
+            assert_eq!(sanitize_end_user(bad), None, "应拒绝 {bad:?}");
+        }
+    }
+
+    #[test]
+    fn header_reader_returns_empty_when_missing_or_invalid() {
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(end_user_from_headers(&h), "");
+        h.insert(END_USER_HEADER, axum::http::HeaderValue::from_static("yapi:u123"));
+        assert_eq!(end_user_from_headers(&h), "yapi:u123");
+        h.insert(END_USER_HEADER, axum::http::HeaderValue::from_static("bad value"));
+        assert_eq!(end_user_from_headers(&h), "");
+        h.insert(END_USER_HEADER, axum::http::HeaderValue::from_bytes("用户".as_bytes()).unwrap());
+        assert_eq!(end_user_from_headers(&h), "", "非 ASCII 头值当作没带");
     }
 }

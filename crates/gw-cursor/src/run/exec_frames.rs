@@ -122,6 +122,31 @@ pub fn encode_write_success(id: u64, exec_id: &str, path: &str, file_size: usize
     exec_client_frame(id, exec_id, EXEC_WRITE_ARGS, &wr)
 }
 
+/// 编码写盘失败回执:`write_result{5: error{1:path, 2:error}}`(`agent.v1.WriteResult.error`)。
+/// 服务端暂存写入存不进内存时用 —— 谎报成功会让模型随后读落空。
+pub fn encode_write_error(id: u64, exec_id: &str, path: &str, error: &str) -> Vec<u8> {
+    let mut we = Writer::new();
+    we.string(1, path);
+    we.string(2, error);
+    let mut wr = Writer::new();
+    wr.message(5, &we); // WriteResult.error
+    exec_client_frame(id, exec_id, EXEC_WRITE_ARGS, &wr)
+}
+
+/// 编码读文件成功回执(文本):`read_result{1: read_success{1:path, 2:content, 3:total_lines, 4:file_size}}`。
+/// 服务端暂存文件(agent-tools/… 的大段工具输出)走这里;`ReadArgs` 没有行范围,整份回。
+pub fn encode_read_success_text(id: u64, exec_id: &str, path: &str, text: &str) -> Vec<u8> {
+    let mut rs = Writer::new();
+    rs.string(1, path);
+    // 空文件也要显式带 content(oneof output 不能缺席)。
+    rs.bytes(2, text.as_bytes());
+    rs.uint(3, text.lines().count() as u64);
+    rs.uint(4, text.len() as u64);
+    let mut rr = Writer::new();
+    rr.message(1, &rs); // ReadResult.success
+    exec_client_frame(id, exec_id, EXEC_READ_ARGS, &rr)
+}
+
 /// 编码读文件成功回执(二进制):`read_result{1: read_success{1:path, 4:file_size, 5:data}}`。
 /// 图片必须走 `data`(bytes)而不是 `content`(string)—— PNG 不是合法 UTF-8。
 pub fn encode_read_success_data(id: u64, exec_id: &str, path: &str, data: &[u8]) -> Vec<u8> {

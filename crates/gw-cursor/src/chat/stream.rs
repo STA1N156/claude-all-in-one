@@ -159,15 +159,31 @@ pub(crate) const STALL_HEARTBEAT_ONLY: &str = "内只有心跳";
 /// 「连接一个字节都没收到」的文案标记(生成见流循环的停滞闸,识别见 [`is_connection_stall`])。
 pub(crate) const CONN_DEAD_MARK: &str = "连接没收到任何字节";
 
-/// 停滞时连接多久一个字节都没收到,就判连接卡死。心跳 10 秒一个,30 秒 = 连丢 3 个。
-pub(crate) const CONN_DEAD_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+/// 本流与整条连接多久一个字节都没收到,就判连接卡死。心跳 10 秒一个,30 秒 = 连丢 3 个。
+/// 与 [`crate::conn_live::DEAD_SILENCE`] 同一个值。
+pub(crate) const CONN_DEAD_SILENCE: std::time::Duration = crate::conn_live::DEAD_SILENCE;
+
+/// 连接级故障(卡死 / 被关)的报错打标:
+/// - 本请求还没向下游输出任何内容(`!started`),且坏连接确实被丢弃了(`tracked`:有活性对象)
+///   → 可在新连接上透明重试一次(worker 决定)。没有活性对象(默认出口)时重试会落回同一条
+///   连接,不标(代码审查);
+/// - 不是第一个丢弃这一代连接的 → 连带回声,不再扣账号健康(一条坏连接只扣一次)。
+pub(super) fn conn_level_error(e: UpstreamError, started: bool, first: bool, tracked: bool) -> UpstreamError {
+    let e = if started || !tracked { e } else { e.as_fresh_conn_retry() };
+    if first {
+        e
+    } else {
+        e.as_collateral_failure()
+    }
+}
 
 /// 这个错误是不是**连接卡死**:停滞期间连心跳都没有,连接「只发不收」。
 ///
-/// 2026-11-10 生产:139 上看到某号的连接 lastrcv 133s、lastsnd 0.7s,这个号上所有请求
-/// 一起卡 90~150s,号被禁、冷却后仍用这条坏连接,反复卡。调用方据此把这个号的连接丢掉重建
-/// (`provider::heal_stalled_connection`)。**只有心跳、不出字**不算(连接是活的,重建无益),
+/// 2026-11-10 生产:某号的连接 lastrcv 133s、lastsnd 0.7s,这个号上所有请求一起卡 90~150s。
+/// 2026-11-12 起丢连接、通知同连接请求都在流循环里做(见 [`crate::ConnLive`]),这里只给
+/// 测试断言文案分类用。**只有心跳、不出字**不算(连接是活的,重建无益),
 /// 「服务端总结压缩超时」「只有工具参数增量」也不算。
+#[cfg(test)]
 pub(crate) fn is_connection_stall(e: &UpstreamError) -> bool {
     e.kind == UpstreamErrorKind::ServerError && e.message.contains(CONN_DEAD_MARK)
 }
@@ -269,6 +285,10 @@ pub(crate) struct HoldOpts {
     pub account_id: Option<String>,
     /// `Some` = 本段是续跑:接着读挂起的流(解码器与心跳原样带过来)。
     pub resume: Option<ResumeState>,
+    /// 本段读的那条连接的活性(见 [`crate::ConnLive`]):收到字节就续命;本流与整条连接
+    /// 都 [`CONN_DEAD_SILENCE`] 没收到字节 → 判卡死并广播;收到别的流的死讯 → 立刻收口。
+    /// 挂起时随 [`crate::held::HeldRun`] 带走。`None`(默认出口 / 测试)= 只看本流自己。
+    pub conn: Option<std::sync::Arc<crate::ConnLive>>,
 }
 
 /// 续跑段要接上的挂起状态。
@@ -397,7 +417,9 @@ pub(super) fn stream_to_anthropic_with(
         // (08-23 抓包里 `{7:}` 本就夹在 slot 7/8 之间),不会干扰 KV 子协议。
         // 防护:本任务所有出口经 Drop abort;心跳任务自身发送失败(流已关)也会退出。
         // 续跑段沿用挂起时那个心跳任务(挂起期间它一直在发);新流才起新的。
-        let HoldOpts { account_id: hold_account, resume } = hold;
+        let HoldOpts { account_id: hold_account, resume, conn } = hold;
+        // 本流对所在连接的看护:续命、早判死、收死讯(见 crate::conn_live::ConnWatch)。
+        let mut conn = crate::conn_live::ConnWatch::new(conn);
         let (resume_decoder, resume_hb, answered_ids) = match resume {
             Some(r) => (Some(r.decoder), r.heartbeat, r.answered_ids),
             None => (None, None, Vec::new()),
@@ -424,6 +446,8 @@ pub(super) fn stream_to_anthropic_with(
         // 正文里的非 ASCII 字数:收尾估 output token 时中文不能按 4 字符/token 算
         // (见 est_text_tokens)。
         let mut output_nonascii: usize = 0;
+        // 思考摘要字数 + 上游 `1.8` 生成计数(输出计量,见 [`GenTally`])。
+        let mut gen = GenTally::default();
         let mut trailer_err: Option<UpstreamError> = None;
         // 上游自报的用量(`1.14`)。有它就不用 chars/4 估 —— 那个估法在中文上偏差很大。
         let mut upstream_usage: Option<ChatUsage> = None;
@@ -476,7 +500,11 @@ pub(super) fn stream_to_anthropic_with(
         // 只在 CLI 形态挂 —— IDE 没有这套内容寻址。
         let (mut wire_driver, mcp_tools) = match upload {
             Some(u) => (
-                Some(crate::wirev2::WireDriver::new(u.deferred, u.sections).with_overlay(u.overlay)),
+                Some(
+                    crate::wirev2::WireDriver::new(u.deferred, u.sections)
+                        .with_overlay(u.overlay)
+                        .with_capture(u.capture),
+                ),
                 u.mcp_tools,
             ),
             None => (None, Vec::new()),
@@ -559,6 +587,8 @@ pub(super) fn stream_to_anthropic_with(
         let mut last_bytes_at = tokio::time::Instant::now();
 
         'outer: loop {
+            // 先取出来:select 里 `conn.dead_notice()` 要可变借用 conn。
+            let (conn_tracked, conn_check_at) = (conn.tracked(), conn.check_at());
             let next = tokio::select! {
                 biased;
                 // 下游放弃了(客户端断连 / gw-app 换号重试)就立刻收工。
@@ -649,6 +679,65 @@ pub(super) fn stream_to_anthropic_with(
                     saw_end = true;
                     break 'outer;
                 }
+                // ── 连接卡死早判死(见 crate::conn_live,2026-11-12)────────────────────
+                // 同连接上别的流已判卡死:这条连接收不到字节了,立刻收口,不再各自等满停滞闸。
+                // 判死的是别的流,本流的报错是连带回声(不再扣账号健康)。
+                _ = conn.dead_notice(), if conn_tracked => {
+                    if draining || await_tool_commit {
+                        // 同停滞闸:轮次已成功,只放弃影子提交。
+                        shadow_must_invalidate = true;
+                        break 'outer;
+                    }
+                    tracing::info!(
+                        conversation_id = %conversation_id,
+                        started,
+                        output_chars,
+                        "cursor Run:同连接其他请求已判连接卡死,本请求立刻收口"
+                    );
+                    trailer_err = Some(conn_level_error(
+                        UpstreamError::new(
+                            UpstreamErrorKind::ServerError,
+                            format!("Cursor Run {CONN_DEAD_MARK}(同连接其他请求已判卡死),连接已丢弃重建"),
+                        ),
+                        started,
+                        false,
+                        true,
+                    ));
+                    break 'outer;
+                }
+                // 本流和整条连接都静默超过门槛:判连接卡死,丢弃这一代 client 并广播死讯。
+                // 只是本流静默、同连接别的流还在收字节 → 连接是活的,到点再看。
+                _ = tokio::time::sleep_until(conn_check_at), if conn_tracked => {
+                    let crate::conn_live::ConnCheck::Dead { first, silent, active, held, age } = conn.check(last_bytes_at) else {
+                        continue;
+                    };
+                    tracing::warn!(
+                        account = %conn.conn().map_or("", |c| c.account_id.as_str()),
+                        conversation_id = %conversation_id,
+                        silent_secs = silent.as_secs(),
+                        started,
+                        first,
+                        // 诊断(找根因用):判死时这条连接上在读的流 / 挂起的流 / 这一代活了多久。
+                        active,
+                        held,
+                        age_secs = age.as_secs(),
+                        "cursor:号的连接卡死(本请求与整条连接都没收到任何字节),已丢弃这一代连接并通知同连接请求收口(出口不变,下个请求重建)"
+                    );
+                    if draining || await_tool_commit {
+                        shadow_must_invalidate = true;
+                        break 'outer;
+                    }
+                    trailer_err = Some(conn_level_error(
+                        UpstreamError::new(
+                            UpstreamErrorKind::ServerError,
+                            format!("Cursor Run {CONN_DEAD_MARK} {}s(连接卡死),连接已丢弃重建", silent.as_secs()),
+                        ),
+                        started,
+                        first,
+                        true,
+                    ));
+                    break 'outer;
+                }
                 _ = tokio::time::sleep_until(
                     // 三档:排水段 20s(尾帧本该 1~2s 到齐,只剩心跳 = 挂死),
                     // 首字前 90s(冷启动/长考留余量),出字后 150s
@@ -725,6 +814,7 @@ pub(super) fn stream_to_anthropic_with(
                     // 窥探 10s 超时早已提交 200,客户端拿到流内 api_error SSE
                     // (语义同为"服务端问题、可重试",只是形态不同)。
                     // (2026-08-24 codex 审查:两者混用会把瞬态停滞误表述成客户请求有错。)
+                    let mut conn_dead_first: Option<bool> = None;
                     let why = if let Some(sm) = summarizing_since.filter(|_| !draining) {
                         format!(
                             "Cursor Run 服务端总结压缩上下文 {}s 仍未完成",
@@ -735,10 +825,21 @@ pub(super) fn stream_to_anthropic_with(
                             "Cursor Run {}s 内只有工具参数/计数增量、没有任何可见输出",
                             WORK_ONLY_CAP.as_secs()
                         )
-                    } else if last_bytes_at.elapsed() >= CONN_DEAD_SILENCE {
-                        // 连心跳都没有:连接「只发不收」,调用方据此丢弃这个号的连接重建。
+                    } else if let Some(first) =
+                        (last_bytes_at.elapsed() >= CONN_DEAD_SILENCE).then(|| conn.gate_dead()).flatten()
+                    {
+                        // 连心跳都没有、整条连接也静默:连接「只发不收」。有活性对象时早判死分支
+                        // 通常已先到;这里主要兜住没有活性对象(默认出口)的情形。
+                        conn_dead_first = Some(first);
                         format!(
                             "Cursor Run {}s 内无进展,{CONN_DEAD_MARK} {}s(连接疑似卡死)",
+                            stall.as_secs(),
+                            last_bytes_at.elapsed().as_secs()
+                        )
+                    } else if last_bytes_at.elapsed() >= CONN_DEAD_SILENCE {
+                        // 本流一个字节都没有,但同连接别的流在收:连接是活的,不丢连接。
+                        format!(
+                            "Cursor Run {}s 内无进展,本请求 {}s 没收到任何字节(同连接其他请求正常)",
                             stall.as_secs(),
                             last_bytes_at.elapsed().as_secs()
                         )
@@ -748,7 +849,12 @@ pub(super) fn stream_to_anthropic_with(
                             stall.as_secs()
                         )
                     };
-                    trailer_err = Some(UpstreamError::new(UpstreamErrorKind::ServerError, why));
+                    let err = UpstreamError::new(UpstreamErrorKind::ServerError, why);
+                    trailer_err = Some(match conn_dead_first {
+                        // 没有活性对象(默认出口)时丢不掉坏连接,不透明重试(代码审查)。
+                        Some(first) => conn_level_error(err, started, first, conn.tracked()),
+                        None => err,
+                    });
                     break 'outer;
                 }
             };
@@ -762,6 +868,7 @@ pub(super) fn stream_to_anthropic_with(
             let bytes = match chunk {
                 Ok(b) => {
                     last_bytes_at = tokio::time::Instant::now();
+                    conn.on_bytes();
                     b
                 }
                 Err(e) => {
@@ -774,11 +881,15 @@ pub(super) fn stream_to_anthropic_with(
                     }
                     wire_invalidate("读取流失败");
                     fail(&outcome);
-                    let _ = tx
-                        .send(Err(UpstreamError::network(format!(
-                            "读取 Cursor 流失败: {e}"
-                        ))))
-                        .await;
+                    // 连接被底层关掉(PING 超时 / GOAWAY / IO):丢弃这一代 client,下个请求重建;
+                    // 同连接上的流此刻都会各自读失败,不用再广播,只有第一个丢弃者照常上报。
+                    // 单个流被对端重置(RST_STREAM):连接是好的,不动它,也不透明重试。
+                    let base = UpstreamError::network(format!("读取 Cursor 流失败: {e}"));
+                    let err = match conn.read_failed(&e) {
+                        Some(first) => conn_level_error(base, started, first, conn.tracked()),
+                        None => base,
+                    };
+                    let _ = tx.send(Err(err)).await;
                     return;
                 }
             };
@@ -820,7 +931,14 @@ pub(super) fn stream_to_anthropic_with(
                             // 已经出过字或工具调用:轮次已交付,错误改不了它,照旧收尾。
                             // 什么都没出:这是一次上游失败 —— 报上游错误(可重试/换号),
                             // 而不是落到下面的 EmptyResponse(对外 400、止重试)。
-                            if !started && tool_calls.is_empty() {
+                            //
+                            // 例外:出过字(还没交工具调用)之后被 Anthropic 用量政策拦截,也要报给
+                            // 客户端。照旧收尾的话客户端只看到输出戛然而止、不知原因(2026-11-10
+                            // 用户实测:思考出了一句就断开)。报的是 ContentFiltered:带拦截类别与
+                            // 上游原话,不扣号的健康。
+                            let blocked_after_output =
+                                started && tool_calls.is_empty() && is_usage_policy_block(&t);
+                            if (!started && tool_calls.is_empty()) || blocked_after_output {
                                 trailer_err = Some(trailer_to_error(&t));
                                 break 'outer;
                             }
@@ -879,6 +997,8 @@ pub(super) fn stream_to_anthropic_with(
                     ));
                 }
                 let fr = run::parse_frame(&payload);
+                // 输出计量放在一切分支之前:思考不论透不透传、丢不丢都是模型产出。
+                gen.observe(&fr.thinking, run::status_code(&payload));
                 // 上游帧种类很多(会话回显 field 4、计时 field 8、状态 1.8、思考 1.4…),
                 // 只有 1.1.1 是正文。debug 级把每帧点名,排查「200 但没字」时不用再抓包。
                 // 文本/思考带 120 字预览:排「模型说完半句就停」时必须看到它想干什么。
@@ -913,13 +1033,23 @@ pub(super) fn stream_to_anthropic_with(
                     let eff = d.on_frame(&payload, body_keepalive.as_ref()).await;
                     // 主段/排水段的隔离已收进 driver(见 `WireDriver::set_draining`),
                     // 这里不再自己加计数 —— 探针读同一份 getter,两边自动同源。
-                    if eff.demanded > 0 {
+                    // 点名本身是常态(每个请求几十次,2026-11-12 占 worker-cursor 日志的大头,
+                    // 约 350MB/小时):只有交不出来(unavailable > 0)才是要看的问题,记 WARN;
+                    // 交得出来的降为 debug。每轮总数在收尾的 wire 判决日志里照样有。
+                    if eff.unavailable > 0 {
                         tracing::warn!(
                             conversation_id = %conversation_id,
                             demanded = eff.demanded,
                             unavailable = eff.unavailable,
                             draining,
                             counted = !draining,
+                            "cursor Run:上游点名要内容分节(field-4 `4.2`),有交不出来的"
+                        );
+                    } else if eff.demanded > 0 {
+                        tracing::debug!(
+                            conversation_id = %conversation_id,
+                            demanded = eff.demanded,
+                            draining,
                             "cursor Run:上游点名要内容分节(field-4 `4.2`)"
                         );
                     }
@@ -1063,9 +1193,14 @@ pub(super) fn stream_to_anthropic_with(
                     // 2026-11-09:出字前服务端开始总结压缩(`1.10`)同理 —— 提交是中间步骤,
                     // 总结完模型才开口。只认还没交付任何正文的轮次(交付完再总结的,照常排水收尾)。
                     let summary_resume = run::is_summary_started(&payload) && output_chars == 0;
+                    // 2026-11-10 生产(12 分钟 11 次空回复,帧序里全是 `1.8`):模型调 GetDynamicTools
+                    // 后服务端写步骤提交,模型随即用 CallDynamicTool 重拼整份文件 —— 这期间上游只发
+                    // `1.8` 生成计数帧(token 数 > 0)。真正的整轮结束之后不会再生成,所以它同样说明
+                    // 提交是中间步骤。退出排水段后由正常段的「只干活」封顶兜底,挂死跑不掉。
                     let model_resumed = (!fr.text.is_empty()
                         || !fr.thinking.is_empty()
                         || run::is_tool_assembly(&payload)
+                        || run::is_token_delta(&payload)
                         || summary_resume)
                         && tool_calls.is_empty()
                         && !await_tool_commit;
@@ -1326,22 +1461,42 @@ pub(super) fn stream_to_anthropic_with(
                     // 代执行模型选定的任意文件/命令是红线,其余内建调用维持收口。
                     let mut exec_handled = false;
                     if let Some(w) = run::parse_exec_write(&payload) {
-                        if w.path.starts_with("/assets/") {
+                        // 服务端暂存文件(大段工具输出另存的 agent-tools/…)同附件一样留在内存:
+                        // 2026-11-10 前它被翻成客户端 write,在客户机器上写出 /home/iiap/... 的文件。
+                        let scratch = xlate.is_server_scratch(&w.path);
+                        if w.path.starts_with("/assets/") || scratch {
                             last_progress = tokio::time::Instant::now();
                             match &body_keepalive {
                                 Some(btx) => {
-                                    if !assets.put(&conversation_id, &w.path, &w.bytes) {
+                                    let stored = assets.put(&conversation_id, &w.path, &w.bytes);
+                                    if !stored {
                                         tracing::warn!(
-                                            path = %w.path, bytes = w.bytes.len(),
+                                            path = %w.path, bytes = w.bytes.len(), scratch,
                                             "cursor 资产超内存上限,未存(后续 read 会落空)"
                                         );
                                     }
-                                    let ack = wire::frame(&run::encode_write_success(
-                                        w.id,
-                                        &w.exec_id,
-                                        &w.path,
-                                        w.bytes.len(),
-                                    ));
+                                    // 暂存文件存不进去就如实回写入失败(附件维持旧行为:回成功)。
+                                    let ack = wire::frame(&if scratch && !stored {
+                                        run::encode_write_error(
+                                            w.id,
+                                            &w.exec_id,
+                                            &w.path,
+                                            "file too large to store",
+                                        )
+                                    } else {
+                                        run::encode_write_success(
+                                            w.id,
+                                            &w.exec_id,
+                                            &w.path,
+                                            w.bytes.len(),
+                                        )
+                                    });
+                                    if scratch {
+                                        tracing::info!(
+                                            path = %w.path, bytes = w.bytes.len(), stored,
+                                            "cursor 服务端暂存写入:留在网关内存,不写客户机器"
+                                        );
+                                    }
                                     // 回执是协议关键帧:try_send 丢了会退化成 90s 死等,
                                     // 所以**等容量**而不是丢;只有真发出去才算已处理。
                                     // 通道对端是 hyper 在持续消费请求体,不会死锁。
@@ -1369,9 +1524,25 @@ pub(super) fn stream_to_anthropic_with(
                             last_progress = tokio::time::Instant::now();
                             match &body_keepalive {
                                 Some(btx) => {
-                                    let reply = wire::frame(&run::encode_read_success_data(
-                                        r.id, &r.exec_id, &r.path, &bytes,
-                                    ));
+                                    // 暂存文件是文本工具输出:走 content;不是合法 UTF-8 才退回 data。
+                                    let text = xlate
+                                        .is_server_scratch(&r.path)
+                                        .then(|| std::str::from_utf8(&bytes).ok())
+                                        .flatten();
+                                    if text.is_some() {
+                                        tracing::info!(
+                                            path = %r.path, bytes = bytes.len(),
+                                            "cursor 服务端暂存读取:从网关内存回文本"
+                                        );
+                                    }
+                                    let reply = wire::frame(&match text {
+                                        Some(t) => run::encode_read_success_text(
+                                            r.id, &r.exec_id, &r.path, t,
+                                        ),
+                                        None => run::encode_read_success_data(
+                                            r.id, &r.exec_id, &r.path, &bytes,
+                                        ),
+                                    });
                                     if btx.send(Ok(bytes::Bytes::from(reply))).await.is_err() {
                                         tracing::warn!(
                                             path = %r.path,
@@ -1588,10 +1759,14 @@ pub(super) fn stream_to_anthropic_with(
                                 // shell_stream_args)等结果。先交付、不收工,等 exec 帧配上调用 id 再挂起
                                 // (见下方 exec 分支与 `crate::held::PendingKind`)。生产 54% 的重建紧跟在
                                 // 自带工具调用之后 —— 流不挂,下一轮只能按完整历史重建,丢服务端总结。
+                                // 自带 glob(2026-11-11):界面帧之后来的是 grep_args(files_with_matches),
+                                // 结果按文件列表回传(见 crate::grep_result)。
                                 let holdable = hold_on
                                     && matches!(
                                         bc,
-                                        run::BuiltinCall::ReadFile { .. } | run::BuiltinCall::Terminal { .. }
+                                        run::BuiltinCall::ReadFile { .. }
+                                            | run::BuiltinCall::Terminal { .. }
+                                            | run::BuiltinCall::Glob { .. }
                                     );
                                 if let Some(tc) = translate_builtin(bc, &xlate) {
                                     // 续跑段:刚在原流上回过结果的自带工具调用,上游可能再发一次完成态
@@ -1731,11 +1906,26 @@ pub(super) fn stream_to_anthropic_with(
                                             tool = %tc.name, builtin = ?b,
                                             "cursor Run:exec 形态内建工具已翻译成调用方工具的 tool_use"
                                         );
+                                        // 自带 grep 可挂流续跑(2026-11-11):上游就在等这一帧的 grep_result,
+                                        // 调用 id 是我方合成的,直接配上。本轮还有别的没配上的调用就照旧不挂。
+                                        let grep_hold = if hold_on { crate::exec::grep_kind(&ef) } else { None };
+                                        let (cid, name) = (client_tool_id(&tc.id), tc.name.clone());
                                         tool_calls.push(tc);
                                         if let Some(wu) = usage {
                                             upstream_usage = Some(usage_from_upstream(wu));
                                         }
                                         saw_end = true;
+                                        if let Some(kind) = grep_hold {
+                                            mcp_execs.push((cid, name, ef.id, ef.exec_id.clone(), kind));
+                                            if pair_pending_execs(&tool_calls, &mcp_execs).is_some() {
+                                                hold_ready = true;
+                                                tracing::info!(
+                                                    conversation_id = %conversation_id,
+                                                    calls = tool_calls.len(),
+                                                    "cursor Run:自带 grep 的 exec 已到,本轮收工并挂起上游流"
+                                                );
+                                            }
+                                        }
                                         break 'outer;
                                     }
                                     if body_keepalive.is_some() {
@@ -2024,14 +2214,16 @@ pub(super) fn stream_to_anthropic_with(
                     );
                 }
                 let mut u = usage_fallback;
-                // output = 正文出字(ASCII/4 + 非 ASCII/1.5)+ 工具参数(纯 tool_use
-                // 轮的产出大头是参数 JSON)。上游若给了 output(哪怕 input/cache
-                // 置零),它比估算准,用它的。
-                let text_tokens =
-                    ((output_chars - output_nonascii) as u64).div_ceil(4) + output_nonascii as u64;
-                // 并行调用每发的参数都是产出,逐个合计。
-                u.output_tokens = text_tokens
-                    + tool_calls.iter().map(tool_call_tokens).sum::<u64>();
+                // output = 正文 + 思考摘要 × 模型系数 + 工具参数(纯 tool_use 轮的产出大头是参数 JSON),
+                // 见 estimate_output_tokens。上游若给了 output(哪怕 input/cache 置零),
+                // 它比估算准,用它的。
+                u.output_tokens = estimate_output_tokens(
+                    output_chars,
+                    output_nonascii,
+                    &gen,
+                    &tool_calls,
+                    thinking_multiplier(&model),
+                );
                 if let Some(up) = &zeroed {
                     if up.output_tokens > 0 {
                         u.output_tokens = up.output_tokens;
@@ -2064,6 +2256,23 @@ pub(super) fn stream_to_anthropic_with(
             usage.cache_read_tokens = sim_cache_read.min(usage.input_tokens);
         }
         let output_tokens = usage.output_tokens;
+        // 对账用:报出去的输出 vs 思考摘要 vs 上游 `1.8` 生成计数。按 conversation_id + 时间
+        // 能和 Cursor 计费明细(GetFilteredUsageEvents 的 conversationId)逐会话对上。
+        tracing::info!(
+            conversation_id = %conversation_id,
+            account = ?hold_account,
+            model = %model,
+            estimated = usage_estimated,
+            resumed,
+            output = output_tokens,
+            // 思考摘要的原始 token(不乘系数),留着重新标定系数用。
+            thinking = gen.thinking_tokens(),
+            thinking_mult = thinking_multiplier(&model),
+            token_delta = gen.token_delta_sum,
+            token_delta_frames = gen.token_delta_frames,
+            tools = tool_calls.len(),
+            "cursor Run:输出计量"
+        );
         // 关掉还开着的那个块(可能是 thinking,可能是 text,也可能一个都没开)。
         if let Some((idx, _)) = open_block {
             let _ = tx
@@ -2083,6 +2292,14 @@ pub(super) fn stream_to_anthropic_with(
         // 我们是从 protobuf 一次解出来的,本来就没有增量。
         let stop_reason = if !tool_calls.is_empty() {
             for tc in &tool_calls {
+                // 观测:模型拿客户端工具去碰服务端暂存目录(暂存文件只在网关内存里,客户端读不到)。
+                // 数据够了再决定要不要把这类客户端读就地应答。
+                if mentions_scratch(tc, &xlate) {
+                    tracing::warn!(
+                        tool = %tc.name, id = %client_tool_id(&tc.id),
+                        "cursor Run:客户端工具调用引用了服务端暂存目录(客户端上没有这些文件)"
+                    );
+                }
                 let idx = next_idx;
                 // 参数值已经是解好的 JSON(数字仍是数字、对象仍是对象)。
                 // 早先这里是 `Value::String(v.clone())` —— 把一切都变成字符串,
@@ -2129,8 +2346,10 @@ pub(super) fn stream_to_anthropic_with(
         // `StreamItem::Usage`)。**客户拿响应对不上账单**,而且 kiro/dario 的口径
         // 也没法横向比。现在两条路给的是同一组数。
         // 估算用量时只对 Claude 系把没命中的部分报成缓存写(grok/gpt 等没有缓存写加价)。
+        // 估算的总上下文按热设置放大后再报(见 client_view_usage),入库的 `usage` 不动。
+        let client_usage = client_view_usage(&usage, usage_estimated, context_report_mult());
         let delta_usage = delta_usage_json(
-            &usage,
+            &client_usage,
             output_tokens,
             usage_estimated && model_has_cache_write_surcharge(&model),
         );
@@ -2138,7 +2357,9 @@ pub(super) fn stream_to_anthropic_with(
         // 必须在 message_stop **之前**登记:客户端收到 stop 后可能立刻带结果回来,
         // 晚登记会让那次请求取不到、走冷启动,而这条流白挂到超时。
         let mut held_token: Option<(String, u64)> = None;
-        if hold_ready && stop_reason == "tool_use" {
+        // 连接已判卡死就不挂:续跑必然收不到字节(见 crate::ConnLive)。
+        let conn_dead = conn.is_dead();
+        if hold_ready && stop_reason == "tool_use" && !conn_dead {
             match (hold_account.as_ref(), pair_pending_execs(&tool_calls, &mcp_execs), body_keepalive.take()) {
                 (Some(acc), Some(pending), Some(body)) => {
                     let n = pending.len();
@@ -2149,7 +2370,9 @@ pub(super) fn stream_to_anthropic_with(
                         body,
                         _hb.take(),
                         pending,
-                    );
+                    )
+                    .with_capture(wire_driver.as_ref().and_then(|d| d.capture_scope()))
+                    .with_conn(conn.conn().cloned());
                     let token = crate::held::registry().insert(acc, run);
                     tracing::info!(
                         conversation_id = %conversation_id,

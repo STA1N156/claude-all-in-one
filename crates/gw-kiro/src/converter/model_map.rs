@@ -74,6 +74,9 @@ pub struct KiroModel {
     /// (派过去只会吃 400 INVALID_MODEL_ID 再换号)。opus 的 FREE 限制是另一条更早的子串规则
     /// (`account_supports_model` 第③条),各 opus 行这里仍填 false,两条是「或」的关系。
     pub pro_only: bool,
+    /// 只派给白名单显式列了它的号(见 `KiroExtraModelSpec::allowlist_only`)。内置行一律 false:
+    /// 内置的 claude 系全档位号目录里都有;热追加行默认 true。
+    pub allowlist_only: bool,
 }
 
 /// 一个模型的 thinking 签名**怎样标识归属** —— 决定历史 thinking 能否以结构化
@@ -172,6 +175,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         // 2026-07-25 上游新增。与 sonnet-5 同规律:modelId 是主版本裸名
@@ -191,6 +195,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-opus-4-8",
@@ -208,6 +213,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-opus-4-7",
@@ -226,6 +232,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-opus-4-6",
@@ -243,6 +250,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Legacy,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-opus-4-5",
@@ -260,6 +268,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Legacy,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         // 2026-10-03 上游目录新增(付费号实拉,第 21 个模型)。与 opus-5.5 同规律:
@@ -285,6 +294,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         // 2026-07-02 上游 ListAvailableModels 实测新增(标注 experimental preview),
@@ -304,6 +314,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-sonnet-4-6",
@@ -321,6 +332,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Legacy,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-sonnet-4-5",
@@ -338,6 +350,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Legacy,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         advertised_id: "claude-haiku-4-5",
@@ -355,6 +368,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Legacy,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: false,
+        allowlist_only: false,
     },
     KiroModel {
         // 2026-11-03 接入。上游 modelId `claude-haiku-5.5`(付费号目录 22 个模型之一),
@@ -382,6 +396,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::OutputConfig,
         pro_only: true,
+        allowlist_only: false,
     },
     KiroModel {
         // 2026-10-23 接入。**本表第一个非 Anthropic 模型** —— 它存在的理由是池里有一批
@@ -431,6 +446,7 @@ pub const KIRO_MODELS: &[KiroModel] = &[
         tokenizer: Tokenizer::Current,
         effort_schema: EffortSchema::Reasoning,
         pro_only: false,
+        allowlist_only: false,
     },
 ];
 
@@ -510,6 +526,12 @@ pub fn requires_structured_effort(model: &str) -> bool {
 /// opus 的 FREE 限制由调用方另判)。
 pub fn denies_free(model: &str) -> bool {
     lookup_model(model).is_some_and(|m| m.pro_only)
+}
+
+/// 该模型是否只派给白名单显式报了名的号(见 [`KiroModel::allowlist_only`])。
+/// 未知模型返回 false(非 claude 的报名要求由调用方另判)。
+pub fn requires_allowlist(model: &str) -> bool {
+    lookup_model(model).is_some_and(|m| m.allowlist_only)
 }
 
 /// 该请求最终是否路由到 **Anthropic 系**上游模型。

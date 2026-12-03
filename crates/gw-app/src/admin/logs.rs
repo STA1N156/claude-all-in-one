@@ -188,6 +188,7 @@ mod tests {
             id: 1,
             created_at: 0,
             client_key_id: String::new(),
+            end_user: String::new(),
             account_id: "a".into(),
             model: model.into(),
             stream: true,

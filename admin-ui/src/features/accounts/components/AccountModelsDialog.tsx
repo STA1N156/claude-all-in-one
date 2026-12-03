@@ -40,8 +40,8 @@ export function AccountModelsDialog({ open, row, onClose }: AccountModelsDialogP
   const query = useAccountModelsLocal(open && row ? row.account_id : null)
   const mutation = useUpdateAccount()
 
-  // 只有 cursor 接线了白名单调度；其他 provider 勾了也不生效，不给入口免得误导。
-  const editable = row?.provider === 'cursor'
+  // cursor / agy 接线了逐项勾选白名单调度；其他 provider 保持只读展示。
+  const editable = row?.provider === 'cursor' || row?.provider === 'agy'
 
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   /** 打开时刻的勾选基线；null = 还没 seed（数据未到）。用于脏检查。 */
@@ -109,7 +109,7 @@ export function AccountModelsDialog({ open, row, onClose }: AccountModelsDialogP
       open={open && row !== null}
       onClose={onClose}
       title={`${t('accounts.models.title')} · ${row?.account_id ?? ''}`}
-      className="max-w-lg"
+      className="md:max-w-lg"
     >
       <p className="mt-2 text-xs text-muted-foreground">{t('accounts.models.localNote')}</p>
       {editable && (

@@ -15,7 +15,7 @@
 //!
 //! | 记录 | 本次请求(enforce) | 上游结果 |
 //! |---|---|---|
-//! | 无 | 照常选号 | 零产出拒答 → 建记录(strikes=1,记下这个号) |
+//! | 无 | 照常选号 | 拒答(零产出,或答到一半 stop_reason=refusal)→ 建记录(strikes=1,记下这个号) |
 //! | strikes ≤ retries | **钉号**:只许用记录的那个号 | 又拒 → strikes+1;通过 → 删记录 |
 //! | strikes > retries | **本地回拒答**,不选号、不碰上游 | — |
 //!
@@ -65,9 +65,13 @@ static CONFIG: LazyLock<RwLock<RefusalGuardConfig>> =
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
 /// 热应用。非法 → Err 且保留上一份有效值。切到 `off` 清空状态:关掉就该是干净的。
+/// 拒答暂停(`storm_*`)的配置一并推给 [`super::user_guard`](与本模块的 `mode` 互相独立)。
 pub fn set_config(cfg: &RefusalGuardConfig) -> Result<(), String> {
     validate(cfg)?;
     let mut guard = CONFIG.write().unwrap_or_else(|p| p.into_inner());
+    super::user_guard::apply_refusal(cfg);
+    super::conv_refusal::apply(cfg);
+    super::account_refusal::apply(cfg);
     if cfg.mode == RefusalGuardMode::Off && guard.mode != RefusalGuardMode::Off {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         st.entries.clear();
@@ -95,9 +99,10 @@ pub enum Verdict {
 /// 一次请求的上游结果(由请求日志收口处映射)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome<'a> {
-    /// 零产出拒答。`account_id` = 落在哪个号上;`message` = 客户收到的拒答原文。
+    /// 上游拒答:零产出拒答,或答到一半被分类器拦下(stop_reason=refusal)。
+    /// `account_id` = 落在哪个号上;`message` = 客户收到的拒答原文(答到一半的没有,用兜底文案)。
     Refused { account_id: &'a str, message: Option<&'a str> },
-    /// 拿到了回复(含答到一半的 stop_reason=refusal:客户已有内容,下一轮必然不同)。
+    /// 拿到了完整回复。
     Answered,
     /// 其它失败(限流、断流、本地拦截……):不改变记录。
     Other,
@@ -315,10 +320,20 @@ pub fn snapshot(now: Instant) -> Value {
 pub fn fingerprint(model: &str, body: &Value) -> [u8; 32] {
     let mut h = Sha256::new();
     feed_str(&mut h, model);
+    feed_system(&mut h, body);
+    match body.get("messages") {
+        Some(m) => feed_value(&mut h, m),
+        None => h.update(b"-"),
+    }
+    h.finalize().into()
+}
+
+/// system 段喂入(剥掉每个文本块开头的计费头行)。会话级拦截([`super::conv_refusal`])复用。
+pub(super) fn feed_system(h: &mut Sha256, body: &Value) {
     match body.get("system") {
         Some(Value::String(s)) => {
             h.update(b"S");
-            feed_str(&mut h, strip_leading_billing_lines(s));
+            feed_str(h, strip_leading_billing_lines(s));
         }
         Some(Value::Array(blocks)) => {
             h.update(b"A");
@@ -327,29 +342,24 @@ pub fn fingerprint(model: &str, body: &Value) -> [u8; 32] {
                 match b.get("text").and_then(Value::as_str) {
                     Some(t) if b.get("type").and_then(Value::as_str) == Some("text") => {
                         h.update(b"T");
-                        feed_str(&mut h, strip_leading_billing_lines(t));
+                        feed_str(h, strip_leading_billing_lines(t));
                     }
-                    _ => feed_value(&mut h, b),
+                    _ => feed_value(h, b),
                 }
             }
         }
-        Some(other) => feed_value(&mut h, other),
+        Some(other) => feed_value(h, other),
         None => h.update(b"-"),
     }
-    match body.get("messages") {
-        Some(m) => feed_value(&mut h, m),
-        None => h.update(b"-"),
-    }
-    h.finalize().into()
 }
 
-fn feed_str(h: &mut Sha256, s: &str) {
+pub(super) fn feed_str(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
 }
 
 /// 规范化喂入:长度前缀防拼接歧义,对象键排序、丢 `cache_control`。
-fn feed_value(h: &mut Sha256, v: &Value) {
+pub(super) fn feed_value(h: &mut Sha256, v: &Value) {
     match v {
         Value::Null => h.update(b"n"),
         Value::Bool(b) => h.update(if *b { b"t" } else { b"f" }),
@@ -398,7 +408,7 @@ mod tests {
 
     fn setup(mode: RefusalGuardMode, retries: u32) -> std::sync::MutexGuard<'static, ()> {
         let g = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        set_config(&RefusalGuardConfig { mode, retries, ttl_secs: 3600 }).unwrap();
+        set_config(&RefusalGuardConfig { mode, retries, ttl_secs: 3600, ..Default::default() }).unwrap();
         reset_for_test();
         g
     }
@@ -537,10 +547,10 @@ mod tests {
         let now = Instant::now();
         let b = body("x");
         refuse(&b, "acc-a", now);
-        set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Off, retries: 0, ttl_secs: 3600 }).unwrap();
+        set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Off, retries: 0, ttl_secs: 3600, ..Default::default() }).unwrap();
         assert_eq!(check(M, &b, now), Verdict::Pass);
         assert_eq!(refuse(&b, "acc-a", now), None);
-        set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Enforce, retries: 0, ttl_secs: 3600 }).unwrap();
+        set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Enforce, retries: 0, ttl_secs: 3600, ..Default::default() }).unwrap();
         assert_eq!(check(M, &b, now), Verdict::Pass, "关掉再打开从零开始");
     }
 
@@ -562,7 +572,7 @@ mod tests {
     #[test]
     fn invalid_config_keeps_previous() {
         let _g = setup(RefusalGuardMode::Enforce, 1);
-        assert!(set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Enforce, retries: 9, ttl_secs: 3600 }).is_err());
+        assert!(set_config(&RefusalGuardConfig { mode: RefusalGuardMode::Enforce, retries: 9, ttl_secs: 3600, ..Default::default() }).is_err());
         assert_eq!(current().retries, 1);
     }
 

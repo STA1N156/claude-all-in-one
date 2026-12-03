@@ -169,8 +169,7 @@ fn 模拟缓存键用稳定会话_不随分叉换的会话id变() {
         run::Turn { is_user: true, text: "你好".repeat(2000) },
     ], est_text_tokens);
     let key_a = sim_session_key(&a);
-    let (_, gen) = crate::cache_sim::peek(&key_a, "claude-x", &fps);
-    crate::cache_sim::commit(&key_a, "claude-x", fps.clone(), gen);
-    let (hit, _) = crate::cache_sim::peek(&sim_session_key(&b), "claude-x", &fps);
+    crate::cache_sim::commit(&key_a, "claude-x", fps.clone());
+    let hit = crate::cache_sim::peek(&sim_session_key(&b), "claude-x", &fps);
     assert!(hit.cache_read_tokens > 0, "同号同稳定会话:第二轮应命中第一轮提交的前缀");
 }

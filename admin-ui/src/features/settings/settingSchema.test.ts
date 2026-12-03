@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest'
+
+import { buildSettingPatch, createSettingDraft, PROVIDER_SETTING_FIELDS, rawProviderFields, visibleSettingFields } from './settingSchema'
+import type { SystemSettings } from './types'
+
+const settings = (values: Record<string, unknown>) => values as unknown as SystemSettings
+
+describe('渠道设置描述表', () => {
+  it('只显示 GET 实际返回的键，未描述键进入原始 JSON 区', () => {
+    const data = settings({ agy_web_search: true, agy_future: { x: 1 } })
+    expect(visibleSettingFields(data, PROVIDER_SETTING_FIELDS.agy).map((field) => field.key)).toEqual(['agy_web_search'])
+    expect(rawProviderFields(data, 'agy_', PROVIDER_SETTING_FIELDS.agy).map((field) => field.key)).toEqual(['agy_future'])
+  })
+
+  it('只提交改动键，JSON 仅重排格式不会提交', () => {
+    const fields = PROVIDER_SETTING_FIELDS.cursor
+    const data = settings({ cursor_cache_floor_ratio: 0.2, cursor_context_report_mult: 1, cursor_extra_models: [{ id: 'x' }] })
+    const draft = createSettingDraft(data, fields)
+    draft.cursor_cache_floor_ratio = '0.4'
+    draft.cursor_extra_models = '[ { "id": "x" } ]'
+    const result = buildSettingPatch(fields, draft, data)
+    expect(result.errors).toEqual({})
+    expect(result.patch).toEqual({ cursor_cache_floor_ratio: 0.4 })
+  })
+
+  it('JSON 解析失败时就地报错且不生成该键 patch', () => {
+    const data = settings({ kiro_extra_models: [] })
+    const draft = createSettingDraft(data, PROVIDER_SETTING_FIELDS.kiro)
+    draft.kiro_extra_models = '[{"id":]'
+    const result = buildSettingPatch(PROVIDER_SETTING_FIELDS.kiro, draft, data)
+    expect(result.patch).toEqual({})
+    expect(result.errors.kiro_extra_models).toContain('JSON 解析失败')
+  })
+
+  it('agy_prompt_rewrites 支持关闭语义并校验规则', () => {
+    const fields = PROVIDER_SETTING_FIELDS.agy
+    const data = settings({ agy_prompt_rewrites: '' })
+    const draft = createSettingDraft(data, fields)
+    draft.agy_prompt_rewrites = 'off'
+    expect(buildSettingPatch(fields, draft, data).patch).toEqual({ agy_prompt_rewrites: 'off' })
+    draft.agy_prompt_rewrites = '[{"name":"codex","pattern":"You are Codex","replace":"You are a coding agent.","enabled":true}]'
+    expect(buildSettingPatch(fields, draft, data).errors).toEqual({})
+    draft.agy_prompt_rewrites = '[{"name":"bad","pattern":"x*","replace":"y"}]'
+    expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('不能匹配空串')
+  })
+
+  it('JS 不支持的正则只提示且仍提交，JSON 结构错误仍拦截', () => {
+    const fields = PROVIDER_SETTING_FIELDS.agy
+    const data = settings({ agy_prompt_rewrites: '' })
+    const draft = createSettingDraft(data, fields)
+    draft.agy_prompt_rewrites = '[{"name":"codex","pattern":"(?i)codex","replace":"Codex"}]'
+    const rustOnly = buildSettingPatch(fields, draft, data)
+    expect(rustOnly.errors).toEqual({})
+    expect(rustOnly.warnings.agy_prompt_rewrites).toContain('前端无法预检，保存时以后端校验为准')
+    expect(rustOnly.patch).toEqual({ agy_prompt_rewrites: draft.agy_prompt_rewrites })
+
+    draft.agy_prompt_rewrites = '[{"name":"codex","pattern":}]'
+    expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('合法 JSON')
+    draft.agy_prompt_rewrites = '[{"name":"same","pattern":"x"},{"name":"same","pattern":"y"}]'
+    expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('规则名 same 重复')
+    draft.agy_prompt_rewrites = '[{"name":"missing pattern"}]'
+    expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('pattern 须为 1–1000 字节')
+    draft.agy_prompt_rewrites = '{}'
+    expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('须为规则数组')
+  })
+})

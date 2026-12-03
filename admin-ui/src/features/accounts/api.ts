@@ -199,6 +199,66 @@ export async function setAccountOnDemand(
   return response.data
 }
 
+/** `POST /accounts/{id}/reset-credit` 的结果。 */
+export interface ResetCreditResult {
+  ok: boolean
+  account_id: string
+  /** 上游结果码：reset / nothing_to_reset / no_credit / already_redeemed（未知值原样）。 */
+  code: string
+  windows_reset: number
+  /** 用卡后回读的配额；回读失败时为 null（用卡本身已完成）。 */
+  quota: AccountQuota | null
+}
+
+/**
+ * 用掉该号的**一张**重置卡（Codex），清空 5h/周窗口。
+ *
+ * ⚠️ 不可逆的写操作：卡用掉就没了。只在弹窗二次确认后调用。
+ * `redeemRequestId` 是幂等键：同一次确认的所有重试必须复用同一个值，上游才会对
+ * 重复提交回 already_redeemed 而不是再扣一张。
+ */
+export async function consumeAccountResetCredit(
+  id: string,
+  redeemRequestId: string,
+): Promise<ResetCreditResult> {
+  const response = await api.post<ResetCreditResult>(
+    `/accounts/${encodeURIComponent(id)}/reset-credit`,
+    { redeem_request_id: redeemRequestId },
+    { timeout: 70_000 },
+  )
+  return response.data
+}
+
+/** `POST /accounts/{id}/test-chat` 的结果。 */
+export interface TestChatResult {
+  ok: boolean
+  account_id: string
+  model: string
+  text: string
+  truncated: boolean
+  ttfb_ms: number | null
+  elapsed_ms: number
+  input_tokens: number
+  output_tokens: number
+  /** 失败阶段：credential / rpm_limited / connect / stream；成功为 null。 */
+  stage: string | null
+  error_kind: string | null
+  error: string | null
+}
+
+/**
+ * 单号对话测试：钉住该号、**经 caio 自己的上游通道**发一条消息（同号同出口、报文规整与真实流量一致）。
+ * 会消耗该号真实额度；后端串行 + 受 RPM 闸门约束。
+ */
+export async function testChatAccount(id: string, model: string, prompt: string): Promise<TestChatResult> {
+  const response = await api.post<TestChatResult>(
+    `/accounts/${encodeURIComponent(id)}/test-chat`,
+    { model, prompt },
+    { timeout: 160_000 },
+  )
+  return response.data
+}
+
 /**
  * 账号可用模型清单（`GET /accounts/{id}/models/local`）。
  * **纯本地、零上游调用**（静态目录 × 档位支持 − 已学模型标记），可以随便点；

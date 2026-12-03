@@ -80,6 +80,51 @@ pub(super) fn delta_usage_json_impl(usage: &ChatUsage, output_tokens: u64, estim
     Value::Object(m)
 }
 
+// ── 报给客户端的上下文放大(热设置 `cursor_context_report_mult`)────────────────
+//
+// 2026-11-11 生产:估算口径(ASCII 4 字符/token、图片不计)只有 Cursor 账单真实上下文的约一半
+// (按请求开始时间对齐 48 对,真实/估算中位 1.9、p10 1.15)。Claude Code 按回包用量判断何时
+// 自动压缩,于是会话涨到 1000~2000 条消息也不压;Cursor 侧超过 1M 就服务端总结,下一轮接不上
+// 挂起的流就整段重铺、再总结,模型每轮只看到摘要,表现为反复「先修那 3 个测试…」。
+// 把报给客户端的总上下文按倍数放大,让客户端在 Cursor 上限之前自己压缩。
+
+static CONTEXT_REPORT_MULT_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(gw_core::config::CURSOR_CONTEXT_REPORT_MULT_DEFAULT.to_bits());
+
+/// 当前生效的上下文放大倍数(1~4)。
+pub(crate) fn context_report_mult() -> f64 {
+    f64::from_bits(CONTEXT_REPORT_MULT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 热调放大倍数;非法值(非有限数、不在 1~4)拒绝并保留当前值。
+pub(crate) fn set_context_report_mult(v: f64) -> Result<(), String> {
+    gw_core::config::validate_cursor_context_report_mult(v)?;
+    let old = CONTEXT_REPORT_MULT_BITS.swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    if old != v.to_bits() {
+        tracing::info!(mult = v, "cursor 报给客户端的上下文放大倍数已更新");
+    }
+    Ok(())
+}
+
+/// 报给客户端的用量:**估算口径**时把总上下文放大到 `mult` 倍,多出来的部分记成缓存读取。
+///
+/// - 只放大估算值。上游自报的用量是真实数,原样报。
+/// - 多出来的记成缓存读取,不记普通输入或缓存写:客户端算上下文是三项相加,放在哪一项都能
+///   触发压缩,缓存读取单价最低(约输入价 1/10),对客户账单影响最小;而且 Cursor 真实账单里
+///   上下文本来就绝大部分是缓存读取。
+/// - 只改给客户端的线上口径;入库的 `StreamItem::Usage` 用原值,caio 后台统计不变。
+pub(super) fn client_view_usage(usage: &ChatUsage, estimated: bool, mult: f64) -> ChatUsage {
+    if !estimated || !mult.is_finite() || mult <= 1.0 || usage.input_tokens == 0 {
+        return usage.clone();
+    }
+    let extra = (usage.input_tokens as f64 * (mult - 1.0)).round() as u64;
+    ChatUsage {
+        input_tokens: usage.input_tokens + extra,
+        cache_read_tokens: usage.cache_read_tokens.min(usage.input_tokens) + extra,
+        ..usage.clone()
+    }
+}
+
 /// 估算用量时,没命中的部分要不要报成缓存写:只有 **Claude 系**(Anthropic 对缓存写按
 /// 输入价 1.25 倍收)。grok / gpt / composer 等经 Cursor 的其它模型没有缓存写加价,
 /// 照旧按普通输入报(审查意见:否则这些模型的客户被按缓存写价多收)。
@@ -103,6 +148,123 @@ pub(crate) fn est_text_tokens(text: &str) -> u64 {
         }
     }
     ascii.div_ceil(4) + other
+}
+
+/// 按字数估 token(与 [`est_text_tokens`] 同口径:ASCII 4 字符/token,非 ASCII 1 字符/token)。
+pub(super) fn est_char_tokens(chars: usize, nonascii: usize) -> u64 {
+    (chars.saturating_sub(nonascii) as u64).div_ceil(4) + nonascii as u64
+}
+
+/// 一段流里「模型生成了多少」的计量:思考摘要字数 + 上游 `1.8 token_delta` 累计。
+///
+/// ## 为什么思考要单独计
+/// 2026-11-10 对账(20:37~21:17 三个最忙的号):CLI 形态没有 `1.14` 用量帧,报给客户端的
+/// 输出只数正文和工具参数,只有 Cursor 账单的 1/23~1/42;回包里看得见的思考摘要
+/// (同窗口 opus 约 6.1 万 token)一个字没计。思考是模型产出,**不论透不透传都计入**
+/// (没请求 thinking 时只是不下发,上游照样按它收费)。
+///
+/// ## 摘要不是全量
+/// Claude 给 Cursor 的思考是**摘要**,完整思考的 token 数我们拿不到。先只计摘要上线
+/// (cursor-outthink-20261110),再按账单标定出每个模型的系数,计费时摘要 × 系数
+/// (热设置 `cursor_thinking_mult`,见 [`default_thinking_mult`])。
+///
+/// ## `1.8 token_delta` 为什么只累计不计费
+/// 它是上游自报「本帧新生成的 token 数」,内建工具拼参数(参数不下发)时也在发,可能就是
+/// 账单输出的同口径计数。但还没和账单逐会话对上过,先只进日志(`cursor Run:输出计量`),
+/// 对账确认后再决定用不用。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GenTally {
+    pub thinking_chars: usize,
+    pub thinking_nonascii: usize,
+    /// `1.8.1` 之和(只认 > 0 的帧)。
+    pub token_delta_sum: u64,
+    pub token_delta_frames: u32,
+}
+
+impl GenTally {
+    /// 每帧调一次:`thinking` 是本帧思考增量(可空),`token_delta` 是 [`run::status_code`]。
+    pub(super) fn observe(&mut self, thinking: &str, token_delta: Option<u64>) {
+        if !thinking.is_empty() {
+            self.thinking_chars += thinking.chars().count();
+            self.thinking_nonascii += thinking.chars().filter(|c| !c.is_ascii()).count();
+        }
+        if let Some(n) = token_delta.filter(|n| *n > 0) {
+            self.token_delta_sum += n;
+            self.token_delta_frames += 1;
+        }
+    }
+
+    pub(super) fn thinking_tokens(&self) -> u64 {
+        est_char_tokens(self.thinking_chars, self.thinking_nonascii)
+    }
+}
+
+/// 思考系数的内置默认(热设置 `cursor_thinking_mult` 为空时用它):fable 系 2.67、其余 Claude 4。
+///
+/// 来历:Claude 给 Cursor 的思考是摘要,完整思考 token 数拿不到。2026-11-10 21:33 起约 15 分钟,
+/// 按 conversationId 把 Cursor 计费明细和「cursor Run:输出计量」日志逐会话对上 56 个,
+/// 系数 = (账单输出 − 正文与工具参数) ÷ 思考摘要,按模型加权:fable 4.4、opus 6.0、
+/// haiku 6.0、sonnet 13.8(只有 5 个会话);单会话从 1 到 60 都有,只能保证合计。
+/// 先按 fable 4、其余 6 上线(21:44),用户觉得偏高,定为乘 2/3:fable 2.67、其余 Claude 4
+/// (按标定数据,报出约为账单的三分之二)。
+/// 非 Claude(gpt / grok / composer 等)没有标定数据,不命中任何规则 = 1 倍。
+pub(crate) fn default_thinking_mult() -> Vec<gw_core::config::ThinkingMultRule> {
+    use gw_core::config::ThinkingMultRule;
+    vec![
+        ThinkingMultRule { model: "fable".into(), mult: 2.67 },
+        ThinkingMultRule { model: "claude".into(), mult: 4.0 },
+    ]
+}
+
+static THINKING_MULT: std::sync::LazyLock<std::sync::RwLock<Vec<gw_core::config::ThinkingMultRule>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(default_thinking_mult()));
+
+/// 热应用 `cursor_thinking_mult`(provider 的 `apply_hot_settings` 调用)。
+/// 空表 = 回内置默认;校验不过返回错误、保留上一份有效值。
+pub(crate) fn set_thinking_mult(rules: &[gw_core::config::ThinkingMultRule]) -> Result<(), String> {
+    gw_core::config::validate_cursor_thinking_mult(rules)?;
+    let next = if rules.is_empty() { default_thinking_mult() } else { rules.to_vec() };
+    let mut g = THINKING_MULT.write().unwrap_or_else(|e| e.into_inner());
+    if *g != next {
+        tracing::info!(rules = ?next, "cursor 思考系数已更新");
+        *g = next;
+    }
+    Ok(())
+}
+
+/// 当前生效的思考系数规则(回显到 /health 用)。
+pub(crate) fn thinking_mult_rules() -> Vec<gw_core::config::ThinkingMultRule> {
+    THINKING_MULT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 按规则表取倍数:模型名(小写)包含规则关键字(小写)即命中,第一条命中的生效,都不命中 = 1。
+pub(super) fn thinking_multiplier_with(model: &str, rules: &[gw_core::config::ThinkingMultRule]) -> f64 {
+    let m = model.trim().to_ascii_lowercase();
+    rules
+        .iter()
+        .find(|r| m.contains(&r.model.trim().to_ascii_lowercase()))
+        .map(|r| r.mult)
+        .unwrap_or(1.0)
+}
+
+/// 当前生效规则下这个模型的思考倍数。
+pub(super) fn thinking_multiplier(model: &str) -> f64 {
+    thinking_multiplier_with(model, &THINKING_MULT.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// 没有上游输出数时的自估输出:正文 + 思考摘要 × 思考系数(四舍五入)+ 工具参数(并行调用逐个合计)。
+/// `1.8` 生成计数不进这里(见 [`GenTally`])。系数由调用方按模型取([`thinking_multiplier`]),
+/// 这样本函数是纯函数,测试不碰进程全局。
+pub(super) fn estimate_output_tokens(
+    text_chars: usize,
+    text_nonascii: usize,
+    gen: &GenTally,
+    tool_calls: &[run::ToolCall],
+    thinking_mult: f64,
+) -> u64 {
+    est_char_tokens(text_chars, text_nonascii)
+        + (gen.thinking_tokens() as f64 * thinking_mult).round() as u64
+        + tool_calls.iter().map(tool_call_tokens).sum::<u64>()
 }
 
 /// 上游没给 `1.14` 用量时的回退估算(典型场景:**外部 tool_use 收口**)。

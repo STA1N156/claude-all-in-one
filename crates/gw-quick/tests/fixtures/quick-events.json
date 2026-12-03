@@ -1,0 +1,13 @@
+{
+  "text_turn": [
+    {"type":"text_delta","payload":{"delta":"无头普通问答已连通。"}},
+    {"type":"turn_usage","payload":{"input_tokens":4,"output_tokens":9,"cache_read_tokens":32,"cache_write_tokens":35,"resolved_model_id":"us.anthropic.claude-haiku-5-5"}},
+    {"type":"message_complete","payload":{}}
+  ],
+  "parallel_tool_calls": [
+    {"type":"tool_call","payload":{"tool_call_id":"call-alpha","tool_name":"connector__echo","arguments":{"params":{"name":"connector__echo","arguments":{"text":"alpha-104"},"_quickwork":{"tool_use_id":"upstream-metadata-only"}}},"timeout_ms":300000}},
+    {"type":"tool_call","payload":{"tool_call_id":"call-beta","tool_name":"connector__echo","arguments":{"params":{"name":"connector__echo","arguments":{"text":"beta-205"},"_quickwork":{"tool_use_id":"upstream-metadata-only"}}},"timeout_ms":300000}}
+  ],
+  "schema_call": {"type":"tool_call","payload":{"tool_call_id":"call-schema","tool_name":"fetch_tool_schemas","arguments":{"connector_ids":["mcp__echo"],"result_transport_version":1},"timeout_ms":300000}},
+  "permission_request": {"type":"permission_request","payload":{"action":"synthetic-fixture"}}
+}

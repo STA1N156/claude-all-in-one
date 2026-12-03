@@ -605,7 +605,7 @@ async fn finalize_usage_records_when_usage_present() {
         cache_creation_tokens: 7,
         ..Default::default()
     };
-    finalize_usage(Some(&dyn_sink), "acct-1", "claude-x", "sk-cust", Some(&usage), true).await;
+    finalize_usage(Some(&dyn_sink), "acct-1", "claude-x", "sk-cust", "yapi:u123", Some(&usage), true).await;
     let rows = sink.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].account_id, "acct-1");
@@ -616,13 +616,14 @@ async fn finalize_usage_records_when_usage_present() {
     assert_eq!(rows[0].cache_creation_tokens, 7, "cache_creation 不得丢失");
     assert!(rows[0].success);
     assert_eq!(rows[0].client_key_id, "sk-cust", "客户 key 应归属落库");
+    assert_eq!(rows[0].end_user, "yapi:u123", "终端用户应落库");
 }
 
 #[tokio::test]
 async fn finalize_usage_skips_when_no_usage() {
     let sink = fake_sink();
     let dyn_sink: Arc<dyn UsageSink> = sink.clone();
-    finalize_usage(Some(&dyn_sink), "acct-1", "m", "", None, true).await;
+    finalize_usage(Some(&dyn_sink), "acct-1", "m", "", "", None, true).await;
     assert_eq!(sink.rows.lock().unwrap().len(), 0, "无 usage 不应落库");
 }
 
@@ -630,7 +631,7 @@ async fn finalize_usage_skips_when_no_usage() {
 async fn finalize_usage_no_sink_is_noop() {
     // sink=None(库打开失败降级)→ 不 panic、不记录。
     let usage = ChatUsage::default();
-    finalize_usage(None, "acct-1", "m", "", Some(&usage), false).await;
+    finalize_usage(None, "acct-1", "m", "", "", Some(&usage), false).await;
 }
 
 #[tokio::test]
@@ -641,7 +642,7 @@ async fn finalize_usage_propagates_failure_flag() {
         output_tokens: 5,
         ..Default::default()
     };
-    finalize_usage(Some(&dyn_sink), "a", "m", "", Some(&usage), false).await;
+    finalize_usage(Some(&dyn_sink), "a", "m", "", "", Some(&usage), false).await;
     let rows = sink.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].success, "失败流应记 success=false");
@@ -1567,6 +1568,7 @@ async fn heal_retry_blocked_by_rpm_does_not_report_or_disable_account() {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
     let body = serde_json::json!({
@@ -1752,6 +1754,7 @@ fn instream_401_state(
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
     (st, acc)
@@ -1867,6 +1870,7 @@ async fn upstream_cut_stream_feeds_soft_drain_only() {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
     // 模拟 Kiro 掐流:payload 已出,provider 报 UpstreamCut 后仍合成完整 finale。
@@ -2020,6 +2024,7 @@ fn catalog_state_with_accounts(
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
 }
@@ -2199,6 +2204,7 @@ fn wire_state() -> Arc<WorkerState> {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
 }
@@ -2599,6 +2605,7 @@ async fn 选号失败在_openai_线缆上也换成_openai_错误体() {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
     let resp = chat_completions(
@@ -2683,6 +2690,7 @@ fn ci_wire_state() -> Arc<WorkerState> {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
 }
@@ -2870,7 +2878,10 @@ impl Provider for RefusingProvider {
     async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { Ok(vec![]) }
     async fn chat(&self, req: ChatRequest, ctx: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
         self.calls.lock().push(ctx.account.account_id.clone());
-        if req.body.to_string().contains("forbidden") {
+        if req.body.to_string().contains("partial") {
+            // 答到一半被分类器拦下:有正文,stop_reason=refusal 收尾(Kiro 已有正文时的形态)。
+            Ok(partial_refusal_stream())
+        } else if req.body.to_string().contains("forbidden") {
             let e = UpstreamError::content_filtered("CYBER", "The selected model cannot continue this conversation.");
             Ok(chat_stream(vec![Err(e)]))
         } else {
@@ -2910,16 +2921,21 @@ fn refusal_state(provider: Arc<RefusingProvider>) -> Arc<WorkerState> {
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
         group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
 }
 
-/// 恢复内置默认(observe),免得把 enforce 留给并行跑的其它测试。
+/// 恢复内置默认(observe),免得把 enforce 留给并行跑的其它测试。拒答暂停的配置随
+/// refusal_guard 一起恢复(storm_* 在同一段配置里),按用户的计数状态一并清掉。
 struct RefusalGuardRestore;
 impl Drop for RefusalGuardRestore {
     fn drop(&mut self) {
         let _ = gates::refusal_guard::set_config(&Default::default());
         gates::refusal_guard::reset_for_test();
+        gates::user_guard::reset_for_test();
+        gates::conv_refusal::reset_for_test();
+        gates::account_refusal::reset_for_test();
     }
 }
 
@@ -2928,6 +2944,11 @@ fn set_refusal_guard(mode: gw_core::config::refusal_guard::RefusalGuardMode, ret
         mode,
         retries,
         ttl_secs: 3600,
+        // 会话级拦截单独测(见 conv_refusal_blocks_model_switch_through_handle_chat)。
+        conv_mode: gw_core::config::refusal_guard::RefusalGuardMode::Off,
+        // 号级冷却单独测(见 account_refusal_cools_account_through_handle_chat)。
+        account_mode: gw_core::config::refusal_guard::RefusalGuardMode::Off,
+        ..Default::default()
     })
     .unwrap();
     gates::refusal_guard::reset_for_test();
@@ -3032,4 +3053,517 @@ async fn refusal_guard_observe_changes_nothing_on_the_wire() {
     let snap = gates::refusal_guard::snapshot(std::time::Instant::now());
     assert_eq!(snap["recorded_total"], 3, "observe 照常记账: {snap}");
     assert_eq!(snap["blocked_total"], 0);
+}
+
+/// 号级拒答冷却(2026-12-03):号被拒达到阈值就进冷却,之后的请求落到别的号上。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn account_refusal_cools_account_through_handle_chat() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    gates::refusal_guard::set_config(&RefusalGuardConfig {
+        mode: RefusalGuardMode::Off,
+        conv_mode: RefusalGuardMode::Off,
+        storm_mode: RefusalGuardMode::Off,
+        account_mode: RefusalGuardMode::Enforce,
+        account_threshold: 1,
+        account_window_secs: 1800,
+        account_cooldown_secs: 7200,
+        ..Default::default()
+    })
+    .unwrap();
+    gates::account_refusal::reset_for_test();
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let st = refusal_state(provider.clone());
+
+    let (status, _) = refusal_call(&st, "m", "forbidden account cooldown", false).await;
+    assert_ne!(status, StatusCode::OK, "上游拒答");
+    let refused_on = provider.calls.lock()[0].clone();
+    let snap = st.scheduler.status_snapshot();
+    let cooled: Vec<_> = snap.iter().filter(|a| a.reason == "refusal_cooldown").collect();
+    assert_eq!(cooled.len(), 1, "{snap:?}");
+    assert_eq!(cooled[0].account_id, refused_on);
+    assert!(cooled[0].cooldown_remaining_secs > 7000);
+
+    for i in 0..3 {
+        let before = provider.calls.lock().len();
+        let (status, _) = refusal_call(&st, "m", &format!("hello {i}"), false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(provider.calls.lock()[before], refused_on, "冷却中的号不再接单");
+    }
+}
+
+/// 会话级拦截(2026-11-29):同一会话被拒 2 次后,换模型也本地回拒答、不碰上游;
+/// 本地拦截不算新的拒答;别的会话照常。
+#[tokio::test]
+// 单线程测试运行时,跨 await 持同步锁不会死锁;锁的作用是和本模块单测串行。
+#[allow(clippy::await_holding_lock)]
+async fn conv_refusal_blocks_model_switch_through_handle_chat() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    gates::refusal_guard::set_config(&RefusalGuardConfig {
+        mode: RefusalGuardMode::Off,
+        conv_mode: RefusalGuardMode::Enforce,
+        conv_threshold: 2,
+        conv_ttl_secs: 3600,
+        account_mode: RefusalGuardMode::Off,
+        ..Default::default()
+    })
+    .unwrap();
+    gates::conv_refusal::reset_for_test();
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let st = refusal_state(provider.clone());
+    let text = format!("forbidden conv {}", "x".repeat(300));
+    for model in ["m", "m2"] {
+        let (status, body) = refusal_call(&st, model, &text, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.contains("暂停该会话"), "前两次是上游拒答: {body}");
+    }
+    assert_eq!(provider.calls.lock().len(), 2);
+    for model in ["m3", "m", "m4"] {
+        let (status, body) = refusal_call(&st, model, &text, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model}");
+        assert!(body.contains("暂停该会话"), "{model}: {body}");
+    }
+    assert_eq!(provider.calls.lock().len(), 2, "换模型也不得再碰上游");
+    let snap = gates::conv_refusal::snapshot(std::time::Instant::now());
+    assert_eq!(snap["recorded_total"], 2, "本地拦截不计入拒答: {snap}");
+    assert_eq!(snap["blocked_total"], 3, "{snap}");
+    let (status, _) = refusal_call(&st, "m", &format!("hello other {}", "y".repeat(300)), false).await;
+    assert_eq!(status, StatusCode::OK, "别的会话照常");
+}
+
+// ================= 按终端用户的批量检测接线(gates::user_guard,2026-11-20) =================
+
+/// 有正文、以 stop_reason=refusal 收尾的流(Kiro 已有正文时的分类器拒答形态)。
+fn partial_refusal_stream() -> gw_core::provider::ChatStream {
+    chat_stream(vec![
+        Ok(StreamItem::Sse(SseEvent::new(
+            "message_start",
+            serde_json::json!({"message":{"model":"m","usage":{"input_tokens":7}}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "content_block_start",
+            serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "content_block_delta",
+            serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"partial"}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new("content_block_stop", serde_json::json!({"index":0})))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "message_delta",
+            serde_json::json!({"delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new("message_stop", serde_json::json!({})))),
+    ])
+}
+
+/// 拒答记忆按 `mode`/`retries`,拒答暂停 enforce、阈值 `storm`;清掉按用户的计数。
+fn set_storm(mode: gw_core::config::refusal_guard::RefusalGuardMode, retries: u32, storm: u32) {
+    gates::refusal_guard::set_config(&gw_core::config::refusal_guard::RefusalGuardConfig {
+        mode,
+        retries,
+        ttl_secs: 3600,
+        storm_mode: gw_core::config::refusal_guard::RefusalGuardMode::Enforce,
+        storm_threshold: storm,
+        conv_mode: gw_core::config::refusal_guard::RefusalGuardMode::Off,
+        // 号级冷却单独测(见 account_refusal_cools_account_through_handle_chat)。
+        account_mode: gw_core::config::refusal_guard::RefusalGuardMode::Off,
+        ..Default::default()
+    })
+    .unwrap();
+    gates::refusal_guard::reset_for_test();
+    gates::user_guard::reset_for_test();
+}
+
+/// 共用 caio key 的下游请求;`end_user` 走 `x-gw-end-user` 头。
+async fn end_user_call(st: &Arc<WorkerState>, end_user: Option<&str>, text: &str, stream: bool) -> (StatusCode, String) {
+    let mut headers = HeaderMap::new();
+    headers.insert(crate::CLIENT_KEY_HEADER, axum::http::HeaderValue::from_static("sk-shared"));
+    if let Some(u) = end_user {
+        headers.insert(crate::END_USER_HEADER, axum::http::HeaderValue::from_str(u).unwrap());
+    }
+    let body = serde_json::json!({"model": "m", "stream": stream, "max_tokens": 1000,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]});
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle_chat(st.clone(), headers, body, Wire::Anthropic),
+    )
+    .await
+    .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn guard_message(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    v["error"]["message"].as_str().unwrap_or_default().to_string()
+}
+
+/// 拒答暂停:同一终端用户被拒到阈值 → 该用户**任何**请求都在入口回 400(带标记)、不碰上游;
+/// 同一个 caio key 下的别的用户照常;不带终端用户的请求再怎么被拒也**不按 key 暂停**
+/// (那会把整个下游站停掉)。
+#[tokio::test]
+// 单线程测试运行时,跨 await 持同步锁不会死锁;锁的作用是和本模块单测串行。
+#[allow(clippy::await_holding_lock)]
+async fn refusal_storm_pauses_only_that_end_user_through_handle_chat() {
+    use gw_core::config::refusal_guard::RefusalGuardMode;
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    set_storm(RefusalGuardMode::Observe, 1, 2);
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let st = refusal_state(provider.clone());
+
+    let (s1, _) = end_user_call(&st, Some("it:storm"), "forbidden one", false).await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "非流式零产出拒答");
+    let (s2, _) = end_user_call(&st, Some("it:storm"), "forbidden two", true).await;
+    assert_ne!(s2, StatusCode::OK, "流式零产出拒答");
+    let upstream = provider.calls.lock().len();
+    assert_eq!(upstream, 2);
+
+    let (s3, body) = end_user_call(&st, Some("it:storm"), "hello", false).await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "{body}");
+    let msg = guard_message(&body);
+    assert!(msg.starts_with("[GW-GUARD:refusal:") && msg.contains("【拒答警告】"), "{msg}");
+    assert_eq!(provider.calls.lock().len(), upstream, "暂停中不碰上游");
+    let (_, again) = end_user_call(&st, Some("it:storm"), "hello again", true).await;
+    // `[GW-GUARD:refusal:` 18 字节 + 8 位编号 + `]`。
+    assert_eq!(guard_message(&again).get(..27), msg.get(..27), "同一事件同一编号: {again}");
+
+    assert!(msg.contains("10 分钟") && !msg.contains("批量"), "拒答暂停的措辞: {msg}");
+    assert_eq!(end_user_call(&st, Some("it:other"), "hello", false).await.0, StatusCode::OK, "同 key 别的用户不受影响");
+    assert_eq!(end_user_call(&st, None, "hello", false).await.0, StatusCode::OK, "老口径不受影响");
+
+    // 不带终端用户:同一个 key 被拒很多次,也不会被暂停。
+    for i in 0..5 {
+        let (s, body) = end_user_call(&st, None, &format!("forbidden keyless {i}"), false).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(!body.contains("GW-GUARD"), "是上游拒答本身,不是暂停: {body}");
+    }
+    assert_eq!(end_user_call(&st, None, "hello keyless", false).await.0, StatusCode::OK, "不按客户 key 暂停");
+}
+
+/// 答到一半被拦(stop_reason=refusal)也算拒答:拒答记忆记成拒答(原样重发本地回拒答),
+/// 拒答暂停也数得到它。以前记成「拿到了回复」,两边都漏掉。
+#[tokio::test]
+// 单线程测试运行时,跨 await 持同步锁不会死锁;锁的作用是和本模块单测串行。
+#[allow(clippy::await_holding_lock)]
+async fn answered_refusal_counts_as_refusal() {
+    use gw_core::config::refusal_guard::RefusalGuardMode;
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    set_storm(RefusalGuardMode::Enforce, 0, 2);
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let st = refusal_state(provider.clone());
+
+    let (s, body) = end_user_call(&st, Some("it:partial"), "partial alpha", false).await;
+    assert_eq!(s, StatusCode::OK, "答到一半的拒答对客户仍是 200: {body}");
+    let before = provider.calls.lock().len();
+    let (s, body) = end_user_call(&st, Some("it:partial"), "partial alpha", false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("网关"), "拒答记忆本地回拒答: {body}");
+    assert_eq!(provider.calls.lock().len(), before, "原样重发不再碰上游");
+
+    let (s, _) = end_user_call(&st, Some("it:partial"), "partial beta", true).await;
+    assert_eq!(s, StatusCode::OK, "流式答到一半的拒答");
+    let (s, body) = end_user_call(&st, Some("it:partial"), "hello", false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(guard_message(&body).starts_with("[GW-GUARD:refusal:"), "两次答到一半的拒答就到了风暴阈值: {body}");
+}
+
+// ───── 2026-11-12:连接级故障的透明重试(UpstreamError::fresh_conn_retry) ─────
+
+/// 第几次 chat 交出什么流(超出脚本长度按最后一项)。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ConnScript {
+    /// 首项即带「可透明重试」标记的连接卡死。
+    DeadNow,
+    /// 静默 11 秒(超过 10 秒窥探窗,200 已提交)后连接卡死。
+    DeadAfterCommit,
+    /// 不带标记的普通 5xx。
+    PlainError,
+    /// 先出一个字,再连接卡死(provider 不会打标记;这里故意打上,验证 worker 也守住)。
+    ContentThenDead,
+    /// 正常回复。
+    Ok,
+    /// chat() 同步返回 TokenInvalid(新连接上第一下就 401)。
+    SyncTokenInvalid,
+    /// 首项即流内 TokenInvalid(cursor 401 的真实形态)。
+    InstreamTokenInvalid,
+    /// 开了文本块后上游 400 秒只发保活(每 10 秒一个),然后正常出字收尾。
+    KeepAliveThenReply,
+    /// 开了文本块后上游 400 秒什么都不发,然后才出字(早该被静默中止)。
+    SilentThenReply,
+}
+
+/// 开文本块 → `gap` 秒(期间按 `ka_every` 秒发上游保活,0 = 不发)→ 出「hi」正常收尾。
+fn long_gap_stream(gap: u64, ka_every: u64) -> gw_core::provider::ChatStream {
+    let head = vec![
+        Ok(StreamItem::Sse(SseEvent::new(
+            "message_start",
+            serde_json::json!({"message":{"model":"m","usage":{"input_tokens":7}}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "content_block_start",
+            serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "content_block_delta",
+            serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"x"}}),
+        ))),
+    ];
+    let middle = futures::stream::unfold(0u64, move |t| async move {
+        if ka_every == 0 {
+            if t >= gap {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(gap)).await;
+            return Some((None, gap));
+        }
+        if t >= gap {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(ka_every)).await;
+        Some((Some(Ok::<_, UpstreamError>(StreamItem::UpstreamKeepAlive)), t + ka_every))
+    })
+    .filter_map(|x| async move { x });
+    let tail = vec![
+        Ok(StreamItem::Sse(SseEvent::new(
+            "content_block_delta",
+            serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"hi"}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new("content_block_stop", serde_json::json!({"index":0})))),
+        Ok(StreamItem::Sse(SseEvent::new(
+            "message_delta",
+            serde_json::json!({"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        ))),
+        Ok(StreamItem::Sse(SseEvent::new("message_stop", serde_json::json!({})))),
+    ];
+    Box::pin(futures::stream::iter(head).chain(middle).chain(futures::stream::iter(tail)))
+}
+
+struct ConnRetryProvider {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    script: Vec<ConnScript>,
+}
+
+fn conn_dead_err() -> UpstreamError {
+    UpstreamError::new(UpstreamErrorKind::ServerError, "Cursor Run 连接没收到任何字节 30s(连接卡死)")
+        .as_fresh_conn_retry()
+}
+
+#[async_trait::async_trait]
+impl Provider for ConnRetryProvider {
+    fn family(&self) -> &'static str {
+        "cursor"
+    }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] {
+        &[]
+    }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> {
+        Ok(vec![])
+    }
+    async fn chat(&self, _: ChatRequest, _: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let step = self.script[n.min(self.script.len() - 1)];
+        Ok(match step {
+            ConnScript::DeadNow => chat_stream(vec![Err(conn_dead_err())]),
+            ConnScript::DeadAfterCommit => Box::pin(futures::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                Err(conn_dead_err())
+            })),
+            ConnScript::PlainError => chat_stream(vec![Err(UpstreamError::new(
+                UpstreamErrorKind::ServerError,
+                "普通上游 5xx",
+            ))]),
+            ConnScript::ContentThenDead => chat_stream(vec![
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "message_start",
+                    serde_json::json!({"message":{"model":"m","usage":{"input_tokens":7}}}),
+                ))),
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "content_block_start",
+                    serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+                ))),
+                Err(conn_dead_err()),
+            ]),
+            ConnScript::Ok => text_reply_stream(),
+            ConnScript::SyncTokenInvalid => {
+                return Err(UpstreamError::new(UpstreamErrorKind::TokenInvalid, "sync 401"))
+            }
+            ConnScript::InstreamTokenInvalid => chat_stream(vec![Err(UpstreamError::new(
+                UpstreamErrorKind::TokenInvalid,
+                "in-stream 401",
+            ))]),
+            ConnScript::KeepAliveThenReply => long_gap_stream(400, 10),
+            ConnScript::SilentThenReply => long_gap_stream(400, 0),
+        })
+    }
+    async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> {
+        Ok(account.clone())
+    }
+}
+
+async fn run_conn_script(script: Vec<ConnScript>, stream: bool) -> (StatusCode, String, usize, Arc<WorkerState>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Arc::new(ConnRetryProvider { calls: calls.clone(), script });
+    let (state, _) = instream_401_state(provider);
+    let response = handle_chat(
+        state.clone(),
+        HeaderMap::new(),
+        serde_json::json!({"model":"m","stream":stream,"max_tokens":10,
+            "messages":[{"role":"user","content":"probe"}]}),
+        Wire::Anthropic,
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    (
+        status,
+        String::from_utf8_lossy(&body).to_string(),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        state,
+    )
+}
+
+fn failure_count_of(st: &WorkerState) -> u32 {
+    st.scheduler
+        .status_snapshot()
+        .iter()
+        .find(|a| a.account_id == "a")
+        .map(|a| a.failure_count)
+        .unwrap()
+}
+
+/// 2026-11-24 Kiro 断流:上游长时间只发 `kiro:keep_alive`(还活着、在想)时,
+/// 不能被 300 秒静默上限误杀;客户端这边照样每 20 秒左右收到一个保活帧,不会自己断开。
+#[tokio::test(start_paused = true)]
+async fn 上游只发保活超过静默上限_不中止且下游仍有保活() {
+    let (status, body, calls, _) = run_conn_script(vec![ConnScript::KeepAliveThenReply], true).await;
+    assert_eq!(calls, 1);
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("upstream stalled"), "上游一直在发保活,不能判静默: {body}");
+    assert!(body.contains("\"text\":\"hi\""), "{body}");
+    assert!(body.contains("message_stop"), "{body}");
+    // 400 秒里下游保活(开着文本块 → 空 text_delta)应有 400/20 ≈ 20 个,至少 15 个。
+    let ka = body.matches("\"text\":\"\",\"type\":\"text_delta\"").count();
+    assert!(ka >= 15, "下游保活太少({ka}),客户端会按自己的空闲阈值断开: {body}");
+}
+
+/// 对照:上游真的一声不吭 400 秒 → 300 秒时照旧主动中止(护栏没被削弱)。
+#[tokio::test(start_paused = true)]
+async fn 上游真静默超过上限_照旧中止() {
+    let (status, body, _, _) = run_conn_script(vec![ConnScript::SilentThenReply], true).await;
+    assert_eq!(status, StatusCode::OK, "200 早已提交");
+    assert!(body.contains("upstream stalled"), "{body}");
+    assert!(!body.contains("\"text\":\"hi\""), "中止后不该再转发: {body}");
+}
+
+/// 窥探窗内(客户端连响应头都还没收到)连接卡死:同号新连接重来一次,客户端拿到正常 200,
+/// 号的健康不受影响。
+#[tokio::test]
+async fn 连接卡死_窥探期内透明重试成功() {
+    let (status, body, calls, st) = run_conn_script(vec![ConnScript::DeadNow, ConnScript::Ok], true).await;
+    assert_eq!(calls, 2, "首发 + 透明重试");
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"text\":\"hi\""), "{body}");
+    assert!(!body.contains("event: error"), "{body}");
+    assert_eq!(failure_count_of(&st), 0, "重试成功不扣账号健康");
+}
+
+/// 200 已提交(超过 10 秒窥探窗,客户端只收过保活帧)之后连接卡死:同样换新流接着转发。
+#[tokio::test(start_paused = true)]
+async fn 连接卡死_提交200后仍能透明重试() {
+    let (status, body, calls, st) =
+        run_conn_script(vec![ConnScript::DeadAfterCommit, ConnScript::Ok], true).await;
+    assert_eq!(calls, 2);
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"text\":\"hi\""), "{body}");
+    assert!(body.contains("message_stop"), "{body}");
+    assert!(!body.contains("event: error"), "{body}");
+    assert_eq!(failure_count_of(&st), 0);
+}
+
+/// 非流式请求同样透明重试。
+#[tokio::test]
+async fn 连接卡死_非流式透明重试成功() {
+    let (status, body, calls, st) = run_conn_script(vec![ConnScript::DeadNow, ConnScript::Ok], false).await;
+    assert_eq!(calls, 2);
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"hi\""), "{body}");
+    assert_eq!(failure_count_of(&st), 0);
+}
+
+/// 每个请求最多重试一次:第二次也卡死 → 错误交给客户端(按第二次的错误上报),不再发第三次。
+#[tokio::test]
+async fn 连接卡死_重试也失败_只重试一次() {
+    for stream in [true, false] {
+        let (status, _body, calls, st) = run_conn_script(vec![ConnScript::DeadNow], stream).await;
+        assert_eq!(calls, 2, "stream={stream}: 首发 + 一次透明重试,不能有第三次");
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(failure_count_of(&st), 1, "stream={stream}: 第二次的错误照常上报一次");
+    }
+    // 提交 200 之后的两次都卡死:同样只重试一次,客户端在流内拿到错误。
+    let (_status, body, calls, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async { run_conn_script(vec![ConnScript::DeadNow, ConnScript::DeadNow, ConnScript::Ok], true).await },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(!body.contains("\"text\":\"hi\""), "第三次不该发生: {body}");
+}
+
+/// 不带标记的错误:行为与改动前一致(不重试)。
+#[tokio::test]
+async fn 普通错误不透明重试() {
+    for stream in [true, false] {
+        let (status, _body, calls, _) = run_conn_script(vec![ConnScript::PlainError, ConnScript::Ok], stream).await;
+        assert_eq!(calls, 1, "stream={stream}");
+        assert_ne!(status, StatusCode::OK);
+    }
+}
+
+/// 已经给客户端发过内容之后,哪怕错误带了标记也不重试(客户会看到两份开头)。
+#[tokio::test]
+async fn 发过内容后不透明重试() {
+    let (status, body, calls, _) =
+        run_conn_script(vec![ConnScript::ContentThenDead, ConnScript::Ok], true).await;
+    assert_eq!(calls, 1);
+    assert_eq!(status, StatusCode::OK, "内容帧已提交 200");
+    assert!(body.contains("event: error"), "流内报错: {body}");
+    assert!(!body.contains("\"text\":\"hi\""), "{body}");
+}
+
+/// 200 已提交后透明重试,新连接上 chat() 同步回 401:这里没有刷新流程,不能按 TokenInvalid
+/// 上报把号永久禁掉(代码审查),按原来的连接错误收尾。
+#[tokio::test(start_paused = true)]
+async fn 提交后重试遇同步401_不禁号() {
+    let (status, body, calls, st) =
+        run_conn_script(vec![ConnScript::DeadAfterCommit, ConnScript::SyncTokenInvalid], true).await;
+    assert_eq!(calls, 2);
+    assert_eq!(status, StatusCode::OK, "200 早已提交");
+    assert!(body.contains("event: error"), "{body}");
+    let snap = st.scheduler.status_snapshot();
+    let a = snap.iter().find(|x| x.account_id == "a").unwrap();
+    assert!(!a.disabled, "不能因重试的 401 禁号: {}", a.reason);
+}
+
+/// 透明重试 → 流内 401 → 同号刷新重试(递归)→ 又连接卡死:连接级透明重试已经用过,
+/// 不能因为递归再来一次(代码审查)。一共 3 次上游调用。
+#[tokio::test]
+async fn 连接重试预算跨401刷新递归不清零() {
+    for stream in [true, false] {
+        let (status, _body, calls, _) = run_conn_script(
+            vec![ConnScript::DeadNow, ConnScript::InstreamTokenInvalid, ConnScript::DeadNow, ConnScript::Ok],
+            stream,
+        )
+        .await;
+        assert_eq!(calls, 3, "stream={stream}: 首发 + 连接重试 + 401 刷新重试,不能再有第 4 次");
+        assert_ne!(status, StatusCode::OK, "stream={stream}");
+    }
 }

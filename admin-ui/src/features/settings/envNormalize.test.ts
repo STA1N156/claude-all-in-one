@@ -28,6 +28,7 @@ describe('envNormalize form', () => {
       env_normalize_timezone: 'America/New_York',
     })
     expect(toggleFamily(edited, 'kiro', false).providers).toEqual(['claude-dario', 'cursor'])
+    expect(toggleFamily(edited, 'agy', true).providers).toEqual(['agy', 'claude-dario', 'cursor', 'kiro'])
   })
 
   it('校验规则与后端一致，非法值不提交', () => {

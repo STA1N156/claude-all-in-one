@@ -52,6 +52,28 @@ const MAX_DECODE_PIXELS: u64 = 100_000_000;
 /// 解码原始字节上限(base64 解码后,64MB)。超大输入同样直接回退,避免在巨型 buffer 上解码。
 const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
+/// 热设置 `image_*` → 压缩参数:只覆盖出现的键(缺键沿用当前值),kiro / cursor 共用这一份。
+/// 超出类型范围的数值饱和到上限,不静默截断(`5_000_000_000 as u32` 会回绕成 7 亿)。
+pub fn apply_settings(cfg: &mut ImageConfig, settings: &serde_json::Value) {
+    let num = |k: &str| settings.get(k).and_then(|v| v.as_u64());
+    let u32_of = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    if let Some(v) = settings.get("image_enabled").and_then(|v| v.as_bool()) {
+        cfg.enabled = v;
+    }
+    if let Some(v) = num("image_max_long_edge") {
+        cfg.max_long_edge = u32_of(v);
+    }
+    if let Some(v) = num("image_max_pixels_single") {
+        cfg.max_pixels_single = u32_of(v);
+    }
+    if let Some(v) = num("image_max_pixels_multi") {
+        cfg.max_pixels_multi = u32_of(v);
+    }
+    if let Some(v) = num("image_multi_threshold") {
+        cfg.multi_threshold = usize::try_from(v).unwrap_or(usize::MAX);
+    }
+}
+
 /// 图像压缩结果。
 struct ProcessedImage {
     /// 处理后(或回退的原始)base64 数据。

@@ -3,10 +3,14 @@ import { describe, expect, it } from 'vitest'
 import {
   BATCH_BLOCKED_KIND,
   REFUSAL_REPEAT_KIND,
+  REFUSAL_STORM_KIND,
+  SESSION_BLOCKED_KIND,
+  VOLUME_BLOCKED_KIND,
   clientErrorMessage,
   isBatchBlocked,
   isClassifierBlocked,
   isRefusalRepeat,
+  userGuardLabel,
 } from './errorKind'
 
 describe('isClassifierBlocked', () => {
@@ -53,5 +57,21 @@ describe('isRefusalRepeat', () => {
     expect(isRefusalRepeat({ error_kind: 'RefusalRepeat' })).toBe(true)
     expect(isRefusalRepeat({ error_kind: 'ContentFiltered' })).toBe(false)
     expect(isRefusalRepeat({ error_kind: null })).toBe(false)
+  })
+})
+
+describe('userGuardLabel', () => {
+  it('字面量与后端 gates::guard_notice::LOG_KIND_* 一致', () => {
+    expect(VOLUME_BLOCKED_KIND).toBe('VolumeBlocked')
+    expect(SESSION_BLOCKED_KIND).toBe('SessionBlocked')
+    expect(REFUSAL_STORM_KIND).toBe('RefusalStorm')
+  })
+  it('三类按用户拦截各有文案,其余为 null', () => {
+    expect(userGuardLabel({ error_kind: 'VolumeBlocked' })).toBe('logs.volumeBlocked')
+    expect(userGuardLabel({ error_kind: 'SessionBlocked' })).toBe('logs.sessionBlocked')
+    expect(userGuardLabel({ error_kind: 'RefusalStorm' })).toBe('logs.refusalStorm')
+    expect(userGuardLabel({ error_kind: 'BatchBlocked' })).toBeNull()
+    expect(userGuardLabel({ error_kind: 'toString' })).toBeNull()
+    expect(userGuardLabel({ error_kind: null })).toBeNull()
   })
 })

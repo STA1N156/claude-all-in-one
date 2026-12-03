@@ -52,6 +52,9 @@ pub(super) struct BuiltinXlate {
     pub(super) glob: Option<GlobTarget>,
     /// 内建子代理(exec `28`)→ 调用方自己的子代理工具。
     pub(super) task: Option<TaskTarget>,
+    /// 本请求环境块里的路径:用来认出服务端暂存文件(`agent-tools/…`,见
+    /// [`crate::workspace::CliPaths::is_server_scratch`]),它们留在网关内存,不翻成客户端读写。
+    pub(super) scratch: Option<crate::workspace::CliPaths>,
 }
 
 /// 内建子代理的翻译落点(2026-11-07 生产:fable 派「只读审查者」子代理,我们认不出就截断)。
@@ -152,6 +155,8 @@ pub(super) struct GrepTarget {
     pub(super) pattern_key: String,
     pub(super) path_key: Option<String>,
     pub(super) glob_key: Option<String>,
+    /// 工具 schema 里的全部参数名(其余 grep 选项只传工具认识的,见 [`Self::option_args`])。
+    pub(super) props: std::collections::BTreeSet<String>,
 }
 
 impl GrepTarget {
@@ -172,7 +177,52 @@ impl GrepTarget {
             pattern_key: pick(&["pattern", "regex", "query"])?,
             path_key: pick(&["path", "directory", "dir", "cwd"]),
             glob_key: pick(&["glob", "include", "file_pattern", "filePattern"]),
+            props: props.keys().cloned().collect(),
         })
+    }
+
+    /// 内建 grep 的其余选项 → 调用方搜索工具的参数(只传它 schema 里有的键;Claude Code 的
+    /// Grep 是 `output_mode` / `-B` / `-A` / `-C` / `-i` / `type` / `head_limit` / `multiline` /
+    /// `offset`,与 Cursor 的 `GrepArgs` 一一对应)。内容模式顺带要行号(`-n`),与 Cursor 内建
+    /// grep 的输出一致。
+    pub(super) fn option_args(&self, o: &run::GrepOpts) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let mut put = |keys: &[&str], v: Value| {
+            if let Some(k) = keys.iter().find(|k| self.props.contains(**k)) {
+                out.push(((*k).to_string(), v));
+            }
+        };
+        if let Some(m) = &o.output_mode {
+            put(&["output_mode"], json!(m));
+        }
+        if let Some(n) = o.context_before {
+            put(&["-B", "context_before"], json!(n));
+        }
+        if let Some(n) = o.context_after {
+            put(&["-A", "context_after"], json!(n));
+        }
+        if let Some(n) = o.context {
+            put(&["-C", "context"], json!(n));
+        }
+        if let Some(b) = o.case_insensitive {
+            put(&["-i", "case_insensitive", "ignore_case"], json!(b));
+        }
+        if let Some(t) = &o.file_type {
+            put(&["type"], json!(t));
+        }
+        if let Some(n) = o.head_limit {
+            put(&["head_limit"], json!(n));
+        }
+        if let Some(b) = o.multiline {
+            put(&["multiline"], json!(b));
+        }
+        if let Some(n) = o.offset {
+            put(&["offset"], json!(n));
+        }
+        if o.output_mode.as_deref() == Some("content") {
+            put(&["-n"], json!(true));
+        }
+        out
     }
 }
 
@@ -214,19 +264,157 @@ pub(super) fn terminal_is_powershell(tools: &[run::ToolDef], name: &str) -> bool
 }
 
 /// 没有搜索工具时把内建 grep 退化成终端命令(按终端类型)。
-pub(super) fn grep_command(pattern: &str, path: Option<&str>, glob: Option<&str>, powershell: bool) -> String {
+///
+/// Cursor 内建 grep 是 **ripgrep 语义**,终端命令必须对齐,否则同一个搜索永远空手而归、
+/// 模型换个说法再调还是被翻成同一条命令,原样死循环(2026-11-10 生产:Claude Code 用户
+/// `--include='*.{py,md,sh,service}'` + `'KEYWORD|宣讲|keyword'`,文件里明明有,连续 4 次空输出):
+/// - 模式里的 `|`、`+`、`?`、`()` 是正则语法 → grep 要 `-E`(基本正则里 `|` 是普通字符);
+/// - glob 的 `{a,b}` 是 ripgrep 语法,grep 的 `--include` 不认 → 展开成多个 `--include`;
+///   `--include` 只比文件名,带目录的 glob(`src/**/*.rs`)取最后一段;`!` 开头 = 排除;
+/// - 没搜到时 grep 什么都不输出,模型分不清「没有」和「命令坏了」→ 补一句 `No matches found`
+///   (ripgrep 工具的原话);grep 出错(退出码 2)不补,照常报错。
+pub(super) fn grep_command(
+    pattern: &str,
+    path: Option<&str>,
+    glob: Option<&str>,
+    opts: &run::GrepOpts,
+    powershell: bool,
+) -> String {
     let path = path.unwrap_or(".");
+    let mode = opts.output_mode.as_deref().unwrap_or("content");
+    let ignore_case = opts.case_insensitive == Some(true);
+    // 上下文行:单独给的前后行优先,其次两边同值的 context。
+    let before = opts.context_before.or(opts.context);
+    let after = opts.context_after.or(opts.context);
+    // 只剩目录、没有文件名部分的 glob(`src/`)按文件名过滤不了,丢掉(= 不过滤)。
+    let globs: Vec<String> = glob
+        .map(expand_braces)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| !file_name_glob(g.trim_start_matches('!')).is_empty())
+        .collect();
     if powershell {
-        let include = glob.map(|g| format!(" -Include {}", ps_quote(g))).unwrap_or_default();
+        let (inc, exc): (Vec<_>, Vec<_>) = globs.iter().partition(|g| !g.starts_with('!'));
+        let list = |v: &[&String]| {
+            v.iter()
+                .map(|g| ps_quote(file_name_glob(g.trim_start_matches('!'))))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let include = if inc.is_empty() { String::new() } else { format!(" -Include {}", list(&inc)) };
+        let exclude = if exc.is_empty() { String::new() } else { format!(" -Exclude {}", list(&exc)) };
+        // Select-String 默认不分大小写,ripgrep 默认区分 → 没要求忽略大小写就加 -CaseSensitive。
+        let case = if ignore_case { "" } else { " -CaseSensitive" };
+        // 上下文行只在内容模式下有意义(文件名 / 计数模式不带)。
+        let context = match (before, after) {
+            (None, None) => String::new(),
+            _ if matches!(mode, "files_with_matches" | "count") => String::new(),
+            (b, a) => format!(" -Context {},{}", b.unwrap_or(0), a.unwrap_or(0)),
+        };
+        let tail = if mode == "files_with_matches" { " -List | Select-Object -ExpandProperty Path" } else { "" };
         format!(
-            "Get-ChildItem -LiteralPath {} -Recurse -File{include} -ErrorAction SilentlyContinue | Select-String -Pattern {}",
+            "$r = Get-ChildItem -LiteralPath {} -Recurse -File{include}{exclude} -ErrorAction SilentlyContinue | Select-String -Pattern {}{case}{context}{tail}; if ($r) {{ $r }} else {{ 'No matches found' }}",
             ps_quote(path),
             ps_quote(pattern)
         )
     } else {
-        let include = glob.map(|g| format!(" --include={}", posix_quote(g))).unwrap_or_default();
-        format!("grep -rn{include} -- {} {}", posix_quote(pattern), posix_quote(path))
+        let mut filters = String::new();
+        for g in &globs {
+            let (flag, g) = match g.strip_prefix('!') {
+                Some(rest) => ("--exclude", rest),
+                None => ("--include", g.as_str()),
+            };
+            filters.push_str(&format!(" {flag}={}", posix_quote(file_name_glob(g))));
+        }
+        // 输出模式:files_with_matches → -l,count → -c,其余(content)带行号。
+        let m = match mode {
+            "files_with_matches" => "l",
+            "count" => "c",
+            _ => "n",
+        };
+        let i = if ignore_case { "i" } else { "" };
+        let flags = format!("-r{m}{i}E");
+        let mut context = String::new();
+        if m == "n" {
+            if let Some(n) = before {
+                context.push_str(&format!(" -B {n}"));
+            }
+            if let Some(n) = after {
+                context.push_str(&format!(" -A {n}"));
+            }
+        }
+        format!(
+            "grep {flags}{context}{filters} -- {} {} || {{ [ $? -eq 1 ] && echo 'No matches found'; }}",
+            posix_quote(pattern),
+            posix_quote(path)
+        )
     }
+}
+
+/// glob 展开花括号(`*.{py,md}` → `*.py`、`*.md`;可嵌套)。没有花括号或括号不配对 → 原样一个。
+/// 展开结果封顶 [`MAX_GLOB_EXPANSION`] 个,防止病态输入撑爆命令行。
+fn expand_braces(glob: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    expand_into(glob, &mut out);
+    out.truncate(MAX_GLOB_EXPANSION);
+    out
+}
+
+const MAX_GLOB_EXPANSION: usize = 32;
+
+fn expand_into(glob: &str, out: &mut Vec<String>) {
+    if out.len() >= MAX_GLOB_EXPANSION {
+        return;
+    }
+    let Some((open, close)) = first_brace_group(glob) else {
+        out.push(glob.to_string());
+        return;
+    };
+    let (head, inner, tail) = (&glob[..open], &glob[open + 1..close], &glob[close + 1..]);
+    for alt in split_top_level_commas(inner) {
+        expand_into(&format!("{head}{alt}{tail}"), out);
+    }
+}
+
+/// 第一个配对的 `{...}`(字节下标)。`{` 与 `,`/`}` 都是 ASCII,按字节扫不会切坏 UTF-8。
+fn first_brace_group(s: &str) -> Option<(usize, usize)> {
+    let open = s.find('{')?;
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// grep 的 `--include` / PowerShell 的 `-Include` 只比**文件名**:带目录的 glob 取最后一段。
+fn file_name_glob(g: &str) -> &str {
+    g.rsplit('/').next().unwrap_or(g)
 }
 
 /// 内建写文件调用的翻译落点。
@@ -330,6 +518,16 @@ pub(super) fn write_alias_tooldef(a: &WriteAlias) -> run::ToolDef {
 }
 
 impl BuiltinXlate {
+    pub(super) fn with_scratch(mut self, paths: crate::workspace::CliPaths) -> Self {
+        self.scratch = Some(paths);
+        self
+    }
+
+    /// 服务端暂存文件(客户磁盘上没有;见 [`Self::scratch`])。
+    pub(super) fn is_server_scratch(&self, path: &str) -> bool {
+        self.scratch.as_ref().is_some_and(|p| p.is_server_scratch(path))
+    }
+
     pub(super) fn from_tools(tools: &[run::ToolDef]) -> Self {
         let redirects = capability_redirects(tools);
         let find = |cap: &str, keys: &[&str]| -> Option<(String, String)> {
@@ -461,6 +659,8 @@ impl BuiltinXlate {
             web_fetch: find("查网页", &["url", "uri", "link", "href"]),
             glob: GlobTarget::from_tools(tools),
             task: TaskTarget::from_tools(tools),
+            // 环境块路径由调用方另行设置(见 [`Self::with_scratch`])。
+            scratch: None,
             edit_tool: edit_tool_name(tools),
         }
     }
@@ -488,31 +688,92 @@ pub(super) fn edit_tool_name(tools: &[run::ToolDef]) -> Option<String> {
     })
 }
 
-/// 模型调了 Cursor 内建的局部替换(StrReplace)时的拒绝理由。
+/// 模型调了 Cursor 内建的局部替换(StrReplace)/ 写文件(Write)时的拒绝理由。
 ///
-/// 内建 StrReplace 的流程是:界面帧 `.12`(只带替换片段)→ exec 读原文件 → 服务端替换后
-/// exec 写全文。我们拿不到客户磁盘上的原文件,读只能拒绝;理由里点名调用方自己的编辑
-/// 工具,模型在**同一轮**里改用它(工具名按注册口径:CLI 形态裸名,IDE 形态带命名空间)。
-pub(super) fn edit_reject_reason(x: &BuiltinXlate, bare: bool) -> String {
-    match &x.edit_tool {
-        Some(t) => {
-            let name = if bare {
-                t.clone()
-            } else {
-                format!("{}-{t}", run::TOOL_NS)
-            };
-            format!(
-                "The built-in StrReplace/edit tool is not available in this environment and \
-                 the file was NOT modified. To change part of an existing file, call `{name}` \
-                 with the exact old text and the new text. Never rewrite a whole existing file \
-                 with only the changed lines."
-            )
+/// 内建编辑的流程是:界面帧 `.12` → exec 读原文件 → 服务端改完后 exec 写全文。我们拿不到客户
+/// 磁盘上的原文件,读只能拒绝;理由里点名调用方自己的工具,模型在**同一轮**里改用它。
+///
+/// 要同时点名写文件工具:模型也用内建编辑**新建**文件(2026-11-10 生产:fable 建新模块被拒,
+/// 理由只指向编辑工具,而编辑工具改不了不存在的文件)。
+///
+/// **CLI 形态要写明真实调用方式**(2026-11-10 生产):模型的函数清单里只有 Cursor 自带工具和
+/// `GetDynamicTools` / `CallDynamicTool`,我们的工具是 `claude-local` 命名空间下的动态工具。
+/// 只说「call `write`」,模型以为 write 在别处、先去调 GetDynamicTools 查,绕一圈(还撞上过
+/// 排水段误判,掐成空回复)。所以直接给出 CallDynamicTool 的写法与写文件的参数名。
+/// IDE 形态的注册名是 `gwtools-<name>`,维持原说法。
+pub(super) fn edit_reject_reason(x: &BuiltinXlate, cli: bool) -> String {
+    let mut out = String::from(
+        "The built-in Write/StrReplace/edit tools cannot access files in this environment, so the file was NOT modified.",
+    );
+    let write = write_call(x);
+    let edit = x.edit_tool.as_deref();
+    if write.is_none() && edit.is_none() {
+        out.push_str(" Use the provided tools to edit the file.");
+        return out;
+    }
+    if cli {
+        let dynamic = |name: &str| {
+            format!("`CallDynamicTool` with namespace `{MCP_NAMESPACE}` and toolName `{name}`")
+        };
+        if let Some((name, path_key, content_key)) = &write {
+            out.push_str(&format!(
+                " To create a new file or replace a whole file, call {} with arguments `{path_key}` (absolute path) and `{content_key}` (the full file content).",
+                dynamic(name)
+            ));
         }
-        None => "The built-in StrReplace/edit tool is not available in this environment and \
-                 the file was NOT modified. Use the provided tools to edit the file."
-            .to_string(),
+        if let Some(e) = edit {
+            out.push_str(&format!(
+                " To change part of an existing file, call {} with the file path, the exact old text and the new text. \
+                 Never rewrite a whole existing file with only the changed lines.",
+                dynamic(e)
+            ));
+        }
+        out.push_str(" You do not need to call GetDynamicTools first.");
+    } else {
+        let qualify = |t: &str| format!("{}-{t}", run::TOOL_NS);
+        if let Some((name, ..)) = &write {
+            out.push_str(&format!(
+                " To create a new file or replace a whole file, call `{}` with the full content.",
+                qualify(name)
+            ));
+        }
+        if let Some(e) = edit {
+            out.push_str(&format!(
+                " To change part of an existing file, call `{}` with the exact old text and the new text. \
+                 Never rewrite a whole existing file with only the changed lines.",
+                qualify(e)
+            ));
+        }
+    }
+    out
+}
+
+/// 动态工具的命名空间(CLI 形态 mcp_tools 目录里的 provider,见 `cli::MCP_PROVIDER_CLAUDE_LOCAL`)。
+const MCP_NAMESPACE: &str = crate::cli::MCP_PROVIDER_CLAUDE_LOCAL;
+
+/// 调用方写文件工具在模型那边的 `(名字, 路径参数名, 内容参数名)`:有写文件工具用它,
+/// 只有编辑工具时是补位的 `write` 别名(别名的内容参数固定叫 `content`)。
+fn write_call(x: &BuiltinXlate) -> Option<(String, String, String)> {
+    match x.write_file.as_ref()? {
+        WriteFileTarget::Direct { name, path_key, content_key } => {
+            Some((name.clone(), path_key.clone(), content_key.clone()))
+        }
+        WriteFileTarget::Alias(a) => {
+            Some((WRITE_ALIAS_NAME.to_string(), a.path_key.clone(), "content".to_string()))
+        }
     }
 }
+
+/// 一个要下发给客户端的调用,参数里提到了服务端暂存目录(`{home}/.cursor/projects/`)。
+pub(super) fn mentions_scratch(tc: &run::ToolCall, x: &BuiltinXlate) -> bool {
+    let Some(p) = &x.scratch else { return false };
+    let prefix = format!("{}/.cursor/projects/", p.home);
+    tc.args.iter().any(|(_, v)| match v {
+        Value::String(s) => s.contains(&prefix),
+        other => other.to_string().contains(&prefix),
+    })
+}
+
 
 /// 把一次已解出参数的内建调用翻译成调用方工具的 [`run::ToolCall`]。
 /// 转换表里没有对应工具 → `None`(调用方落回收口 + 纠偏)。
@@ -554,7 +815,7 @@ pub(super) fn translate_builtin(bc: run::BuiltinCall, x: &BuiltinXlate) -> Optio
         }
         // 内建搜内容:调用方有自己的搜索工具就翻到它上面(参数键认自 schema);
         // 没有才退化成终端命令,按终端类型拼。
-        run::BuiltinCall::Grep { id, pattern, path, glob } => {
+        run::BuiltinCall::Grep { id, pattern, path, glob, opts } => {
             if let Some(g) = &x.grep {
                 let mut args = vec![(g.pattern_key.clone(), Value::String(pattern))];
                 if let (Some(k), Some(p)) = (&g.path_key, path) {
@@ -563,9 +824,10 @@ pub(super) fn translate_builtin(bc: run::BuiltinCall, x: &BuiltinXlate) -> Optio
                 if let (Some(k), Some(gl)) = (&g.glob_key, glob) {
                     args.push((k.clone(), Value::String(gl)));
                 }
+                args.extend(g.option_args(&opts));
                 return Some(run::ToolCall { id: mkid(id), name: g.name.clone(), args });
             }
-            let command = grep_command(&pattern, path.as_deref(), glob.as_deref(), x.terminal_powershell);
+            let command = grep_command(&pattern, path.as_deref(), glob.as_deref(), &opts, x.terminal_powershell);
             translate_builtin(run::BuiltinCall::Terminal { id, command, cwd: None }, x)
         }
         // 内建列目录:按终端类型拼命令。
@@ -581,7 +843,8 @@ pub(super) fn translate_builtin(bc: run::BuiltinCall, x: &BuiltinXlate) -> Optio
         run::BuiltinCall::ReadFile { id, path, offset, limit } => {
             // `/assets/` 是服务端推来的附件(见 AssetStore),客户端磁盘上没有:
             // 翻成客户端 Read 只会得到「文件不存在」。留给随后的 exec 读帧从资产库回图。
-            if path.starts_with("/assets/") {
+            // 服务端暂存文件(agent-tools/…)同理:在网关内存里,不在客户磁盘上。
+            if path.starts_with("/assets/") || x.is_server_scratch(&path) {
                 return None;
             }
             let (name, key) = x.read_file.clone()?;
@@ -653,6 +916,10 @@ pub(super) fn translate_builtin(bc: run::BuiltinCall, x: &BuiltinXlate) -> Optio
         }
         // 内建写文件(exec `write_args`):双参数(路径 + 服务端算好的完整内容),整文件覆写。
         // ⚠️ 界面帧 `.12` 不走这里:那是编辑帧,局部替换时内容只是片段(见 `run::edit_call_path`)。
+        // 服务端往暂存目录推的写入绝不能落到客户机器上(2026-11-10 生产:写出了
+        // `/home/iiap/.cursor/projects/agent-tools/*.txt`)。流里先按暂存写入存内存;
+        // 存不了(无请求流可回执)时走到这里也不翻译,落回拒绝/收口。
+        run::BuiltinCall::WriteFile { ref path, .. } if x.is_server_scratch(path) => None,
         run::BuiltinCall::WriteFile { id, path, content } => match x.write_file.as_ref()? {
             WriteFileTarget::Direct {
                 name,

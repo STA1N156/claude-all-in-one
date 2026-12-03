@@ -1,17 +1,20 @@
 import { useState } from 'react'
-import { HeartPulse, ListChecks, Pencil, RefreshCw, Trash2 } from 'lucide-react'
+import { HeartPulse, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TD, TR } from '@/components/ui/table'
 import { GroupChip } from '@/features/groups/components/GroupChip'
+import type { WindowCost } from '@/features/usage/types'
 import { useI18n } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
+import { cn, formatCompact, formatUsd as formatUsdCents } from '@/lib/utils'
 
 import {
   creditGap,
   deriveAccountStatus,
+  deriveAccountTier,
+  deriveConcurrency,
   formatCredits,
   formatMarkTtl,
   formatUsd,
@@ -20,10 +23,12 @@ import {
   onDemandState,
   priorityToTier,
   providerTabLabel,
+  quotaKindForProvider,
   rpmLevel,
   type QuotaKind,
 } from '../lib'
-import type { AccountRow, AccountRuntimeEntry } from '../types'
+import type { AccountRow, AccountRuntimeEntry, QuotaWindow } from '../types'
+import { impliedFullValue, windowCostKey, windowScope } from '../window-cost'
 import { AccountStatusBadge } from './AccountStatusBadge'
 
 /** 行内小图标按钮的统一样式（编辑铅笔 / 删除等）。 */
@@ -46,6 +51,8 @@ interface AccountTableRowProps {
   showOnDemand: boolean
   /** 全时段日志累计积分(仅 kiro 行;undefined = 未查到/非 kiro,不显示对账)。 */
   loggedCredits: number | undefined
+  /** 额度窗口按 API 标准价折算结果(整页共用一张表,按 windowCostKey 取本行);undefined = 未查到。 */
+  windowCosts?: Map<string, WindowCost>
   /** 本行是否有进行中的 mutation（按钮置灰防连点）。 */
   busy: boolean
   onToggleDisabled: (row: AccountRow) => void
@@ -57,6 +64,10 @@ interface AccountTableRowProps {
   onViewModels: (row: AccountRow) => void
   /** 打开超额额度设置弹窗。 */
   onEditOnDemand: (row: AccountRow) => void
+  /** 打开单号对话测试弹窗（所有 provider）。 */
+  onTestChat: (row: AccountRow) => void
+  /** 打开「使用重置卡」确认弹窗（仅 codex 且有卡时渲染入口）。 */
+  onResetCredit: (row: AccountRow) => void
 }
 
 export function AccountTableRow({
@@ -67,6 +78,7 @@ export function AccountTableRow({
   quotaKind,
   showOnDemand,
   loggedCredits,
+  windowCosts,
   busy,
   onToggleDisabled,
   onEdit,
@@ -75,11 +87,15 @@ export function AccountTableRow({
   onRefresh,
   onViewModels,
   onEditOnDemand,
+  onTestChat,
+  onResetCredit,
 }: AccountTableRowProps) {
   const { t } = useI18n()
   const [confirmingDelete, setConfirmingDelete] = useState(false)
 
   const failureCount = runtime?.status.failure_count ?? 0
+  const resetCredits = runtime?.online ? (runtime.status.quota?.reset_credits ?? null) : null
+  const accountTier = deriveAccountTier(row, runtime)
   // (账号,模型) 不可用标记:号整体"正常"但被上游逐模型拒绝(INVALID_MODEL_ID)时,
   // 状态徽章旁必须能看出"半死",否则面板上显示正常却不吃流量(2026-08-10 排障实录)。
   const modelMarks = runtime?.online === true ? (runtime.status.model_unavailable ?? []) : []
@@ -93,6 +109,11 @@ export function AccountTableRow({
       modelMarks.length > 0)
   /** 并发列只在 worker 在线上报时显示「空闲/上限」，否则回落到配置值。 */
   const hasLivePermits = runtimeState === 'ready' && runtime !== undefined && runtime.online
+  const concurrency = deriveConcurrency(row, runtime, runtimeState)
+  const concurrencyTitle = [
+    t('table.concurrencyHint'),
+    ...concurrency.anomalyReasons.map((reason) => t(`accounts.concurrency.${reason}`)),
+  ].join('\n')
   /**
    * 成员边（决定谁能用它 + 组内排第几）。
    * `undefined` = 旧缓存响应还没带这个字段（**未知**，不是"没有"）——此时显示 —，
@@ -228,27 +249,130 @@ export function AccountTableRow({
       <TD className="text-right">
         {(() => {
           if (runtimeState === 'loading') return <Skeleton className="ml-auto h-4 w-16" />
-          if (quotaKind === 'none') {
+          // 口径按**这一行自己的 provider** 定,而不是按 tab:「全部」tab 的表头随第一个有号的
+          // provider(通常是 kiro=积分),以前 agy 行在这里被当积分渲染成「剩余/上限」,
+          // 而切到反重力 tab 又整列「—」(2026-11-15 用户报障)。
+          const rowQuotaKind: QuotaKind = row.provider ? quotaKindForProvider(row.provider) : quotaKind
+          if (rowQuotaKind === 'none') {
             return <span className="text-muted-foreground">—</span>
           }
           const quota = runtime?.online ? runtime.status.quota : undefined
+          const tierBadge = accountTier && (
+            <Badge
+              variant={accountTier === 'FREE' ? 'destructive' : 'success'}
+              className="mr-1.5"
+            >
+              {accountTier}
+            </Badge>
+          )
 
-          if (quotaKind === 'windows') {
+          if (rowQuotaKind === 'windows') {
             // ccmax:只展示利用率窗口;Anthropic 无只读用量接口,须先跑过流量才有数。
             if (!quota?.windows || quota.windows.length === 0) {
-              return <span className="text-muted-foreground">—</span>
+              return <>{tierBadge}<span className="text-muted-foreground">—</span></>
             }
-            return (
-              <span className="tabular-nums" title={quota.label ?? undefined}>
-                {quota.windows.map((w, i) => (
-                  <span key={w.label}>
-                    {i > 0 && <span className="text-muted-foreground"> · </span>}
-                    <span className="text-muted-foreground">{w.label} </span>
-                    <span className={cn('font-medium', w.percent_used >= 90 && 'text-destructive')}>
-                      {Math.round(w.percent_used)}%
+            // agy 的额度分池:Gemini(5h/周)、Pro 号独立的 Argon(只有周)、Claude/GPT(5h/周)。
+            // 我们只路由 Gemini 系:行内逐池一行列 Gemini 与 Argon,Claude/GPT 放悬停提示。
+            const isAgy = row.provider === 'agy'
+            const shown = isAgy
+              ? quota.windows.filter((w) => !w.label.startsWith('Claude'))
+              : quota.windows
+            const visible = shown.length > 0 ? shown : quota.windows
+            const costOf = (w: QuotaWindow) =>
+              windowCosts?.get(windowCostKey(row.account_id, w.label))
+            // 悬停明细:每个窗口的利用率、重置时间,有折算结果时再附金额与「整个窗口约值」。
+            const windowDetail = (w: QuotaWindow): string => {
+              const parts = [`${w.label} ${t('table.windowUsed')} ${w.percent_used}%`]
+              if (w.reset_at) {
+                parts.push(`${t('table.windowReset')} ${new Date(w.reset_at * 1000).toLocaleString()}`)
+              }
+              const c = costOf(w)
+              if (c) {
+                parts.push(
+                  t('table.windowCost', {
+                    requests: formatCompact(c.requests),
+                    input: formatCompact(c.input_tokens),
+                    hit: formatCompact(c.real_cache_read_tokens),
+                    output: formatCompact(c.output_tokens),
+                    real: formatUsdCents(c.cost_real_usd),
+                    billed: formatUsdCents(c.cost_billed_usd),
+                  }),
+                )
+                const full = impliedFullValue(c.cost_real_usd, w.percent_used)
+                parts.push(
+                  full !== null
+                    ? t('table.windowFullValue', { full: formatUsdCents(full) })
+                    : t('table.windowNoEstimate'),
+                )
+                if (c.unpriced_requests > 0) {
+                  parts.push(t('table.windowUnpriced', { n: formatCompact(c.unpriced_requests) }))
+                }
+              }
+              return parts.join(' · ')
+            }
+            const anyCost = quota.windows.some((w) => costOf(w) !== undefined)
+            const title = [quota.label, ...quota.windows.map(windowDetail), anyCost && t('table.windowCostNote')]
+              .filter(Boolean)
+              .join('\n')
+            const pct = (w: QuotaWindow) => (
+              <span className={cn('font-medium', w.percent_used >= 90 && 'text-destructive')}>
+                {Math.round(w.percent_used)}%
+              </span>
+            )
+            // 声明了窗口范围(能按标准价折算)的号逐窗口一行并附金额:agy 各池、Codex 的 5h/周。
+            const stacked = isAgy || visible.some((w) => windowScope(w) !== null)
+            if (!stacked) {
+              // dario/ccmax:一行内并列,行为不变。
+              return (
+                <span className="tabular-nums" title={title || undefined}>
+                  {tierBadge}
+                  {visible.map((w, i) => (
+                    <span key={`${i}-${w.label}`}>
+                      {i > 0 && <span className="text-muted-foreground"> · </span>}
+                      <span className="text-muted-foreground">
+                        {w.label} {t('table.windowUsed')}{' '}
+                      </span>
+                      {pct(w)}
                     </span>
+                  ))}
+                </span>
+              )
+            }
+            // 每个窗口一行,附两个口径:已耗(本窗口按 API 标准价累计)与估总(已耗 ÷ 已用% × 100)。
+            return (
+              <span
+                className="inline-flex flex-col items-end gap-0.5 tabular-nums"
+                title={title || undefined}
+              >
+                {visible.map((w, i) => {
+                  const c = costOf(w)
+                  const full = c ? impliedFullValue(c.cost_real_usd, w.percent_used) : null
+                  return (
+                    <span key={`${i}-${w.label}`} className="whitespace-nowrap">
+                      {i === 0 && tierBadge}
+                      <span className="text-muted-foreground">
+                        {w.label} {t('table.windowUsed')}{' '}
+                      </span>
+                      {pct(w)}
+                      {c && (
+                        <span className="text-muted-foreground">
+                          {` · ${t('table.windowSpent')} ${formatUsdCents(c.cost_real_usd)}`}
+                          {` · ${t('table.windowEstTotal')} ${full !== null ? formatUsdCents(full) : '—'}`}
+                        </span>
+                      )}
+                    </span>
+                  )
+                })}
+                {resetCredits !== null && (
+                  <span
+                    className={cn(
+                      'whitespace-nowrap',
+                      resetCredits > 0 ? 'font-medium text-primary' : 'text-muted-foreground',
+                    )}
+                  >
+                    {t('accounts.resetCredit.badge', { n: resetCredits })}
                   </span>
-                ))}
+                )}
               </span>
             )
           }
@@ -266,7 +390,7 @@ export function AccountTableRow({
                 {quota.windows && quota.windows.length > 0 && (
                   <span className="block text-xs">
                     {quota.windows.map((w, i) => (
-                      <span key={w.label}>
+                      <span key={`${i}-${w.label}`}>
                         {i > 0 && <span className="text-muted-foreground"> · </span>}
                         <span
                           className={cn(
@@ -323,7 +447,7 @@ export function AccountTableRow({
               {quota.windows && quota.windows.length > 0 && (
                 <span className="block text-xs">
                   {quota.windows.map((w, i) => (
-                    <span key={w.label}>
+                    <span key={`${i}-${w.label}`}>
                       {i > 0 && <span className="text-muted-foreground"> · </span>}
                       {/* 池钉高亮:该号钉了哪个池(bot/api),对应窗口加粗提亮,
                           双池号一眼看出用量该看哪条。 */}
@@ -404,11 +528,15 @@ export function AccountTableRow({
           <Skeleton className="ml-auto h-4 w-10" />
         ) : hasLivePermits ? (
           <span
-            className="tabular-nums"
-            title={t('table.concurrencyHint')}
+            data-account-concurrency={concurrency.level}
+            className={cn(
+              'rounded px-1.5 py-0.5 tabular-nums',
+              (concurrency.level === 'anomaly' || concurrency.level === 'full') && 'bg-rose-100 font-semibold text-rose-700 dark:bg-rose-400/15 dark:text-rose-300',
+              concurrency.level === 'high' && 'bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300',
+            )}
+            title={concurrencyTitle}
           >
-            {runtime.status.max_concurrency - runtime.status.available_permits}/
-            {runtime.status.max_concurrency}
+            {concurrency.inFlight ?? '?'}/{concurrency.max}
           </span>
         ) : (
           <span className="tabular-nums text-muted-foreground">{row.max_concurrency}</span>
@@ -528,9 +656,8 @@ export function AccountTableRow({
           </span>
         ) : (
           <span className="inline-flex items-center gap-1.5">
-            {/* 查看模型：仅 kiro(模型清单来自 kiro 静态目录 × 档位 − 标记;
-                其它 provider 无此概念,不显示入口)。纯本地零上游,不依赖 runtime.online。 */}
-            {row.provider === 'kiro' && (
+            {/* 查看模型：kiro / cursor / agy 均支持本地模型可用性与白名单视图。纯本地零上游,不依赖 runtime.online。 */}
+            {(row.provider === 'kiro' || row.provider === 'cursor' || row.provider === 'agy') && (
               <button
                 type="button"
                 onClick={() => onViewModels(row)}
@@ -539,6 +666,28 @@ export function AccountTableRow({
                 className={iconButtonClass}
               >
                 <ListChecks className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {/* 对话测试:所有 provider,经 caio 自己的上游通道真发一条。 */}
+            <button
+              type="button"
+              onClick={() => onTestChat(row)}
+              title={t('accounts.testChat.action')}
+              disabled={busy}
+              className={iconButtonClass}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+            </button>
+            {/* 重置卡:只有上游报了有卡才给入口(不可逆,点开是确认弹窗)。 */}
+            {resetCredits !== null && resetCredits > 0 && (
+              <button
+                type="button"
+                onClick={() => onResetCredit(row)}
+                title={t('accounts.resetCredit.action', { n: resetCredits })}
+                disabled={busy}
+                className={cn(iconButtonClass, 'text-primary hover:text-primary')}
+              >
+                <Ticket className="h-3.5 w-3.5" />
               </button>
             )}
             {/* 刷新 token 始终可用(与编辑/删除一致)：不依赖 runtime.online——runtime 降级时

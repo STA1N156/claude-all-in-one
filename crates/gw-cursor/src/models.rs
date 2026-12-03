@@ -85,7 +85,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-opus-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
                 ("fast", "false"),
             ],
@@ -94,7 +94,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-sonnet-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -102,7 +102,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-fable-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -112,7 +112,12 @@ fn base_catalog() -> Vec<Model> {
         // 旧写法给 opus/sonnet 5.5 带了它们没有的 `thinking`,sonnet/haiku 5.5 的思考档
         // 实际叫 `reasoning_effort` —— 上游一律回 ERROR_BAD_MODEL_NAME「Invalid parameters」。
         // 参数名逐模型不同,只能照实时目录写,不能按族类推。
-        Model::with_params("claude-opus-5-5", &[("context", "300k"), ("effort", "high")]).probe(),
+        // 2026-11-11:上下文统一发 `1m`(上游 parameterDefinitions 的 context 枚举是 300k / 1m,
+        // 1m 标 increasesModelCost)。此前固定 300k,客户端(Claude Code 1M)发来的长会话一过 300k
+        // 就被 Cursor 服务端总结压缩,模型丢掉刚读过的内容反复重读。opus-5.5 / fable-5.1 / fable-5.2
+        // 带 1m 已线上实测出字;**sonnet-5.5、haiku-5.5 带 1m 上游回 400(Invalid parameters),
+        // 保持 300k**。
+        Model::with_params("claude-opus-5-5", &[("context", "1m"), ("effort", "high")]).probe(),
         Model::with_params(
             "claude-sonnet-5-5",
             &[("context", "300k"), ("reasoning_effort", "high")],
@@ -120,7 +125,7 @@ fn base_catalog() -> Vec<Model> {
         .probe(),
         Model::with_params(
             "claude-fable-5-1",
-            &[("thinking", "true"), ("context", "300k"), ("effort", "high")],
+            &[("thinking", "true"), ("context", "1m"), ("effort", "high")],
         )
         .probe(),
         Model::with_params(
@@ -133,7 +138,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-opus-4-8",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
                 ("fast", "false"),
             ],
@@ -142,7 +147,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-opus-4-7",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
                 ("fast", "false"),
             ],
@@ -151,7 +156,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-opus-4-6",
             &[
                 ("thinking", "true"),
-                ("context", "200k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -160,7 +165,7 @@ fn base_catalog() -> Vec<Model> {
             "claude-sonnet-4-6",
             &[
                 ("thinking", "true"),
-                ("context", "200k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -177,7 +182,7 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params(
             "gpt-5.6-sol",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -185,7 +190,7 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params(
             "gpt-5.6-terra",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -193,7 +198,7 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params(
             "gpt-5.6-luna",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -201,7 +206,7 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params(
             "gpt-5.5",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -209,7 +214,7 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params(
             "gpt-5.4",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -221,6 +226,17 @@ fn base_catalog() -> Vec<Model> {
         Model::with_params("gpt-5.1", &[("reasoning", "medium")]),
         Model::new("gpt-5-mini"),
         // ── gemini / 其他 ──
+        // 2026-11-11 `AiService/AvailableModels`(`use_model_parameters=true`)实时目录:
+        // gemini-4-argon / gemini-4-carbon / gemini-3.8-flash 只有 `reasoning_effort`
+        // (low/medium/high)一个参数,**没有 context 参数**,上下文固定 1M(普通与 MAX 模式
+        // 都是 1M,不需要开 MAX)。目录默认档:4-argon / 4-carbon = medium(账单计费型号
+        // `gemini-4-argon-medium`),3.8-flash = high。argon 的参数说明原话:「Pinned to High;
+        // Google asked us to test this checkpoint at High only.」三个都实测出字(账单各 2.5¢)。
+        // 探测项:可点名,不进 `1.14` 清单(清单照抄真客户端菜单,不随手加)。
+        // argon 按目录说明钉在 high(见 [`pinned_effort`]):不随客户端档位、也不因没要思考降到 low。
+        Model::with_params("gemini-4-argon", &[("reasoning_effort", "high")]).probe(),
+        Model::with_params("gemini-4-carbon", &[("reasoning_effort", "medium")]).probe(),
+        Model::with_params("gemini-3.8-flash", &[("reasoning_effort", "high")]).probe(),
         Model::with_params("gemini-3.6-flash", &[("effort", "medium")]),
         Model::new("gemini-3.1-pro"),
         Model::new("gemini-3.5-flash"),
@@ -243,9 +259,9 @@ pub fn model_by_name(cursor_name: &str) -> Model {
 /// 把对外模型名(Anthropic 连字符名,或已经是 Cursor 名)映射为 Cursor Run 侧模型名;
 /// **认不出的名字返回 None**。
 ///
-/// None 只给「不认识」:目录不中、剥日期后缀不中、也不属于任何已知家族。
-/// 已知家族的**有意**降级不算(目录外 haiku → composer、目录外 gemini → 交服务端
-/// 路由),那是「认识但降级」。消费方:chat.rs 在请求路径对 None 直接 400 ——
+/// None 只给「不认识」:目录不中、剥日期后缀不中、也不属于任何已知家族;目录外的 gemini
+/// 也算不认识(2026-11-11 起,旧行为是交 `default`)。已知家族的**有意**降级不算(目录外
+/// haiku → composer),那是「认识但降级」。消费方:chat.rs 在请求路径对 None 直接 400 ——
 /// 旧行为是未知名静默回退 `default`,叠加含 `default` 的白名单时任意拼错的
 /// 模型名都会放行,客户端**静默拿到另一个模型**(交接规格第 8 条危险点);
 /// `account_supports` 对受限号按 fail-closed 处理 None。
@@ -302,8 +318,10 @@ pub fn resolve_cursor_model(name: &str) -> Option<String> {
     } else if lower.contains("grok") {
         "grok-4.5"
     } else if lower.contains("gemini") {
-        // 目录外的 gemini 交给服务端路由 —— 有意降级,不是未知名。
-        DEFAULT_MODEL
+        // 2026-11-11 前目录外的 gemini 一律交 `default`(Auto,实际多半是 Composer):客户点
+        // gemini-4-argon、拿到的是 Auto,回显却还是 gemini —— 和「新版本不许静默降级」同一类问题。
+        // 目录已收全 Cursor 实时目录里的 gemini,目录外的名字当未知处理(请求路径 400)。
+        return None;
     } else {
         // 任何已知家族都不沾边 = 真未知。绝不静默回退 default。
         return None;
@@ -314,7 +332,7 @@ pub fn resolve_cursor_model(name: &str) -> Option<String> {
     // 回显还是新名字。介于已知版本之间的名字(opus-5-1 介于 5 与 5-5 之间)照旧族归一。
     // 比较基准必须是「同族目录最高版本」而不是归一目标:归一目标多半不带小版本号
     // (claude-opus-5 → [5]),拿它比 [5,1] 会把所有 5.x 都误判成更新(审查高危 #1)。
-    // haiku→composer、gemini→default 是跨族的有意降级,不在此列。
+    // haiku→composer 是跨族的有意降级,不在此列(gemini 目录外已直接返回 None)。
     if let Some((fam, want)) = family_version(&lower) {
         let known: Vec<(String, Vec<u32>)> = catalog()
             .into_iter()
@@ -380,7 +398,25 @@ fn is_effort_key(k: &str) -> bool {
     k == "effort" || k == "reasoning_effort"
 }
 
+/// 档位被上游钉死的模型 → 固定档。gemini-4-argon 的参数说明原话:「Pinned to High; Google asked
+/// us to test this checkpoint at High only.」—— 客户要什么档、要不要思考都发 high,
+/// 免得我方记录 / 计费的档位与上游实际运行的不一致。
+fn pinned_effort(model: &str) -> Option<&'static str> {
+    match model {
+        "gemini-4-argon" => Some("high"),
+        _ => None,
+    }
+}
+
 pub fn apply_thinking_pref(model: &mut Model, thinking: Option<&serde_json::Value>) {
+    if let Some(tier) = pinned_effort(&model.name) {
+        for (k, v) in model.params.iter_mut() {
+            if is_effort_key(k) {
+                *v = tier.to_string();
+            }
+        }
+        return;
+    }
     let kind = thinking
         .and_then(|t| t.get("type"))
         .and_then(|t| t.as_str());
@@ -478,6 +514,9 @@ fn effort_tiers(model: &str) -> Option<&'static [&'static str]> {
     match model {
         "claude-opus-5-5" | "claude-fable-5-1" | "claude-opus-4-8" | "claude-sonnet-5-5"
         | "claude-haiku-5-5" => Some(&EFFORT_LADDER),
+        // 2026-11-11 实时目录:只有 low/medium/high(要 xhigh/max 的落到 high)。
+        "gemini-4-carbon" | "gemini-3.8-flash" => Some(&EFFORT_LADDER[..3]),
+        "gemini-4-argon" => Some(&EFFORT_LADDER[2..3]),
         _ => None,
     }
 }
@@ -576,6 +615,7 @@ pub fn list() -> Vec<ModelInfo> {
                 .iter()
                 .find(|(k, _)| k == "context")
                 .and_then(|(_, v)| parse_context(v))
+                .or_else(|| fixed_context(&m.name))
                 .unwrap_or(200_000);
             let mut info = ModelInfo::new(&m.name);
             info.display_name = Some(format!("{} (cursor)", m.name));
@@ -607,9 +647,20 @@ pub fn bot_pool_list() -> Vec<ModelInfo> {
     vec![info]
 }
 
+/// 没有 context 参数、上下文固定的模型(实时目录 `context_token_limit`)。
+fn fixed_context(name: &str) -> Option<u32> {
+    match name {
+        "gemini-4-argon" | "gemini-4-carbon" | "gemini-3.8-flash" => Some(1_000_000),
+        _ => None,
+    }
+}
+
 /// `"300k"` → `300_000`。
 fn parse_context(v: &str) -> Option<u32> {
     let t = v.trim();
+    if let Some(num) = t.strip_suffix(['m', 'M']) {
+        return num.trim().parse::<u32>().ok().and_then(|n| n.checked_mul(1_000_000));
+    }
     match t.strip_suffix(['k', 'K']) {
         Some(num) => num.trim().parse::<u32>().ok().map(|n| n * 1000),
         None => t.parse::<u32>().ok(),
@@ -664,6 +715,9 @@ mod tests {
                 "gpt-5.2",
                 "gpt-5.1",
                 "gpt-5-mini",
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
                 "gemini-3.6-flash",
                 "gemini-3.1-pro",
                 "gemini-3.5-flash",
@@ -766,11 +820,8 @@ mod tests {
         assert_eq!(resolve_cursor_model("totally-unknown"), None);
         assert_eq!(resolve_cursor_model("").as_deref(), Some(DEFAULT_MODEL));
         assert_eq!(resolve_cursor_model("   ").as_deref(), Some(DEFAULT_MODEL));
-        // 已知家族的**有意**降级不是未知:目录外 gemini 交服务端路由。
-        assert_eq!(
-            resolve_cursor_model("gemini-9.9-ultra").as_deref(),
-            Some(DEFAULT_MODEL)
-        );
+        // 目录外 gemini:2026-11-11 起也当未知(旧行为交 Auto,客户点 gemini 拿到 Composer)。
+        assert_eq!(resolve_cursor_model("gemini-9.9-ultra"), None);
         // 兼容包装(展示/估算类调用用)维持旧回退。
         assert_eq!(to_cursor_model("totally-unknown"), DEFAULT_MODEL);
         assert_eq!(to_cursor_model(""), DEFAULT_MODEL);
@@ -830,6 +881,43 @@ mod tests {
         let mut m = model_by_name("claude-fable-5-1");
         apply_effort_pref(&mut m, Some(&adaptive), Some(" XHigh "));
         assert_eq!(effort_of(&m).as_deref(), Some("xhigh"));
+    }
+
+    /// 2026-11-11 实时目录:gemini-4-argon / 4-carbon / 3.8-flash 只有 reasoning_effort(low/medium/high),
+    /// 上下文固定 1M;目录外的 gemini 不再静默转 `default`(Auto)。
+    #[test]
+    fn gemini_4_and_38_flash_catalog_and_effort() {
+        for (name, default) in [("gemini-4-argon", "high"), ("gemini-4-carbon", "medium"), ("gemini-3.8-flash", "high")] {
+            assert_eq!(resolve_cursor_model(name).as_deref(), Some(name));
+            let m = model_by_name(name);
+            assert_eq!(m.params, vec![("reasoning_effort".to_string(), default.to_string())], "{name} 只带目录里有的参数");
+            assert!(!m.menu_visible, "{name} 是探测项,不进 1.14 清单");
+            let info = list().into_iter().find(|i| i.id == name).expect("对外目录里有");
+            assert_eq!(info.context_length, Some(1_000_000));
+        }
+        let adaptive = serde_json::json!({"type": "adaptive"});
+        let effort = |m: &Model| m.params.iter().find(|(k, _)| is_effort_key(k)).map(|(_, v)| v.clone());
+        for (want, got) in [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "high"), ("max", "high")] {
+            let mut m = model_by_name("gemini-4-carbon");
+            apply_thinking_pref(&mut m, Some(&adaptive));
+            apply_effort_pref(&mut m, Some(&adaptive), Some(want));
+            assert_eq!(effort(&m).as_deref(), Some(got), "要 {want}");
+        }
+        // 客户没要思考:与 grok 同规则降到 low(思考帧不透传,长考只会拖首字)。
+        let mut m = model_by_name("gemini-3.8-flash");
+        apply_thinking_pref(&mut m, None);
+        assert_eq!(effort(&m).as_deref(), Some("low"));
+        // argon 钉死 high:客户要 low、没要思考、明确关思考,都还是 high。
+        for thinking in [None, Some(serde_json::json!({"type": "disabled"})), Some(adaptive.clone())] {
+            let mut m = model_by_name("gemini-4-argon");
+            apply_thinking_pref(&mut m, thinking.as_ref());
+            apply_effort_pref(&mut m, thinking.as_ref(), Some("low"));
+            assert_eq!(effort(&m).as_deref(), Some("high"), "{thinking:?}");
+        }
+        // 目录外的 gemini:当未知(请求路径 400),不再静默交 Auto。
+        assert_eq!(resolve_cursor_model("gemini-5-pro"), None);
+        assert_eq!(resolve_cursor_model("gemini-4-argon-high"), None);
+        assert_eq!(resolve_cursor_model("gemini-3.1-pro").as_deref(), Some("gemini-3.1-pro"));
     }
 
     #[test]
@@ -1063,7 +1151,10 @@ mod tests {
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-fable-5-1",
-                "claude-haiku-5-5"
+                "claude-haiku-5-5",
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-3.8-flash"
             ],
             "探测项清单"
         );
@@ -1118,8 +1209,12 @@ mod tests {
         let _g = CATALOG_TEST_LOCK.lock().unwrap();
         let l = list();
         let by = |id: &str| l.iter().find(|m| m.id == id).unwrap().clone();
-        assert_eq!(by("claude-opus-5").context_length, Some(300_000));
-        assert_eq!(by("gpt-5.6-sol").context_length, Some(272_000));
+        // 2026-11-11:有 1m 档的一律发 1m(之前固定 300k/272k,长会话被服务端总结压缩)。
+        assert_eq!(by("claude-opus-5").context_length, Some(1_000_000));
+        assert_eq!(by("claude-opus-5-5").context_length, Some(1_000_000));
+        assert_eq!(by("gpt-5.6-sol").context_length, Some(1_000_000));
+        // 只有 200k 一档的不动。
+        assert_eq!(by("claude-sonnet-4-5").context_length, Some(200_000));
         // 没有 context 参数的走 200k 兜底
         assert_eq!(by("default").context_length, Some(200_000));
         assert_eq!(l.len(), catalog().len());
@@ -1129,6 +1224,8 @@ mod tests {
     fn parse_context_handles_k_suffix() {
         assert_eq!(parse_context("300k"), Some(300_000));
         assert_eq!(parse_context("272K"), Some(272_000));
+        assert_eq!(parse_context("1m"), Some(1_000_000));
+        assert_eq!(parse_context("1M"), Some(1_000_000));
         assert_eq!(parse_context("128000"), Some(128_000));
         assert_eq!(parse_context("junk"), None);
     }

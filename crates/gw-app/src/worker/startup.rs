@@ -42,6 +42,9 @@ pub async fn run(
         .ok_or_else(|| anyhow::anyhow!("instances.yaml 中无 instance={instance}"))?
         .clone();
 
+    // 拒答证据目录(控制面库同级 refusal-evidence/,见 gates::refusal_evidence)。
+    super::gates::refusal_evidence::init(db_path);
+
     // 控制面库:账号事实源 + usage 落库(与 router 共享同一 SQLite,WAL 多进程并发)。
     // 打不开则降级:账号退回 yaml 启动快照、usage 仅记日志不入库。
     let store: Option<Arc<SqliteStore>> = match SqliteStore::open(db_path) {
@@ -147,7 +150,9 @@ pub async fn run(
         None => None,
     };
 
-    let provider_cfg = provider_cfg(&effective_system, initial_default_proxy.as_deref());
+    let mut provider_cfg = provider_cfg(&effective_system, initial_default_proxy.as_deref());
+    #[cfg(feature = "quick")]
+    merge_quick_provider_config(&mut provider_cfg, system_path)?;
     let provider = registry.build(&provider_family, &provider_cfg, client.clone())?;
     // 在 provider 被 move 进 WorkerState 之前取一次:这是「provider 级设置是否热生效」
     // 的唯一权威来源(见 Provider::hot_settings_supported)。
@@ -284,6 +289,8 @@ pub async fn run(
             super::pool_breaker::enable();
             let _ = super::pool_breaker::sync_with_store(st);
             tracing::info!(cfg = ?super::pool_breaker::current(), "号池熔断已启用");
+            // 熔断告警邮件:SMTP 配置只从环境变量读(启动时一次),缺项就关闭并打一行日志。
+            super::alert_email::init_from_env();
         }
     }
     // 落库的 suspend 生命周期在构造时水合:重启不丢退避进度、不重抽抖动,
@@ -322,6 +329,13 @@ pub async fn run(
     } else {
         scheduler
     };
+    // 过载避让只给 codex:上游按号给 `server_is_overloaded`(retry-after 约 5 分钟),
+    // 新会话该先挑没报过过载的号。Kiro/agy 的过载是模型级的,另有 model_overloaded 处理。
+    let scheduler = if provider.family() == "codex" {
+        scheduler.with_overload_steering()
+    } else {
+        scheduler
+    };
     tracing::info!(
         cost_index_capable = scheduler.cost_index_capable(),
         algorithm = scheduler.active_algorithm(),
@@ -339,6 +353,7 @@ pub async fn run(
         egress_desc,
         group: wcfg.account_group.clone(),
         provider,
+        max_body_bytes: effective_system.effective_max_responses_body_bytes(),
         scheduler,
         refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -368,6 +383,8 @@ pub async fn run(
         }),
         _client: client,
     });
+    // 会话级拒答拦截 + 拒答证据只在 Kiro worker 上生效(见 gates::conv_refusal)。
+    super::gates::conv_refusal::set_provider(state.provider.family());
 
     // 账号配置 sync:30s 从 DB 重读组内账号集,admin 增删改无需重启 worker 即生效。
     // (翻转语义见 scheduler::sync_accounts;读库失败跳过本轮,不影响服务。)
@@ -387,8 +404,9 @@ pub async fn run(
                 // 号池熔断与库对账(落库 / 接过熔断 / 管理员恢复)。放在设置解析之前、独立于它:
                 // 设置 overlay 解析失败会 `continue` 跳过本轮,而熔断的恢复不能被它卡住。
                 if super::pool_breaker::enabled() {
-                    if let Some(text) = super::pool_breaker::sync_with_store(&store) {
-                        tracing::warn!("{text}");
+                    if let Some(trip) = super::pool_breaker::sync_with_store(&store) {
+                        // 每次熔断一封告警邮件(后台发送,失败只记日志;没配 SMTP 就什么都不做)。
+                        super::alert_email::spawn_trip_alert(&trip, &super::pool_breaker::current());
                     }
                 }
                 // 热应用 DB 设置 overlay:代理/计费/图像(provider)+ 调度参数 + cache_sim。
@@ -544,6 +562,7 @@ pub async fn run(
     // shutdown:本任务是 daemon(同既有 30s sync loop,无独立 shutdown 协调)。安全性依据:
     // refresh_locked 刷新 token 后**同步落库**(merge_account_extra),故停机中途被 drop 也不丢
     // rolling token;sweep 唯一外部副作用是只读 getUsageLimits,被 drop 无损(对抗审查 Architect#6)。
+    // 例外:quick 的 account_quota 会做记忆复查,可能关记忆开关、清空记忆条目(写操作,中途被 drop 也无害,下一轮发包前会重查)。
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -563,7 +582,8 @@ pub async fn run(
         );
     }
 
-    // 启动预热:缺订阅档位的账号后台拉一次配额(getUsageLimits 只读,安全),
+    // 启动预热:缺订阅档位的账号后台拉一次配额(getUsageLimits 只读,安全;quick 例外,
+    // 它的 account_quota 是记忆复查,会关记忆开关/清空条目),
     // 让模型能力过滤(FREE 不给 opus)冷启动即有数据源,而非等 /health 被动触发。
     state.warm_subscription_titles();
 
@@ -579,7 +599,8 @@ pub async fn run(
         // 不该和生产流量耦合(对抗审查三视角一致指出)。这里只读一把 RwLock。
         .route("/settings-sync", get(settings_sync));
 
-    // OpenAI 线缆:cursor 上游本来就供 gpt / grok / gemini 这些非 Anthropic 家族的模型,
+    // OpenAI 线缆(实现 `Provider::openai_wire` 的上游挂:cursor / codex / agy / quick)。
+    // 起因:cursor 上游本来就供 gpt / grok / gemini 这些非 Anthropic 家族的模型,
     // 却只能用 Anthropic 协议去要 —— 给它开 OpenAI 入口,顺带省掉下游 NewAPI 那道
     // 有损的 Claude→OpenAI 转换(它只认 5 种事件,见 `keepalive_frame` 的注释)。
     //
@@ -589,7 +610,12 @@ pub async fn run(
     if state.provider.openai_wire() {
         app = app
             .route("/v1/chat/completions", post(chat_completions))
-            .route("/v1/responses", post(responses));
+            .route(
+                "/v1/responses",
+                post(responses).layer(axum::extract::DefaultBodyLimit::max(
+                    effective_system.effective_max_responses_body_bytes(),
+                )),
+            );
         tracing::info!(
             family = state.provider.family(),
             "已挂载 OpenAI 线缆入口: /v1/chat/completions + /v1/responses"
@@ -613,6 +639,8 @@ pub async fn run(
             .route("/accounts/{id}/refresh", post(refresh_account))
             .route("/accounts/{id}/quota", post(quota_account))
             .route("/accounts/{id}/on-demand", post(on_demand_account))
+            .route("/accounts/{id}/reset-credit", post(super::account_ops::reset_credit_account))
+            .route("/accounts/{id}/test-chat", post(super::account_ops::test_chat_account))
             .route("/accounts/{id}/models", post(models_account))
             .route("/accounts/{id}/models/local", get(models_local))
             .route("/accounts/{id}/probe", post(probe_account))
@@ -683,8 +711,52 @@ fn provider_cfg(effective_system: &SystemConfig, default_proxy: Option<&str>) ->
             "dario_cc_template_path".into(),
             serde_json::json!(effective_system.dario_cc_template_path),
         );
+        if !effective_system.agy_binary_path.trim().is_empty() {
+            map.insert(
+                "agy_binary_path".into(),
+                serde_json::json!(effective_system.agy_binary_path),
+            );
+        }
+        if !effective_system.agy_extra_models.is_empty() {
+            map.insert(
+                "agy_extra_models".into(),
+                serde_json::json!(effective_system.agy_extra_models),
+            );
+        }
     }
     cfg
+}
+
+#[cfg(feature = "quick")]
+fn merge_quick_provider_config(
+    cfg: &mut serde_json::Value,
+    system_path: &Path,
+) -> anyhow::Result<()> {
+    if !system_path.exists() {
+        return Ok(());
+    }
+    let raw: serde_yaml::Value = load_yaml(system_path)?;
+    merge_quick_provider_config_value(cfg, &raw)
+}
+
+#[cfg(feature = "quick")]
+fn merge_quick_provider_config_value(
+    cfg: &mut serde_json::Value,
+    raw: &serde_yaml::Value,
+) -> anyhow::Result<()> {
+    let Some(map) = cfg.as_object_mut() else {
+        return Ok(());
+    };
+    for key in [
+        "quick_app_version",
+        "quick_connection_idle_secs",
+        "quick_session_idle_secs",
+    ] {
+        if let Some(value) = raw.get(key) {
+            map.insert(key.to_owned(), serde_json::to_value(value)?);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn load_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
@@ -707,5 +779,20 @@ mod tests {
         assert_eq!(cfg["dario_cc_template_path"], "/app/dario/cc-template-data.json");
         assert_eq!(cfg["default_proxy"], "http://proxy:1");
         assert!(cfg.get("dario").is_some() && cfg.get("image").is_some());
+    }
+
+    #[cfg(feature = "quick")]
+    #[test]
+    fn provider_cfg保留quick启动参数() {
+        let sys = SystemConfig::default();
+        let mut cfg = provider_cfg(&sys, None);
+        let raw: serde_yaml::Value = serde_yaml::from_str(
+            "quick_app_version: 1.2.3\nquick_connection_idle_secs: 5\nquick_session_idle_secs: 60\n",
+        )
+        .unwrap();
+        merge_quick_provider_config_value(&mut cfg, &raw).unwrap();
+        assert_eq!(cfg["quick_app_version"], "1.2.3");
+        assert_eq!(cfg["quick_connection_idle_secs"], 5);
+        assert_eq!(cfg["quick_session_idle_secs"], 60);
     }
 }

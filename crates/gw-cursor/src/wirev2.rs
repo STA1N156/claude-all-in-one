@@ -96,6 +96,8 @@ pub struct WireDriver {
     /// 本请求自带的 blob(自造会话状态,见 `crate::blobhist`)。点名时**先查这里**:
     /// 不受全局节库容量淘汰影响,本请求引用的每个 blob 都保证交得出。
     overlay: Option<std::sync::Arc<std::collections::HashMap<[u8; 32], Vec<u8>>>>,
+    /// 采集带签名思考的 assistant blob 的作用域(见 `crate::signed_turns`);None = 不采集。
+    capture: Option<std::sync::Arc<crate::signed_turns::Scope>>,
     started: Instant,
     /// 主段(turn_commit 之前)累计 —— **只有这段进本轮 verdict**。
     demanded_total: usize,
@@ -134,6 +136,7 @@ impl WireDriver {
             deferred,
             sections,
             overlay: None,
+            capture: None,
             started: Instant::now(),
             demanded_total: 0,
             unavailable_total: 0,
@@ -151,6 +154,17 @@ impl WireDriver {
         overlay: Option<std::sync::Arc<std::collections::HashMap<[u8; 32], Vec<u8>>>>,
     ) -> Self {
         self.overlay = overlay;
+        self
+    }
+
+    /// 本 driver 的签名思考采集作用域(挂起时随流带走,续跑段原样沿用)。
+    pub(crate) fn capture_scope(&self) -> Option<std::sync::Arc<crate::signed_turns::Scope>> {
+        self.capture.clone()
+    }
+
+    /// 挂上签名思考的采集作用域(见 [`Self::capture`])。
+    pub(crate) fn with_capture(mut self, capture: Option<std::sync::Arc<crate::signed_turns::Scope>>) -> Self {
+        self.capture = capture;
         self
     }
 
@@ -244,6 +258,10 @@ impl WireDriver {
                     // 存入:服务端创建的每个内容节都会推一份过来,节字节 sha256 即
                     // 描述符里的引用。没存下来,后续被点名(get)就交不出去。
                     let h = self.sections.insert(data);
+                    // 带签名思考的 assistant 消息另收一份进复用表(自造历史时原样放回,见 signed_turns)。
+                    if let Some(scope) = &self.capture {
+                        crate::signed_turns::capture(scope, data);
+                    }
                     // 排障:设了 CURSOR_DUMP_KV=<目录> 才把服务端托管的消息 blob 落盘
                     // (文件名 = sha256 前 16 位)。含对话原文,生产不设。环境变量只读一次。
                     if let Some(dir) = dump_kv_dir() {
@@ -537,6 +555,52 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err(), "不应有多余的帧");
+    }
+
+    /// set_blob 推来带签名思考的 assistant 消息 → 另收一份进复用表(挂了采集作用域才收)。
+    #[tokio::test]
+    async fn set_blob_采集带签名思考() {
+        let blob = serde_json::to_vec(&serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "reasoning", "text": "想", "signature": "SIG"},
+                        {"type": "text", "text": "采集测试的回复"}]
+        }))
+        .unwrap();
+        let h = crate::ContentSections::hash(&blob);
+        let msg = serde_json::json!([{"type": "text", "text": "采集测试的回复"}]);
+        let scope = std::sync::Arc::new(crate::signed_turns::Scope {
+            session: "wirev2-capture".into(),
+            account: "acc".into(),
+            model: "m".into(),
+            run: "wirev2-capture".into(),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        // 带签名的 blob 超过 `set_blob_frame` 的单字节长度前提,用 Writer 拼同一形态
+        // `{4:{1:id, 3:{1:hash, 2:data}}}`。
+        let frame = |id: u64| {
+            let mut args = crate::protobuf::Writer::new();
+            args.bytes(1, &h);
+            args.bytes(2, &blob);
+            let mut inner = crate::protobuf::Writer::new();
+            inner.uint(1, id);
+            inner.message(3, &args);
+            let mut out = crate::protobuf::Writer::new();
+            out.message(4, &inner);
+            out.into_bytes()
+        };
+
+        // 没挂作用域:不采集。
+        let sections = std::sync::Arc::new(crate::ContentSections::default());
+        let mut plain = WireDriver::new(Vec::new(), sections.clone());
+        plain.on_frame(&frame(1), Some(&tx)).await;
+        assert!(matches!(crate::signed_turns::lookup(&scope, &msg), crate::signed_turns::Lookup::Miss));
+
+        let mut driver = WireDriver::new(Vec::new(), sections).with_capture(Some(scope.clone()));
+        driver.on_frame(&frame(2), Some(&tx)).await;
+        match crate::signed_turns::lookup(&scope, &msg) {
+            crate::signed_turns::Lookup::Hit { blobs: got, .. } => assert_eq!(got.iter().map(|b| b.as_ref().clone()).collect::<Vec<_>>(), vec![blob]),
+            other => panic!("应采集到,实际 {other:?}"),
+        }
     }
 
     /// set_blob:存下内容节并**立刻回执** `set_blob_result{}`(回显请求 id)。

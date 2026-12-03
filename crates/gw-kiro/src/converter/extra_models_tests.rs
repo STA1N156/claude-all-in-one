@@ -40,6 +40,74 @@ fn pro_only_defaults_to_true_when_omitted() {
 }
 
 #[test]
+fn allowlist_only_defaults_to_true_and_can_be_opened() {
+    assert!(spec("claude-x-9", "claude-x.9", "claude-sonnet-5-5").allowlist_only);
+    let open: KiroExtraModelSpec = serde_json::from_value(serde_json::json!(
+        {"id": "a-1", "kiro_model": "a.1", "like": "claude-sonnet-4-5", "allowlist_only": false}
+    ))
+    .unwrap();
+    assert!(!open.allowlist_only);
+}
+
+/// 2026-11-28:热追加的 claude 新模型(fable-5.2)默认只派给白名单显式报了名的号。
+/// 不限号、只报了 opus/sonnet/haiku 的号、清空过白名单的号都不派;内置 claude 行不受影响。
+#[test]
+fn allowlist_only_extra_model_requires_explicit_optin() {
+    use gw_core::provider::Provider;
+    let _f = Fresh::new();
+    let fable = spec("claude-fable-5-2", "claude-fable-5.2", "claude-opus-5-5");
+    assert_eq!(set_extra_models(&[fable]), ApplyOutcome::Applied);
+    assert!(crate::converter::requires_allowlist("claude-fable-5-2"));
+    assert!(crate::converter::requires_allowlist("claude-fable-5-2-thinking"));
+    assert!(!crate::converter::requires_allowlist("claude-opus-5-5"));
+
+    let p = crate::KiroProvider::new(reqwest::Client::new());
+    let mk = |allow: Option<serde_json::Value>| {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("subscription_title".to_string(), serde_json::json!("KIRO POWER"));
+        if let Some(v) = allow {
+            extra.insert("model_allowlist".to_string(), v);
+        }
+        std::sync::Arc::new(gw_core::account::Account {
+            account_id: "k".into(),
+            provider: "kiro".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra,
+        })
+    };
+    let unrestricted = mk(None);
+    let cleared = mk(Some(serde_json::Value::Null));
+    let families = mk(Some(serde_json::json!(["claude-opus*", "claude-sonnet*", "claude-haiku*"])));
+    let fable_only = mk(Some(serde_json::json!(["claude-fable-5-2"])));
+    let claude_star = mk(Some(serde_json::json!(["claude*"])));
+    for (name, a) in [("不限", &unrestricted), ("清空过", &cleared), ("只报三系", &families)] {
+        assert!(!p.account_supports_model(a, "claude-fable-5-2"), "{name} 不该接 fable");
+        assert!(!p.account_supports_model(a, "claude-fable-5-2-thinking"), "{name} 不该接 fable-thinking");
+        assert!(p.account_supports_model(a, "claude-opus-5-5"), "{name} 照常接 opus");
+    }
+    assert!(p.account_supports_model(&fable_only, "claude-fable-5-2"));
+    assert!(p.account_supports_model(&fable_only, "claude-fable-5-2-thinking"));
+    assert!(!p.account_supports_model(&fable_only, "claude-opus-5-5"));
+    // 通配不算报名(线上 POWER 号有 `claude*` 白名单,没验过 fable);其余 claude 照常。
+    assert!(!p.account_supports_model(&claude_star, "claude-fable-5-2"));
+    assert!(p.account_supports_model(&claude_star, "claude-opus-5-5"));
+    // 上游真名(带点号)、大写也认;与三系并列写就两边都接。
+    let dotted = mk(Some(serde_json::json!(["claude-fable-5.2"])));
+    assert!(p.account_supports_model(&dotted, "claude-fable-5-2"));
+    let both = mk(Some(serde_json::json!(["claude-opus*", "claude-sonnet*", "claude-haiku*", "claude-fable-5-2"])));
+    assert!(p.account_supports_model(&both, "claude-fable-5-2-thinking"));
+    assert!(p.account_supports_model(&both, "claude-sonnet-5-5"));
+
+    // 显式放开后回到「claude 默认供应」。
+    let mut open = spec("claude-fable-5-2", "claude-fable-5.2", "claude-opus-5-5");
+    open.allowlist_only = false;
+    assert_eq!(set_extra_models(&[open]), ApplyOutcome::Applied);
+    assert!(p.account_supports_model(&unrestricted, "claude-fable-5-2"));
+}
+
+#[test]
 fn applied_row_is_visible_to_every_derived_lookup() {
     let _f = Fresh::new();
     let mut s = spec("claude-haiku-6", "claude-haiku-6", "claude-sonnet-5-5");

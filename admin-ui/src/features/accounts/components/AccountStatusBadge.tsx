@@ -3,7 +3,7 @@ import { useI18n } from '@/lib/i18n'
 
 import type { AccountDisplayStatus } from '../types'
 
-/** 运行状态徽章：灰（停用/离线）、绿（正常）、橙（冷却 + 剩余秒数）、红（不可用）。 */
+/** 运行状态徽章：灰（停用/退役/周期额度用完）、绿（正常）、橙（冷却）、红（需人工处理）。 */
 export function AccountStatusBadge({ status }: { status: AccountDisplayStatus }) {
   const { t } = useI18n()
 
@@ -11,7 +11,7 @@ export function AccountStatusBadge({ status }: { status: AccountDisplayStatus })
     case 'disabled':
       return <Badge variant="muted">{t('accounts.status.disabled')}</Badge>
     case 'offline':
-      return <Badge variant="muted">{t('accounts.status.offline')}</Badge>
+      return <Badge variant="destructive">{t('accounts.status.offline')}</Badge>
     case 'ok':
       return <Badge variant="success">{t('accounts.status.normal')}</Badge>
     case 'probation':
@@ -23,7 +23,7 @@ export function AccountStatusBadge({ status }: { status: AccountDisplayStatus })
         </Badge>
       )
     case 'retired':
-      return <Badge variant="destructive">{t('accounts.status.retired')}</Badge>
+      return <Badge variant="muted">{t('accounts.status.retired')}</Badge>
     case 'rate_limited':
       return (
         <Badge variant="warning">
@@ -37,7 +37,20 @@ export function AccountStatusBadge({ status }: { status: AccountDisplayStatus })
         </Badge>
       )
     case 'quota_exhausted':
-      return <Badge variant="destructive">{t('accounts.status.quotaExhausted')}</Badge>
+      return <Badge variant="muted">{t('accounts.status.quotaExhausted')}</Badge>
+    case 'quota_window': {
+      // 冷却可能长达数小时到数天:显示恢复时刻比显示秒数直观。
+      const at = new Date(Date.now() + status.secs * 1000)
+      const sameDay = at.toDateString() === new Date().toDateString()
+      const when = at.toLocaleString(undefined, sameDay
+        ? { hour: '2-digit', minute: '2-digit' }
+        : { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+      return (
+        <Badge variant="warning" title={t('accounts.status.quotaWindowHint')}>
+          {t('accounts.status.quotaWindow', { when })}
+        </Badge>
+      )
+    }
     case 'invalid_refresh_token':
       return <Badge variant="destructive">{t('accounts.status.invalidToken')}</Badge>
     case 'too_many_failures':

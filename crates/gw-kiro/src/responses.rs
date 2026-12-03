@@ -32,6 +32,8 @@ use crate::kiro_types::tool::{ToolResult, ToolUseEntry};
 const SESSION_PREFIX: &str = "sess_";
 /// IDE 的 origin(CLI 是 `KIRO_CLI`;我们的号都是 IDE 登录签发的,只模拟 IDE)。
 pub(crate) const IDE_ORIGIN: &str = "AI_EDITOR";
+/// spec 任务的 `kiro:agent_task_type` 取值(官方 KAS `AgentTaskType.SPEC_TASK`)。
+const SPEC_TASK_TYPE: &str = "spectask";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,8 +184,14 @@ impl From<&KiroRequest> for CreateResponseRequest {
             .agent_mode
             .clone()
             .unwrap_or_else(|| DEFAULT_AGENT_MODE.to_string());
-        // 主执行是 self-rooted:root 缺省时等于 conversationId(客户端序列化兜底逻辑)。
+        // 主执行是 self-rooted:root 缺省时等于 conversationId(客户端序列化兜底逻辑);
+        // 子代理的 root 指向主对话(见 converter::wire_conversation_ids)。两者同一套成型。
         let conversation_id = session_id(&state.conversation_id);
+        let root_conversation_id = state
+            .root_conversation_id
+            .as_deref()
+            .map(session_id)
+            .unwrap_or_else(|| conversation_id.clone());
         Self {
             model: current.model_id.clone(),
             input,
@@ -205,12 +213,14 @@ impl From<&KiroRequest> for CreateResponseRequest {
             metadata: ResponseMetadata {
                 mode_identifier: agent_mode.clone(),
                 agent_mode,
+                // 只转发 spec 任务;官方枚举值是 `spectask`(KAS `AgentTaskType.SPEC_TASK`),
+                // 不是 `spec`。vibe 主对话官方不写这个字段。
                 agent_task_type: state
                     .agent_task_type
-                    .as_ref()
-                    .filter(|kind| kind.as_str() == "spec")
-                    .cloned(),
-                root_conversation_id: conversation_id.clone(),
+                    .as_deref()
+                    .filter(|kind| matches!(*kind, "spec" | "spectask"))
+                    .map(|_| SPEC_TASK_TYPE.to_string()),
+                root_conversation_id,
                 conversation_id,
                 agent_continuation_id: state.agent_continuation_id.clone(),
             },
@@ -425,6 +435,19 @@ mod tests {
         }
     }
 
+    /// 子代理:`kiro:root_conversation_id` 指向主对话(与主对话的 conversation_id 同一套成型)。
+    #[test]
+    fn subagent_root_points_at_main_conversation() {
+        let mut sub = state();
+        sub.conversation_id = "2f1c0b8e-0000-4000-8000-0000000000aa".into();
+        sub.root_conversation_id = Some("2f1c0b8e-0000-4000-8000-000000000001".into());
+        let req = request(sub, None);
+        let v: serde_json::Value = serde_json::from_str(&request_body(&req).unwrap()).unwrap();
+        let md = &v["metadata"];
+        assert_eq!(md["kiro:root_conversation_id"], "sess_2f1c0b8e-0000-4000-8000-000000000001");
+        assert_eq!(md["kiro:conversation_id"], "sess_2f1c0b8e-0000-4000-8000-0000000000aa");
+    }
+
     fn state() -> ConversationState {
         let mut history_user = UserMessage::new("old question", "claude-opus-5.5");
         let mut two_part = ToolResult::success("tu0", "line1");
@@ -617,10 +640,12 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&request_body(&request(s, None)).unwrap()).unwrap();
         assert!(v["metadata"].get("kiro:agent_task_type").is_none());
-        let mut s = state();
-        s.agent_task_type = Some("spec".into());
-        let v: serde_json::Value =
-            serde_json::from_str(&request_body(&request(s, None)).unwrap()).unwrap();
-        assert_eq!(v["metadata"]["kiro:agent_task_type"], "spec");
+        for kind in ["spec", "spectask"] {
+            let mut s = state();
+            s.agent_task_type = Some(kind.into());
+            let v: serde_json::Value =
+                serde_json::from_str(&request_body(&request(s, None)).unwrap()).unwrap();
+            assert_eq!(v["metadata"]["kiro:agent_task_type"], "spectask", "{kind}");
+        }
     }
 }

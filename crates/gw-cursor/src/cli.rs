@@ -159,7 +159,7 @@ pub fn cli_catalog_lan() -> Vec<Model> {
             "claude-opus-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
                 ("fast", "false"),
             ],
@@ -167,7 +167,7 @@ pub fn cli_catalog_lan() -> Vec<Model> {
         Model::with_params(
             "gpt-5.6-sol",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -176,7 +176,7 @@ pub fn cli_catalog_lan() -> Vec<Model> {
             "claude-fable-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -185,7 +185,7 @@ pub fn cli_catalog_lan() -> Vec<Model> {
         Model::with_params(
             "gpt-5.6-terra",
             &[
-                ("context", "272k"),
+                ("context", "1m"),
                 ("reasoning", "medium"),
                 ("fast", "false"),
             ],
@@ -194,7 +194,7 @@ pub fn cli_catalog_lan() -> Vec<Model> {
             "claude-sonnet-5",
             &[
                 ("thinking", "true"),
-                ("context", "300k"),
+                ("context", "1m"),
                 ("effort", "high"),
             ],
         ),
@@ -355,14 +355,15 @@ fn hex_short(b: &[u8]) -> String {
 
 /// 构造 field-2.10 上下文帧的 payload(未 gzip、未加 Connect 帧头)。
 ///
-/// `cwd` 我们恒为 `/`(反代没有工作区);衍生的项目路径按 CLI 的命名规律拼。
+/// 路径(工作目录、项目目录及其下的 terminals / agent-notes / agent-transcripts)
+/// 全部来自 `paths`(见 [`crate::workspace`]:家目录按号派生、工作目录取客户端报的)。
 pub fn build_context_frame_cli(
     system: &str,
     // `.6` 身份块已不发(见下),token 暂时用不上;保留形参免得回补时又要改所有调用点。
     _token: &str,
     conversation_id: &str,
     timezone: &str,
-    cwd: &str,
+    paths: &crate::workspace::CliPaths,
     // 调用方声明的工具(**裸名**,不含帧0 的全名双注册变体):进 `.7` 与 `.34`。
     // 空切片 = 不写这两个字段,与改动前逐字节一致。
     tools: &[crate::run::ToolDef],
@@ -376,22 +377,21 @@ pub fn build_context_frame_cli(
             crate::wire::CLIENT_OS_VERSION
         ),
     );
-    env.string(2, cwd);
+    env.string(2, &paths.cwd);
     env.string(3, "bash");
-    // CLI 的项目衍生路径:~/.cursor/projects/<cwd slug>/…。slug 规则 = 路径去斜杠。
-    let slug = cwd.trim_matches('/').replace('/', "-");
-    let proj = format!("/home/iiap/.cursor/projects/{slug}");
+    // CLI 的项目衍生路径:~/.cursor/projects/<cwd slug>/…(slug 规则见 workspace::project_slug)。
+    let proj = paths.project_dir.as_str();
     env.string(7, &format!("{proj}/terminals"));
     env.string(8, &format!("{proj}/agent-notes/shared"));
     env.string(9, &format!("{proj}/agent-notes/{conversation_id}"));
     env.string(10, timezone);
-    env.string(11, &proj);
+    env.string(11, proj);
     env.string(12, &format!("{proj}/agent-transcripts"));
     env.uint(14, 0);
     env.uint(16, 1);
     env.uint(19, 0);
     env.uint(20, 0);
-    env.string(21, cwd);
+    env.string(21, &paths.cwd);
     env.uint(22, 0);
 
     let mut hooks = Writer::new();
@@ -678,6 +678,9 @@ include!("cli_catalog.rs");
 
 #[cfg(test)]
 mod tests {
+    fn test_paths() -> crate::workspace::CliPaths {
+        crate::workspace::CliPaths::new("/home/alex", None)
+    }
     use super::*;
     use crate::protobuf::{Reader, Value as PbValue};
 
@@ -861,7 +864,7 @@ mod tests {
 
     #[test]
     fn context_frame_has_system_prompt_at_25() {
-        let f = build_context_frame_cli("SYS", "tok", "conv", "Asia/Shanghai", "/", &[]);
+        let f = build_context_frame_cli("SYS", "tok", "conv", "Asia/Shanghai", &test_paths(), &[]);
         let l3 = sub(&f, 2).unwrap();
         let l2 = sub(l3, 10).unwrap();
         let l1 = sub(l2, 1).unwrap();
@@ -891,8 +894,8 @@ mod tests {
             description: "run".into(),
             schema: r#"{"type":"object"}"#.into(),
         };
-        let bare = build_context_frame_cli("SYS", "tok", "conv", "UTC", "/", &[]);
-        let with = build_context_frame_cli("SYS", "tok", "conv", "UTC", "/", std::slice::from_ref(&t));
+        let bare = build_context_frame_cli("SYS", "tok", "conv", "UTC", &test_paths(), &[]);
+        let with = build_context_frame_cli("SYS", "tok", "conv", "UTC", &test_paths(), std::slice::from_ref(&t));
         let det_of = |f: &[u8]| -> Vec<u8> {
             let l3 = sub(f, 2).unwrap();
             let l2 = sub(l3, 10).unwrap();
@@ -920,6 +923,29 @@ mod tests {
         assert_eq!(sub(td, 4).unwrap(), want_schema.as_slice());
         // 其余字段不受影响:去掉新增的两段后与无工具版本逐字节一致。
         assert!(d1.starts_with(&d0));
+    }
+
+    /// 2026-11-10:环境块原先写死 `/home/iiap/.cursor/projects/`(运营者本机用户名、全号同值),
+    /// 工作目录恒为 `/`。改为调用方给的家目录与工作目录,项目目录名按 cursor-agent 规则算。
+    #[test]
+    fn context_frame_路径来自传入的家目录与工作目录() {
+        let paths = crate::workspace::CliPaths::new("/home/alex", Some("/srv/my app"));
+        let f = build_context_frame_cli("SYS", "tok", "conv-1", "UTC", &paths, &[]);
+        let l3 = sub(&f, 2).unwrap();
+        let l2 = sub(l3, 10).unwrap();
+        let l1 = sub(l2, 1).unwrap();
+        let det = sub(l1, 1).unwrap();
+        let env = sub(det, DET_ENV).unwrap();
+        let s = |n: u32| String::from_utf8(sub(env, n).unwrap().to_vec()).unwrap();
+        assert_eq!(s(2), "/srv/my app");
+        assert_eq!(s(21), "/srv/my app");
+        let proj = "/home/alex/.cursor/projects/srv-my-app";
+        assert_eq!(s(11), proj);
+        assert_eq!(s(7), format!("{proj}/terminals"));
+        assert_eq!(s(8), format!("{proj}/agent-notes/shared"));
+        assert_eq!(s(9), format!("{proj}/agent-notes/conv-1"));
+        assert_eq!(s(12), format!("{proj}/agent-transcripts"));
+        assert!(!f.windows(4).any(|w| w == b"iiap"), "不得再出现写死的用户名");
     }
 
     #[test]

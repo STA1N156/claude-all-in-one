@@ -75,6 +75,11 @@ pub(super) async fn health(State(st): State<Arc<WorkerState>>) -> impl IntoRespo
         "request_screen": gates::request_screen::snapshot(),
         // 拒答记忆:模式、在记的被拒请求、累计钉号 / 本地拒答次数。
         "refusal_guard": gates::refusal_guard::snapshot(std::time::Instant::now()),
+        // 会话级拒答拦截:模式、阈值、在记 / 拦截中的会话数(不含会话键)。
+        "conv_refusal": gates::conv_refusal::snapshot(std::time::Instant::now()),
+        "account_refusal": gates::account_refusal::snapshot(std::time::Instant::now()),
+        // 按终端用户的批量检测:三条规则的模式 / 阈值、暂停中的事件(终端用户 + 规则 + 编号)。
+        "user_guard": gates::user_guard::snapshot(std::time::Instant::now()),
         // 号池熔断:模式、是否熔断、窗口内出事的号。
         "pool_breaker": super::pool_breaker::snapshot(),
         "status": "ok"
@@ -307,7 +312,10 @@ pub(super) async fn probe_account(
                     }
                     Some(Ok(gw_core::provider::StreamItem::Usage(_))) => {}
                     // 探针只认首个文本即断流,掐流信号与探针判定无关,忽略。
-                    Some(Ok(gw_core::provider::StreamItem::UpstreamCut)) => {}
+                    Some(Ok(
+                        gw_core::provider::StreamItem::UpstreamCut
+                        | gw_core::provider::StreamItem::UpstreamKeepAlive,
+                    )) => {}
                     Some(Ok(gw_core::provider::StreamItem::Sse(ev))) => {
                         if let Some(t) = ev
                             .data
@@ -364,8 +372,14 @@ pub(super) async fn quota_account(
                 .into_response();
         }
     };
+    let started = std::time::Instant::now();
+    let epoch = super::account_ops::quota_epoch(&id);
     match st.try_fetch_quota(&id).await {
         Ok(q) => {
+            // 手动刷新与后台轮询同一口径:额度已恢复就提前解除额度窗口冷却。
+            if q.as_ref().is_some_and(super::quota_has_headroom) {
+                st.scheduler.lift_quota_window(&id, started);
+            }
             // 预检与取数之间账号可能被并发 /sync 移除(审查 Skeptic#3):try_fetch_quota
             // 对"不在本组"也回 Ok(None),与"上游无配额数据"撞语义——复查持有,不在则
             // 404 让 admin 继续问真正的持有方,而非误报 200"无配额"。
@@ -378,9 +392,7 @@ pub(super) async fn quota_account(
             }
             // 写共享配额缓存:表格积分列(/health runtime)立刻反映,且按 TTL
             // 节流后台轮询(刚验过的号本轮 sweep 自动跳过,不产生双倍流量)。
-            st.quota_cache
-                .lock()
-                .insert(id.clone(), (q.clone(), std::time::Instant::now()));
+            super::account_ops::store_worker_quota_if_current(&st, &id, epoch, q.clone());
             // verified=false + 200:账号可刷新但上游无配额数据(非硬失败,前端显示"—")。
             Json(serde_json::json!({
                 "verified": q.is_some(),
@@ -401,10 +413,8 @@ pub(super) async fn quota_account(
                     &e.to_string().chars().take(300).collect::<String>(),
                 );
             }
-            // 失败也写"尝试时刻"(None),与后台轮询同一节流口径。
-            st.quota_cache
-                .lock()
-                .insert(id.clone(), (None, std::time::Instant::now()));
+            // 失败也写"尝试时刻"(None),与后台轮询同一节流口径;期间用过重置卡则不写(代际)。
+            super::account_ops::store_worker_quota_if_current(&st, &id, epoch, None);
             // 运维端点:导入对话框要按这段原文区分"死号"与"上游抖动"。
             admin_error_response(&e)
         }

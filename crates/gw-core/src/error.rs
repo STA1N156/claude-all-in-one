@@ -232,6 +232,14 @@ pub struct UpstreamError {
     /// (不上报调度器、不累加连续失败)。kind、对外文案、状态码都不变。
     /// 只经 [`Self::as_collateral_failure`] 置位;默认 false,不设置的 provider 行为不变。
     pub collateral_failure: bool,
+    /// **连接级故障、且这次请求还没向下游输出过任何内容**:worker 可以同号同租约
+    /// 透明重试一次(provider 已丢弃坏连接,重试会走新连接),客户端无感。
+    /// 只经 [`Self::as_fresh_conn_retry`] 置位;默认 false,不设置的 provider 行为不变。
+    pub fresh_conn_retry: bool,
+    /// 上游给出的**额度重置时刻**(unix 秒)。只对 [`UpstreamErrorKind::QuotaExhausted`] 有意义:
+    /// 有值 = 5 小时 / 周这类**窗口额度**用完,调度器冷却到这个时刻后自动恢复;
+    /// 没有 = 按永久耗尽处理(Kiro 月度积分等)。只经 [`Self::with_quota_resets_at`] 置位。
+    pub quota_resets_at: Option<i64>,
 }
 
 impl UpstreamError {
@@ -244,7 +252,20 @@ impl UpstreamError {
             client_detail: None,
             local_capacity: false,
             collateral_failure: false,
+            fresh_conn_retry: false,
+            quota_resets_at: None,
         }
+    }
+
+    /// 标记为「连接级故障,本请求尚未输出任何内容,可在新连接上透明重试」。
+    ///
+    /// **只给 provider 能确认两件事的情形用**:① 故障在连接(卡死 / 被关),不在请求内容;
+    /// ② 下游一个内容事件都还没收到(重试不会让客户看到两份开头)。worker 每个请求最多
+    /// 据此重试一次(见 gw-app `worker::response`)。2026-11-12 cursor:12 小时 330 次
+    /// 连接卡死、每次带走约 12 个请求,4000 次「连接没收到任何字节」报错都直接到了客户手里。
+    pub fn as_fresh_conn_retry(mut self) -> Self {
+        self.fresh_conn_retry = true;
+        self
     }
 
     /// 标记为「已处置故障的连带回声」,worker 不再拿它扣账号健康。
@@ -280,6 +301,13 @@ impl UpstreamError {
         self
     }
 
+    /// 标注额度重置时刻(unix 秒),见 [`Self::quota_resets_at`]。
+    /// 2026-11-19:agy 号 5 小时窗口用完被当成永久耗尽(谷歌其实给了 quotaResetTimeStamp)。
+    pub fn with_quota_resets_at(mut self, resets_at_unix: i64) -> Self {
+        self.quota_resets_at = Some(resets_at_unix);
+        self
+    }
+
     /// 便捷构造:网络错误。
     pub fn network(message: impl Into<String>) -> Self {
         Self::new(UpstreamErrorKind::Network, message)
@@ -312,6 +340,15 @@ impl UpstreamError {
         let mut e = Self::bad_request(message);
         e.client_detail = Some(hint.to_string());
         e
+    }
+
+    /// 给任意类别挂一句**我方写死**的对外提示(类别、状态码、换号/重试语义都不变)。
+    ///
+    /// 和 [`Self::bad_request_with_hint`] 一样只收 `&'static str`:上游响应体传不进来。
+    /// 用于类别的中性兜底文案说不清、但我方能确定原因的场景(如上游某模型暂时没有算力)。
+    pub fn with_client_hint(mut self, hint: &'static str) -> Self {
+        self.client_detail = Some(hint.to_string());
+        self
     }
 
     /// 便捷构造:上游内容安全分类器拒答,**完整**告诉客户是哪个分类器、上游怎么说
@@ -389,6 +426,12 @@ const VENDOR_FINGERPRINTS: &[&str] = &[
     // Cursor 通道(2026-11-09 起拒答说明经 Cursor trailer 原样外露,防它改文案带出通道名)
     "cursor",
     "anysphere",
+    // Antigravity 通道(防上游报错携带内部代号外露)
+    "antigravity",
+    "jetski",
+    "openai",
+    "chatgpt",
+    "codex",
 ];
 
 /// 说明里是否带上游厂商 / 接口指纹。按**单词**比对(词以指纹开头即算,如 `KiroIDE`、
@@ -426,6 +469,11 @@ fn refusal_category_gloss(category: &str) -> Option<&'static str> {
             "上游的网络安全策略判定对话内容涉及网络安全风险,也可能是误判;请勿原样反复重发,确认内容与网络安全无关时可开新会话重试",
         ),
         "USAGE_POLICY" => Some("上游的用量政策拦截了该请求"),
+        // agy 通道(2026-11-27):上游内容风控伪装成限流(网关判定:同号同模型别的请求被接受、只有这条反复被拒)。
+        // 线上实测重试从不恢复,原样重发只会继续被拒,所以要让客户改内容而不是等。
+        "PROMPT_BLOCKED" => Some(
+            "上游内容风控拦截了这次请求,通常是系统提示词或对话中的某些内容触发;请修改内容(尤其是系统提示词)或开新会话后重试,原样重发会继续被拒",
+        ),
         _ => None,
     }
 }
@@ -493,6 +541,24 @@ mod tests {
         assert_eq!(spared.to_string(), base.to_string());
     }
 
+    /// 透明重试标记默认关(Kiro / dario 等不设置的 provider 行为不变);打上之后只多这一个
+    /// 标记,与连带回声标记互不影响。
+    #[test]
+    fn fresh_conn_retry_defaults_off_and_changes_nothing_else() {
+        let base = UpstreamError::new(UpstreamErrorKind::ServerError, "连接卡死").with_status(502);
+        assert!(!base.fresh_conn_retry);
+        let r = base.clone().as_fresh_conn_retry();
+        assert!(r.fresh_conn_retry);
+        assert!(!r.collateral_failure);
+        assert_eq!(r.kind, base.kind);
+        assert_eq!(r.status_code, base.status_code);
+        assert_eq!(r.delivery, base.delivery);
+        assert_eq!(r.client_message(), base.client_message());
+        let both = r.as_collateral_failure();
+        assert!(both.fresh_conn_retry && both.collateral_failure);
+        assert!(!UpstreamError::network("x").fresh_conn_retry);
+    }
+
     /// 对外文案 **fail-closed**:没显式登记就退回中性文案,内部诊断一个字都不外泄。
     #[test]
     fn client_message_defaults_to_neutral_and_hides_internal_detail() {
@@ -508,6 +574,15 @@ mod tests {
     }
 
     /// 登记过的本地文案照发 —— 客户能据此自己改请求,这类信息不该被中性文案吃掉。
+    #[test]
+    fn client_hint_keeps_kind_and_replaces_neutral_text() {
+        let e = UpstreamError::new(UpstreamErrorKind::Overloaded, "内部原文 account=x").with_status(529).with_client_hint("提示");
+        assert_eq!(e.kind, UpstreamErrorKind::Overloaded);
+        assert_eq!(e.status_code, Some(529));
+        assert_eq!(e.client_message(), "提示");
+        assert!(e.message.contains("account=x"), "内部原文照留");
+    }
+
     #[test]
     fn registered_client_detail_is_passed_through() {
         let e = UpstreamError::bad_request_visible("请求体 12 字节超出上限 10 字节");

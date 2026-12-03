@@ -1,0 +1,37 @@
+[package]
+name = "gw-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+futures.workspace = true
+bytes.workspace = true
+base64.workspace = true
+url.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio-tungstenite.workspace = true
+tungstenite.workspace = true
+rustls-aws.workspace = true
+tokio-rustls-aws.workspace = true
+rustls-native-certs.workspace = true
+rustls-webpki.workspace = true
+rustls-pemfile.workspace = true
+native-tls.workspace = true
+tokio-native-tls.workspace = true
+gw-core.workspace = true
+async-trait.workspace = true
+async-stream.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

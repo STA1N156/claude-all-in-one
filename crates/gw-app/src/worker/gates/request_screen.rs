@@ -52,17 +52,28 @@ pub const OVERSIZE_TOKENS: u64 = 1_500_000;
 /// 请求日志 `error_kind` 列里的标记。
 pub const LOG_KIND_PROBE: &str = "ProbeBlocked";
 pub const LOG_KIND_OVERSIZE: &str = "OversizeBlocked";
+pub const LOG_KIND_REPEAT: &str = "RepeatContinuationBlocked";
 
-/// 拒绝文案。与 [`batch_guard::REJECT_MESSAGE`] 同理,不得出现下游 new-api 的渠道禁用关键词
+/// 拒绝文案。与批量拦截文案([`super::guard_notice::block_message`])同理,不得出现下游 new-api 的渠道禁用关键词
 /// (`Permission denied` / `Operation not allowed` / `Your account is not authorized` …)。
 pub const PROBE_MESSAGE: &str = "检测到测试探针请求(单轮、无系统提示词、max_tokens 过小),本渠道不支持,请改用其它渠道";
 pub const OVERSIZE_MESSAGE: &str = "请求输入过大(超出上下文上限),本渠道不支持,请压缩上下文后重试";
+pub const REPEAT_MESSAGE: &str = "检测到客户端在没有收到回复的情况下反复自动追加同一条消息(自动续写循环),本渠道不支持;请停止自动重试并开新会话";
+
+/// 自动续写循环判据:最后一条 assistant 之后连续的 user 消息里,同一段文字出现至少这么多次。
+///
+/// 2026-12-03:DOG 一位用户的 agent 外壳(Goal mode)在拿不到回复时每 ~10 秒往对话尾部追加
+/// 同样两段「继续」引导再重发,5 分钟内追加了 56 条(两段各 28 次)。号已经出问题时这种客户端
+/// 不会停,只会一直撞号。正常客户端把多段内容合进一条 user 消息、或者偶尔连发两条,不会把
+/// **同一段文字**在一次请求里重复 3 次。
+pub const REPEAT_MIN: usize = 3;
 
 /// 命中了哪一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Rule {
     Probe,
     Oversize,
+    RepeatContinuation,
 }
 
 impl Rule {
@@ -70,6 +81,7 @@ impl Rule {
         match self {
             Rule::Probe => LOG_KIND_PROBE,
             Rule::Oversize => LOG_KIND_OVERSIZE,
+            Rule::RepeatContinuation => LOG_KIND_REPEAT,
         }
     }
 
@@ -77,6 +89,7 @@ impl Rule {
         match self {
             Rule::Probe => PROBE_MESSAGE,
             Rule::Oversize => OVERSIZE_MESSAGE,
+            Rule::RepeatContinuation => REPEAT_MESSAGE,
         }
     }
 }
@@ -114,6 +127,7 @@ pub fn override_mode(mode: BatchGuardMode) -> ModeOverride {
 
 static PROBE_HITS: AtomicU64 = AtomicU64::new(0);
 static OVERSIZE_HITS: AtomicU64 = AtomicU64::new(0);
+static REPEAT_HITS: AtomicU64 = AtomicU64::new(0);
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 /// `/health` 展示用的累计计数(进程内,重启清零)。
@@ -122,6 +136,7 @@ pub struct Snapshot {
     pub mode: &'static str,
     pub probe_hits: u64,
     pub oversize_hits: u64,
+    pub repeat_hits: u64,
     pub blocked: u64,
 }
 
@@ -130,6 +145,7 @@ pub fn snapshot() -> Snapshot {
         mode: mode_str(batch_guard::current().mode),
         probe_hits: PROBE_HITS.load(Ordering::Relaxed),
         oversize_hits: OVERSIZE_HITS.load(Ordering::Relaxed),
+        repeat_hits: REPEAT_HITS.load(Ordering::Relaxed),
         blocked: BLOCKED.load(Ordering::Relaxed),
     }
 }
@@ -144,6 +160,7 @@ pub fn check(body: &serde_json::Value, count: &dyn Fn(&str) -> u64) -> Verdict {
         match rule {
             Rule::Probe => PROBE_HITS.fetch_add(1, Ordering::Relaxed),
             Rule::Oversize => OVERSIZE_HITS.fetch_add(1, Ordering::Relaxed),
+            Rule::RepeatContinuation => REPEAT_HITS.fetch_add(1, Ordering::Relaxed),
         };
         if block {
             BLOCKED.fetch_add(1, Ordering::Relaxed);
@@ -170,6 +187,9 @@ fn check_with(
     if is_probe(body) {
         return Verdict::Hit { rule: Rule::Probe, block, est_tokens: 0 };
     }
+    if is_repeat_continuation(body) {
+        return Verdict::Hit { rule: Rule::RepeatContinuation, block, est_tokens: 0 };
+    }
     let est = estimate_capped(body, count, OVERSIZE_TOKENS);
     if est > OVERSIZE_TOKENS {
         return Verdict::Hit { rule: Rule::Oversize, block, est_tokens: est };
@@ -183,6 +203,42 @@ fn is_probe(body: &serde_json::Value) -> bool {
     let has_tools = body.get("tools").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty());
     let small = body.get("max_tokens").and_then(|v| v.as_u64()).is_some_and(|n| n <= PROBE_MAX_TOKENS);
     single_turn && !has_tools && small && !has_system(body)
+}
+
+/// 自动续写循环:最后一条 assistant 之后的连续 user 消息里,同一段(去首尾空白后非空的)
+/// 文字出现 ≥ [`REPEAT_MIN`] 次。tool_result 不算(并行工具结果本来就可能相同)。
+fn is_repeat_continuation(body: &serde_json::Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    let start = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .map_or(0, |i| i + 1);
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for m in &messages[start..] {
+        let texts: Vec<&str> = match m.get("content") {
+            Some(serde_json::Value::String(t)) => vec![t.as_str()],
+            Some(serde_json::Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for t in texts {
+            let t = t.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let n = counts.entry(t).or_insert(0);
+            *n += 1;
+            if *n >= REPEAT_MIN {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// system 里剥掉计费头行后还有没有非空文本。
@@ -294,6 +350,41 @@ impl Acc<'_> {
 
 #[cfg(test)]
 mod tests {
+    fn repeat_body(tail: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut messages = vec![
+            serde_json::json!({"role":"user","content":"写个函数"}),
+            serde_json::json!({"role":"assistant","content":"好的"}),
+        ];
+        messages.extend(tail);
+        serde_json::json!({"model":"m","max_tokens":4096,"system":"sys","messages":messages})
+    }
+
+    #[test]
+    fn 自动续写循环_同一段文字连续追加三次就拦() {
+        let steer = |s: &str| serde_json::json!({"role":"user","content":[{"type":"text","text":s}]});
+        let body = repeat_body(vec![steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
+            steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
+            steer("<goal_context> Goal mode active.")]);
+        assert!(is_repeat_continuation(&body));
+        let v = check_with(BatchGuardMode::Enforce, &[], &body, &|t| t.len() as u64);
+        assert!(matches!(v, Verdict::Hit { rule: Rule::RepeatContinuation, block: true, .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 自动续写循环_正常情况不拦() {
+        // 两次重复、不同内容、assistant 之前的重复、并行相同的 tool_result 都不算。
+        let u = |s: &str| serde_json::json!({"role":"user","content":s});
+        assert!(!is_repeat_continuation(&repeat_body(vec![u("继续"), u("继续")])));
+        assert!(!is_repeat_continuation(&repeat_body(vec![u("a"), u("b"), u("c")])));
+        let mut early = vec![u("继续"), u("继续"), u("继续"), serde_json::json!({"role":"assistant","content":"ok"}), u("新问题")];
+        assert!(!is_repeat_continuation(&repeat_body(std::mem::take(&mut early))));
+        let tr = serde_json::json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"1","content":"ok"},
+            {"type":"tool_result","tool_use_id":"2","content":"ok"},
+            {"type":"tool_result","tool_use_id":"3","content":"ok"}]});
+        assert!(!is_repeat_continuation(&repeat_body(vec![tr])));
+    }
+
     use super::*;
     use serde_json::json;
 

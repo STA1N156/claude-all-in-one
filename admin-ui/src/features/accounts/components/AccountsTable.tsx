@@ -1,30 +1,31 @@
+import type { ReactNode } from 'react'
 import { Users } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
-import { Skeleton } from '@/components/ui/skeleton'
-import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
+import { ResponsiveTable, type ResponsiveAction } from '@/components/ui/responsive-table'
+import type { WindowCost } from '@/features/usage/types'
 import { useI18n } from '@/lib/i18n'
+import { useMediaQuery } from '@/lib/useMediaQuery'
 
-import type { QuotaKind } from '../lib'
+import { type QuotaKind } from '../lib'
+import { collectMobilePoolNames, mobilePoolGridStyle, shouldShowMobilePoolHeader } from '../mobile-quota'
 import type { AccountRow, AccountRuntimeEntry } from '../types'
+import { AccountMobileRow } from './AccountMobileRow'
 import { AccountTableRow, type RuntimeQueryState } from './AccountTableRow'
 
 interface AccountsTableProps {
   data: AccountRow[] | undefined
   loading: boolean
-  /** account_id -> 运行态（mergeRuntimeByAccount 的结果）。 */
+  empty?: ReactNode
   runtimeByAccount: Map<string, AccountRuntimeEntry>
   runtimeState: RuntimeQueryState
-  /** 分组名 -> 颜色（来自 /groups），分组列上色用。 */
   groupColors: Map<string, string>
-  /** 配额列口径:'credits'=积分(Kiro);'windows'=5h/7d 利用率(ccmax/dario)。决定列头与单元格渲染。 */
+  providerFilter: string
   quotaKind: QuotaKind
-  /** 是否显示超额（on-demand）列 —— 仅支持的 provider（Cursor）为 true。 */
   showOnDemand: boolean
-  /** account_id -> 全时段日志累计积分(积分对账);undefined = 尚未查到。 */
   loggedCreditsByAccount: Map<string, number> | undefined
-  /** 当前有 mutation 进行中的 account_id（仅该行操作置灰）。 */
+  windowCosts: Map<string, WindowCost> | undefined
   busyId: string | null
   onToggleDisabled: (row: AccountRow) => void
   onEdit: (row: AccountRow) => void
@@ -32,124 +33,114 @@ interface AccountsTableProps {
   onReset: (id: string) => void
   onRefresh: (id: string) => void
   onViewModels: (row: AccountRow) => void
-  /** 打开超额额度设置弹窗。 */
   onEditOnDemand: (row: AccountRow) => void
+  onTestChat: (row: AccountRow) => void
+  onResetCredit: (row: AccountRow) => void
 }
 
-/** 账号列表玻璃卡表格：配置行 + worker 运行态的 merge 视图。 */
-export function AccountsTable({
-  data,
-  loading,
-  runtimeByAccount,
-  runtimeState,
-  groupColors,
-  quotaKind,
-  showOnDemand,
-  loggedCreditsByAccount,
-  busyId,
-  onToggleDisabled,
-  onEdit,
-  onDelete,
-  onReset,
-  onRefresh,
-  onViewModels,
-  onEditOnDemand,
-}: AccountsTableProps) {
+export function AccountsTable(props: AccountsTableProps) {
+  const {
+    data, loading, empty, runtimeByAccount, runtimeState, groupColors, providerFilter, quotaKind, showOnDemand,
+    loggedCreditsByAccount, windowCosts, busyId, onToggleDisabled, onEdit, onDelete,
+    onReset, onRefresh, onViewModels, onEditOnDemand, onTestChat, onResetCredit,
+  } = props
   const { t } = useI18n()
-
-  const columns = [
-    { label: t('table.accountId') },
-    { label: t('table.group') },
-    { label: t('table.provider') },
-    { label: t('table.status') },
-    // 配额列头随口径切换:积分/美元(Kiro·Cursor) ↔ 限额 5h/7d(ccmax/dario) ↔ 通用「限额」。
-    {
-      label:
-        quotaKind === 'windows'
-          ? t('table.quotaWindows')
-          : quotaKind === 'credits'
-            ? t('table.credits')
-            : t('table.quota'),
-      right: true,
-    },
-    // 超额列只在支持的 provider(目前仅 Cursor)出现:别的 provider 没这概念,
-    // 常驻一列全是「—」纯属噪音。
-    ...(showOnDemand ? [{ label: t('table.onDemand'), right: true }] : []),
-    { label: t('table.concurrency'), right: true },
-    { label: t('table.rpm'), right: true },
-    { label: t('table.queue'), right: true },
-    { label: t('table.priority'), right: true },
-    { label: t('table.failures'), right: true },
-    { label: t('table.totalSuccessFail'), right: true },
-    { label: t('table.actions'), right: true },
-  ]
-
+  const desktop = useMediaQuery('(min-width: 768px)')
   const rows = data ?? []
+  const runtimeFor = (row: AccountRow) => runtimeByAccount.get(row.account_id)
+  const poolNames = collectMobilePoolNames(rows, runtimeByAccount)
+  const showPoolHeader = shouldShowMobilePoolHeader(providerFilter, rows) && poolNames.length > 0
+  const labels = {
+    id: t('table.accountId'), group: t('table.group'), provider: t('table.provider'),
+    status: t('table.status'), concurrency: t('table.concurrency'), rpm: t('table.rpm'),
+  }
+
+  const desktopColumns = [
+    { id: 'account', label: labels.id }, { id: 'group', label: labels.group },
+    { id: 'provider', label: labels.provider }, { id: 'status', label: labels.status },
+    { id: 'quota', label: quotaKind === 'windows' ? t('table.quotaWindows') : quotaKind === 'credits' ? t('table.credits') : t('table.quota'), right: true },
+    ...(showOnDemand ? [{ id: 'ondemand', label: t('table.onDemand'), right: true }] : []),
+    { id: 'concurrency', label: labels.concurrency, right: true }, { id: 'rpm', label: labels.rpm, right: true },
+    { id: 'queue', label: t('table.queue'), right: true }, { id: 'priority', label: t('table.priority'), right: true },
+    { id: 'failures', label: t('table.failures'), right: true }, { id: 'totals', label: t('table.totalSuccessFail'), right: true },
+    { id: 'actions', label: t('table.actions'), right: true },
+  ].map((column) => ({ ...column, render: () => null }))
+
+  const mobileActions = (row: AccountRow): ResponsiveAction[] => {
+    const runtime = runtimeFor(row)
+    const busy = busyId === row.account_id
+    const actions: ResponsiveAction[] = []
+    if (['kiro', 'cursor', 'agy'].includes(row.provider)) actions.push({ id: 'models', label: t('accounts.action.viewModels'), onSelect: () => onViewModels(row), disabled: busy })
+    if (row.provider === 'cursor') actions.push({ id: 'ondemand', label: t('table.onDemand'), onSelect: () => onEditOnDemand(row), disabled: busy })
+    actions.push({ id: 'testchat', label: t('accounts.testChat.title'), onSelect: () => onTestChat(row), disabled: busy })
+    const credits = runtime?.online ? (runtime.status.quota?.reset_credits ?? 0) : 0
+    if (credits > 0) actions.push({ id: 'resetcredit', label: t('accounts.resetCredit.action', { n: credits }), onSelect: () => onResetCredit(row), disabled: busy })
+    actions.push(
+      { id: 'refresh', label: t('accounts.action.refresh'), onSelect: () => onRefresh(row.account_id), disabled: busy },
+      { id: 'toggle', label: row.disabled ? t('accounts.action.enable') : t('accounts.action.disable'), onSelect: () => onToggleDisabled(row), disabled: busy },
+      { id: 'edit', label: t('accounts.action.edit'), onSelect: () => onEdit(row), disabled: busy },
+      { id: 'delete', label: t('accounts.action.delete'), onSelect: () => onDelete(row.account_id), disabled: busy, destructive: true, confirmLabel: t('accounts.delete.hint') },
+    )
+    const canReset = runtime?.online === true && ((runtime.status.disabled && runtime.status.reason !== '' && runtime.status.reason !== 'config') || runtime.status.failure_count > 0 || (runtime.status.model_unavailable?.length ?? 0) > 0)
+    if (canReset) actions.splice(1, 0, { id: 'reset', label: t('accounts.action.reset'), onSelect: () => onReset(row.account_id), disabled: busy })
+    return actions
+  }
+
+  const table = (
+    <ResponsiveTable
+      rows={rows}
+      rowKey={(row) => row.account_id}
+      loading={loading}
+      empty={empty ?? t('accounts.empty')}
+      columns={desktopColumns}
+      desktopColumns={desktopColumns}
+      mobileRow={(row) => (
+        <AccountMobileRow
+          row={row}
+          runtime={runtimeFor(row)}
+          runtimeState={runtimeState}
+          groupColors={groupColors}
+          providerFilter={providerFilter}
+          actions={mobileActions(row)}
+          poolNames={poolNames}
+        />
+      )}
+      desktopRows={rows.map((row) => (
+        <AccountTableRow key={row.account_id} row={row} runtime={runtimeFor(row)} runtimeState={runtimeState}
+          groupColors={groupColors} quotaKind={quotaKind} showOnDemand={showOnDemand}
+          loggedCredits={loggedCreditsByAccount === undefined || row.provider !== 'kiro' ? undefined : (loggedCreditsByAccount.get(row.account_id) ?? 0)}
+          windowCosts={windowCosts} busy={busyId === row.account_id} onToggleDisabled={onToggleDisabled}
+          onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh}
+          onViewModels={onViewModels} onEditOnDemand={onEditOnDemand}
+          onTestChat={onTestChat} onResetCredit={onResetCredit} />
+      ))}
+    />
+  )
+
+  if (!desktop) {
+    return (
+      <Card data-account-list className="overflow-visible">
+        {showPoolHeader && (
+          <div
+            data-mobile-pool-header
+            className="sticky top-0 z-10 grid gap-2 rounded-t-2xl border-b border-border bg-card px-3 py-2 text-xs text-muted-foreground"
+            style={mobilePoolGridStyle(poolNames.length)}
+          >
+            {poolNames.map((name) => <span key={name} className="truncate" data-mobile-pool-heading={name}>{name}</span>)}
+          </div>
+        )}
+        {table}
+      </Card>
+    )
+  }
 
   return (
-    <Card className="overflow-hidden">
-      <div className="flex items-center justify-between border-b border-black/5 px-5 py-4 dark:border-white/5">
-        <div className="flex items-center gap-2">
-          <Users className="h-4 w-4 text-primary" />
-          <h2 className="text-sm font-semibold">{t('accounts.listTitle')}</h2>
-        </div>
+    <Card className="overflow-visible md:overflow-hidden">
+      <div className="flex items-center justify-between border-b border-black/5 px-3 py-2 dark:border-white/5 md:px-5 md:py-4">
+        <div className="flex items-center gap-2"><Users className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">{t('accounts.listTitle')}</h2></div>
         {!loading && <Badge variant="muted">{rows.length}</Badge>}
       </div>
-      <Table>
-        <THead>
-          <tr>
-            {columns.map((column) => (
-              <TH key={column.label} className={column.right ? 'text-right' : undefined}>
-                {column.label}
-              </TH>
-            ))}
-          </tr>
-        </THead>
-        <TBody>
-          {loading ? (
-            Array.from({ length: 3 }, (_, rowIndex) => (
-              <TR key={rowIndex}>
-                {columns.map((column) => (
-                  <TD key={column.label}>
-                    <Skeleton className={column.right ? 'ml-auto h-4 w-14' : 'h-4 w-20'} />
-                  </TD>
-                ))}
-              </TR>
-            ))
-          ) : rows.length === 0 ? (
-            <tr>
-              <TD colSpan={columns.length} className="py-10 text-center text-muted-foreground">
-                {t('accounts.empty')}
-              </TD>
-            </tr>
-          ) : (
-            rows.map((row) => (
-              <AccountTableRow
-                key={row.account_id}
-                row={row}
-                runtime={runtimeByAccount.get(row.account_id)}
-                runtimeState={runtimeState}
-                groupColors={groupColors}
-                quotaKind={quotaKind}
-                showOnDemand={showOnDemand}
-                loggedCredits={
-                  loggedCreditsByAccount === undefined || row.provider !== 'kiro'
-                    ? undefined
-                    : (loggedCreditsByAccount.get(row.account_id) ?? 0)
-                }
-                busy={busyId === row.account_id}
-                onToggleDisabled={onToggleDisabled}
-                onEdit={onEdit}
-                onDelete={onDelete}
-                onReset={onReset}
-                onRefresh={onRefresh}
-                onViewModels={onViewModels}
-                onEditOnDemand={onEditOnDemand}
-              />
-            ))
-          )}
-        </TBody>
-      </Table>
+      <div data-account-list>{table}</div>
     </Card>
   )
 }

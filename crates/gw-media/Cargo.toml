@@ -1,0 +1,21 @@
+[package]
+name = "gw-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# 多模态附件的通用处理(与上游无关):图片压缩(从 gw-kiro 搬来,两家共用)、
+# 单请求附件总数封顶。只操作 Anthropic 请求体 JSON,不碰网络。
+[dependencies]
+gw-core.workspace = true
+base64.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

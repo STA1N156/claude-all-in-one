@@ -33,8 +33,16 @@
 //!
 //! - `observe`(代码默认):照常判定、记日志、进已判定表,但**不拦**。上线先看误判。
 //! - `enforce`:拒绝(调用方回 400 —— 下游 new-api 对 400 既不重试也不自动禁用渠道;
-//!   文案刻意避开它的禁用关键词,见 [`REJECT_MESSAGE`])。
+//!   文案统一走 [`super::guard_notice`],带 `[GW-GUARD:template:<episode>]` 标记、
+//!   刻意避开它的禁用关键词)。
 //! - `off`:完全不看、不计数。
+//!
+//! # 按终端用户分开计数(2026-11-20)
+//!
+//! 所有下游用户共用同一个 caio key,按模板全局计数会把别人的同款模板(如 OpenCode 起标题)
+//! 一起拦掉。请求带终端用户(`x-gw-end-user`)时,指纹里加上 (客户 key, 终端用户),
+//! 每个用户各数各的;判定后暂停 `user_block_secs`(默认 30 分钟)而不是 `block_secs`。
+//! 不带终端用户的请求口径完全不变。手动拉黑(`block_prefixes`)是运营意图,仍对所有人生效。
 //!
 //! 状态纯内存、单进程(一个 worker 服务一个池)。热切换配置**不清状态**:observe 期间判定的
 //! 指纹切到 enforce 后立即生效,这正是「先观察、再拦」想要的。重启 = 清空。
@@ -50,15 +58,12 @@ use gw_core::config::batch_guard::*;
 use gw_core::normalize::strip_leading_billing_lines;
 
 use super::automode::SYSTEM_PREFIX as CLASSIFIER_PREFIX;
+use super::guard_notice::{wall_ms, Scope};
 
 /// 被拦请求在请求日志 `error_kind` 列里的标记。**改这个串要同步改前端**
 /// `admin-ui/src/features/logs/errorKind.ts` 的 `BATCH_BLOCKED_KIND`。
+/// 拒绝文案见 [`super::guard_notice::block_message`](规则 `template`)。
 pub const LOG_KIND_BLOCKED: &str = "BatchBlocked";
-
-/// 拒绝文案。下游 new-api 按关键词自动禁用渠道(`Permission denied` / `Operation not allowed`
-/// / `Your account is not authorized` …),这里一个都不能出现,否则一次拦截会把整条渠道下线。
-pub const REJECT_MESSAGE: &str =
-    "检测到批量任务(同一提示词模板短时间内大量单轮请求),本渠道不支持批量处理,请改用其它渠道";
 
 /// 指纹表上限。超出时淘汰最久没出现的模板(内存上界 ≈ 4096 × 2 × threshold × 16B)。
 const MAX_TRACKED: usize = 4096;
@@ -94,6 +99,8 @@ pub fn set_config(cfg: &BatchGuardConfig) -> Result<(), String> {
         *p = p.trim().to_string();
     }
     let mut guard = CONFIG.write().unwrap_or_else(|p| p.into_inner());
+    // 按终端用户的规则(单轮量 / 新会话速率 / 暂停时长)共用这一段热设置,一起推过去。
+    super::user_guard::apply_batch(&c);
     let reset = reset_scope(&guard, &c);
     if reset.tracked || reset.flagged {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -147,6 +154,10 @@ pub enum Verdict {
         count: u32,
         /// 是不是**这一条**触发的判定(调用方据此只打一次 warn)。
         newly_flagged: bool,
+        /// 这次判定的起始时刻(墙上毫秒),事件编号的输入:暂停期内不变。
+        start_ms: u64,
+        /// 暂停还剩多久(拦截文案里的分钟数)。
+        remaining: Duration,
     },
 }
 
@@ -169,6 +180,10 @@ struct Track {
 
 struct Flag {
     until: Instant,
+    /// 判定时刻(墙上毫秒),事件编号的输入。
+    start_ms: u64,
+    /// 按用户判定时是哪个终端用户(面板展示用);全局判定为空。
+    end_user: String,
     head: String,
     reason: Reason,
     count: u32,
@@ -270,12 +285,13 @@ fn is_scripted(body: &serde_json::Value) -> bool {
     single_turn && !has_tools
 }
 
-/// 对一条请求做判定(并记账)。`now` 由调用方注入,测试可控。
+/// 对一条请求做判定(并记账)。`now` 由调用方注入,测试可控。`scope` = 带终端用户时
+/// 按 (客户 key, 终端用户) 分开计数;`None` 走老口径(按模板全局计数)。
 ///
 /// 解析请求体、算指纹都在**锁外**做;全局锁只包住计数表的增删(微秒级)。
-pub fn check(body: &serde_json::Value, now: Instant) -> Verdict {
+pub fn check(body: &serde_json::Value, scope: Option<Scope<'_>>, now: Instant) -> Verdict {
     let cfg = current();
-    let Some(probe) = probe(&cfg, body) else {
+    let Some(probe) = probe(&cfg, body, scope) else {
         return Verdict::Pass;
     };
     decide(&cfg, &mut STATE.lock().unwrap_or_else(|p| p.into_inner()), probe, now)
@@ -288,11 +304,13 @@ struct Probe {
     /// 命中的手动规则(原文)。
     manual: Option<String>,
     scripted: bool,
+    /// 按用户计数时的终端用户(空 = 老口径)。
+    end_user: String,
 }
 
 /// 关闭 / 认不出模板 / 豁免 → None(直接放行,不计数)。
 /// 手动名单按**原文**开头匹配(运营从日志里复制的就是原文),指纹按归一后的模板算。
-fn probe(cfg: &BatchGuardConfig, body: &serde_json::Value) -> Option<Probe> {
+fn probe(cfg: &BatchGuardConfig, body: &serde_json::Value, scope: Option<Scope<'_>>) -> Option<Probe> {
     if cfg.mode == BatchGuardMode::Off {
         return None;
     }
@@ -301,24 +319,41 @@ fn probe(cfg: &BatchGuardConfig, body: &serde_json::Value) -> Option<Probe> {
         return None;
     }
     let key = template_key(head, cfg.prefix_chars);
+    // 按用户的指纹与老口径分属不同键空间(NUL 隔开,模板里不会出现)。
+    let fp = match scope {
+        Some(s) => fingerprint(&format!("{key}\0user\0{}\0{}", s.client_key, s.end_user)),
+        None => fingerprint(&key),
+    };
     Some(Probe {
-        fp: fingerprint(&key),
+        fp,
         display: take_chars(&key, DISPLAY_CHARS).to_string(),
         manual: cfg.block_prefixes.iter().find(|p| head.starts_with(p.as_str())).cloned(),
         scripted: is_scripted(body),
+        end_user: scope.map(|s| s.end_user.to_string()).unwrap_or_default(),
     })
 }
 
 #[cfg(test)]
 fn check_with(cfg: &BatchGuardConfig, st: &mut State, body: &serde_json::Value, now: Instant) -> Verdict {
-    match probe(cfg, body) {
+    check_scoped(cfg, st, body, None, now)
+}
+
+#[cfg(test)]
+fn check_scoped(
+    cfg: &BatchGuardConfig,
+    st: &mut State,
+    body: &serde_json::Value,
+    scope: Option<Scope<'_>>,
+    now: Instant,
+) -> Verdict {
+    match probe(cfg, body, scope) {
         Some(p) => decide(cfg, st, p, now),
         None => Verdict::Pass,
     }
 }
 
 fn decide(cfg: &BatchGuardConfig, st: &mut State, probe: Probe, now: Instant) -> Verdict {
-    let Probe { fp, display, manual, scripted } = probe;
+    let Probe { fp, display, manual, scripted, end_user } = probe;
     let block = cfg.mode == BatchGuardMode::Enforce;
     // 已判定表只在被访问到时才删过期项;低流量时攒着的过期项在这里顺手清一次。
     if st.flagged.len() > 64 {
@@ -330,19 +365,25 @@ fn decide(cfg: &BatchGuardConfig, st: &mut State, probe: Probe, now: Instant) ->
         // 不匹配规则的请求会被这条记录连带拦掉。手动拉黑每次都按原文重新匹配;记录只给
         // 面板展示「哪条规则在命中、最近一次命中后还会挂多久」。
         let key = manual_key(&rule);
+        // 过期的旧记录先删:否则它的判定时刻会被沿用,下一次命中算不成新事件。
+        if st.flagged.get(&key).is_some_and(|f| f.until <= now) {
+            st.flagged.remove(&key);
+        }
         let newly = !st.flagged.contains_key(&key);
         if newly {
             st.make_room(now);
         }
         let f = st.flagged.entry(key).or_insert_with(|| Flag {
             until: now,
+            start_ms: wall_ms(now),
+            end_user: String::new(),
             head: take_chars(&rule, DISPLAY_CHARS).to_string(),
             reason: Reason::Manual,
             count: 0,
             since: 0,
         });
         f.until = now + Duration::from_secs(cfg.block_secs);
-        return st.hit(key, block, display, Reason::Manual, 0, newly);
+        return st.hit(key, block, display, Reason::Manual, 0, newly, now);
     }
 
     if let Some(f) = st.flagged.get(&fp) {
@@ -352,7 +393,7 @@ fn decide(cfg: &BatchGuardConfig, st: &mut State, probe: Probe, now: Instant) ->
                 return Verdict::Pass;
             }
             let (reason, count) = (f.reason, f.count);
-            return st.hit(fp, block, display, reason, count, false);
+            return st.hit(fp, block, display, reason, count, false, now);
         }
         st.flagged.remove(&fp);
     }
@@ -394,17 +435,21 @@ fn decide(cfg: &BatchGuardConfig, st: &mut State, probe: Probe, now: Instant) ->
     let count = t.hits.len() as u32;
     st.tracked.remove(&fp);
     st.make_room(now);
+    // 按用户的判定暂停 user_block_secs(一次「事件」,下游按事件记警告);老口径不变。
+    let block_secs = if end_user.is_empty() { cfg.block_secs } else { cfg.user_block_secs };
     st.flagged.insert(
         fp,
         Flag {
-            until: now + Duration::from_secs(cfg.block_secs),
+            until: now + Duration::from_secs(block_secs),
+            start_ms: wall_ms(now),
+            end_user,
             head: display.clone(),
             reason: Reason::Rate,
             count,
             since: 0,
         },
     );
-    st.hit(fp, block, display, Reason::Rate, count, true)
+    st.hit(fp, block, display, Reason::Rate, count, true, now)
 }
 
 /// 记一个时间点:先丢掉滑出窗口的,再追加,最后只留最近 `cap` 个。
@@ -419,17 +464,31 @@ fn push_bounded(q: &mut VecDeque<Instant>, now: Instant, window: Duration, cap: 
 }
 
 impl State {
-    fn hit(&mut self, fp: [u8; 16], block: bool, head: String, reason: Reason, count: u32, newly: bool) -> Verdict {
+    #[allow(clippy::too_many_arguments)]
+    fn hit(
+        &mut self,
+        fp: [u8; 16],
+        block: bool,
+        head: String,
+        reason: Reason,
+        count: u32,
+        newly: bool,
+        now: Instant,
+    ) -> Verdict {
         self.batch_total += 1;
         if block {
             self.blocked_total += 1;
         }
-        if !newly {
-            if let Some(f) = self.flagged.get_mut(&fp) {
-                f.since += 1;
+        let (start_ms, remaining) = match self.flagged.get_mut(&fp) {
+            Some(f) => {
+                if !newly {
+                    f.since += 1;
+                }
+                (f.start_ms, f.until.saturating_duration_since(now))
             }
-        }
-        Verdict::Batch { block, reason, head, count, newly_flagged: newly }
+            None => (wall_ms(now), Duration::ZERO),
+        };
+        Verdict::Batch { block, reason, head, count, newly_flagged: newly, start_ms, remaining }
     }
 
     /// 已判定表满了:先清过期项,仍满则挤掉最早到期的一条。
@@ -475,6 +534,9 @@ pub struct Snapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlaggedView {
+    /// 按用户判定时的终端用户(全局判定不出这个字段)。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub end_user: String,
     pub head: String,
     pub reason: Reason,
     pub count: u32,
@@ -494,6 +556,7 @@ fn snapshot_with(cfg: &BatchGuardConfig, st: &State, now: Instant) -> Snapshot {
         .values()
         .filter(|f| f.until > now)
         .map(|f| FlaggedView {
+            end_user: f.end_user.clone(),
             head: f.head.clone(),
             reason: f.reason,
             count: f.count,
@@ -545,7 +608,7 @@ mod tests {
         let v = run(&c, &mut st, &single(VFX), t, 6);
         assert!(v[..4].iter().all(|x| *x == Verdict::Pass), "阈值 5:前 4 条放行");
         match &v[4] {
-            Verdict::Batch { block, reason, count, newly_flagged, head } => {
+            Verdict::Batch { block, reason, count, newly_flagged, head, .. } => {
                 assert!(*block);
                 assert_eq!(*reason, Reason::Rate);
                 assert_eq!(*count, 5);
@@ -955,12 +1018,85 @@ mod tests {
         let _ = fingerprint(&template_key("中文模板开头", 3));
     }
 
+    // ───── 按终端用户分开计数(2026-11-20)─────
+
+    const KEY: &str = "sk-shared";
+    const TITLE: &str = "You are a title generator. You output ONLY a thread title.";
+
+    fn scope(end_user: &str) -> Option<Scope<'_>> {
+        Some(Scope { client_key: KEY, end_user })
+    }
+
     #[test]
-    fn reject_message_avoids_new_api_disable_keywords() {
-        let lower = REJECT_MESSAGE.to_lowercase();
-        for kw in ["permission denied", "operation not allowed", "your account is not authorized",
-            "your credit balance is too low", "organization has been disabled", "exceeded your current quota"] {
-            assert!(!lower.contains(kw), "拒绝文案含下游禁用关键词 {kw:?}");
+    fn per_user_template_counts_do_not_aggregate_across_users() {
+        let c = cfg(BatchGuardMode::Enforce);
+        let mut st = State::default();
+        let t = Instant::now();
+        // 两个用户共用一个 key、发同一模板,交替各 4 条:老口径下第 5 条就判定了,按用户分开谁都不到 5。
+        for i in 0..4u64 {
+            let at = t + Duration::from_secs(i);
+            assert_eq!(check_scoped(&c, &mut st, &single(TITLE), scope("yapi:1"), at), Verdict::Pass);
+            assert_eq!(check_scoped(&c, &mut st, &single(TITLE), scope("yapi:2"), at), Verdict::Pass);
         }
+        let v = check_scoped(&c, &mut st, &single(TITLE), scope("yapi:1"), t + Duration::from_secs(5));
+        assert!(matches!(v, Verdict::Batch { block: true, newly_flagged: true, count: 5, .. }), "{v:?}");
+        // 用户 1 被判定不连累同模板的别的用户,也不连累不带终端用户的老口径(老口径下同指纹会被一起拦)。
+        assert_eq!(check_scoped(&c, &mut st, &single(TITLE), scope("yapi:3"), t + Duration::from_secs(6)), Verdict::Pass);
+        assert_eq!(check_with(&c, &mut st, &single(TITLE), t + Duration::from_secs(6)), Verdict::Pass);
+        let snap = snapshot_with(&c, &st, t + Duration::from_secs(6));
+        assert_eq!(snap.flagged[0].end_user, "yapi:1", "面板看得出是哪个用户");
+    }
+
+    #[test]
+    fn per_user_flag_uses_user_block_secs_and_keeps_start_until_expiry() {
+        let c = BatchGuardConfig { block_secs: 6 * 3600, user_block_secs: 1800, ..cfg(BatchGuardMode::Enforce) };
+        let mut st = State::default();
+        let t = Instant::now();
+        let mut last = Verdict::Pass;
+        for i in 0..5u64 {
+            last = check_scoped(&c, &mut st, &single(TITLE), scope("yapi:1"), t + Duration::from_secs(i));
+        }
+        let Verdict::Batch { start_ms, remaining, .. } = last else { panic!("应判定: {last:?}") };
+        assert_eq!(remaining, Duration::from_secs(1800), "按用户的判定暂停 user_block_secs");
+        let later = check_scoped(&c, &mut st, &single(TITLE), scope("yapi:1"), t + Duration::from_secs(600));
+        assert!(matches!(later, Verdict::Batch { start_ms: s, newly_flagged: false, .. } if s == start_ms), "暂停期内同一事件");
+        // 到期后重新数,再判定是新事件(起始时刻不同 → 事件编号不同)。
+        let base = t + Duration::from_secs(4 + 1800);
+        let mut again = Verdict::Pass;
+        for i in 0..5u64 {
+            again = check_scoped(&c, &mut st, &single(TITLE), scope("yapi:1"), base + Duration::from_secs(i));
+        }
+        assert!(matches!(again, Verdict::Batch { newly_flagged: true, start_ms: s, .. } if s != start_ms), "{again:?}");
+    }
+
+    #[test]
+    fn global_flag_keeps_block_secs_and_manual_rule_applies_to_everyone() {
+        let c = BatchGuardConfig { block_secs: 3600, user_block_secs: 1800, ..cfg(BatchGuardMode::Enforce) };
+        let mut st = State::default();
+        let v = run(&c, &mut st, &single(VFX), Instant::now(), 5);
+        assert!(matches!(v[4], Verdict::Batch { remaining, .. } if remaining == Duration::from_secs(3600)), "老口径不变");
+        let m = BatchGuardConfig { block_prefixes: vec!["You are a strict".into()], ..c };
+        let v = check_scoped(&m, &mut State::default(), &single(VFX), scope("yapi:1"), Instant::now());
+        assert!(matches!(v, Verdict::Batch { reason: Reason::Manual, block: true, .. }), "手动拉黑对带终端用户的请求同样生效");
+    }
+
+    #[test]
+    fn expired_manual_record_starts_a_new_episode() {
+        let c = BatchGuardConfig { block_secs: 60, block_prefixes: vec!["You are a strict".into()], ..cfg(BatchGuardMode::Enforce) };
+        let mut st = State::default();
+        let t = Instant::now();
+        let Verdict::Batch { start_ms: first, newly_flagged: true, .. } = check_with(&c, &mut st, &single(VFX), t) else { panic!() };
+        let Verdict::Batch { start_ms: same, newly_flagged: false, .. } =
+            check_with(&c, &mut st, &single(VFX), t + Duration::from_secs(30))
+        else {
+            panic!()
+        };
+        assert_eq!(same, first);
+        let Verdict::Batch { start_ms: next, newly_flagged: true, .. } =
+            check_with(&c, &mut st, &single(VFX), t + Duration::from_secs(200))
+        else {
+            panic!()
+        };
+        assert_ne!(next, first, "过期后再命中是新事件");
     }
 }

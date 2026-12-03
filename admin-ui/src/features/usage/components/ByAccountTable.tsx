@@ -3,6 +3,7 @@ import { Coins } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ResponsiveTable } from '@/components/ui/responsive-table'
 import { TD, TR } from '@/components/ui/table'
 import { formatCredits } from '@/features/accounts/lib'
 import { useI18n } from '@/lib/i18n'
@@ -142,6 +143,26 @@ export function ByAccountTable({ data, loading }: ByAccountTableProps) {
       rows={rows}
       actions={actions}
       footer={footer}
+      responsive={<ResponsiveTable
+        rows={visible}
+        rowKey={(row) => row.account_id}
+        loading={loading}
+        desktopRows={rows}
+        desktopColumns={columns.map((column, index) => ({ ...column, id: `desktop-${index}`, render: () => null }))}
+        mobileStatus={(row) => {
+          const status = accountUsageStatus(row)
+          return <Badge variant={STATUS_VARIANT[status]}>{t(`usage.byAccount.status.${status}`)}</Badge>
+        }}
+        columns={[
+          { id: 'account', label: t('table.accountId'), priority: 'primary', render: (row) => <code className="font-mono text-xs">{row.account_id}</code> },
+          { id: 'group', label: t('usage.byAccount.tier'), render: (row) => [row.subscription_title, row.group_name].filter(Boolean).join(' · ') || '—' },
+          { id: 'requests', label: t('table.requests'), render: (row) => formatInt(row.requests) },
+          { id: 'credits', label: t('usage.byAccount.credits'), render: (row) => formatCredits(row.metering_credit) },
+          { id: 'output', label: t('table.output'), render: (row) => formatInt(row.output_tokens) },
+          { id: 'hit', label: t('usage.byAccount.hitRate'), render: (row) => { const value = cacheHitRate(row); return value === null ? '—' : `${(value * 100).toFixed(1)}%` } },
+          { id: 'last', label: t('usage.byAccount.lastUsed'), render: (row) => new Date(row.last_used_at * 1000).toLocaleString(locale, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) },
+        ]}
+      />}
     />
   )
 }

@@ -25,6 +25,39 @@ export function isRefusalRepeat(row: Pick<RequestLogRow, 'error_kind'>): boolean
   return row.error_kind === REFUSAL_REPEAT_KIND
 }
 
+/**
+ * 后端 `gates::guard_notice::LOG_KIND_*`:按终端用户(`x-gw-end-user`)的批量检测在选号前拦下的请求
+ * (400,没有落到任何号上)。**改这些串要同步改后端**(两边单测钉住字面量)。
+ * - 单轮量:同一用户短时间大量「无工具、≤3 条消息」的请求;
+ * - 新会话速率:同一用户短时间大量开新对话;
+ * - 拒答暂停:同一用户短时间内多次被模型拒答,暂停该用户全部请求(默认 10 分钟内 3 次 → 停 10 分钟)。
+ */
+export const VOLUME_BLOCKED_KIND = 'VolumeBlocked'
+export const SESSION_BLOCKED_KIND = 'SessionBlocked'
+export const REFUSAL_STORM_KIND = 'RefusalStorm'
+/**
+ * 后端 `gates::conv_refusal::LOG_KIND`:同一会话被上游拒答达到阈值(agy 为 1 次),
+ * caio 在一段时间内直接本地拒掉这个会话的请求(400,没有落到任何号上)。**改这个串要同步改后端**。
+ */
+export const REFUSAL_CONV_BLOCK_KIND = 'RefusalConvBlock'
+
+/** 按用户批量检测的拦截类别 → 状态徽章文案的 i18n 键。 */
+const USER_GUARD_LABELS = {
+  [VOLUME_BLOCKED_KIND]: 'logs.volumeBlocked',
+  [SESSION_BLOCKED_KIND]: 'logs.sessionBlocked',
+  [REFUSAL_STORM_KIND]: 'logs.refusalStorm',
+  [REFUSAL_CONV_BLOCK_KIND]: 'logs.refusalConvBlock',
+} as const
+
+export type UserGuardLabelKey = (typeof USER_GUARD_LABELS)[keyof typeof USER_GUARD_LABELS]
+
+/** 按用户批量检测拦下的请求 → 徽章文案的 i18n 键;不是 → null。 */
+export function userGuardLabel(row: Pick<RequestLogRow, 'error_kind'>): UserGuardLabelKey | null {
+  const kind = row.error_kind
+  if (kind === null || !Object.hasOwn(USER_GUARD_LABELS, kind)) return null
+  return USER_GUARD_LABELS[kind as keyof typeof USER_GUARD_LABELS]
+}
+
 /** 是否为上游分类器拦截的请求(零产出直接报错,或答到一半 stop_reason=refusal)。 */
 export function isClassifierBlocked(row: Pick<RequestLogRow, 'error_kind'>): boolean {
   return row.error_kind === CONTENT_FILTERED_KIND

@@ -149,6 +149,7 @@ async fn main() {
                 );
             }
             Ok(StreamItem::UpstreamCut) => eprintln!("    upstream_cut(静默掐流信号)"),
+            Ok(StreamItem::UpstreamKeepAlive) => {}
             Err(e) => {
                 eprintln!("    流错误: {e}");
                 return;

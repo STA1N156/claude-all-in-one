@@ -36,6 +36,15 @@ impl Registry {
         );
         reg.register("claude-dario", gw_dario::DarioProvider::from_config);
         reg.register("cursor", gw_cursor::CursorProvider::from_config);
+        reg.register("agy", gw_agy::AgyProvider::from_config);
+        #[cfg(feature = "codex")]
+        reg.register("codex", |cfg, _| {
+            Ok(Arc::new(gw_codex::provider::CodexProvider::from_config(cfg)?))
+        });
+        #[cfg(feature = "quick")]
+        reg.register("quick", |cfg, http| {
+            Ok(Arc::new(gw_quick::QuickProvider::from_config(cfg, http)?))
+        });
         reg
     }
 
@@ -91,12 +100,32 @@ mod tests {
     }
 
     #[test]
+    fn builtins_include_agy() {
+        let reg = Registry::with_builtins();
+        assert!(reg.families().contains(&"agy"));
+        let p = reg
+            .build("agy", &serde_json::Value::Null, reqwest::Client::new())
+            .unwrap();
+        assert_eq!(p.family(), "agy");
+    }
+
+    #[test]
     fn build_kiro_provider() {
         let reg = Registry::with_builtins();
         let p = reg
             .build("kiro", &serde_json::Value::Null, reqwest::Client::new())
             .unwrap();
         assert_eq!(p.family(), "kiro");
+    }
+
+    #[cfg(feature = "quick")]
+    #[test]
+    fn builtins_include_quick() {
+        let reg = Registry::with_builtins();
+        let provider = reg
+            .build("quick", &serde_json::Value::Null, reqwest::Client::new())
+            .unwrap();
+        assert_eq!(provider.family(), "quick");
     }
 
     #[test]

@@ -124,6 +124,27 @@ fn message_carries_text_kind_and_rich_form() {
     assert_eq!(varint_at(m1, MSG_KIND), Some(MSG_KIND_ASSISTANT));
 }
 
+/// 2026-11-11:1M 上下文 = MAX 模式。`context=1m` 时 `RequestedModel.2 max_mode = true`,
+/// 字段顺序 1 → 2 → 3(官方序列化顺序);没选 1m 的模型不写字段 2。
+#[test]
+fn context_1m_sets_max_mode_field_2() {
+    let m = Model::with_params("claude-opus-5-5", &[("context", "1m"), ("effort", "high")]);
+    assert!(m.max_mode());
+    let enc = m.encode().into_bytes();
+    let fields: Vec<u32> = Reader::new(&enc).map(|(f, _)| f).collect();
+    assert_eq!(fields, vec![MODEL_NAME, MODEL_MAX_MODE, MODEL_PARAMS, MODEL_PARAMS]);
+    assert_eq!(varint_at(&enc, MODEL_MAX_MODE), Some(1));
+
+    for m in [
+        Model::with_params("claude-sonnet-5-5", &[("context", "300k"), ("reasoning_effort", "high")]),
+        Model::new("default"),
+    ] {
+        assert!(!m.max_mode());
+        let enc = m.encode().into_bytes();
+        assert!(Reader::new(&enc).all(|(f, _)| f != MODEL_MAX_MODE), "{} 不该开 MAX 模式", m.name);
+    }
+}
+
 #[test]
 fn model_params_encode_as_key_value_pairs() {
     let m = Model::with_params("grok-4.5", &[("effort", "high"), ("fast", "false")]);

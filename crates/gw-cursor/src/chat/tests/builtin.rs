@@ -198,6 +198,7 @@ fn 翻译产物与失败回退() {
         web_fetch: None,
         glob: None,
         task: None,
+        scratch: None,
         edit_tool: None,
     };
     let tc = translate_builtin(
@@ -371,6 +372,7 @@ async fn 内建终端调用被翻译成_tool_use_下发() {
         web_fetch: None,
         glob: None,
         task: None,
+        scratch: None,
         edit_tool: None,
     };
     let out = stream_to_anthropic(
@@ -719,9 +721,37 @@ fn 编辑工具名认取与拒绝理由() {
         edit_tool: Some("Edit".into()),
         ..Default::default()
     };
-    assert!(edit_reject_reason(&x, true).contains("call `Edit`"));
+    // CLI 形态:模型的函数清单里只有 Cursor 自带工具和 GetDynamicTools/CallDynamicTool,
+    // 我们的工具是 claude-local 下的动态工具 —— 文案写明 CallDynamicTool 的写法(2026-11-10 生产:
+    // 只说「call `write`」/「直接调」时,模型找不到 write,先去调 GetDynamicTools 绕一圈)。
+    let r = edit_reject_reason(&x, true);
+    assert!(r.contains("`CallDynamicTool` with namespace `claude-local` and toolName `Edit`"), "{r}");
+    assert!(r.contains("do not need to call GetDynamicTools"), "{r}");
     assert!(edit_reject_reason(&x, false).contains("call `gwtools-Edit`"));
-    assert!(!edit_reject_reason(&BuiltinXlate::default(), false).contains("call `"));
+    let none = edit_reject_reason(&BuiltinXlate::default(), true);
+    assert!(!none.contains("CallDynamicTool"), "{none}");
+    // 模型也用内建编辑新建文件:理由要同时点名写文件工具,并给出它的参数名。
+    let cc = BuiltinXlate::from_tools(&[
+        tool("Write", "", json!({"file_path":{"type":"string"},"content":{"type":"string"}})),
+        tool("Edit", "", json!({"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}})),
+    ]);
+    let r = edit_reject_reason(&cc, true);
+    assert!(r.contains("create a new file or replace a whole file, call `CallDynamicTool` with namespace `claude-local` and toolName `Write` with arguments `file_path` (absolute path) and `content`"), "{r}");
+    assert!(r.contains("change part of an existing file, call `CallDynamicTool` with namespace `claude-local` and toolName `Edit`"), "{r}");
+    // 点明自带 Write 也不可用(模型调的常是 Write,旧文案只说 StrReplace/edit)。
+    assert!(r.contains("built-in Write/StrReplace/edit tools"), "{r}");
+    // IDE 形态维持 gwtools- 前缀的说法,不提 CallDynamicTool。
+    let ide = edit_reject_reason(&cc, false);
+    assert!(ide.contains("call `gwtools-Write`") && !ide.contains("CallDynamicTool"), "{ide}");
+    // 只有编辑工具时补位的 write 别名:toolName 是 write,内容参数叫 content,路径参数随编辑工具。
+    let oc = BuiltinXlate::from_tools(&[tool(
+        "edit",
+        "",
+        json!({"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}}),
+    )]);
+    assert!(oc.write_alias.is_some());
+    let r = edit_reject_reason(&oc, true);
+    assert!(r.contains("toolName `write` with arguments `filePath` (absolute path) and `content`"), "{r}");
 }
 
 /// 2026-11-07 生产:fable 派 Cursor 子代理(exec 28)被截断。翻成调用方的子代理工具:
@@ -843,7 +873,7 @@ fn 内建grep无搜索工具时按终端类型拼命令() {
     let a = arg_map(translate_builtin(grep_call(Some("D:\\a b"), Some("*.md")), &ps).unwrap());
     assert_eq!(
             a["command"],
-            json!("Get-ChildItem -LiteralPath 'D:\\a b' -Recurse -File -Include '*.md' -ErrorAction SilentlyContinue | Select-String -Pattern 'it''s'")
+            json!("$r = Get-ChildItem -LiteralPath 'D:\\a b' -Recurse -File -Include '*.md' -ErrorAction SilentlyContinue | Select-String -Pattern 'it''s' -CaseSensitive; if ($r) { $r } else { 'No matches found' }")
         );
     let sh = BuiltinXlate::from_tools(&[tool(
         "bash",
@@ -854,7 +884,7 @@ fn 内建grep无搜索工具时按终端类型拼命令() {
     let a = arg_map(translate_builtin(grep_call(None, Some("*.py")), &sh).unwrap());
     assert_eq!(
         a["command"],
-        json!(r"grep -rn --include='*.py' -- 'it'\''s' '.'")
+        json!(r"grep -rnE --include='*.py' -- 'it'\''s' '.' || { [ $? -eq 1 ] && echo 'No matches found'; }")
     );
     // Windows 上跑 bash 的客户端(说明写 Windows using bash)→ 仍按 bash
     let wb = BuiltinXlate::from_tools(&[tool(
@@ -873,6 +903,38 @@ fn 内建grep无搜索工具时按终端类型拼命令() {
     // 弯引号同样转义,不能跳出字符串
     assert_eq!(ps_quote("a\u{2019}; rm"), "'a''; rm'");
     assert_eq!(ps_quote("x\u{2018}y\u{201A}z\u{201B}"), "'x''y''z'''");
+}
+
+/// 退化成终端命令时要对齐 ripgrep 语义(2026-11-10 生产:Claude Code 用户连续 4 次同一条空搜索)。
+/// 原命令 `grep -rn --include='*.{py,md,sh,service}' -- 'KEYWORD|宣讲|keyword'`:花括号 grep 不认、
+/// `|` 在基本正则里是普通字符,文件里明明有也搜不到;模型改口「换 Grep 工具」又被翻成同一条命令。
+#[test]
+fn 内建grep退化命令对齐ripgrep语义() {
+    use crate::chat::builtin::grep_command;
+    let cmd = grep_command("KEYWORD|宣讲|keyword", Some("/home/u/vol"), Some("*.{py,md,sh,service}"), &Default::default(), false);
+    assert_eq!(
+        cmd,
+        "grep -rnE --include='*.py' --include='*.md' --include='*.sh' --include='*.service' \
+         -- 'KEYWORD|宣讲|keyword' '/home/u/vol' || { [ $? -eq 1 ] && echo 'No matches found'; }"
+    );
+    // 带目录的 glob 只取文件名部分;`!` 开头是排除;嵌套花括号也展开。
+    let cmd = grep_command("x", None, Some("src/**/*.{rs,{toml,lock}}"), &Default::default(), false);
+    assert!(cmd.contains("--include='*.rs' --include='*.toml' --include='*.lock' --"), "{cmd}");
+    let cmd = grep_command("x", None, Some("!*.min.js"), &Default::default(), false);
+    assert!(cmd.contains(" --exclude='*.min.js' --"), "{cmd}");
+    // 括号不配对 → 原样;只有目录没有文件名 → 不过滤。
+    let cmd = grep_command("x", None, Some("*.{py"), &Default::default(), false);
+    assert!(cmd.contains(" --include='*.{py' --"), "{cmd}");
+    let cmd = grep_command("x", None, Some("src/"), &Default::default(), false);
+    assert!(cmd.starts_with("grep -rnE -- 'x' '.'"), "{cmd}");
+    // 病态输入封顶 32 个过滤项。
+    let cmd = grep_command("x", None, Some("{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"), &Default::default(), false);
+    assert_eq!(cmd.matches("--include=").count(), 32, "{cmd}");
+    // PowerShell 同样展开,多个用逗号分隔;排除走 -Exclude。
+    let ps = grep_command("a|b", Some("C:\\p"), Some("*.{py,md}"), &Default::default(), true);
+    assert!(ps.contains("-Include '*.py','*.md' "), "{ps}");
+    let ps = grep_command("a", None, Some("!*.log"), &Default::default(), true);
+    assert!(ps.contains("-Exclude '*.log' "), "{ps}");
 }
 
 /// 列目录同理;终端带工作目录而工具没有目录参数时,PowerShell 不用 `&&`(5.x 不支持)。
@@ -1083,4 +1145,66 @@ async fn 排水段遇到工具调用帧退出排水正常下发() {
         })
         .expect("工具调用必须穿透提前的 commit 下发为 tool_use");
     assert_eq!(start.data["content_block"]["name"], "write");
+}
+
+/// Cursor 内建 grep 的其余选项要照传给调用方的搜索工具(只传它 schema 里有的键)。
+/// 2026-11-10 生产:模型要内容模式(output_mode=content)被丢掉,Claude Code 的 Grep 默认只回
+/// 文件名,模型「改用内容模式」反复调同一个搜索、死循环。
+#[test]
+fn 内建grep选项照传给调用方搜索工具() {
+    let cc = BuiltinXlate::from_tools(&[tool(
+        "Grep",
+        "A powerful search tool built on ripgrep",
+        json!({"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},
+               "output_mode":{"type":"string"},"-B":{"type":"number"},"-A":{"type":"number"},
+               "-C":{"type":"number"},"-n":{"type":"boolean"},"-i":{"type":"boolean"},
+               "type":{"type":"string"},"head_limit":{"type":"number"},"multiline":{"type":"boolean"},
+               "offset":{"type":"number"}}),
+    )]);
+    let opts = run::GrepOpts {
+        output_mode: Some("content".into()),
+        context: Some(2),
+        case_insensitive: Some(true),
+        file_type: Some("md".into()),
+        head_limit: Some(50),
+        ..Default::default()
+    };
+    let call = run::BuiltinCall::Grep {
+        id: "g".into(),
+        pattern: "10\\.5".into(),
+        path: Some("docs/gdd".into()),
+        glob: None,
+        opts: opts.clone(),
+    };
+    let a = arg_map(translate_builtin(call.clone(), &cc).unwrap());
+    assert_eq!(a["output_mode"], json!("content"));
+    assert_eq!(a["-C"], json!(2));
+    assert_eq!(a["-i"], json!(true));
+    assert_eq!(a["type"], json!("md"));
+    assert_eq!(a["head_limit"], json!(50));
+    assert_eq!(a["-n"], json!(true), "内容模式要行号,与 Cursor 内建 grep 的输出一致");
+    // 调用方工具不认识的选项不传(OpenCode 的 grep 只有 pattern/path/include)。
+    let oc = BuiltinXlate::from_tools(&[tool(
+        "grep",
+        "Search file contents",
+        json!({"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"}}),
+    )]);
+    let a = arg_map(translate_builtin(call, &oc).unwrap());
+    assert_eq!(a.keys().filter(|k| !["pattern", "path"].contains(&k.as_str())).count(), 0, "{a:?}");
+}
+
+/// 退化成终端命令时选项同样生效:文件名模式 -l、计数 -c、忽略大小写 -i、上下文 -B/-A。
+#[test]
+fn 内建grep退化命令带上选项() {
+    use crate::chat::builtin::grep_command;
+    let o = |mode: &str| run::GrepOpts { output_mode: Some(mode.into()), ..Default::default() };
+    assert!(grep_command("x", None, None, &o("files_with_matches"), false).starts_with("grep -rlE -- 'x' '.'"));
+    assert!(grep_command("x", None, None, &o("count"), false).starts_with("grep -rcE -- 'x' '.'"));
+    let ctx = run::GrepOpts { context: Some(2), context_after: Some(5), case_insensitive: Some(true), ..Default::default() };
+    assert!(grep_command("x", None, None, &ctx, false).starts_with("grep -rniE -B 2 -A 5 -- 'x' '.'"));
+    // PowerShell:忽略大小写时不加 -CaseSensitive;文件名模式只列路径。
+    let ps = grep_command("x", None, None, &ctx, true);
+    assert!(!ps.contains("-CaseSensitive") && ps.contains(" -Context 2,5"), "{ps}");
+    let ps = grep_command("x", None, None, &o("files_with_matches"), true);
+    assert!(ps.contains("-CaseSensitive -List | Select-Object -ExpandProperty Path"), "{ps}");
 }

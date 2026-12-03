@@ -29,6 +29,8 @@ fn history_answer() -> (String, bool) {
         serde_json::from_value(serde_json::json!({
             "model": "claude-opus-4-8",
             "max_tokens": 1024,
+            // 带 system:下面按「index 0 是系统对」取下标(2026-12-01 起无 system 不再造系统对)。
+            "system": "sys",
             "messages": [
                 {"role": "user", "content": "问1"},
                 {"role": "assistant", "content": [

@@ -10,8 +10,10 @@ import {
   fetchAccounts,
   fetchAccountsRuntime,
   getAccountModelsLocal,
+  consumeAccountResetCredit,
   importAccounts,
   importApiKeys,
+  testChatAccount,
   oauthComplete,
   oauthStart,
   refreshAccount,
@@ -173,5 +175,26 @@ export function useSetAccountOnDemand() {
     mutationFn: ({ id, limitUsd }: { id: string; limitUsd: number | null }) =>
       setAccountOnDemand(id, limitUsd),
     onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/**
+ * 用掉一张重置卡（Codex）。成功后刷新 runtime：后端已回读配额并解除「周额度满」停用，
+ * 前端重取即可看到新额度与剩余张数。
+ */
+export function useConsumeResetCredit() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, redeemRequestId }: { id: string; redeemRequestId: string }) =>
+      consumeAccountResetCredit(id, redeemRequestId),
+    onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** 单号对话测试（经 caio 通道真发一条消息）。不改任何账号状态，所以不刷新列表。 */
+export function useTestChatAccount() {
+  return useMutation({
+    mutationFn: ({ id, model, prompt }: { id: string; model: string; prompt: string }) =>
+      testChatAccount(id, model, prompt),
   })
 }

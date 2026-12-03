@@ -55,10 +55,10 @@ impl DarioRateLimit {
     pub(crate) fn to_quota(&self) -> Option<AccountQuota> {
         let mut windows = Vec::new();
         if let Some(u) = self.util5h {
-            windows.push(QuotaWindow { label: "5h".into(), percent_used: u * 100.0, reset_at: self.reset });
+            windows.push(QuotaWindow { label: "5h".into(), percent_used: u * 100.0, reset_at: self.reset, ..Default::default() });
         }
         if let Some(u) = self.util7d {
-            windows.push(QuotaWindow { label: "7d".into(), percent_used: u * 100.0, reset_at: self.reset });
+            windows.push(QuotaWindow { label: "7d".into(), percent_used: u * 100.0, reset_at: self.reset, ..Default::default() });
         }
         if windows.is_empty() {
             return None;

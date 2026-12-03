@@ -1,6 +1,7 @@
 import { KeyRound } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
+import { ResponsiveTable } from '@/components/ui/responsive-table'
 import { TD, TR } from '@/components/ui/table'
 import { useI18n } from '@/lib/i18n'
 import { formatInt, formatPercent, maskKey } from '@/lib/utils'
@@ -38,9 +39,8 @@ export function ByKeyTable({ data, loading, showCacheColumns = false }: ByKeyTab
       : []),
   ]
 
-  const rows = [...(data ?? [])]
-    .sort((a, b) => b.requests - a.requests)
-    .map((row, index) => (
+  const sorted = [...(data ?? [])].sort((a, b) => b.requests - a.requests)
+  const rows = sorted.map((row, index) => (
       <TR key={row.client_key_id || `__unattributed_${index}`}>
         <TD>
           {row.client_key_id ? (
@@ -84,6 +84,24 @@ export function ByKeyTable({ data, loading, showCacheColumns = false }: ByKeyTab
       loading={loading}
       columns={columns}
       rows={rows}
+      responsive={<ResponsiveTable
+        rows={sorted}
+        rowKey={(row) => row.client_key_id || '__unattributed'}
+        loading={loading}
+        desktopRows={rows}
+        desktopColumns={columns.map((column, index) => ({ ...column, id: `desktop-${index}`, render: () => null }))}
+        mobileStatus={(row) => row.requests > 0 ? <Badge variant={successVariant(row.success_requests / row.requests)}>{formatPercent(row.success_requests, row.requests)}</Badge> : null}
+        columns={[
+          { id: 'key', label: t('table.key'), priority: 'primary', render: (row) => row.client_key_id ? <code className="font-mono text-xs">{maskKey(row.client_key_id)}</code> : t('table.unattributed') },
+          { id: 'requests', label: t('table.requests'), render: (row) => formatInt(row.requests) },
+          { id: 'input', label: t('table.input'), render: (row) => formatInt(row.input_tokens) },
+          { id: 'output', label: t('table.output'), render: (row) => formatInt(row.output_tokens) },
+          ...(showCacheColumns ? [
+            { id: 'read', label: t('table.cacheRead'), render: (row: KeyUsage) => formatInt(row.cache_read_tokens) },
+            { id: 'write', label: t('table.cacheWrite'), render: (row: KeyUsage) => formatInt(row.cache_creation_tokens) },
+          ] : []),
+        ]}
+      />}
     />
   )
 }

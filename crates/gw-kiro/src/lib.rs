@@ -19,13 +19,15 @@ mod endpoint;
 pub use endpoint::{ENDPOINT_CHOICES, ENDPOINT_KEY};
 pub mod error_map;
 pub mod headers;
-pub mod image;
+/// 图像压缩:2026-11-11 起在 `gw-media`(与 cursor 共用),此处重导出保持旧路径。
+pub use gw_media::image;
 pub mod inline_thinking;
 pub mod kiro_types;
 pub mod machine_id;
 pub mod models_api;
 pub mod parser;
 pub mod redacted_probe;
+pub mod restriction_text;
 pub mod poison_memo;
 pub mod profiles;
 pub mod resolver;
@@ -457,25 +459,8 @@ impl Provider for KiroProvider {
             }
         }
 
-        // 图像压缩(present 字段才覆盖)。
-        {
-            let mut ic = self.image_cfg.write();
-            if let Some(v) = settings.get("image_enabled").and_then(|v| v.as_bool()) {
-                ic.enabled = v;
-            }
-            if let Some(v) = settings.get("image_max_long_edge").and_then(|v| v.as_u64()) {
-                ic.max_long_edge = v as u32;
-            }
-            if let Some(v) = settings.get("image_max_pixels_single").and_then(|v| v.as_u64()) {
-                ic.max_pixels_single = v as u32;
-            }
-            if let Some(v) = settings.get("image_max_pixels_multi").and_then(|v| v.as_u64()) {
-                ic.max_pixels_multi = v as u32;
-            }
-            if let Some(v) = settings.get("image_multi_threshold").and_then(|v| v.as_u64()) {
-                ic.multi_threshold = v as usize;
-            }
-        }
+        // 图像压缩(present 字段才覆盖;实现在 gw-media,与 cursor 共用)。
+        image::apply_settings(&mut self.image_cfg.write(), settings);
 
         // 实验开关(tools_in_prefix / cache_point / agent_continuation)。from_effective 总会带这些
         // 字段;缺失时退回 false(不覆盖到危险开启)。改写进程级实验全局,converter 下轮即读到。
@@ -556,10 +541,9 @@ impl Provider for KiroProvider {
         if let Some(v) = settings.get("cache_max_sessions").and_then(|v| v.as_u64()) {
             cache_sim::set_max_sessions(v as usize);
         }
-        match extra_models_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        // 多条错误合并上报(面板上都能看到);其余设置已照常生效。
+        let errors: Vec<String> = [extra_models_error].into_iter().flatten().collect();
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
     /// 订阅能力过滤(对齐 kiro.rs `supports_opus`,credentials.rs:256):
@@ -580,7 +564,14 @@ impl Provider for KiroProvider {
         //    所以这里把语义反过来:claude 是默认供应,非 claude 默认不供应。
         //    判据用上游 modelId 前缀而非权威表 —— 权威表里有没有这一行跟「这个号的上游目录里
         //    有没有」是两件事,用表判会让「表里加了模型」自动等于「所有号都能接」。
+        //    热追加里标了 `allowlist_only` 的 claude 新模型(2026-11-28 起 fable-5.2)同样
+        //    要逐号报名:多数个人号/企业号目录里没有它,「claude 默认供应」对它不成立。
+        //    报名要**逐字写出名字**:线上有 POWER 号白名单写的是 `claude*`(为 kimi 报名时顺手
+        //    放的 claude 全家),通配不能顺带把没验过的新模型也报上(对抗评审 M1)。
         if !is_default_available_model(model) && !model_explicitly_allowlisted(account, model) {
+            return false;
+        }
+        if crate::converter::requires_allowlist(model) && !model_named_in_allowlist(account, model) {
             return false;
         }
         // ③ FREE 档过滤。与①②是**与**的关系:白名单不能把 FREE 号抬进这些模型。
@@ -643,6 +634,20 @@ fn allowlist_allows(account: &Account, model: &str) -> bool {
         .iter()
         .filter(|name| **name != model)
         .any(|name| gw_core::account::model_allowlist_allows(account, name))
+}
+
+/// 白名单里是否**逐字**写了该模型(不认通配)。三种写法任一相等即可:请求名、对外基础名、
+/// 上游真名(大小写不敏感;写侧已归一成小写)。用于 `allowlist_only` 的热追加模型。
+fn model_named_in_allowlist(account: &Account, model: &str) -> bool {
+    let Some(serde_json::Value::Array(entries)) = account.extra.get(gw_core::account::MODEL_ALLOWLIST_KEY)
+    else {
+        return false;
+    };
+    let base = crate::converter::resolve_base(model);
+    entries.iter().filter_map(|e| e.as_str()).map(str::trim).filter(|e| !e.ends_with('*')).any(|e| {
+        e.eq_ignore_ascii_case(model)
+            || base.is_some_and(|b| e.eq_ignore_ascii_case(b.advertised_id) || e.eq_ignore_ascii_case(b.kiro_model))
+    })
 }
 
 /// 白名单是否**显式**列了该模型。与 [`allowlist_allows`] 的差别只有一处:

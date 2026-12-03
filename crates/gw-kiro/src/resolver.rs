@@ -94,7 +94,7 @@ fn normalize(proxy: Option<String>) -> Option<String> {
 fn build_proxy_client(url: &str) -> anyhow::Result<reqwest::Client> {
     let proxy = reqwest::Proxy::all(url)?;
     // 超时对齐 worker base client 默认(见 gw-app egress.rs / DEFAULT_UPSTREAM_TIMEOUT_SECS):
-    // 旧 300s 会腰斩长 Opus 流式响应,统一抬到 720s。
+    // 旧 300s/720s 会腰斩长流式响应,统一用 DEFAULT_UPSTREAM_TIMEOUT_SECS(2026-11-24 起 3600s)。
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(
             gw_core::config::DEFAULT_UPSTREAM_TIMEOUT_SECS,

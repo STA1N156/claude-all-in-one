@@ -14,11 +14,15 @@
 //!
 //! ## 对 cursor 的核对(2026-08-14)
 //!
-//! 这条口径依赖发流方遵守上面那个约定。当前唯一走 OpenAI 线缆的是 cursor:
+//! 这条口径依赖发流方遵守上面那个约定,**每个挂 OpenAI 入口的 family 都要单独核对**。cursor:
 //! `gw-cursor/src/chat.rs` 的 `delta_usage_json` 发 `input_tokens = 总输入 − cache_read`
 //! 并单列 `cache_read_input_tokens`,**且明确「绝不出 `cache_creation_input_tokens`」**
 //! (cursor 没有缓存创建计数)。所以 `input + cache_read + cache_creation`
 //! 正好还原总输入,`cache_creation` 那一项恒为 0,没有重复计算。
+//!
+//! quick(2026-11-26 起挂 OpenAI 入口):客户端可见 usage 缺省报「客户端自身上下文估算」,
+//! 两项缓存恒为 0(不重复计算);但这**不是上游真实用量**(真实值只进 caio 内账)。
+//! 下游若按响应 usage 计费,该账号应设 `extra.quick_client_usage="upstream"`。
 //!
 //! ⚠️ 若将来把 OpenAI 入口开给别的 provider,**先核对它发的 `input_tokens`
 //! 是不是净额**。发全额的 provider 会在这里被多算一遍缓存 = NewAPI 侧超收

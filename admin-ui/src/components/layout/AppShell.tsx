@@ -68,7 +68,7 @@ export function AppShell() {
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Mobile top bar: hamburger + wordmark. Hidden once the sidebar is inline. */}
-        <header className="glass-sidebar flex h-14 shrink-0 items-center gap-3 border-b border-white/10 px-4 md:hidden">
+        <header className="glass-sidebar flex h-12 shrink-0 items-center gap-3 border-b border-white/10 px-4 md:hidden">
           <button
             type="button"
             onClick={() => setMobileNavOpen(true)}
@@ -98,6 +98,7 @@ export function AppShell() {
             </motion.div>
           </AnimatePresence>
         </main>
+
       </div>
     </div>
   )

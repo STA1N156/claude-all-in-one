@@ -309,6 +309,25 @@ pub fn builtin_tool_ident(payload: &[u8]) -> Option<u32> {
     })
 }
 
+/// 内建 grep 的其余选项(`agent.v1.GrepArgs`,cursor-agent 打包的 schema:4 output_mode、
+/// 5 context_before、6 context_after、7 context、8 case_insensitive、9 type、10 head_limit、
+/// 11 multiline、16 offset)。与 Claude Code 的 Grep 工具一一对应。
+///
+/// 2026-11-10 生产:早先只取 pattern/path/glob,模型说「改用内容模式」(output_mode=content)
+/// 被丢掉,Claude Code 的 Grep 默认只回文件名,模型同一个搜索反复调用死循环。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrepOpts {
+    pub output_mode: Option<String>,
+    pub context_before: Option<u32>,
+    pub context_after: Option<u32>,
+    pub context: Option<u32>,
+    pub case_insensitive: Option<bool>,
+    pub file_type: Option<String>,
+    pub head_limit: Option<u32>,
+    pub multiline: Option<bool>,
+    pub offset: Option<u32>,
+}
+
 /// 一次**已实证**的内建工具调用(§13.2 抓包:`.1` 终端命令、`.4` 读文件;
 /// 2026-09-06 `CURSOR_DUMP_TOOL_FRAMES` 生产形态实证:`.12` 写文件)。
 ///
@@ -374,6 +393,8 @@ pub enum BuiltinCall {
         pattern: String,
         path: Option<String>,
         glob: Option<String>,
+        /// 其余 `GrepArgs` 选项(输出模式、上下文行、大小写……),见 [`GrepOpts`]。
+        opts: GrepOpts,
     },
     /// 列目录(exec `ls_args`):同上,按终端类型拼命令(PowerShell 没有 `ls -la`)。
     ListDir { id: String, path: String },

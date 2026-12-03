@@ -11,13 +11,13 @@ use super::*;
 /// 原始字节 / lossy 串 / protobuf 副本 / gzip 输出**同时存活**,峰值是附件的数倍。
 /// 而这些工作全在 `chat_stream` 首个 await 之前同步做完,会占住 tokio 线程,
 /// 让同 worker 上**别的账号**的请求一起饥饿。gw-kiro 早有出站体积硬顶,这里补齐。
-pub(super) const MAX_ONE_ATTACHMENT: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_ONE_ATTACHMENT: usize = 12 * 1024 * 1024;
 
 /// 一次请求内所有附件的原始字节合计上限。
 ///
 /// 单个上限挡不住"20 张 10MB 图片"。而多轮会话更狠:`to_media` 收的是**有史以来
 /// 全部**消息里的附件,每轮全量重新内联,请求体随会话长度线性膨胀。
-pub(super) const MAX_ALL_ATTACHMENTS: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_ALL_ATTACHMENTS: usize = 24 * 1024 * 1024;
 
 /// [`to_media`] 的占位表:`(消息下标, 顶层块下标, tool_result 内嵌块下标)` → 占位文本。
 ///

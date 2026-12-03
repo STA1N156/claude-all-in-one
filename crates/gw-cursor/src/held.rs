@@ -38,9 +38,13 @@ use crate::wire::FrameDecoder;
 /// 挂起的流闲置多久回收。与 OmniRoute 的 `CURSOR_SESSION_IDLE_TTL_MS` 默认值一致。
 pub(crate) const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 /// 每个号最多同时挂起几条(挂起的流不占调度器的并发租约,这道上限防单号挂太多)。
-pub(crate) const MAX_PER_ACCOUNT: usize = 8;
-/// 全进程上限。
-pub(crate) const MAX_TOTAL: usize = 100;
+///
+/// 2026-11-11 由 8 提到 50(与号的并发上限一致):号并发统一 50 之后,8 条上限 + 全进程 100 条
+/// 让挂起的流 30 分钟被挤掉 1318 次;挤掉的会话下一轮只能整段重铺,超长会话一重铺 Cursor 就
+/// 服务端总结 1~2 分钟,模型只剩摘要,表现为每轮重新规划(当时 262 次总结里 47 次是这个原因)。
+pub(crate) const MAX_PER_ACCOUNT: usize = 50;
+/// 全进程上限(号数 × 每号上限留余量;一条挂起的流只是一个空闲 h2 流 + 心跳任务)。
+pub(crate) const MAX_TOTAL: usize = 1500;
 /// 回给上游的单条工具结果文本上限(字节)。与 OmniRoute `CURSOR_MCP_TEXT_MAX_BYTES` 一致。
 pub(crate) const MCP_TEXT_MAX_BYTES: usize = 38_000;
 /// 截断提示预留的字节。
@@ -121,8 +125,9 @@ pub(crate) struct PendingExec {
 /// MCP 是我方经 `claude-local` 声明的工具;其余是 Cursor **自带**工具 —— 模型调它们时我方
 /// 翻成调用方工具交给客户端执行,结果回来后按 cursor-agent `agent.v1` 的结果消息编码回上游
 /// (2026-11-10 实验号实测:读文件 `read_args` 与流式终端 `shell_stream_args` 的结果服务端都认,
-/// 模型读得到)。只放这两种:类型上保证续跑段一定编得出上游认的结果,编不出的种类根本不挂
-/// (见 `crate::exec::holdable_exec`)。
+/// 模型读得到;2026-11-11 补 grep / glob 的 `grep_args`,见 [`crate::grep_result`])。
+/// 读文件 / 终端 / MCP 类型上保证续跑段一定编得出上游认的结果;grep 要按请求的输出模式解析
+/// 客户端文字,解析不了时编码返回 `None`,调用方放掉挂起的流改走重铺(见 `crate::exec::holdable_exec`)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingKind {
     Mcp,
@@ -130,6 +135,9 @@ pub(crate) enum PendingKind {
     Read { path: String },
     /// `shell_stream_args`(14)→ `shell_stream` 事件序列 + 关流。
     ShellStream { cwd: String },
+    /// `grep_args`(5)→ `grep_result`。Cursor 自带 grep 与自带 glob 都走它
+    /// (glob = `output_mode=files_with_matches` + `glob`)。
+    Grep { pattern: String, path: String, output_mode: String },
 }
 
 /// 按挂起种类把客户端带回的工具结果编码成回给上游的帧(未分帧,可能多帧)。
@@ -142,11 +150,54 @@ pub(crate) enum PendingKind {
 ///
 /// 客户端的结果文本没有退出码,出错与否只看 `is_error`(Claude Code / OpenCode 的终端工具
 /// 非零退出时置位),出错按退出码 1 报;文本超长按 [`fit_tool_output`] 截断(与 MCP 同一上限)。
+/// 不带图的编码(测试对照用;生产走带图版)。
+#[cfg(test)]
 pub(crate) fn encode_result(p: &PendingExec, text: &str, is_error: bool) -> Vec<Vec<u8>> {
-    use crate::exec::{VAR_READ, VAR_SHELL_STREAM};
+    encode_result_with_images(p, text, is_error, &[]).expect("不带图时每种结果都编得出来")
+}
+
+/// 工具结果里的一张图或一份 PDF(已解 base64;`media_type` 区分)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResultImage {
+    pub media_type: String,
+    pub data: Vec<u8>,
+}
+
+/// [`encode_result`] 的带图版。这种结果带不了图(终端)时返回 `None`,调用方退回重建历史。
+///
+/// 为什么要它(2026-11-11 生产):客户端 Read 读截图,结果是图片。续跑原先只回文字,带图的结果
+/// 只能放弃续跑、重建整段历史 —— 那个会话 2700 条消息、13MB,Cursor 服务端每次先总结压缩
+/// 2~2.5 分钟,图在压缩里丢了,模型说「读图什么也没返回」,换格式再读,循环往复。
+///
+/// 编码照官方 cursor-agent(139 上 `/opt/cursor-agent/index.js` 核对):
+/// - 自带读文件:读到图片时 `ReadSuccess{1 path, 5 data=图片字节, 3 total_lines=0, 4 file_size}`
+///   (`content` 与 `data` 是同一个 oneof,只放 `data`);出错照旧走文字。
+/// - MCP:`McpSuccess.content` 文字项之后逐张追加 `McpToolResultContentItem{2 image{1 data, 2 mime_type}}`。
+pub(crate) fn encode_result_with_images(
+    p: &PendingExec,
+    text: &str,
+    is_error: bool,
+    images: &[ResultImage],
+) -> Option<Vec<Vec<u8>>> {
+    use crate::exec::{VAR_GREP, VAR_READ, VAR_SHELL_STREAM};
     let frame = |field: u32, result: &Writer| crate::run::exec_client_frame(p.id, &p.exec_id, field, result);
-    match &p.kind {
-        PendingKind::Mcp => vec![encode_mcp_result(p.id, &p.exec_id, text, is_error)],
+    Some(match &p.kind {
+        // MCP 结果只有文字/图片两种内容项,带不了 PDF。
+        PendingKind::Mcp if images.iter().any(|i| !i.media_type.starts_with("image/")) => return None,
+        PendingKind::Mcp => vec![encode_mcp_result_with_images(p.id, &p.exec_id, text, is_error, images)],
+        // 读一个文件只有一份输出(`data` 只放得下一张)。客户端 Read 读图片本来就只回一张;
+        // 真来了多张就退回重建,不悄悄丢图。
+        PendingKind::Read { .. } if !is_error && images.len() > 1 => return None,
+        PendingKind::Read { path } if !is_error && !images.is_empty() => {
+            let img = &images[0];
+            let mut inner = Writer::new();
+            inner.string(1, path);
+            inner.bytes(5, &img.data);
+            inner.uint(4, img.data.len() as u64);
+            let mut r = Writer::new();
+            r.message(1, &inner);
+            vec![frame(VAR_READ, &r)]
+        }
         PendingKind::Read { path } => {
             let text = fit_tool_output(text, MCP_TEXT_MAX_BYTES);
             let mut inner = Writer::new();
@@ -156,6 +207,12 @@ pub(crate) fn encode_result(p: &PendingExec, text: &str, is_error: bool) -> Vec<
             r.message(if is_error { 2 } else { 1 }, &inner);
             vec![frame(VAR_READ, &r)]
         }
+        // grep 结果是文字;解析不了(格式认不出)→ None,退回重铺(见 crate::grep_result)。
+        PendingKind::Grep { .. } if !images.is_empty() => return None,
+        PendingKind::Grep { pattern, path, output_mode } => {
+            vec![frame(VAR_GREP, &crate::grep_result::encode(pattern, path, output_mode, text, is_error)?)]
+        }
+        PendingKind::ShellStream { .. } if !images.is_empty() => return None,
         PendingKind::ShellStream { cwd } => {
             let text = fit_tool_output(text, MCP_TEXT_MAX_BYTES);
             let event = |member: u32, inner: Writer| {
@@ -175,7 +232,7 @@ pub(crate) fn encode_result(p: &PendingExec, text: &str, is_error: bool) -> Vec<
                 crate::exec::stream_close_frame(p.id),
             ]
         }
-    }
+    })
 }
 
 /// 一条挂起的 Run。
@@ -188,11 +245,27 @@ pub(crate) struct HeldRun {
     pub body: BodySender,
     pub heartbeat: Option<HeartbeatGuard>,
     pub pending: Vec<PendingExec>,
+    /// 挂起那段的签名思考采集作用域(见 [`crate::signed_turns::Scope::run`]):续跑段沿用它,
+    /// 同一个 Run 里「查说明 → 收尾」跨段到达的几步才拼得上,也不会和别的请求串。
+    pub capture: Option<std::sync::Arc<crate::signed_turns::Scope>>,
+    /// 这条流所在的那一代连接(见 [`crate::ConnLive`])。续跑前若已判卡死,直接放掉走冷启动;
+    /// 续跑段的活性计时也认它,不认续跑请求当时缓存里的那一代。
+    pub conn: Option<std::sync::Arc<crate::ConnLive>>,
     held_at: Instant,
     token: u64,
 }
 
 impl HeldRun {
+    pub(crate) fn with_capture(mut self, capture: Option<std::sync::Arc<crate::signed_turns::Scope>>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    pub(crate) fn with_conn(mut self, conn: Option<std::sync::Arc<crate::ConnLive>>) -> Self {
+        self.conn = conn;
+        self
+    }
+
     pub(crate) fn new(
         conversation_id: String,
         byte_stream: ByteStream,
@@ -209,6 +282,8 @@ impl HeldRun {
             body,
             heartbeat,
             pending,
+            capture: None,
+            conn: None,
             held_at: Instant::now(),
             token: NEXT.fetch_add(1, Ordering::Relaxed),
         }
@@ -257,12 +332,13 @@ impl HeldRuns {
             }
             let total: usize = map.values().map(Vec::len).sum();
             if total > MAX_TOTAL {
-                // 回收全局最旧的那条。
+                // 回收全局最旧的那条。每号列表按登记先后排,最旧的就是各列表的第一条:
+                // 只比各号队首,不逐条扫(上限 1500 时逐条扫 + 每条克隆号名会拖慢持锁的热路径)。
                 if let Some((acc, idx)) = map
                     .iter()
-                    .flat_map(|(a, l)| l.iter().enumerate().map(move |(i, r)| (a.clone(), i, r.held_at)))
-                    .min_by_key(|(_, _, t)| *t)
-                    .map(|(a, i, _)| (a, i))
+                    .filter_map(|(a, l)| l.first().map(|r| (a, r.held_at)))
+                    .min_by_key(|(_, t)| *t)
+                    .map(|(a, _)| (a.clone(), 0))
                 {
                     if let Some(l) = map.get_mut(&acc) {
                         dropped.push(l.remove(idx));
@@ -284,7 +360,61 @@ impl HeldRuns {
     }
 
     /// 按「带回的结果 id 集合」取出该号挂起的流(取出即摘掉)。对不上返回 `None`,表不动。
+    ///
+    /// 挂起流所在的连接已被丢弃(判卡死,或底层已关:PING 超时 / GOAWAY,见 [`crate::ConnLive`]):
+    /// 续跑必然读失败,摘掉并放掉它、返回 `None`,调用方走冷启动重铺 —— 不必先在死连接上
+    /// 再耗掉一次读失败(还会占掉请求唯一一次透明重试)。
     pub(crate) fn take(&self, account_id: &str, ids: &[&str]) -> Option<HeldRun> {
+        let run = self.take_any(account_id, ids)?;
+        if run.conn.as_ref().is_some_and(|c| c.is_retired()) {
+            tracing::info!(
+                account = %account_id,
+                conversation_id = %run.conversation_id,
+                "cursor 挂流:挂起流所在连接已丢弃,放掉它,本轮冷启动重铺"
+            );
+            return None;
+        }
+        Some(run)
+    }
+
+    /// 挂在这一代连接上的流有几条(诊断用)。
+    pub(crate) fn count_on(&self, conn: &std::sync::Arc<crate::ConnLive>) -> usize {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .flatten()
+            .filter(|r| r.conn.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, conn)))
+            .count()
+    }
+
+    /// 放掉所有「所在连接已被丢弃」的挂起流(连接判死 / 被关时调用)。不放的话它们要等到
+    /// 闲置超时才走,期间还占着每号挂起名额,能把新连接上的活挂起流当最旧的挤掉(代码审查)。
+    pub(crate) fn purge_retired(&self) -> usize {
+        let dropped: Vec<HeldRun> = {
+            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for list in map.values_mut() {
+                let mut i = 0;
+                while i < list.len() {
+                    if list[i].conn.as_ref().is_some_and(|c| c.is_retired()) {
+                        out.push(list.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            map.retain(|_, l| !l.is_empty());
+            out
+        };
+        let n = dropped.len();
+        if n > 0 {
+            tracing::info!(released = n, "cursor 挂流:所在连接已丢弃,放掉挂起的流");
+        }
+        // 锁外 drop:关流/停心跳不占锁。
+        drop(dropped);
+        n
+    }
+
+    fn take_any(&self, account_id: &str, ids: &[&str]) -> Option<HeldRun> {
         if ids.is_empty() {
             return None;
         }
@@ -397,7 +527,14 @@ pub(crate) fn fit_tool_output(text: &str, max: usize) -> String {
 /// `{2: {1: id, 15: exec_id, 11: {1: {1: [{1: {1: text}}], 2: is_error}}}}`
 /// (`McpResult.success{content: [McpToolResultContentItem{text: McpTextContent{text}}], is_error}`,
 /// 字段号对照 OmniRoute `encodeExecMcpResult`)。
+/// 不带图的编码(测试对照用;生产走带图版)。
+#[cfg(test)]
 pub(crate) fn encode_mcp_result(id: u64, exec_id: &str, text: &str, is_error: bool) -> Vec<u8> {
+    encode_mcp_result_with_images(id, exec_id, text, is_error, &[])
+}
+
+/// [`encode_mcp_result`] 的带图版:文字项之后逐张追加图片项(见 [`encode_result_with_images`])。
+fn encode_mcp_result_with_images(id: u64, exec_id: &str, text: &str, is_error: bool, images: &[ResultImage]) -> Vec<u8> {
     let text = fit_tool_output(text, MCP_TEXT_MAX_BYTES);
     let mut text_content = Writer::new();
     text_content.string(1, &text);
@@ -405,6 +542,14 @@ pub(crate) fn encode_mcp_result(id: u64, exec_id: &str, text: &str, is_error: bo
     item.message(1, &text_content);
     let mut success = Writer::new();
     success.message(1, &item);
+    for img in images {
+        let mut image = Writer::new();
+        image.bytes(1, &img.data);
+        image.string(2, &img.media_type);
+        let mut item = Writer::new();
+        item.message(2, &image);
+        success.message(1, &item);
+    }
     if is_error {
         success.bool(2, true);
     }
@@ -413,11 +558,89 @@ pub(crate) fn encode_mcp_result(id: u64, exec_id: &str, text: &str, is_error: bo
     crate::run::exec_client_frame(id, exec_id, VAR_MCP_RESULT, &result)
 }
 
+/// 末条 user 消息里各工具结果带的图片(按 tool_use_id),供续跑把图一起回传。
+///
+/// 也取工具结果里的 PDF(只有自带读文件带得了,见 [`encode_result_with_images`])。
+///
+/// 返回 `None` = 末条有续跑带不了的媒体,调用方要退回重建历史:工具结果之外的图片/文档、
+/// 工具结果里非 PDF 的文档、不是 base64 来源或解不开的、超过附件大小上限(单张 / 合计同
+/// `chat::media` 的上限)。没有图的结果不出现在表里。
+pub(crate) fn tool_result_images(body: &serde_json::Value) -> Option<std::collections::HashMap<String, Vec<ResultImage>>> {
+    use crate::chat::{MAX_ALL_ATTACHMENTS, MAX_ONE_ATTACHMENT};
+    let last = body.get("messages")?.as_array()?.last()?;
+    let blocks = last.get("content")?.as_array()?;
+    let mut out: std::collections::HashMap<String, Vec<ResultImage>> = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for b in blocks {
+        match b.get("type").and_then(|t| t.as_str()) {
+            Some("tool_result") => {
+                let id = b.get("tool_use_id")?.as_str()?;
+                for n in b.get("content").and_then(|c| c.as_array()).into_iter().flatten() {
+                    match n.get("type").and_then(|t| t.as_str()) {
+                        Some("image") => {
+                            let src = n.get("source")?;
+                            if src.get("type").and_then(|t| t.as_str()) != Some("base64") {
+                                return None;
+                            }
+                            let data = crate::blobhist::decode_base64_lenient(src.get("data")?.as_str()?)?;
+                            total += data.len();
+                            if data.len() > MAX_ONE_ATTACHMENT || total > MAX_ALL_ATTACHMENTS {
+                                return None;
+                            }
+                            let media_type =
+                                src.get("media_type").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
+                            out.entry(id.to_string()).or_default().push(ResultImage { media_type, data });
+                        }
+                        // PDF(客户端 Read 读 PDF):官方 cursor-agent 读 PDF 也是把字节放进
+                        // `ReadSuccess.data`(`readPdfBinary`),只有自带读文件带得了(MCP 没有文档项)。
+                        Some("document") => {
+                            let src = n.get("source")?;
+                            let mt = src.get("media_type").and_then(|m| m.as_str()).unwrap_or("");
+                            if src.get("type").and_then(|t| t.as_str()) != Some("base64") || mt != "application/pdf" {
+                                return None;
+                            }
+                            let data = crate::blobhist::decode_base64_lenient(src.get("data")?.as_str()?)?;
+                            total += data.len();
+                            if data.len() > MAX_ONE_ATTACHMENT || total > MAX_ALL_ATTACHMENTS {
+                                return None;
+                            }
+                            out.entry(id.to_string())
+                                .or_default()
+                                .push(ResultImage { media_type: mt.to_string(), data });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("image") | Some("document") => return None,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// 挂流续跑要随工具结果一起回传的媒体(图片 / PDF),按 `tool_use_id` 分组。
+///
+/// 不是工具结果轮 → 空表(不涉及续跑)。是工具结果轮 → 交给 [`tool_result_images`]:
+/// 没媒体给空表、能回传的给附件、回传不了的(顶层图片/文档、超限、解不开)给 `None`,
+/// 调用方据此释放挂起的流改走重建。**不要**在前面再加「末条带图」之类的前置判断:
+/// 2026-11-11 就是那道只认 image 的判断让只有 PDF 的结果拿到空表、PDF 被静默丢掉。
+pub(crate) fn resume_media(
+    body: &serde_json::Value,
+    tool_result_turn: bool,
+) -> Option<std::collections::HashMap<String, Vec<ResultImage>>> {
+    if tool_result_turn {
+        tool_result_images(body)
+    } else {
+        Some(Default::default())
+    }
+}
+
 /// 末条 user 消息里的工具结果 `(tool_use_id, 文本, is_error)`,供续跑回传。
 ///
 /// 只认「末条是 user、至少一个 tool_result、每个都带 id」的形态;同条里的文字块
 /// (Claude Code 常把 system-reminder / hook 输出和结果放在一起)附到**最后一个**结果后面,
-/// 不能丢。带图片/文档的结果不归这里(那种请求本来就不走 CLI 形态)。
+/// 不能丢。结果里的图片另由 [`tool_result_images`] 取。
 pub(crate) fn tool_results(body: &serde_json::Value) -> Option<Vec<(String, String, bool)>> {
     let msgs = body.get("messages")?.as_array()?;
     let last = msgs.last()?;
@@ -579,6 +802,189 @@ mod tests {
         assert!(tool_results(&no_id).is_none(), "缺 id 不续跑");
     }
 
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    fn png_bytes() -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(PNG_B64).unwrap()
+    }
+
+    fn img_block(data: &str) -> serde_json::Value {
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}})
+    }
+
+    /// 2026-11-11 生产:客户端 Read 读截图,结果是图片;续跑只回文字,网关只好重建整段历史
+    /// (2700 条、13MB),服务端每次总结压缩 2 分钟,图在压缩里丢了,模型反复重读。
+    /// 现在续跑也能带图:按工具结果 id 取出图片字节。
+    #[test]
+    fn 续跑取出工具结果里的图片() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "看图"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_a", "content": [img_block(PNG_B64)]},
+                {"type": "tool_result", "tool_use_id": "toolu_b", "content": "纯文字"}
+            ]}
+        ]});
+        let imgs = tool_result_images(&body).expect("图片都在工具结果里,续跑带得了");
+        assert_eq!(imgs.get("toolu_a").map(Vec::len), Some(1));
+        assert_eq!(imgs["toolu_a"][0].data, png_bytes());
+        assert_eq!(imgs["toolu_a"][0].media_type, "image/png");
+        assert!(!imgs.contains_key("toolu_b"));
+    }
+
+    /// 续跑带不了的:工具结果之外还有图片、工具结果里有文档、图片 base64 解不开 → None(调用方退回重建)。
+    #[test]
+    fn 续跑带不了的媒体返回_none() {
+        let top_level_image = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "x"},
+            img_block(PNG_B64)
+        ]}]});
+        assert!(tool_result_images(&top_level_image).is_none());
+        let text_doc = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": [
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}
+            ]}
+        ]}]});
+        assert!(tool_result_images(&text_doc).is_none(), "非 PDF 文档续跑带不了");
+        let bad = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": [img_block("@@not base64@@")]}
+        ]}]});
+        assert!(tool_result_images(&bad).is_none());
+    }
+
+    /// 自带读文件读到图片:照官方 cursor-agent,`ReadSuccess.output` 走 `5 data`(字节),
+    /// `3 total_lines` = 0、`4 file_size` = 字节数;不带 `2 content`。
+    #[test]
+    fn 自带读文件结果带图走_data() {
+        let img = ResultImage { media_type: "image/png".into(), data: png_bytes() };
+        let f = encode_result_with_images(
+            &pending(PendingKind::Read { path: "C:/shots/a.png".into() }),
+            "",
+            false,
+            std::slice::from_ref(&img),
+        )
+        .expect("自带读文件带得了图");
+        assert_eq!(f.len(), 1);
+        let ok = sub(sub(sub(&f[0], 2).unwrap(), 7).unwrap(), 1).expect("1 = success");
+        assert_eq!(sub(ok, 1), Some(&b"C:/shots/a.png"[..]));
+        assert_eq!(sub(ok, 5), Some(&png_bytes()[..]), "图片字节放 data");
+        assert!(sub(ok, 2).is_none(), "data 与 content 二选一");
+        assert!(Reader::new(ok).any(|(f, v)| f == 4 && matches!(v, PbValue::Varint(n) if n == png_bytes().len() as u64)));
+    }
+
+    /// MCP 结果带图:内容项 `1 text` 之后追加 `2 image{1 data, 2 mime_type}`。
+    #[test]
+    fn mcp结果带图追加图片内容项() {
+        let img = ResultImage { media_type: "image/png".into(), data: png_bytes() };
+        let f = encode_result_with_images(&pending(PendingKind::Mcp), "截图如下", false, std::slice::from_ref(&img))
+            .expect("MCP 带得了图");
+        let success = sub(sub(sub(&f[0], 2).unwrap(), 11).unwrap(), 1).unwrap();
+        let items: Vec<&[u8]> = Reader::new(success)
+            .filter_map(|(f, v)| match (f, v) {
+                (1, PbValue::Len(b)) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 2, "文字一项 + 图片一项");
+        assert_eq!(sub(sub(items[0], 1).unwrap(), 1), Some("截图如下".as_bytes()));
+        let image = sub(items[1], 2).expect("2 = image");
+        assert_eq!(sub(image, 1), Some(&png_bytes()[..]));
+        assert_eq!(sub(image, 2), Some(&b"image/png"[..]));
+    }
+
+    /// 终端结果带不了图 → None;不带图时与旧 encode_result 逐字节一致。
+    #[test]
+    fn 终端带图返回_none_不带图与旧编码一致() {
+        let img = ResultImage { media_type: "image/png".into(), data: png_bytes() };
+        let k = PendingKind::ShellStream { cwd: "/w".into() };
+        assert!(encode_result_with_images(&pending(k.clone()), "x", false, std::slice::from_ref(&img)).is_none());
+        for kind in [k, PendingKind::Mcp, PendingKind::Read { path: "/w/a".into() }] {
+            assert_eq!(
+                encode_result_with_images(&pending(kind.clone()), "abc", false, &[]),
+                Some(encode_result(&pending(kind), "abc", false))
+            );
+        }
+    }
+
+    /// 读 PDF:取出字节;自带读文件照官方走 `data`;MCP 带不了 PDF → None。
+    /// 一轮并行读两份 PDF → 各自取到。
+    #[test]
+    fn 读pdf与多次读pdf() {
+        let pdf = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}}
+        ]});
+        let body = json!({"messages": [{"role": "user", "content": [pdf("toolu_a"), pdf("toolu_b")]}]});
+        let m = tool_result_images(&body).unwrap();
+        assert_eq!(m["toolu_a"][0].data, b"%PDF-1.4".to_vec());
+        assert_eq!(m["toolu_a"][0].media_type, "application/pdf");
+        assert_eq!(m["toolu_b"].len(), 1);
+        let f = encode_result_with_images(&pending(PendingKind::Read { path: "/d/a.pdf".into() }), "", false, &m["toolu_a"])
+            .unwrap();
+        let ok = sub(sub(sub(&f[0], 2).unwrap(), 7).unwrap(), 1).unwrap();
+        assert_eq!(sub(ok, 5), Some(&b"%PDF-1.4"[..]));
+        assert!(encode_result_with_images(&pending(PendingKind::Mcp), "", false, &m["toolu_a"]).is_none());
+    }
+
+    /// 回归(2026-11-11 线上):opencode 读 PDF 发来的是「提示文字 + 带 title 的 document 块」,
+    /// 结果里没有图片。续跑必须取到这份 PDF,不能只回传 "PDF read successfully"。
+    #[test]
+    fn 续跑取媒体_只有pdf的工具结果也要取到() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "读 doc_a.pdf"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_p", "name": "read", "input": {"path": "/w/doc_a.pdf"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_p", "cache_control": {"type": "ephemeral"}, "content": [
+                {"type": "text", "text": "PDF read successfully"},
+                {"type": "document", "title": "/w/doc_a.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}}
+            ]}]}
+        ]});
+        assert!(crate::blobhist::last_message_has_media(&body), "文档也算媒体");
+        let m = resume_media(&body, true).expect("PDF 能随自带读文件回传,不该退回重建");
+        assert_eq!(m["toolu_p"].len(), 1);
+        assert_eq!(m["toolu_p"][0].media_type, "application/pdf");
+        assert_eq!(m["toolu_p"][0].data, b"%PDF-1.4".to_vec());
+        // 不是工具结果轮:不取。
+        assert!(resume_media(&body, false).unwrap().is_empty());
+        // 纯文字结果:空表(照常续跑)。
+        let text_only = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_t", "content": [{"type": "text", "text": "ok"}]}
+        ]}]});
+        assert!(resume_media(&text_only, true).unwrap().is_empty());
+        assert!(!crate::blobhist::last_message_has_media(&text_only));
+        // 顶层文档(续跑带不了)→ None,调用方释放挂起的流改走重建。
+        let top = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_t", "content": "ok"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}}
+        ]}]});
+        assert!(resume_media(&top, true).is_none());
+    }
+
+    /// 多次读图:一轮里并行读两张(两个结果各一张)→ 各自取到;MCP 一次两张 → 两个图片项;
+    /// 自带读文件收到两张 → None(退回重建,不丢图)。
+    #[test]
+    fn 多次读图() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": [img_block(PNG_B64)]},
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": [img_block(PNG_B64)]}
+        ]}]});
+        let imgs = tool_result_images(&body).unwrap();
+        assert_eq!((imgs["toolu_a"].len(), imgs["toolu_b"].len()), (1, 1));
+        let two = vec![
+            ResultImage { media_type: "image/png".into(), data: png_bytes() },
+            ResultImage { media_type: "image/jpeg".into(), data: vec![0xff, 0xd8, 0xff] },
+        ];
+        let m = encode_result_with_images(&pending(PendingKind::Mcp), "", false, &two).unwrap();
+        let success = sub(sub(sub(&m[0], 2).unwrap(), 11).unwrap(), 1).unwrap();
+        let n_images = Reader::new(success)
+            .filter(|(f, v)| *f == 1 && matches!(v, PbValue::Len(b) if sub(b, 2).is_some()))
+            .count();
+        assert_eq!(n_images, 2);
+        assert!(encode_result_with_images(&pending(PendingKind::Read { path: "/a".into() }), "", false, &two).is_none());
+        // 读图出错(如文件不存在):照旧走文字错误分支,不看图。
+        let e = encode_result_with_images(&pending(PendingKind::Read { path: "/a".into() }), "not found", true, &two[..1]).unwrap();
+        assert!(sub(sub(sub(&e[0], 2).unwrap(), 7).unwrap(), 2).is_some());
+    }
+
     fn dummy_run(ids: &[&str]) -> (HeldRun, tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let run = HeldRun::new(
@@ -608,6 +1014,37 @@ mod tests {
         assert_eq!(got.pending.len(), 2);
         assert_eq!(reg.len(), 0, "取出即摘掉");
         assert!(reg.take("acc", &["a", "b"]).is_none(), "不能取两次");
+    }
+
+    /// 挂起流所在连接已判卡死:取不到(走冷启动重铺),且这条挂起流被摘掉、请求体关闭;
+    /// 连接还活着的照常取出。
+    #[tokio::test]
+    async fn 所在连接已判卡死的挂起流取不到且被放掉() {
+        let reg = HeldRuns::default();
+        let dead = crate::ConnLive::detached("acc");
+        let (run, mut rx) = dummy_run(&["a"]);
+        reg.insert("acc", run.with_conn(Some(dead.clone())));
+        let alive = crate::ConnLive::detached("acc");
+        let (run2, _rx2) = dummy_run(&["b"]);
+        reg.insert("acc", run2.with_conn(Some(alive.clone())));
+        assert!(dead.kill());
+        assert!(reg.take("acc", &["a"]).is_none(), "死连接上的挂起流不续跑");
+        assert_eq!(reg.len(), 1, "被摘掉了,不留到闲置超时");
+        assert!(rx.recv().await.is_none(), "放掉即关闭请求体");
+        let got = reg.take("acc", &["b"]).expect("活连接照常续跑");
+        assert!(got.conn.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, &alive)), "续跑带着挂起时那一代连接");
+
+        // 底层已关(只 retire、不广播,如 PING 超时)的连接同样不续跑;purge 主动放掉。
+        let closed = crate::ConnLive::detached("acc");
+        let (run3, mut rx3) = dummy_run(&["c"]);
+        reg.insert("acc", run3.with_conn(Some(closed.clone())));
+        let (run4, _rx4) = dummy_run(&["d"]);
+        reg.insert("acc", run4.with_conn(Some(alive.clone())));
+        assert!(closed.retire());
+        assert_eq!(reg.purge_retired(), 1, "只放掉已丢弃连接上的");
+        assert!(rx3.recv().await.is_none());
+        assert_eq!(reg.len(), 1, "活连接上的留着");
+        assert!(reg.take("acc", &["d"]).is_some());
     }
 
     #[tokio::test]

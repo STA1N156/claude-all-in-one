@@ -345,7 +345,7 @@ function MediaView({ block, blobs }: { block: Extract<Block, { kind: 'media' }>;
           alt={block.label}
           className="max-h-80 max-w-full rounded-xl border border-border object-contain"
         />
-        <p className="text-[10px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {mediaType} · ~{origKb}
         </p>
       </div>
@@ -384,14 +384,14 @@ function BlockView({ block, blobs }: { block: Block; blobs: Map<string, LogBlob>
     case 'thinking':
       return (
         <div className="rounded-xl border border-dashed border-border bg-black/[0.03] px-3 py-2 dark:bg-white/[0.03]">
-          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">thinking</p>
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">thinking</p>
           <Markdown>{block.text}</Markdown>
         </div>
       )
     case 'tool_use':
       return (
         <div className="rounded-xl border border-border px-3 py-2">
-          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             tool_use · <span className="font-mono normal-case text-foreground">{block.name}</span>
           </p>
           <pre className="overflow-auto rounded-lg bg-ink/90 p-2 text-xs text-white/90">
@@ -402,7 +402,7 @@ function BlockView({ block, blobs }: { block: Block; blobs: Map<string, LogBlob>
     case 'tool_result':
       return (
         <div className={cn('rounded-xl border px-3 py-2', block.isError ? 'border-rose-300' : 'border-border')}>
-          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             tool_result{block.isError ? ' · error' : ''}
           </p>
           <pre className="max-h-72 overflow-auto rounded-lg bg-black/5 p-2 text-xs whitespace-pre-wrap break-words dark:bg-white/5">
@@ -419,7 +419,7 @@ function ConversationView({ conv, blobs }: { conv: Conversation; blobs: Map<stri
   return (
     <div className="space-y-3">
       {conv.meta.length > 0 && (
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
           {conv.meta.map((m) => (
             <span key={m.label} className="break-all">
               <span className="font-semibold">{m.label}:</span> <span className="font-mono">{m.value}</span>

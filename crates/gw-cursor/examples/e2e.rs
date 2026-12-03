@@ -337,7 +337,7 @@ async fn main() {
                     Ok(StreamItem::Usage(u)) => {
                         eprintln!("[usage output_tokens={}]", u.output_tokens)
                     }
-                    Ok(StreamItem::UpstreamCut) => {}
+                    Ok(StreamItem::UpstreamCut | StreamItem::UpstreamKeepAlive) => {}
                     Err(e) => {
                         eprintln!("\n流错误: {e:?}");
                         std::process::exit(1);

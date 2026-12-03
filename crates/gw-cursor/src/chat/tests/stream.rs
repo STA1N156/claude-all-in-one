@@ -388,7 +388,7 @@ async fn 自带读文件调用轮挂起上游流() {
         up,
         "conv-hold-br",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -422,7 +422,7 @@ async fn 自带终端调用轮挂起上游流() {
         up,
         "conv-hold-bs",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -451,7 +451,7 @@ async fn 自带工具等不到exec帧按旧行为收尾() {
         up,
         "conv-hold-bn",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -495,7 +495,7 @@ async fn 等自带工具exec期间配不上的exec按旧行为收工() {
         up,
         "conv-hold-bm",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -523,7 +523,7 @@ async fn 自带工具exec前夹提交帧照样挂起不报错() {
         up,
         "conv-hold-bc",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -549,7 +549,7 @@ async fn 自带工具界面帧重复只交付一次() {
         up,
         "conv-hold-bd",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -576,7 +576,7 @@ async fn 自带工具与mcp并行调用都交付且不挂起() {
         up,
         "conv-hold-bx",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -606,7 +606,7 @@ async fn 续跑段自带工具回显不重复交付() {
         up,
         "conv-hold-br2",
         Some(btx),
-        HoldOpts { account_id: Some(acc.into()), resume: None },
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
         cc_read_bash_xlate(),
     )
     .collect()
@@ -625,6 +625,7 @@ async fn 续跑段自带工具回显不重复交付() {
         HoldOpts {
             account_id: Some(acc.into()),
             resume: Some(ResumeState { decoder, heartbeat, answered_ids: vec!["call-r-1".into()] }),
+            conn: None,
         },
         cc_read_bash_xlate(),
     )
@@ -654,6 +655,7 @@ async fn 工具调用轮挂起上游流并能续跑() {
         HoldOpts {
             account_id: Some(acc.into()),
             resume: None,
+            conn: None,
         },
     )
     .collect()
@@ -703,6 +705,7 @@ async fn 工具调用轮挂起上游流并能续跑() {
                 heartbeat,
                 answered_ids: vec!["toolu_hold1".into()],
             }),
+            conn: None,
         },
     )
     .collect()
@@ -754,6 +757,7 @@ async fn 实物界面帧加exec回声时挂起() {
         HoldOpts {
             account_id: Some(acc.into()),
             resume: None,
+            conn: None,
         },
     )
     .collect()
@@ -910,6 +914,48 @@ async fn 零产出且尾部是错误trailer时报上游错误() {
         err.message.contains("Model unavailable") || err.message.contains("ERROR_UPSTREAM"),
         "要带上游原因: {err:?}"
     );
+}
+
+/// 出过字之后才被 Anthropic 用量政策拦截:要把拦截报给客户端(ContentFiltered,带类别),
+/// 不能照旧收尾让客户端只看到输出戛然而止;别的尾部错误出字后仍照旧收尾。
+#[tokio::test]
+async fn 出字后被用量政策拦截要报给客户端() {
+    use futures::StreamExt;
+    let run_with = |trailer_json: &'static str, conv: &'static str| {
+        let mut trailer = wire::frame(trailer_json.as_bytes());
+        trailer[0] = 0x02;
+        let chunks: Vec<Result<bytes::Bytes, reqwest::Error>> = vec![
+            Ok(bytes::Bytes::from(wire::frame(&TEXT_HAO))),
+            Ok(bytes::Bytes::from(wire::frame(&turn_commit_frame()))),
+            Ok(bytes::Bytes::from(trailer)),
+        ];
+        stream_to_anthropic(
+            futures::stream::iter(chunks),
+            "claude-opus-5-5".into(),
+            false,
+            None,
+            None,
+            conv.into(),
+            std::sync::Arc::new(crate::AssetStore::default()),
+            std::sync::Arc::new(crate::TruncationNotices::default()),
+            BuiltinXlate::default(),
+            ChatUsage::default(),
+            0,
+            true,
+            None,
+            None,
+        )
+    };
+    let items: Vec<_> = run_with(run::tests::ANTHROPIC_CYBER_BLOCK_TRAILER, "conv-block-after-text").collect().await;
+    assert!(items.iter().any(|i| i.is_ok()), "已出的字照常下发");
+    let err = items.iter().find_map(|i| i.as_ref().err()).expect("出字后被拦截也要报错");
+    assert_eq!(err.kind, UpstreamErrorKind::ContentFiltered, "{err:?}");
+    assert!(err.client_message().contains("CYBER_POLICY_REVIEW"), "{}", err.client_message());
+
+    // 对照:出字后是别的尾部错误 → 照旧收尾,不报错。
+    let other = r#"{"error":{"code":"unavailable","details":[{"debug":{"error":"ERROR_UPSTREAM","details":{"title":"Model unavailable","detail":"try again"}}}]}}"#;
+    let items: Vec<_> = run_with(other, "conv-other-after-text").collect().await;
+    assert!(items.iter().all(|i| i.is_ok()), "{:?}", items.iter().find_map(|i| i.as_ref().err()));
 }
 
 /// 2026-11-07 生产 fable「出字后 150s 只剩心跳」:模型在拼大工具调用时上游流的是
@@ -1631,4 +1677,212 @@ async fn 影子_排水段中断_轮次成功但影子不提交() {
         shadow.get_for_test("conv-shadow", "acc-1").is_none(),
         "排水段中断 = 非干净收尾,影子绝不能提交"
     );
+}
+
+/// 没请求 thinking 时思考照旧不透传,但**照样计入输出**(模型生成了、上游也按它收费);
+/// 用量是估算的(没有 `1.14`)。2026-11-10 对账:CLI 形态输出从不计思考。
+#[tokio::test]
+async fn 估算用量时思考摘要计入输出_不透传也计() {
+    let text_payload = [0x0au8, 0x07, 0x0a, 0x05, 0x0a, 0x03, 0xe7, 0xba, 0xa2]; // 「红」= 1
+    let thinking_payload = [0x0au8, 0x07, 0x22, 0x05, 0x0a, 0x03, 0xe6, 0x83, 0xb3]; // 思考「想」= 1
+    let token_delta = [0x0au8, 0x04, 0x42, 0x02, 0x08, 0x05]; // 1:{8:{1:5}} 只记日志
+    let chunks: Vec<Result<bytes::Bytes, reqwest::Error>> = vec![
+        Ok(bytes::Bytes::from(wire::frame(&thinking_payload))),
+        Ok(bytes::Bytes::from(wire::frame(&thinking_payload))),
+        Ok(bytes::Bytes::from(wire::frame(&token_delta))),
+        Ok(bytes::Bytes::from(wire::frame(&text_payload))),
+        Ok(bytes::Bytes::from(wire::frame(&turn_commit_frame()))),
+    ];
+    let out = stream_to_anthropic(
+        futures::stream::iter(chunks),
+        "claude-opus-5-5".into(),
+        false, // 没请求 thinking
+        None,
+        None,
+        "conv-think-bill".into(),
+        std::sync::Arc::new(crate::AssetStore::default()),
+        std::sync::Arc::new(crate::TruncationNotices::default()),
+        BuiltinXlate::default(),
+        ChatUsage {
+            input_tokens: 10,
+            ..Default::default()
+        },
+        0,
+        true,
+        None,
+        None,
+    );
+    use futures::StreamExt;
+    let items: Vec<_> = out.collect().await;
+    assert!(items.iter().all(|i| i.is_ok()), "{items:?}");
+    assert!(
+        !items.iter().any(|i| matches!(i, Ok(StreamItem::Sse(ev)) if ev.data.to_string().contains("thinking_delta"))),
+        "没请求 thinking 就不透传"
+    );
+    let usage = items
+        .iter()
+        .find_map(|it| match it {
+            Ok(StreamItem::Usage(u)) => Some(u),
+            _ => None,
+        })
+        .expect("必须产出 Usage");
+    assert_eq!(usage.output_tokens, 1 + 2 * 4, "正文 1 + 思考摘要 2 × opus 默认系数 4;生成计数 5 不进计费");
+    let delta = items
+        .iter()
+        .find_map(|it| match it {
+            Ok(StreamItem::Sse(e)) if e.event == "message_delta" => Some(e),
+            _ => None,
+        })
+        .expect("必须发 message_delta");
+    assert_eq!(delta.data["usage"]["output_tokens"], 9);
+}
+
+/// Claude Code 形态的 Grep / Glob 工具翻译表。
+fn cc_grep_glob_xlate() -> BuiltinXlate {
+    BuiltinXlate::from_tools(&[
+        run::ToolDef {
+            name: "Grep".into(),
+            description: "Search file contents".into(),
+            schema: json!({"type":"object","properties":{
+                "pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},
+                "output_mode":{"type":"string"}},"required":["pattern"]}).to_string(),
+        },
+        run::ToolDef {
+            name: "Glob".into(),
+            description: "Find files by pattern".into(),
+            schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}).to_string(),
+        },
+    ])
+}
+
+/// 服务端 exec 帧:搜索 `{2:{1:id, 15:exec_id, 5:GrepArgs{1 pattern, 2 path, 3 glob, 4 output_mode, 14 tool_call_id}}}`。
+fn exec_grep_args_wire(id: u64, exec_id: &str, pattern: &str, path: &str, glob: &str, mode: &str, call_id: &str) -> Vec<u8> {
+    use crate::protobuf::Writer;
+    let mut a = Writer::new();
+    if !pattern.is_empty() {
+        a.string(1, pattern);
+    }
+    a.string(2, path);
+    if !glob.is_empty() {
+        a.string(3, glob);
+    }
+    a.string(4, mode);
+    a.string(14, call_id);
+    let mut em = Writer::new();
+    em.uint(1, id);
+    em.string(15, exec_id);
+    em.message(5, &a);
+    let mut top = Writer::new();
+    top.message(2, &em);
+    top.into_bytes()
+}
+
+/// 自带 glob 界面帧 `{1:{2:{1:id, 2:{4:{1:{1:dir, 2:pattern}}}}}}`。
+fn builtin_glob_wire(call_id: &str, dir: &str, pattern: &str) -> Vec<u8> {
+    use crate::protobuf::Writer;
+    let mut args = Writer::new();
+    args.string(1, dir);
+    args.string(2, pattern);
+    let mut one = Writer::new();
+    one.message(1, &args);
+    let mut detail = Writer::new();
+    detail.message(4, &one);
+    let mut ch = Writer::new();
+    ch.string(1, call_id);
+    ch.message(2, &detail);
+    let mut msg = Writer::new();
+    msg.message(2, &ch);
+    let mut outer = Writer::new();
+    outer.message(1, &msg);
+    outer.into_bytes()
+}
+
+/// 2026-11-11:自带 glob(界面帧 `1.2.2.4`)之后来的是 grep_args(files_with_matches),
+/// 按 tool_call_id 配上后挂起,挂起种类是 Grep(结果按文件列表回传)。
+#[tokio::test(start_paused = true)]
+async fn 自带glob调用轮挂起上游流() {
+    use futures::StreamExt;
+    let acc = "acc-hold-builtin-glob";
+    let (up_tx, up) = chan_upstream();
+    let (btx, _brx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+    up_tx.send(builtin_glob_wire("call-g-1", "/w", "**/*.toml")).unwrap();
+    up_tx.send(exec_grep_args_wire(3, "ex-g", "", "/w", "**/*.toml", "files_with_matches", "call-g-1")).unwrap();
+    let items: Vec<_> = run_hold_x(
+        up,
+        "conv-hold-bg",
+        Some(btx),
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
+        cc_grep_glob_xlate(),
+    )
+    .collect()
+    .await;
+    assert!(items.iter().all(|i| i.is_ok()), "{:?}", items.iter().find_map(|i| i.as_ref().err()));
+    assert_eq!(tool_use_ids(&items), vec!["call-g-1".to_string()], "只交付一次");
+    assert_eq!(stop_reason_of(&items).as_deref(), Some("tool_use"));
+    let run = crate::held::registry().take(acc, &["call-g-1"]).expect("自带 glob 调用轮应已挂起");
+    assert_eq!(
+        run.pending,
+        vec![crate::held::PendingExec {
+            tool_use_id: "call-g-1".into(),
+            id: 3,
+            exec_id: "ex-g".into(),
+            kind: crate::held::PendingKind::Grep {
+                pattern: String::new(),
+                path: "/w".into(),
+                output_mode: "files_with_matches".into(),
+            },
+        }]
+    );
+}
+
+/// 2026-11-11:exec 形态的自带 grep(界面帧翻不了,参数在 exec 帧)翻成调用方 Grep 交付后,
+/// 用我方合成的调用 id 直接配上并挂起。
+#[tokio::test(start_paused = true)]
+async fn 自带grep_exec形态挂起上游流() {
+    use futures::StreamExt;
+    let acc = "acc-hold-builtin-grep";
+    let (up_tx, up) = chan_upstream();
+    let (btx, _brx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+    up_tx.send(exec_grep_args_wire(4, "ex-gr", "needle", "/w", "", "content", "toolu_srv")).unwrap();
+    let items: Vec<_> = run_hold_x(
+        up,
+        "conv-hold-gr",
+        Some(btx),
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
+        cc_grep_glob_xlate(),
+    )
+    .collect()
+    .await;
+    assert!(items.iter().all(|i| i.is_ok()), "{:?}", items.iter().find_map(|i| i.as_ref().err()));
+    let ids = tool_use_ids(&items);
+    assert_eq!(ids.len(), 1, "交付一次");
+    assert_eq!(stop_reason_of(&items).as_deref(), Some("tool_use"));
+    let run = crate::held::registry().take(acc, &[ids[0].as_str()]).expect("自带 grep 调用轮应已挂起");
+    assert_eq!(run.pending.len(), 1);
+    assert_eq!((run.pending[0].id, run.pending[0].exec_id.as_str()), (4, "ex-gr"));
+    assert_eq!(
+        run.pending[0].kind,
+        crate::held::PendingKind::Grep { pattern: "needle".into(), path: "/w".into(), output_mode: "content".into() }
+    );
+}
+
+/// 不挂起(开关关 / 没有挂起账号)时 exec 形态的自带 grep 照旧交付、不登记。
+#[tokio::test(start_paused = true)]
+async fn 不挂起时自带grep照旧交付() {
+    use futures::StreamExt;
+    let acc = "acc-hold-builtin-grep-off";
+    let (up_tx, up) = chan_upstream();
+    up_tx.send(exec_grep_args_wire(4, "ex-gr", "needle", "/w", "", "content", "toolu_srv")).unwrap();
+    let items: Vec<_> = run_hold_x(
+        up,
+        "conv-hold-gr-off",
+        None,
+        HoldOpts { account_id: Some(acc.into()), resume: None, conn: None },
+        cc_grep_glob_xlate(),
+    )
+    .collect()
+    .await;
+    let ids = tool_use_ids(&items);
+    assert_eq!(ids.len(), 1);
+    assert!(crate::held::registry().take(acc, &[ids[0].as_str()]).is_none());
 }

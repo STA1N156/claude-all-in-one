@@ -36,44 +36,6 @@ pub(super) fn config_cache_key(account: &Account, token: &str, machine_id: &str)
     format!("{}\u{0}{fp}", account.account_id)
 }
 
-/// 连接卡死自愈:流里出现「N 秒内只有心跳」的停滞时,丢弃这个号缓存的连接,下一个请求
-/// 自动重建(出口不变,只影响这一个号)。
-///
-/// 2026-11-10 生产:某个号的连接进入「只发不收」(139 上看 lastrcv 133s、lastsnd 0.7s),
-/// 这个号上所有请求一起卡 90~150s;号连续失败 3 次被禁用,冷却结束后**还用这条坏连接**,
-/// 于是反复卡、反复禁,只有重启 worker(连接全部重建)才好。默认出口(没配代理)没有句柄,原样返回。
-///
-/// **一条坏连接只扣一次账号健康**:同一条连接上常有 3~9 个并发流,会在几秒内各自超时。
-/// 第一个发现的流丢弃连接、照常上报;其余流发现这一代连接已被丢弃(`evict` 返回 false),
-/// 报错打上连带回声标记,不再累加连续失败。11-10 上线自愈后实测:07:26:54 第一个流已重建
-/// 连接,07:27:12、07:27:18 两个同连接的流仍凑够 3 次把号禁掉,只能人工重置。
-/// 重建后的新连接如果又卡死,那是新的一代,照常计数,3 代都坏仍会禁号。
-pub(super) fn heal_stalled_connection(stream: ChatStream, conn: Option<ConnHandle>) -> ChatStream {
-    use futures::StreamExt;
-    let Some(conn) = conn else {
-        return stream;
-    };
-    Box::pin(stream.map(move |item| match item {
-        Err(e) if chat::is_connection_stall(&e) => {
-            if conn.evict() {
-                tracing::warn!(
-                    account = %conn.account_id,
-                    error = %e.message,
-                    "cursor:号的连接卡死,已丢弃缓存连接,下个请求重建(出口不变)"
-                );
-                Err(e)
-            } else {
-                tracing::info!(
-                    account = %conn.account_id,
-                    "cursor:同一条坏连接上的连带超时,连接已重建过,不再计入账号连续失败"
-                );
-                Err(e.as_collateral_failure())
-            }
-        }
-        other => other,
-    }))
-}
-
 /// 代理 client 缓存键:账号 + 代理 URL(见 `CursorProvider::client_for`)。
 ///
 /// 带上代理 URL:账号换了出口(PATCH proxy)时自然建新 client,绝不复用旧出口的连接。
@@ -82,6 +44,21 @@ pub(super) fn proxy_client_key(account_id: &str, proxy_url: &str) -> String {
     format!("{account_id}\x1f{proxy_url}")
 }
 
+/// HTTP/2 单流接收窗口。hyper 默认 2MB;模型输出每秒几 KB,1MB 绰绰有余。
+pub(super) const H2_STREAM_WINDOW: u32 = 1024 * 1024;
+/// HTTP/2 连接级接收窗口。hyper 默认只有 5MB,且只有上层把数据读走才归还额度:
+/// 挂起等工具结果的流(不读)、下游读得慢的流攒下的未读数据一共到 5MB,服务端在这条连接的
+/// **所有**流上都发不出 DATA —— 新请求只收到响应头、一个字节都没有,同号请求一起卡 90s
+/// (2026-11-12 实测:20 分钟里「响应头超时」0 次、「连接没收到任何字节」288 次,同期挂起后
+/// 没被取走、5 分钟闲置才回收的流 1063 条)。调到 64MB:要 64 条流同时塞满 1MB 才会饿死整条
+/// 连接(每号挂起上限 50);最坏缓冲 = 连接窗口,一个号一条连接最多 64MB。
+pub(super) const H2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
+
+/// HTTP/2 PING 间隔(连接上没有数据进来时才发)。
+pub(super) const H2_PING_INTERVAL: Duration = Duration::from_secs(10);
+/// HTTP/2 PING 等回应的上限,超了关连接。
+pub(super) const H2_PING_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 按 proxy URL 构建 client。支持 http/https/socks5。
 pub(super) fn build_proxy_client(url: &str) -> anyhow::Result<reqwest::Client> {
     let proxy = reqwest::Proxy::all(url)?;
@@ -89,6 +66,17 @@ pub(super) fn build_proxy_client(url: &str) -> anyhow::Result<reqwest::Client> {
         .proxy(proxy)
         .connect_timeout(Duration::from_secs(20))
         // 不设整请求超时:Run 是流式的,读完整个流可能很久。
+        //
+        // HTTP/2 PING 保活(2026-11-12 用户批准):连接在 TCP 层死掉(只发不收)时,
+        // 闲置 10s 发一个 PING、15s 内没回就由 hyper 关掉连接,上面所有流立刻读失败
+        // (最迟约 25s),而不是各自等满 90s 停滞闸。有数据在收时 hyper 不发 PING。
+        // 应用层「连接活着但一个字节都不给」由流循环的早判死处理(见 crate::ConnLive)。
+        // 流控窗口(见 H2_CONN_WINDOW):连接级窗口远大于单流窗口,少数几条流不读不会卡死整条连接。
+        .http2_initial_stream_window_size(H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_CONN_WINDOW)
+        .http2_keep_alive_interval(Some(H2_PING_INTERVAL))
+        .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
         .build()?)
 }
 
@@ -132,6 +120,9 @@ impl Provider for CursorProvider {
         m.insert("cursor_loop_nudge_rev".into(), serde_json::json!(chat::tool_loop_nudge_rev()));
         m.insert("cursor_hold_tool_streams".into(), serde_json::json!(crate::held::enabled()));
         m.insert("cursor_blob_history".into(), serde_json::json!(crate::blobhist::enabled()));
+        m.insert("cursor_thinking_mult".into(), serde_json::json!(chat::thinking_mult_rules()));
+        m.insert("cursor_cache_floor_ratio".into(), serde_json::json!(crate::cache_sim::cursor_floor()));
+        m.insert("cursor_context_report_mult".into(), serde_json::json!(chat::context_report_mult()));
         m.insert("cursor_held_runs".into(), serde_json::json!(crate::held::registry().len()));
         m
     }
@@ -242,6 +233,8 @@ impl Provider for CursorProvider {
                 Err(e) => tracing::warn!("settings 里的 cursor_extra_models 形态不对,已忽略: {e}"),
             }
         }
+        // 图片压缩参数(与 kiro 共用 `image_*` 热设置;缺键沿用当前值,实现在 gw-media)。
+        gw_media::image::apply_settings(&mut self.image_cfg.write().unwrap_or_else(|p| p.into_inner()), settings);
         // 自造会话状态(缺键 = 不动当前值)。
         if let Some(v) = settings.get("cursor_blob_history") {
             match v.as_bool() {
@@ -259,6 +252,38 @@ impl Provider for CursorProvider {
         // 护栏策略句与 CLI 说明:校验失败保留上一份有效值,并把原因报给 worker
         // (并进本轮设置同步错误,面板上说出来)。
         let mut errs: Vec<String> = Vec::new();
+        // 模拟缓存命中下限(缺键 = 不动;from_effective 总会带上有效值)。
+        if let Some(v) = settings.get("cursor_cache_floor_ratio") {
+            let r = v
+                .as_f64()
+                .ok_or_else(|| format!("不是数字: {v}"))
+                .and_then(crate::cache_sim::set_cursor_floor);
+            if let Err(e) = r {
+                tracing::error!("cursor 缓存命中下限未应用(沿用上一份有效值): {e}");
+                errs.push(format!("cursor 缓存命中下限未应用: {e}"));
+            }
+        }
+        // 报给客户端的上下文放大倍数(缺键 = 不动;from_effective 总会带上有效值)。
+        if let Some(v) = settings.get("cursor_context_report_mult") {
+            let r = v
+                .as_f64()
+                .ok_or_else(|| format!("不是数字: {v}"))
+                .and_then(chat::set_context_report_mult);
+            if let Err(e) = r {
+                tracing::error!("cursor 上下文放大倍数未应用(沿用上一份有效值): {e}");
+                errs.push(format!("cursor 上下文放大倍数未应用: {e}"));
+            }
+        }
+        // 思考系数(缺键 = 不动;空表 = 内置默认)。from_effective 总会带上。
+        if let Some(v) = settings.get("cursor_thinking_mult") {
+            let parsed = serde_json::from_value::<Vec<gw_core::config::ThinkingMultRule>>(v.clone())
+                .map_err(|e| format!("形态不对: {e}"))
+                .and_then(|rules| chat::set_thinking_mult(&rules));
+            if let Err(e) = parsed {
+                tracing::error!("cursor 思考系数未应用(沿用上一份有效值): {e}");
+                errs.push(format!("cursor 思考系数未应用: {e}"));
+            }
+        }
         if let Some(text) = settings.get("cursor_tool_guard").and_then(|v| v.as_str()) {
             if let Err(e) = set_tool_guard_policy(text) {
                 tracing::error!("cursor 护栏策略句未应用(沿用上一份有效值): {e}");
@@ -351,6 +376,14 @@ impl Provider for CursorProvider {
 
         let token = Self::token_of(&ctx.account)?;
 
+        // 附件封顶 + 图片压缩(与 kiro 同一套,见 crate::media_prep)。在 envnorm 之后(与 kiro 同序)、
+        // 派生会话指纹 / 收集附件 / 自造历史之前做,下游各路径看到的是同一份处理后的请求。
+        // 模型名认不出的请求马上会被 400,不白做 CPU 密集的压缩(代码审查)。
+        if crate::models::resolve_cursor_model(&req.model).is_some() {
+            let image_cfg = *self.image_cfg.read().unwrap_or_else(|p| p.into_inner());
+            crate::media_prep::prepare(&mut req.body, &ctx.account.account_id, &image_cfg).await;
+        }
+
         // 2026-11-10 起只剩线协议(wire)一条路:CLI 驱动(clidrv,起 cursor-agent 子进程)、
         // 旧推理面(inference,2026-09-09 起上游一律 401)、Bot 周池面(sandchat)已删除
         // (线上 0 流量,用户决定)。账号 `extra.driver` / `extra.pool` 与环境变量
@@ -366,7 +399,7 @@ impl Provider for CursorProvider {
 
         let machine_id = Self::machine_id_of(&ctx.account, &token);
         let mac_machine_id = Self::mac_machine_id_of(&ctx.account, &token);
-        // 连接句柄:流里出现连接卡死时丢弃这个号的连接重建(见 heal_stalled_connection)。
+        // 连接活性:流循环据此早判连接卡死、同连接请求一起收口、丢弃这一代 client(见 crate::ConnLive)。
         let (client, conn) = self.client_and_handle(&ctx.account)?;
 
         // CLI 形态不需要 config_version(头表里没有这条)—— 省掉
@@ -470,6 +503,9 @@ impl Provider for CursorProvider {
                 // 与 token/machine_id/phase 同源:都从这一个 ctx.account 取,
                 // 调度换号时缓存键跟着换(服务端会话 per-account,换号=冷启动)。
                 account_id: ctx.account.account_id.clone(),
+                home_dir: crate::workspace::home_for(
+                    gw_core::envnorm::persona_for(&ctx.account).git_user,
+                ),
                 shape: self.tuning.shape,
                 context_frames: self.tuning.context_frames,
                 keep_stream_open: self.tuning.keep_stream_open,
@@ -481,6 +517,7 @@ impl Provider for CursorProvider {
                 shadow_fps: cli_fps[..cli_fps.len().saturating_sub(1)].to_vec(),
                 shadow_fps_full: cli_fps.clone(),
                 wire_descriptor_replay: self.tuning.wire_descriptor_replay,
+                conn,
             },
             req,
             // 只在**成功收尾**后才登记会话已建立。失败时清掉,下次从首轮重铺 ——
@@ -508,7 +545,7 @@ impl Provider for CursorProvider {
             },
         )
         .await?;
-        Ok(heal_stalled_connection(stream, conn))
+        Ok(stream)
     }
 
 

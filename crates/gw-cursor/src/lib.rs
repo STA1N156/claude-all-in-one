@@ -36,6 +36,7 @@ pub mod cache_sim;
 mod chat;
 pub mod cli;
 mod exec;
+mod grep_result;
 mod held;
 mod interaction;
 mod config;
@@ -46,6 +47,10 @@ pub mod protobuf;
 pub mod run;
 mod thinking_echo;
 mod blobhist;
+mod signed_turns;
+mod media_prep;
+pub mod workspace;
+mod fast_mode;
 /// grokbot 0.39 驱动(pool=bot 账号的推理面,见模块文档)。
 pub mod usage;
 pub mod wire;
@@ -78,7 +83,10 @@ mod sections;
 mod shadow;
 mod notices;
 mod cursor_provider;
+mod conn_live;
 mod provider;
+#[cfg(test)]
+mod flowctl_probe;
 pub use self::tool_guard::*;
 pub use self::account_config::*;
 pub(crate) use self::conv_registry::*;
@@ -87,7 +95,8 @@ pub use self::sections::*;
 pub(crate) use self::shadow::*;
 pub use self::notices::*;
 pub use self::provider::*;
-pub(crate) use self::cursor_provider::{CachedClient, ConnHandle};
+pub(crate) use self::cursor_provider::CachedClient;
+pub(crate) use self::conn_live::ConnLive;
 
 pub struct CursorProvider {
     cfg: CursorConfig,
@@ -104,8 +113,8 @@ pub struct CursorProvider {
     /// 本仓库既有做法是每个 provider 自管出口解析,不共用(gw-kiro `EgressResolver`、
     /// gw-dario `proxy_clients`)。
     ///
-    /// 每条带代际号、外层 `Arc`:流里出现连接卡死的停滞时,包装层(`provider::heal_stalled_connection`)
-    /// 要在 `chat()` 返回之后回来把这个号的旧连接丢掉,见 [`ConnHandle`]。
+    /// 每条带代际号与连接活性(见 [`ConnLive`]),外层 `Arc`:流循环判定连接卡死时,
+    /// 活性对象回到这里把这一代 client 丢掉,下个请求重建。
     proxy_clients: Arc<Mutex<HashMap<String, CachedClient>>>,
     /// 缓存键 → 结果。见 [`config_cache_key`]:键含**身份指纹**,不只是 account_id。
     ///
@@ -135,6 +144,9 @@ pub struct CursorProvider {
     shadow: Arc<DescriptorShadow>,
     /// 内容分节库(应答服务端 `4.2` 点名,见 [`ContentSections`])。
     sections: Arc<ContentSections>,
+    /// 图片压缩参数(热设置 `image_*`,与 kiro 共用一套键,见 `crate::media_prep`)。
+    /// 按实例持有而不是进程全局:测试与多实例之间互不污染(代码审查)。
+    image_cfg: std::sync::RwLock<gw_core::config::ImageConfig>,
 }
 
 /// FNV-1a 64 内容指纹(与分叉 digest 同族常量):影子日志里做「距上一份是否变化」
@@ -210,6 +222,42 @@ mod tests {
         assert_eq!(tool_guard_rev(), rev, "非法值不得顶掉上一份有效值");
         assert_eq!(p.settings_fingerprints()["cursor_guard_rev"], serde_json::json!(rev));
         set_tool_guard_policy("").unwrap();
+    }
+
+    /// 思考系数热设置:非法 → Err(并进面板同步错误)且不动当前值;空表 → 内置默认并回显。
+    /// 只喂「空表」和非法值:合法的非默认值会改进程全局,干扰并行的流测试。
+    #[test]
+    fn apply_hot_settings_thinking_mult() {
+        let p = CursorProvider::new(CursorConfig::default());
+        p.apply_hot_settings(&serde_json::json!({"cursor_thinking_mult": []})).unwrap();
+        let echo = p.settings_fingerprints()["cursor_thinking_mult"].clone();
+        assert_eq!(echo, serde_json::json!([{"model":"fable","mult":2.67},{"model":"claude","mult":4.0}]));
+        for bad in [
+            serde_json::json!([{"model":"opus","mult":-1}]),
+            serde_json::json!({"opus": 2}),
+        ] {
+            let err = p
+                .apply_hot_settings(&serde_json::json!({"cursor_thinking_mult": bad}))
+                .unwrap_err();
+            assert!(err.contains("cursor 思考系数未应用"), "{err}");
+        }
+        assert_eq!(p.settings_fingerprints()["cursor_thinking_mult"], echo, "非法值不得顶掉当前值");
+    }
+
+    /// 上下文放大倍数热设置:非法 → Err 且不动当前值;默认值 1 生效并回显。
+    /// 同上,只喂默认值和非法值,不改进程全局到非默认(防干扰并行测试)。
+    #[test]
+    fn apply_hot_settings_context_report_mult() {
+        let p = CursorProvider::new(CursorConfig::default());
+        p.apply_hot_settings(&serde_json::json!({"cursor_context_report_mult": 1.0})).unwrap();
+        assert_eq!(p.settings_fingerprints()["cursor_context_report_mult"], serde_json::json!(1.0));
+        for bad in [serde_json::json!(0.5), serde_json::json!(9), serde_json::json!("2")] {
+            let err = p
+                .apply_hot_settings(&serde_json::json!({"cursor_context_report_mult": bad}))
+                .unwrap_err();
+            assert!(err.contains("cursor 上下文放大倍数未应用"), "{err}");
+        }
+        assert_eq!(p.settings_fingerprints()["cursor_context_report_mult"], serde_json::json!(1.0));
     }
 
     #[test]
@@ -411,28 +459,48 @@ mod tests {
         assert!(keys.contains(&provider::proxy_client_key("cursor-b", "http://127.0.0.1:1080")));
     }
 
-    /// 连接句柄只丢「本请求用的那一代」:同一条坏连接上好几个请求陆续超时,第一个丢掉后
-    /// 重建的新连接不能被后面的再丢。
+    /// 连接活性只丢「本请求用的那一代」:同一条坏连接上好几个请求陆续报错,第一个丢掉后
+    /// 重建的新连接不能被后面的再丢;每一代只有第一个丢弃者算数(一条坏连接只扣一次)。
     #[test]
-    fn conn_handle_evicts_only_its_own_generation() {
+    fn conn_live_retires_only_its_own_generation() {
         let p = CursorProvider::new(CursorConfig::default());
         let mut a = acct(&[("access_token", "t"), ("proxy", "http://127.0.0.1:1080")]);
         a.account_id = "cursor-a".into();
         let (_, h1) = p.client_and_handle(&a).unwrap();
         let (_, h1b) = p.client_and_handle(&a).unwrap(); // 同一代(命中缓存)
-        let h1 = h1.expect("配了代理的号有句柄");
+        let h1 = h1.expect("配了代理的号有活性对象");
         let h1b = h1b.unwrap();
-        assert!(h1.evict(), "第一次卡住:丢掉旧连接");
+        assert!(Arc::ptr_eq(&h1, &h1b), "同一代连接共用一个活性对象");
+        assert!(h1.retire(), "第一次:丢掉旧连接");
         assert_eq!(p.proxy_clients.lock().unwrap().len(), 0);
         let (_, h2) = p.client_and_handle(&a).unwrap(); // 下一个请求重建
         let h2 = h2.unwrap();
+        assert!(!Arc::ptr_eq(&h1, &h2), "重建出的是新一代");
         assert_eq!(p.proxy_clients.lock().unwrap().len(), 1);
-        assert!(!h1b.evict(), "旧连接上后到的超时不能丢掉新连接");
-        assert_eq!(p.proxy_clients.lock().unwrap().len(), 1);
-        assert!(h2.evict(), "新连接自己卡住时照样能丢");
-        // 默认出口(没配代理)没有句柄
+        assert!(!h1b.retire(), "旧连接上后到的报错不算数");
+        assert!(!h1b.kill(), "旧连接上后到的判死也不算数");
+        assert_eq!(p.proxy_clients.lock().unwrap().len(), 1, "也不能丢掉新连接");
+        assert!(!h2.is_dead(), "旧一代的死讯不波及新一代");
+        assert!(h2.kill(), "新连接自己卡死时照样能丢");
+        assert_eq!(p.proxy_clients.lock().unwrap().len(), 0);
+        // 默认出口(没配代理)没有活性对象
         let (_, none) = p.client_and_handle(&acct(&[("access_token", "t")])).unwrap();
         assert!(none.is_none());
+    }
+
+    /// 出口代理的 client 带 HTTP/2 PING 保活参数后仍能构造(三种代理协议)。
+    #[test]
+    fn proxy_client_with_h2_ping_builds() {
+        for url in ["http://127.0.0.1:1080", "https://127.0.0.1:1080", "socks5://127.0.0.1:1080"] {
+            assert!(provider::build_proxy_client(url).is_ok(), "{url}");
+        }
+        // PING 判死(间隔 + 等回应)必须比首字前的 90s 停滞闸早得多,否则加了等于没加。
+        assert!(provider::H2_PING_INTERVAL + provider::H2_PING_TIMEOUT <= Duration::from_secs(30));
+        // 连接级窗口要远大于单流窗口:每号挂起上限那么多条流各塞满单流窗口,也饿不死整条连接。
+        assert!(
+            provider::H2_CONN_WINDOW as usize >= crate::held::MAX_PER_ACCOUNT * provider::H2_STREAM_WINDOW as usize,
+            "连接窗口 < 挂起上限 × 单流窗口"
+        );
     }
 
     /// 只有「连接一个字节都没收到」算连接卡死;只有心跳(连接活着)、服务端总结超时、
@@ -448,83 +516,6 @@ mod tests {
         assert!(!chat::is_connection_stall(&mk(UpstreamErrorKind::ServerError, "Cursor Run 服务端总结压缩上下文 180s 仍未完成")));
         assert!(!chat::is_connection_stall(&mk(UpstreamErrorKind::ServerError, "Cursor Run 150s 内只有工具参数/计数增量、没有任何可见输出")));
         assert!(!chat::is_connection_stall(&mk(UpstreamErrorKind::BadRequest, &stall)));
-    }
-
-    /// 包装层:流里出现连接卡死 → 丢掉这个号的连接;别的错误、正常项不动。
-    #[tokio::test]
-    async fn heal_stalled_connection_evicts_on_stall_only() {
-        use futures::StreamExt;
-        use gw_core::error::UpstreamError;
-        let p = CursorProvider::new(CursorConfig::default());
-        let mut a = acct(&[("access_token", "t"), ("proxy", "http://127.0.0.1:1080")]);
-        a.account_id = "cursor-a".into();
-
-        let (_, h) = p.client_and_handle(&a).unwrap();
-        let other: ChatStream = Box::pin(futures::stream::iter(vec![Err(UpstreamError::new(
-            UpstreamErrorKind::ServerError,
-            format!("Cursor Run 90s {}、没有任何文本或用量帧", chat::STALL_HEARTBEAT_ONLY),
-        ))]));
-        let _ = provider::heal_stalled_connection(other, h).collect::<Vec<_>>().await;
-        assert_eq!(p.proxy_clients.lock().unwrap().len(), 1, "非连接卡死不丢连接");
-
-        let (_, h) = p.client_and_handle(&a).unwrap();
-        let stalled: ChatStream = Box::pin(futures::stream::iter(vec![Err(UpstreamError::new(
-            UpstreamErrorKind::ServerError,
-            format!("Cursor Run 150s 内无进展,{} 150s(连接疑似卡死)", chat::CONN_DEAD_MARK),
-        ))]));
-        let items = provider::heal_stalled_connection(stalled, h).collect::<Vec<_>>().await;
-        assert_eq!(items.len(), 1, "错误照常交给下游");
-        assert_eq!(p.proxy_clients.lock().unwrap().len(), 0, "连接卡死:丢掉这个号的连接");
-    }
-
-    /// 一条坏连接只扣一次账号健康:第一个流照常上报,同一代连接上的其余流打连带回声标记;
-    /// 重建后的新一代连接再卡死,照常计数(根因一直不好时号仍会被禁)。
-    #[tokio::test]
-    async fn heal_counts_one_failure_per_dead_connection() {
-        use futures::StreamExt;
-        use gw_core::error::UpstreamError;
-        let p = CursorProvider::new(CursorConfig::default());
-        let mut a = acct(&[("access_token", "t"), ("proxy", "http://127.0.0.1:1080")]);
-        a.account_id = "cursor-a".into();
-        let dead = || -> ChatStream {
-            Box::pin(futures::stream::iter(vec![Err(UpstreamError::new(
-                UpstreamErrorKind::ServerError,
-                format!("Cursor Run 90s 内无进展,{} 90s(连接疑似卡死)", chat::CONN_DEAD_MARK),
-            ))]))
-        };
-        let spared = |items: Vec<Result<gw_core::provider::StreamItem, UpstreamError>>| match items.as_slice() {
-            [Err(e)] => e.collateral_failure,
-            other => panic!("应恰好一个错误,实际 {} 项", other.len()),
-        };
-
-        // 同一条连接上的三个流(同一代)。
-        let (_, h1) = p.client_and_handle(&a).unwrap();
-        let (_, h2) = p.client_and_handle(&a).unwrap();
-        let (_, h3) = p.client_and_handle(&a).unwrap();
-        let first = provider::heal_stalled_connection(dead(), h1).collect::<Vec<_>>().await;
-        assert!(!spared(first), "第一个发现者照常上报");
-        let second = provider::heal_stalled_connection(dead(), h2).collect::<Vec<_>>().await;
-        assert!(spared(second), "同一代连接的连带超时不再计数");
-
-        // 重建出新一代连接后再卡死:新的根因,照常计数。
-        let (_, h_new) = p.client_and_handle(&a).unwrap();
-        let fresh = provider::heal_stalled_connection(dead(), h_new).collect::<Vec<_>>().await;
-        assert!(!spared(fresh), "新一代连接卡死照常上报");
-
-        // 旧一代剩下的流此时才超时:缓存里已是更新的一代,仍算连带回声,也不能丢掉新连接。
-        let late = provider::heal_stalled_connection(dead(), h3).collect::<Vec<_>>().await;
-        assert!(spared(late), "旧连接上迟到的超时不计数");
-
-        // 非连接卡死的报错从不打标记;默认出口(没有句柄)也不打。
-        let (_, h_other) = p.client_and_handle(&a).unwrap();
-        let hb: ChatStream = Box::pin(futures::stream::iter(vec![Err(UpstreamError::new(
-            UpstreamErrorKind::ServerError,
-            format!("Cursor Run 90s {}、没有任何文本或用量帧", chat::STALL_HEARTBEAT_ONLY),
-        ))]));
-        let hb = provider::heal_stalled_connection(hb, h_other).collect::<Vec<_>>().await;
-        assert!(!spared(hb), "心跳型卡住不打标记");
-        let no_handle = provider::heal_stalled_connection(dead(), None).collect::<Vec<_>>().await;
-        assert!(!spared(no_handle), "没有连接句柄时不打标记");
     }
 
     #[test]

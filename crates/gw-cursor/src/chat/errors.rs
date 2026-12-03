@@ -73,6 +73,10 @@ pub(super) fn trailer_to_error(e: &run::TrailerError) -> UpstreamError {
             // 判成 `ServerError`:可换号重试(别的号有自己的 config_version),
             // 计一次可自愈的失败,**不进 quota 禁用**。
             UpstreamErrorKind::ServerError
+        } else if is_billing_check_unavailable(e) {
+            // Cursor 计费服务临时超时(文案明说 usually temporary),code 也是 `resource_exhausted`,
+            // 落到下面的 match 就会持久禁号。判 ServerError:换号重试,不禁号。
+            UpstreamErrorKind::ServerError
         } else if let Some(verdict) = provider_verdict(e) {
             // 模型提供方的错误必须排在下面按 code 分类之前:它的 code 也是
             // `resource_exhausted`,落到 match 里就是 QuotaExhausted(持久禁用 + 换号)。
@@ -84,6 +88,9 @@ pub(super) fn trailer_to_error(e: &run::TrailerError) -> UpstreamError {
         } else {
             match e.code.as_str() {
                 "unauthenticated" | "permission_denied" => UpstreamErrorKind::TokenInvalid,
+                // 兜底:上游标了可重试、或文案说是临时的,不是额度耗尽(额度耗尽 = 持久禁号,
+                // 错判的代价远大于多试一次)。以后冒出新的 debug_error 名字也兜得住。
+                "resource_exhausted" if looks_transient(e) => UpstreamErrorKind::ServerError,
                 "resource_exhausted" => UpstreamErrorKind::QuotaExhausted,
                 "invalid_argument" => UpstreamErrorKind::BadRequest,
                 "unavailable" => UpstreamErrorKind::Overloaded,
@@ -156,9 +163,13 @@ fn provider_verdict(e: &run::TrailerError) -> Option<ProviderVerdict> {
     let text = format!("{} {}", e.title, e.detail).to_ascii_lowercase();
     let provider_text =
         text.contains("reach the model provider") || text.contains("connecting to the model provider");
+    // 2026-11-11 02:54:`ERROR_NETWORK_ERROR`「having trouble connecting to the model provider」
+    // (isRetryable)也是提供方临时故障,原先只认上面两个名字,它落进按 code 分类被判额度耗尽禁号。
+    // 连接提供方的那两个短语本身足够具体,不再要求 debug_error 是哪一个。
     let is_provider = e.debug_error == "ERROR_PROVIDER_ERROR"
-        || (e.debug_error == "ERROR_RESOURCE_EXHAUSTED"
-            && (provider_text || e.provider_status.is_some()));
+        || e.debug_error == "ERROR_NETWORK_ERROR"
+        || provider_text
+        || (e.debug_error == "ERROR_RESOURCE_EXHAUSTED" && e.provider_status.is_some());
     if !is_provider {
         return None;
     }
@@ -180,8 +191,19 @@ fn provider_rejected_error(e: &run::TrailerError, status: u16) -> UpstreamError 
          常见原因是消息结构不合规,例如 tool_result 没有紧跟在对应的 tool_use 之后、\
          或同一轮里图片/文字排在 tool_result 前面。请检查请求的消息结构。"
     ));
-    err.message = format!("{} | Cursor Run: {}", err.message, e.summary());
+    err.message = format!("{} | {PROVIDER_REJECTED_MARK} | Cursor Run: {}", err.message, e.summary());
     err
+}
+
+/// 内部 message 里「提供方拒绝了请求本身」的标记(只进日志,不对外)。
+const PROVIDER_REJECTED_MARK: &str = "[提供方拒绝请求]";
+
+/// 这个错误是不是「模型提供方拒绝了请求本身」(见 [`provider_rejected_error`])。
+///
+/// 自造历史复用了带签名思考时用它判断要不要清掉本会话的签名并重试(见 `crate::signed_turns`):
+/// Cursor 不告诉是哪一块被拒,签名坏了与消息结构不合规在这里长得一样。
+pub(crate) fn is_provider_rejection(e: &UpstreamError) -> bool {
+    e.kind == UpstreamErrorKind::BadRequest && e.message.contains(PROVIDER_REJECTED_MARK)
 }
 
 /// 用量政策拦截 → `ContentFiltered`:不换号、不罚号、对外带类别与上游原话,
@@ -198,6 +220,32 @@ pub(super) fn policy_block_error(e: &run::TrailerError) -> UpstreamError {
     // 内部 message 追加完整原文(含 code/debug_error)便于排障;对外文案在 client_detail 里。
     err.message = format!("{} | Cursor Run: {}", err.message, e.summary());
     err
+}
+
+/// 上游自己说这是临时错误:`debug.details.isRetryable = true`,或文案含 "temporary" /
+/// "try again in a moment"。只用在 `resource_exhausted` 的兜底分支(见 [`trailer_to_error`])。
+/// 不认 "try again later" 这类宽泛说法:真的额度耗尽文案也可能让人「稍后再试」。
+pub(super) fn looks_transient(e: &run::TrailerError) -> bool {
+    if e.is_retryable == Some(true) {
+        return true;
+    }
+    let hay = format!("{} {}", e.title, e.detail).to_ascii_lowercase();
+    hay.contains("temporary") || hay.contains("try again in a moment")
+}
+
+/// 这个错误是不是 **Cursor 计费服务临时超时**(而不是真的额度耗尽)。
+///
+/// 实物(2026-11-10 22:56~22:59,3 分钟 4 个号):`resource_exhausted` +
+/// `ERROR_USAGE_PRICING_REQUIRED`,文案 "We couldn't confirm your billing status because one of
+/// our billing services didn't respond in time. This is usually temporary."。按 code 判成
+/// QuotaExhausted 后这 4 个号(含当时最忙的 3 个)被禁用约 20 分钟。同一个 debug_error 的真没额度
+/// 文案是 "Ask a team admin to add credits",照旧按额度耗尽处理 —— 所以只认这两个具体短语。
+pub(super) fn is_billing_check_unavailable(e: &run::TrailerError) -> bool {
+    let hay = format!("{} {}", e.title, e.detail).to_ascii_lowercase();
+    // 不依赖撇号(直引号/弯引号都可能):认「billing service」+「respond in time / usually temporary」,
+    // 或「confirm your billing status」。
+    (hay.contains("billing service") && (hay.contains("respond in time") || hay.contains("usually temporary")))
+        || hay.contains("confirm your billing status")
 }
 
 /// 这个错误是不是**客户端完整性门**(而不是真的额度问题)。

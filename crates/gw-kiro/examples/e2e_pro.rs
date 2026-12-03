@@ -149,6 +149,7 @@ async fn run_nonstream_fold(
             Ok(StreamItem::Sse(ev)) => events.push(ev),
             Ok(StreamItem::Usage(_)) => {}
             Ok(StreamItem::UpstreamCut) => eprintln!("    [fold] upstream_cut(静默掐流信号)"),
+            Ok(StreamItem::UpstreamKeepAlive) => {}
             Err(e) => {
                 eprintln!("    [fold] 流错误: {e}");
                 return;
@@ -229,6 +230,7 @@ async fn run_and_report(
                 );
             }
             Ok(StreamItem::UpstreamCut) => eprintln!("    [{label}] upstream_cut(静默掐流信号)"),
+            Ok(StreamItem::UpstreamKeepAlive) => {}
             Err(e) => err = Some(e.to_string()),
         }
     }

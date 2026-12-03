@@ -279,3 +279,149 @@ fn 只有claude系报缓存写() {
     assert!(!model_has_cache_write_surcharge("composer-2.5"));
     assert!(!model_has_cache_write_surcharge("default"));
 }
+
+/// 输出计量(2026-11-10 对账:CLI 形态报给客户端的输出只有 Cursor 账单的 1/23~1/42,
+/// 其中一截是思考摘要完全没计)。思考摘要不论透不透传都计入;`1.8` 生成计数只累计、
+/// 不进估算(未验证前不拿来计费)。
+#[test]
+fn 输出计量_思考摘要计入_生成计数只累计() {
+    let mut g = GenTally::default();
+    g.observe("abcdefgh", None); // 8 个 ASCII = 2 token
+    g.observe("想好了", Some(6)); // 3 个非 ASCII = 3 token;同帧带生成计数 6
+    g.observe("", Some(0)); // 计数 0 不是生成,不累计帧数
+    g.observe("", Some(9));
+    assert_eq!(g.thinking_tokens(), 5);
+    assert_eq!(g.token_delta_sum, 15);
+    assert_eq!(g.token_delta_frames, 2);
+
+    // 正文 8 ASCII(2)+ 2 非 ASCII(2)= 4;思考摘要 5 × 系数(四舍五入);无工具调用。
+    assert_eq!(estimate_output_tokens(10, 2, &g, &[], 4.0), 4 + 20);
+    assert_eq!(estimate_output_tokens(10, 2, &g, &[], 2.67), 4 + 13, "5 × 2.67 = 13.35 → 13");
+    assert_eq!(estimate_output_tokens(10, 2, &g, &[], 1.0), 4 + 5);
+    assert_eq!(estimate_output_tokens(10, 2, &g, &[], 0.0), 4, "系数 0 = 思考不计");
+    // 生成计数再大也不进估算。
+    g.observe("", Some(100_000));
+    assert_eq!(estimate_output_tokens(10, 2, &g, &[], 4.0), 24);
+}
+
+/// 思考系数规则:按顺序匹配模型名(包含、不分大小写),第一条命中的生效,都不命中 = 1。
+/// 内置默认(2026-11-10 用户定):fable 2.67、其余 Claude 4、非 Claude 1。
+#[test]
+fn 思考系数_内置默认按模型() {
+    let d = default_thinking_mult();
+    assert_eq!(thinking_multiplier_with("claude-fable-5-2", &d), 2.67);
+    assert_eq!(thinking_multiplier_with("claude-fable-5-1", &d), 2.67);
+    assert_eq!(thinking_multiplier_with("Claude-Fable-5-2", &d), 2.67, "大小写不敏感");
+    for m in ["claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-4-8"] {
+        assert_eq!(thinking_multiplier_with(m, &d), 4.0, "{m}");
+    }
+    for m in ["gpt-5.5", "grok-4.7", "composer-2", "default"] {
+        assert_eq!(thinking_multiplier_with(m, &d), 1.0, "{m}");
+    }
+}
+
+#[test]
+fn 思考系数_规则顺序优先_可单独调某个模型() {
+    use gw_core::config::ThinkingMultRule as R;
+    let rules = vec![
+        R { model: "sonnet".into(), mult: 8.0 },
+        R { model: "fable".into(), mult: 2.0 },
+        R { model: "claude".into(), mult: 3.0 },
+    ];
+    assert_eq!(thinking_multiplier_with("claude-sonnet-5-5", &rules), 8.0);
+    assert_eq!(thinking_multiplier_with("claude-fable-5-2", &rules), 2.0);
+    assert_eq!(thinking_multiplier_with("claude-opus-5-5", &rules), 3.0);
+    assert_eq!(thinking_multiplier_with("gpt-5.5", &rules), 1.0);
+    // 顺序反过来,claude 先命中,fable 那条就到不了。
+    let rev = vec![R { model: "claude".into(), mult: 3.0 }, R { model: "fable".into(), mult: 2.0 }];
+    assert_eq!(thinking_multiplier_with("claude-fable-5-2", &rev), 3.0);
+}
+
+/// 校验不过不改当前值(这里只喂非法值:合法值会改进程全局,干扰并行的流测试)。
+#[test]
+fn 思考系数_非法值拒绝() {
+    use gw_core::config::ThinkingMultRule as R;
+    let before = thinking_mult_rules();
+    for bad in [
+        vec![R { model: " ".into(), mult: 2.0 }],
+        vec![R { model: "opus".into(), mult: -1.0 }],
+        vec![R { model: "opus".into(), mult: f64::NAN }],
+        vec![R { model: "opus".into(), mult: 51.0 }],
+    ] {
+        assert!(set_thinking_mult(&bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(thinking_mult_rules(), before);
+}
+
+#[test]
+fn 输出计量_工具参数照旧计入() {
+    let tc = run::ToolCall {
+        id: "t1".into(),
+        name: "Bash".into(),
+        args: vec![("command".into(), json!("ls -la"))],
+    };
+    let g = GenTally::default();
+    assert_eq!(
+        estimate_output_tokens(0, 0, &g, std::slice::from_ref(&tc), 4.0),
+        tool_call_tokens(&tc)
+    );
+}
+
+/// 估算口径时按倍数放大报给客户端的总上下文,多出来的记成缓存读取;缓存写与普通输入不变。
+/// (2026-11-11:估算只有 Cursor 真实上下文的约一半,Claude Code 据此迟迟不压缩。)
+#[test]
+fn 上下文放大_估算时放大且多出部分记缓存读取() {
+    let u = ChatUsage {
+        input_tokens: 400_000,
+        output_tokens: 300,
+        cache_read_tokens: 390_000,
+        ..Default::default()
+    };
+    let c = client_view_usage(&u, true, 2.0);
+    assert_eq!(c.input_tokens, 800_000);
+    assert_eq!(c.cache_read_tokens, 790_000);
+    assert_eq!(c.output_tokens, 300, "输出不动");
+    let v = delta_usage_json(&c, 300, true);
+    assert_eq!(v["input_tokens"], 0);
+    assert_eq!(v["cache_creation_input_tokens"], 10_000, "缓存写与放大前相同");
+    assert_eq!(v["cache_read_input_tokens"], 790_000);
+    let sum = v["input_tokens"].as_u64().unwrap()
+        + v["cache_read_input_tokens"].as_u64().unwrap()
+        + v["cache_creation_input_tokens"].as_u64().unwrap();
+    assert_eq!(sum, 800_000, "客户端算出的上下文 = 估算 × 倍数");
+
+    // 模拟没命中(冷启动):多出来的仍记缓存读取,缓存写 = 原总输入。
+    let cold = client_view_usage(&ChatUsage { input_tokens: 1000, ..Default::default() }, true, 1.5);
+    assert_eq!((cold.input_tokens, cold.cache_read_tokens), (1500, 500));
+    let v = delta_usage_json(&cold, 0, true);
+    assert_eq!(v["cache_creation_input_tokens"], 1000);
+    assert_eq!(v["cache_read_input_tokens"], 500);
+
+    // 命中大于总输入(字段漂移)先夹住再加,不让缓存读超过放大后的总量。
+    let odd = client_view_usage(&ChatUsage { input_tokens: 10, cache_read_tokens: 999, ..Default::default() }, true, 2.0);
+    assert_eq!((odd.input_tokens, odd.cache_read_tokens), (20, 20));
+}
+
+/// 上游自报的用量是真实数,不放大;倍数 1、输入 0 时原样。
+#[test]
+fn 上下文放大_上游自报或倍数为一时原样() {
+    let u = ChatUsage { input_tokens: 5000, cache_read_tokens: 4000, output_tokens: 9, ..Default::default() };
+    for (estimated, mult) in [(false, 2.0), (true, 1.0), (true, f64::NAN), (true, 0.5)] {
+        let c = client_view_usage(&u, estimated, mult);
+        assert_eq!((c.input_tokens, c.cache_read_tokens), (5000, 4000), "estimated={estimated} mult={mult}");
+    }
+    let zero = client_view_usage(&ChatUsage::default(), true, 3.0);
+    assert_eq!(zero.input_tokens, 0);
+}
+
+/// 热设置:非法值拒绝并保留当前值;合法值生效。
+#[test]
+fn 上下文放大_热设置校验() {
+    let before = context_report_mult();
+    for bad in [0.0, 0.99, 4.01, f64::NAN, f64::INFINITY, -1.0] {
+        assert!(set_context_report_mult(bad).is_err(), "{bad}");
+    }
+    assert_eq!(context_report_mult().to_bits(), before.to_bits());
+    assert!(set_context_report_mult(gw_core::config::CURSOR_CONTEXT_REPORT_MULT_DEFAULT).is_ok());
+    assert_eq!(context_report_mult(), 1.0);
+}

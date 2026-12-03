@@ -181,6 +181,7 @@ export type AccountUnavailableReason =
   | 'rate_limited'
   | 'empty_response'
   | 'quota_exhausted'
+  | 'quota_window'
   | 'invalid_refresh_token'
   | 'too_many_failures'
   | 'temporarily_suspended'
@@ -195,6 +196,12 @@ export interface QuotaWindow {
   percent_used: number
   /** 该窗口重置的 unix 秒(可空)。 */
   reset_at?: number | null
+  /** 窗口长度(秒);reset_at - window_secs = 窗口起点。缺省 = provider 未声明。 */
+  window_secs?: number | null
+  /** 本窗口额度管哪些模型(落库模型名前缀,如 "gemini-");缺省 = 未声明。 */
+  model_prefixes?: string[]
+  /** 在 model_prefixes 里再排除的前缀(Pro 号 Gemini 池不含独立额度的 argon)。 */
+  exclude_prefixes?: string[]
 }
 
 /** 账号配额只读快照;尚未查到时为 null。Kiro=积分(used/limit);Cursor=官方账期美元;dario=利用率窗口(windows)。 */
@@ -221,6 +228,8 @@ export interface AccountQuota {
    * 有这一栏才能一眼分清"降级"和"查不到"。
    */
   plan_tier?: string | null
+  /** 可用重置卡张数(Codex);null/缺省 = 该 provider 无此概念或上游没给。 */
+  reset_credits?: number | null
 }
 
 /**
@@ -278,7 +287,8 @@ export interface AccountRuntimeStatus {
   reason: AccountUnavailableReason
   cooldown_remaining_secs: number
   failure_count: number
-  available_permits: number
+  /** 旧 worker 或尚未采集时可能缺失；缺失是未知，不能折算成在途 0。 */
+  available_permits?: number
   max_concurrency: number
   /** 配额(积分);null = 后台查询中/未取到。 */
   quota?: AccountQuota | null
@@ -415,6 +425,7 @@ export type AccountDisplayStatus =
   | { kind: 'suspended'; secs: number }
   | { kind: 'retired' }
   | { kind: 'quota_exhausted' }
+  | { kind: 'quota_window'; secs: number }
   | { kind: 'invalid_refresh_token' }
   | { kind: 'too_many_failures' }
 

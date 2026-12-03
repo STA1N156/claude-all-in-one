@@ -333,6 +333,7 @@ pub fn parse_period_usage(body: &str) -> Result<AccountQuota, UpstreamError> {
             label: "auto".into(),
             percent_used: p,
             reset_at: None,
+            ..Default::default()
         });
     }
     if let Some(p) = plan.api_percent_used.filter(valid) {
@@ -340,6 +341,7 @@ pub fn parse_period_usage(body: &str) -> Result<AccountQuota, UpstreamError> {
             label: "api".into(),
             percent_used: p,
             reset_at: None,
+            ..Default::default()
         });
     }
     q.windows = windows;
@@ -462,6 +464,7 @@ pub fn parse_sand_usage(body: &str) -> Result<Option<QuotaWindow>, UpstreamError
         label: "bot".into(),
         percent_used: p,
         reset_at,
+        ..Default::default()
     }))
 }
 

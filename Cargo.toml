@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/gw-codex",
+    "crates/gw-quick",
     "crates/gw-core",
     "crates/gw-kiro",
     "crates/gw-store",
@@ -8,6 +10,8 @@ members = [
     "crates/gw-claude-subprocess",
     "crates/gw-dario",
     "crates/gw-cursor",
+    "crates/gw-agy",
+    "crates/gw-media",
 ]
 
 [workspace.package]
@@ -18,12 +22,16 @@ license = "MIT"
 
 [workspace.dependencies]
 # 内部 crate
+gw-codex = { path = "crates/gw-codex" }
+gw-quick = { path = "crates/gw-quick" }
 gw-core = { path = "crates/gw-core" }
 gw-kiro = { path = "crates/gw-kiro" }
 gw-store = { path = "crates/gw-store" }
 gw-claude-subprocess = { path = "crates/gw-claude-subprocess" }
 gw-dario = { path = "crates/gw-dario" }
 gw-cursor = { path = "crates/gw-cursor" }
+gw-agy = { path = "crates/gw-agy" }
+gw-media = { path = "crates/gw-media" }
 async-stream = "0.3"
 
 # 异步运行时与 HTTP（版本对齐旧 kiro.rs，便于资产搬运）
@@ -37,9 +45,28 @@ reqwest = { version = "0.12", default-features = false, features = [
     "http2", "system-proxy", "charset",
 ] }
 hyper = "1"
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
 url = "2"
 futures = "0.3"
 bytes = "1"
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = [
+    "proxy",
+    "rustls-tls-native-roots",
+] }
+tungstenite = { version = "0.27.0", default-features = false, features = ["deflate", "proxy"] }
+rustls = { version = "=0.23.40", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+rustls-aws = { package = "rustls", path = "crates/gw-codex/vendor/rustls", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+tokio-rustls-aws = { package = "tokio-rustls", path = "crates/gw-codex/vendor/tokio-rustls", default-features = false, features = ["tls12"] }
+rustls-native-certs = "0.8.3"
+rustls-webpki = "=0.103.13"
+rustls-pemfile = "2"
+native-tls = { version = "0.2", features = ["vendored"] }
+tokio-native-tls = "0.3"
+# 号池熔断邮件告警(SMTP)。只开 tokio + rustls(ring,与上面 rustls 同一份)+ 组信件,不带 native-tls / 连接池。
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder"] }
 # 图像压缩(🔵 对齐 kiro.rs:四档缩放 + 解码前 OOM 护栏)
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 
@@ -47,6 +74,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+zstd = "0.13"
 
 # 错误与异步 trait
 anyhow = "1.0"
@@ -71,3 +99,10 @@ parking_lot = "0.12"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7447c427513cfe685f236e1ac0513c4ea3dd9c0b" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "bc589d684755a8c02da0fc7e58d0861cbfc306f1" }
+
+[patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "bc589d684755a8c02da0fc7e58d0861cbfc306f1" }

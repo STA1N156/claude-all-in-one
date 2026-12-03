@@ -89,6 +89,7 @@ async fn run_turn(
                 println!("    usage in={} out={} cache_read={}", u.input_tokens, u.output_tokens, u.cache_read_tokens);
             }
             Ok(StreamItem::UpstreamCut) => eprintln!("    upstream_cut"),
+            Ok(StreamItem::UpstreamKeepAlive) => {}
             Err(e) => {
                 r.error = Some(e.to_string());
                 break;

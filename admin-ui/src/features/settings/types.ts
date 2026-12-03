@@ -111,6 +111,39 @@ export interface SystemSettings {
   /** 主推理上游端点：false=runtime.kiro.dev（默认/现状），true=q.amazonaws.com（kiro.rs 端点，做服务端
    *  prompt 缓存、真实命中 82-92% 省积分；runtime.kiro.dev 端点实测真实缓存 0%、计费 ~2x）。默认关。 */
   q_endpoint: boolean
+  /** 渠道专属热设置；类型与 Rust SystemSettings 对齐。 */
+  codex_prices?: Record<string, { input: number; cached_input: number; output: number; long_context?: unknown }> | null
+  cursor_extra_models?: Array<Record<string, unknown>>
+  kiro_extra_models?: Array<Record<string, unknown>>
+  cursor_tool_guard?: string
+  dario_cc_translate?: string
+  cursor_tool_loop_nudge?: string
+  cursor_hold_tool_streams?: boolean
+  cursor_blob_history?: boolean
+  cursor_thinking_mult?: Array<{ model: string; mult: number }>
+  cursor_cache_floor_ratio?: number | null
+  cursor_context_report_mult?: number | null
+  agy_binary_path?: string
+  agy_extra_models?: string[]
+  agy_web_search?: boolean | null
+  agy_hold_tool_streams?: boolean | null
+  agy_tool_guard?: string
+  agy_tool_loop_nudge?: string
+  agy_prompt_rewrites?: string
+  batch_guard_volume_mode?: BatchGuardMode
+  batch_guard_volume_threshold?: number
+  batch_guard_session_mode?: BatchGuardMode
+  batch_guard_session_threshold?: number
+  batch_guard_user_block_secs?: number
+  refusal_guard_mode?: BatchGuardMode
+  refusal_guard_retries?: number
+  refusal_guard_ttl_secs?: number
+  refusal_guard_storm_mode?: BatchGuardMode
+  refusal_guard_storm_threshold?: number
+  refusal_guard_storm_window_secs?: number
+  refusal_guard_pause_secs?: number
+  suspended_backoff_cap_secs?: number
+  suspend_retire_strikes?: number
   /** 客户端**未指定** effort 时的默认思考档位。只影响没说话的客户端——显式点了档位的请求原样透传。
    *  档位越高思考越深也越慢：实测 max 的思考量约为 xhigh 的 1.7 倍。默认 high。 */
   default_thinking_effort: ThinkingEffort

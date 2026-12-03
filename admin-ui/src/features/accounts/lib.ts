@@ -1,3 +1,5 @@
+import { PROVIDERS, providerDisplayName } from '@/lib/providers'
+
 import type {
   AccountDisplayStatus,
   AccountGroupMembership,
@@ -7,6 +9,8 @@ import type {
   AccountRuntimeInstance,
   OnDemandQuota,
 } from './types'
+
+export type AccountRuntimeState = 'loading' | 'error' | 'ready'
 
 /** 把按 worker 实例组织的运行态摊平成 account_id 索引；同号出现在多实例时偏向在线实例。 */
 export function mergeRuntimeByAccount(
@@ -65,6 +69,9 @@ export function deriveAccountStatus(
       return { kind: 'retired' }
     case 'quota_exhausted':
       return { kind: 'quota_exhausted' }
+    // 额度窗口(如 agy 5 小时 / Codex 5h·7d)用完:冷却到上游给的重置时刻,到点自动恢复。
+    case 'quota_window':
+      return { kind: 'quota_window', secs: status.cooldown_remaining_secs }
     case 'invalid_refresh_token':
       return { kind: 'invalid_refresh_token' }
     case 'too_many_failures':
@@ -294,27 +301,44 @@ export type QuotaKind = 'credits' | 'windows' | 'none'
 /** provider → 配额口径。dario(claude-dario)无积分概念,只有 5h/7d 利用率窗口;
  *  cursor 走官方 GetCurrentPeriodUsage,与 Kiro 一样用剩余/上限列(单位美元,见 label)。 */
 export function quotaKindForProvider(provider: string): QuotaKind {
-  if (provider === 'claude-dario') return 'windows'
+  // codex:ChatGPT 的 5h / 周用量窗口(wham/usage 与 rate_limits 事件)。
+  if (provider === 'claude-dario' || provider === 'codex') return 'windows'
+  // agy:agy 自己的额度汇总(retrieveUserQuotaSummary)按「组 × 5h/周」窗口展示已用% + 真实订阅档位。
+  if (provider === 'agy') return 'windows'
   // cursor 曾标 'none'(后端未采集);现已接 DashboardService,与积分列同形展示美元。
   if (provider === 'cursor') return 'credits'
   return 'credits'
 }
 
-/**
- * 展示状态 → 三分桶：ok / abnormal / disabled。
- * 用于 AccountsFilterBar 的状态筛选。
- */
-export function accountStatusBucket(status: AccountDisplayStatus): 'ok' | 'abnormal' | 'disabled' {
-  switch (status.kind) {
-    case 'ok':
-      return 'ok'
-    case 'disabled':
-      return 'disabled'
-    default:
-      // offline / rate_limited / empty_response / quota_exhausted /
-      // invalid_refresh_token / too_many_failures
-      return 'abnormal'
-  }
+export type AccountStatusFilter = 'ok' | 'abnormal' | 'cooling' | 'exhausted' | 'disabled'
+export type AccountConcurrencyFilter = 'full' | 'concurrency_anomaly'
+export type AccountHealthFilter = AccountStatusFilter | AccountConcurrencyFilter
+
+const COOLING_STATUSES = new Set<AccountDisplayStatus['kind']>([
+  'rate_limited', 'empty_response', 'suspended', 'quota_window', 'probation',
+])
+const ABNORMAL_STATUSES = new Set<AccountDisplayStatus['kind']>([
+  'offline', 'invalid_refresh_token', 'too_many_failures',
+])
+
+/** 状态下拉与健康标签共用的五态归并。 */
+export function accountStatusBucket(status: AccountDisplayStatus): AccountStatusFilter {
+  if (status.kind === 'ok') return 'ok'
+  if (ABNORMAL_STATUSES.has(status.kind)) return 'abnormal'
+  if (COOLING_STATUSES.has(status.kind)) return 'cooling'
+  if (status.kind === 'quota_exhausted') return 'exhausted'
+  return 'disabled'
+}
+
+export function matchesAccountStatus(
+  row: AccountRow,
+  runtime: AccountRuntimeEntry | undefined,
+  filter: AccountStatusFilter | 'all',
+  runtimeState: AccountRuntimeState = 'ready',
+): boolean {
+  if (filter === 'all') return true
+  if (runtimeState !== 'ready') return false
+  return accountStatusBucket(deriveAccountStatus(row, runtime)) === filter
 }
 
 /**
@@ -339,6 +363,232 @@ export function deriveTier(
   return 'OTHER'
 }
 
+export const UNKNOWN_TIER_FILTER = 'unknown'
+
+export function normalizePlanTier(raw: string): string {
+  const upper = raw.trim().toUpperCase()
+  if (upper.includes('PROLITE')) return 'PRO LITE'
+  if (upper.includes('ENTERPRISE')) return 'ENTERPRISE'
+  if (upper.includes('BUSINESS') || upper.includes('TEAM')) return 'BUSINESS'
+  if (upper.includes('PRO')) return 'PRO'
+  if (upper.includes('PLUS')) return 'PLUS'
+  if (upper.includes('FREE')) return 'FREE'
+  return upper
+}
+
+/** Kiro 沿用旧标签归档；Codex 依次从 quota 与账号套餐字段兜底并规范成短档名。 */
+export function deriveAccountTier(
+  row: AccountRow,
+  runtime?: AccountRuntimeEntry,
+): string | null {
+  if (row.provider === 'kiro') return deriveTier(row, runtime)
+  if (!['agy', 'cursor', 'codex'].includes(row.provider)) return null
+  const quota = runtime?.status.quota
+  if (row.provider === 'codex') {
+    const candidates = [quota?.plan_tier, quota?.label, row.extra?.plan_type, row.extra?.subscription_title]
+    const raw = candidates.find((value): value is string => typeof value === 'string' && value.trim() !== '')
+    return raw === undefined ? null : normalizePlanTier(raw)
+  }
+  const raw = quota?.plan_tier
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  return raw.trim().toUpperCase()
+}
+
+export interface AccountTierOption {
+  tier: string | null
+  count: number
+}
+
+export function buildTierOptions(
+  rows: AccountRow[],
+  runtimeByAccount: Map<string, AccountRuntimeEntry>,
+  providerFilter: string,
+): AccountTierOption[] {
+  const counts = new Map<string | null, number>()
+  for (const row of rows) {
+    if (providerFilter !== 'all' && row.provider !== providerFilter) continue
+    const tier = deriveAccountTier(row, runtimeByAccount.get(row.account_id))
+    counts.set(tier, (counts.get(tier) ?? 0) + 1)
+  }
+  const preferred = ['PRO', 'PRO LITE', 'ULTRA', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'FREE', 'OTHER']
+  return [...counts.entries()]
+    .sort(([a], [b]) => {
+      if (a === null) return 1
+      if (b === null) return -1
+      const ai = preferred.indexOf(a)
+      const bi = preferred.indexOf(b)
+      if (ai !== -1 || bi !== -1) {
+        return (ai === -1 ? preferred.length : ai) - (bi === -1 ? preferred.length : bi) || a.localeCompare(b)
+      }
+      return a.localeCompare(b)
+    })
+    .map(([tier, count]) => ({ tier, count }))
+}
+
+export function matchesTierFilter(
+  row: AccountRow,
+  runtime: AccountRuntimeEntry | undefined,
+  filter: string,
+): boolean {
+  if (filter === 'all') return true
+  const tier = deriveAccountTier(row, runtime)
+  return filter === UNKNOWN_TIER_FILTER ? tier === null : tier === filter
+}
+
+export type ConcurrencyAnomalyReason = 'over_limit' | 'negative_permits' | 'unavailable_in_flight'
+export type ConcurrencyLevel = 'anomaly' | 'full' | 'high' | 'normal' | 'unavailable' | 'unknown'
+
+export interface AccountConcurrency {
+  inFlight: number | null
+  max: number
+  availablePermits: number | null
+  full: boolean
+  high: boolean
+  anomalyReasons: ConcurrencyAnomalyReason[]
+  level: ConcurrencyLevel
+}
+
+export function deriveConcurrency(
+  row: AccountRow,
+  runtime?: AccountRuntimeEntry,
+  runtimeState: AccountRuntimeState = 'ready',
+  displayStatus?: AccountDisplayStatus,
+): AccountConcurrency {
+  const known = runtimeState === 'ready'
+  const online = known && runtime?.online === true
+  const max = runtime?.status.max_concurrency ?? row.max_concurrency
+  const availablePermits = known ? (runtime?.status.available_permits ?? null) : null
+  const inFlight = availablePermits === null ? null : max - availablePermits
+  const status = displayStatus ?? deriveAccountStatus(row, runtime)
+  const anomalyReasons: ConcurrencyAnomalyReason[] = []
+  if (online && inFlight !== null && inFlight > max) anomalyReasons.push('over_limit')
+  if (online && availablePermits !== null && availablePermits < 0) anomalyReasons.push('negative_permits')
+  const unexpectedInFlight = status.kind === 'probation' ? (inFlight ?? 0) > 1 : (inFlight ?? 0) > 0
+  if (known && runtime && (!online || status.kind !== 'ok') && unexpectedInFlight) {
+    anomalyReasons.push('unavailable_in_flight')
+  }
+  const full = online && inFlight !== null && max > 0 && inFlight >= max
+  const high = online && inFlight !== null && max > 0 && inFlight / max >= 0.8
+  const level: ConcurrencyLevel = anomalyReasons.length > 0
+    ? 'anomaly'
+    : !known
+      ? 'unknown'
+      : !online
+        ? 'unavailable'
+        : inFlight === null
+          ? 'unknown'
+          : full
+            ? 'full'
+            : high
+              ? 'high'
+              : 'normal'
+  return { inFlight, max, availablePermits, full, high, anomalyReasons, level }
+}
+
+export type AccountHealthCounts = Record<AccountHealthFilter, number | null>
+
+export interface AccountHealthFacetFilters {
+  status?: AccountStatusFilter | 'all'
+  concurrency?: AccountConcurrencyFilter | 'all'
+}
+
+const CONCURRENCY_HEALTH_FILTERS: AccountConcurrencyFilter[] = ['full', 'concurrency_anomaly']
+
+function matchesConcurrencyFilter(
+  concurrency: AccountConcurrency,
+  filter: AccountConcurrencyFilter | 'all',
+): boolean {
+  if (filter === 'all') return true
+  return filter === 'full' ? concurrency.full : concurrency.anomalyReasons.length > 0
+}
+
+export function matchesAccountHealth(
+  row: AccountRow,
+  runtime: AccountRuntimeEntry | undefined,
+  filter: AccountHealthFilter | 'all',
+  runtimeState: AccountRuntimeState = 'ready',
+): boolean {
+  if (filter === 'all') return true
+  if (runtimeState !== 'ready') return false
+  if (filter === 'full' || filter === 'concurrency_anomaly') {
+    return matchesConcurrencyFilter(deriveConcurrency(row, runtime, runtimeState), filter)
+  }
+  return matchesAccountStatus(row, runtime, filter, runtimeState)
+}
+
+/**
+ * 状态标签保留另一维的并发筛选，并发标签保留另一维的状态筛选；
+ * 因而任意标签的数字都等于在当前叠加条件下点击它后的列表总数。
+ */
+export function countAccountHealth(
+  rows: AccountRow[],
+  runtimeByAccount: Map<string, AccountRuntimeEntry>,
+  runtimeState: AccountRuntimeState = 'ready',
+  filters: AccountHealthFacetFilters = {},
+): AccountHealthCounts {
+  if (runtimeState !== 'ready') {
+    return { ok: null, abnormal: null, cooling: null, exhausted: null, full: null, concurrency_anomaly: null, disabled: null }
+  }
+  const counts: AccountHealthCounts = { ok: 0, abnormal: 0, cooling: 0, exhausted: 0, full: 0, concurrency_anomaly: 0, disabled: 0 }
+  const statusFilter = filters.status ?? 'all'
+  const concurrencyFilter = filters.concurrency ?? 'all'
+  for (const row of rows) {
+    const runtime = runtimeByAccount.get(row.account_id)
+    const status = deriveAccountStatus(row, runtime)
+    const concurrency = deriveConcurrency(row, runtime, runtimeState, status)
+    const bucket = accountStatusBucket(status)
+    const statusMatches = statusFilter === 'all' || statusFilter === bucket
+    const concurrencyMatches = matchesConcurrencyFilter(concurrency, concurrencyFilter)
+    if (concurrencyMatches) counts[bucket] = (counts[bucket] ?? 0) + 1
+    if (statusMatches) {
+      for (const filter of CONCURRENCY_HEALTH_FILTERS) {
+        if (matchesConcurrencyFilter(concurrency, filter)) counts[filter] = (counts[filter] ?? 0) + 1
+      }
+    }
+  }
+  return counts
+}
+
+export interface AccountQuotaSummary {
+  text: string
+  warning: boolean
+}
+
+export function formatAccountQuotaSummary(
+  row: AccountRow,
+  runtime?: AccountRuntimeEntry,
+): AccountQuotaSummary {
+  const quota = runtime?.online ? runtime.status.quota : undefined
+  const windows = quota?.windows ?? []
+  const warning = windows.some((window) => window.percent_used >= 90)
+  if (windows.length > 0) {
+    if (row.provider === 'agy') {
+      const groups = [
+        { prefix: 'gemini', label: 'Gem' },
+        { prefix: 'argon', label: 'Arg' },
+        { prefix: 'claude', label: 'C/G' },
+      ]
+      const parts = groups.flatMap(({ prefix, label }) => {
+        const matched = windows.filter((window) => window.label.toLowerCase().startsWith(prefix))
+        if (matched.length === 0) return []
+        const ordered = [...matched].sort((a, b) => {
+          const aWeekly = /周|week|7d/i.test(a.label)
+          const bWeekly = /周|week|7d/i.test(b.label)
+          return Number(aWeekly) - Number(bWeekly)
+        })
+        return [`${label} ${ordered.map((window) => Math.round(window.percent_used)).join('/')}`]
+      })
+      if (parts.length > 0) return { text: parts.join(' · '), warning }
+    }
+    return {
+      text: windows.map((window) => `${window.label} ${Math.round(window.percent_used)}%`).join(' · '),
+      warning,
+    }
+  }
+  if (!quota || (quota.plan_tier === 'FREE' && quota.limit === 0)) return { text: '', warning: false }
+  return { text: `剩 ${formatCredits(quota.remaining)}/${formatCredits(quota.limit)}`, warning: false }
+}
+
 /**
  * 账号列表排序。
  *
@@ -349,19 +599,68 @@ export function deriveTier(
  * 排序是**纯函数**且不改入参:调用方是 useMemo,原地 sort 会污染 react-query 缓存里的
  * 数组、让相同引用的后续 memo 读到被搅乱的顺序。
  */
-export type AccountSortKey = 'created_desc' | 'created_asc' | 'name' | 'rpm_desc'
+export type AccountSortKey = 'created_desc' | 'created_asc' | 'name' | 'rpm_desc' | 'issues_first' | 'concurrency_desc'
+export const ACCOUNT_SORT_KEYS: readonly AccountSortKey[] = [
+  'created_desc', 'created_asc', 'name', 'rpm_desc', 'issues_first', 'concurrency_desc',
+]
+
+function problemSeverity(
+  row: AccountRow,
+  runtime: AccountRuntimeEntry | undefined,
+  runtimeState: AccountRuntimeState,
+): number {
+  if (runtimeState !== 'ready') return 5
+  const status = deriveAccountStatus(row, runtime)
+  const concurrency = deriveConcurrency(row, runtime, runtimeState, status)
+  if (concurrency.anomalyReasons.length > 0) return 0
+  if (ABNORMAL_STATUSES.has(status.kind)) return 1
+  if (concurrency.full) return 2
+  if (COOLING_STATUSES.has(status.kind)) return 3
+  if (concurrency.high) return 4
+  if (status.kind === 'disabled' || status.kind === 'retired') return 6
+  return 5
+}
+
+function concurrencyOccupancy(
+  row: AccountRow,
+  runtime: AccountRuntimeEntry | undefined,
+  runtimeState: AccountRuntimeState,
+): number {
+  const concurrency = deriveConcurrency(row, runtime, runtimeState)
+  return concurrency.max > 0 && concurrency.inFlight !== null ? concurrency.inFlight / concurrency.max : 0
+}
+
+function currentFailureCount(row: AccountRow, runtime?: AccountRuntimeEntry): number {
+  return runtime?.status.failure_count ?? row.failure_count ?? 0
+}
 
 /**
- * `rpm_desc` 需要运行态:`rpmById` = account_id → 近 60 秒 RPM(没有运行态的号按 -1 排到最后)。
- * 其余排序键忽略它。
+ * `rpm_desc` 需要 RPM 索引；问题优先和并发排序需要运行态索引。
  */
 export function sortAccounts(
   rows: AccountRow[],
   key: AccountSortKey,
   rpmById?: Map<string, number>,
+  runtimeByAccount?: Map<string, AccountRuntimeEntry>,
+  runtimeState: AccountRuntimeState = 'ready',
 ): AccountRow[] {
   const next = [...rows]
   switch (key) {
+    case 'issues_first':
+      return next.sort((a, b) => {
+        const ar = runtimeByAccount?.get(a.account_id)
+        const br = runtimeByAccount?.get(b.account_id)
+        return problemSeverity(a, ar, runtimeState) - problemSeverity(b, br, runtimeState)
+          || concurrencyOccupancy(b, br, runtimeState) - concurrencyOccupancy(a, ar, runtimeState)
+          || currentFailureCount(b, br) - currentFailureCount(a, ar)
+          || a.account_id.localeCompare(b.account_id)
+      })
+    case 'concurrency_desc':
+      return next.sort((a, b) =>
+        (deriveConcurrency(b, runtimeByAccount?.get(b.account_id), runtimeState).inFlight ?? -1)
+          - (deriveConcurrency(a, runtimeByAccount?.get(a.account_id), runtimeState).inFlight ?? -1)
+        || a.account_id.localeCompare(b.account_id),
+      )
     case 'rpm_desc': {
       const rpm = (id: string) => rpmById?.get(id) ?? -1
       return next.sort(
@@ -386,20 +685,9 @@ export function sortAccounts(
   }
 }
 
-/** provider → 账号页 tab 短标签(用户惯用语:claude-dario 即 "ccmax")。未知 provider 原样。 */
+/** provider 展示名统一走渠道注册表；后端新增但前端未登记的渠道仍原样展示。 */
 export function providerTabLabel(provider: string): string {
-  switch (provider) {
-    case 'kiro':
-      return 'Kiro'
-    case 'claude-dario':
-      return 'ccmax'
-    case 'cursor':
-      return 'Cursor'
-    case '':
-      return '—'
-    default:
-      return provider
-  }
+  return providerDisplayName(provider)
 }
 
 /**
@@ -409,10 +697,10 @@ export function providerTabLabel(provider: string): string {
  * 筛选条里根本不出现 —— 而"能不能上号"恰恰是要验证的第一件事（2026-08-09
  * cursor 上线即遇到：只看到 Kiro / ccmax，让人以为部署缺了东西）。
  *
- * `KNOWN_PROVIDERS` 按 Kiro→ccmax→Cursor 排；库里出现的未知 provider（后端新增
+ * `KNOWN_PROVIDERS` 按注册表顺序排列（含 Codex）；库里出现的未知 provider（后端新增
  * 但前端还没跟上）追加在后面并按名字排序，不会因为不在名单里就被吞掉。
  */
-export const KNOWN_PROVIDERS = ['kiro', 'claude-dario', 'cursor'] as const
+export const KNOWN_PROVIDERS = PROVIDERS.map((provider) => provider.accountFilter)
 
 export interface ProviderTab {
   provider: string

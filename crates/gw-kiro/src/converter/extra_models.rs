@@ -230,6 +230,7 @@ fn materialize(s: &KiroExtraModelSpec) -> KiroModel {
         tokenizer: like.tokenizer,
         effort_schema: like.effort_schema,
         pro_only: s.pro_only,
+        allowlist_only: s.allowlist_only,
     }
 }
 

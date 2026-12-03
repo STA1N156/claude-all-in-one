@@ -22,7 +22,7 @@
 //! | `response.completed` | 补发暂存/未关闭的 stop → `metadataEvent{END_TURN}` → 上下文占比 → 积分 |
 //! | `response.incomplete` | 不补 stop;`incomplete_details.reason` 映射 stopReason |
 //! | `error` / `response.failed` | 直接按错误分类结束流([`crate::error_map::classify_responses_stream_error`]) |
-//! | `kiro:keep_alive` | 忽略 |
+//! | `kiro:keep_alive` | `kiroKeepAlive`(只刷新上游空闲计时,不转发) |
 //!
 //! 客户端的 incomplete 原因表(`rRp`)没解出全集,只列了解包里看到的三个,其余按 END_TURN。
 
@@ -53,6 +53,10 @@ pub struct EventFrame {
 /// 只用来标记「见过上游真实数据」;刻意不沿用原名,免得含 `error` 字样的事件名被状态机
 /// 的「异常事件名兜底」误判成上游异常。
 pub(crate) const PASSTHROUGH_EVENT: &str = "responsesPassthrough";
+
+/// 新协议上游保活(`kiro:keep_alive`)归一后的事件名。chat.rs 见到它只向 worker 报
+/// `StreamItem::UpstreamKeepAlive`(刷新上游空闲计时),不当成内容、也不算「见过上游真实数据」。
+pub(crate) const KEEPALIVE_EVENT: &str = "kiroKeepAlive";
 
 impl EventFrame {
     fn event(name: &str, payload: Value) -> Self {
@@ -241,7 +245,7 @@ impl ResponsesDecoder {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let delta = v.get("delta").and_then(Value::as_str);
         match kind {
-            "kiro:keep_alive" => {}
+            "kiro:keep_alive" => out.push(EventFrame::event(KEEPALIVE_EVENT, json!({}))),
             "response.output_text.delta" => {
                 if let Some(d) = delta {
                     out.push(EventFrame::event("assistantResponseEvent", json!({"content": d})));

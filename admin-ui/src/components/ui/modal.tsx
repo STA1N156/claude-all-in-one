@@ -11,7 +11,7 @@ interface ModalProps {
   onClose: () => void
   title: string
   children: ReactNode
-  /** 外层容器附加样式（控制宽度等，默认 max-w-md）。 */
+  /** 外层容器附加样式。桌面宽度要写 `md:max-w-*`(默认 md:max-w-md;不带 md: 前缀会被默认值压住)。 */
   className?: string
 }
 
@@ -38,7 +38,7 @@ export function Modal({ open, onClose, title, children, className }: ModalProps)
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.15 }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center p-0 md:p-4"
         >
           {/* 遮罩：点击关闭 */}
           <div className="absolute inset-0 bg-black/55" onClick={onClose} />
@@ -48,13 +48,13 @@ export function Modal({ open, onClose, title, children, className }: ModalProps)
             animate={{ scale: 1, y: 0 }}
             exit={{ scale: 0.96, y: 8 }}
             transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
-            className={cn('relative w-full max-w-md', className)}
+            className={cn('relative h-[100dvh] w-full max-w-none md:h-auto md:max-w-md', className)}
           >
-            {/* 卡片限高到视口内(max-h-[88vh])并改为纵向 flex:标题栏固定、内容区超出时自身滚动,
-                避免高报文详情等长内容把弹窗撑出浏览器可视范围。 */}
+            {/* 手机占满动态视口，桌面限高 88vh；标题固定、正文内部滚动，
+                避免长报文或长表单撑出浏览器可视范围。 */}
             <Card
               variant="glass-strong"
-              className="flex max-h-[88vh] flex-col rounded-3xl p-6"
+              className="flex h-full max-h-none flex-col rounded-none p-4 md:h-auto md:max-h-[88vh] md:rounded-3xl md:p-6"
               role="dialog"
               aria-modal="true"
             >
@@ -71,7 +71,7 @@ export function Modal({ open, onClose, title, children, className }: ModalProps)
               </div>
               {/* min-h-0 让 flex 子项可收缩从而触发滚动;pr-1 给滚动条一点内边距(不用负 margin,
                   避免在其它弹窗里把正文挤进卡片 padding 造成水平溢出/焦点环裁切)。 */}
-              <div className="min-h-0 flex-1 overflow-y-auto pr-1">{children}</div>
+              <div className="min-h-0 flex-1 overflow-y-auto pr-1 [&_form]:pb-20 md:[&_form]:pb-0 [&_form>div:last-child]:absolute [&_form>div:last-child]:inset-x-4 [&_form>div:last-child]:bottom-4 [&_form>div:last-child]:rounded-2xl [&_form>div:last-child]:border [&_form>div:last-child]:bg-background/95 [&_form>div:last-child]:p-3 [&_form>div:last-child]:shadow-lg md:[&_form>div:last-child]:static md:[&_form>div:last-child]:rounded-none md:[&_form>div:last-child]:border-0 md:[&_form>div:last-child]:bg-transparent md:[&_form>div:last-child]:p-0 md:[&_form>div:last-child]:shadow-none">{children}</div>
             </Card>
           </motion.div>
         </motion.div>

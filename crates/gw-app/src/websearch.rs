@@ -450,7 +450,7 @@ async fn collect(mut stream: ChatStream) -> Result<(Vec<SseEvent>, ChatUsage), U
             }
             Ok(StreamItem::Usage(u)) => usage = u,
             // 掐流信号(仅 Kiro 发):websearch 回环只关心事件与用量,忽略。
-            Ok(StreamItem::UpstreamCut) => {}
+            Ok(StreamItem::UpstreamCut | StreamItem::UpstreamKeepAlive) => {}
             Err(e) => return Err(e),
         }
     }

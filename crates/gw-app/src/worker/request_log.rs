@@ -7,11 +7,13 @@ use super::*;
 ///
 /// `client_key` = router 经内网头透传的客户 key(无则空串,归到"未归属"桶);连同
 /// `account_id` 一起落库,支撑按账号 + 按客户(apikey)两个维度的用量/成本统计。
+/// `end_user` = 下游标注的终端用户(`x-gw-end-user`,没带 = 空串)。
 pub(super) async fn finalize_usage(
     sink: Option<&Arc<dyn UsageSink>>,
     account_id: &str,
     model: &str,
     client_key: &str,
+    end_user: &str,
     usage: Option<&ChatUsage>,
     success: bool,
 ) {
@@ -20,6 +22,7 @@ pub(super) async fn finalize_usage(
     };
     let rec = UsageRecord {
         client_key_id: client_key.to_string(),
+        end_user: end_user.to_string(),
         account_id: account_id.to_string(),
         model: model.to_string(),
         input_tokens: u.input_tokens,
@@ -200,6 +203,7 @@ pub(super) fn write_request_log(
     };
     let log = RequestLog {
         client_key_id: client_key,
+        end_user: req.end_user.clone(),
         account_id,
         model: req.model.clone(),
         stream: is_stream,
@@ -256,7 +260,7 @@ pub(super) fn spawn_request_log_blocking(
         ResponseLog::Error(v) => v.pointer("/error/message").and_then(serde_json::Value::as_str),
         _ => None,
     };
-    refusal_guard_record(&req, account.as_deref(), success, error_kind.as_deref(), client_message);
+    refusal_guard_record(&st.scheduler, &req, &client_key, account.as_deref(), success, error_kind.as_deref(), client_message);
     let Some(store) = st.store.clone() else {
         return;
     };
@@ -270,6 +274,112 @@ pub(super) fn spawn_request_log_blocking(
         write_request_log(
             store, req, account, client_key, is_stream, success, status_code, error_kind,
             duration_ms, ttfb_ms, usage, response, provider.as_ref(),
+        );
+    });
+}
+
+
+/// 原生 Responses 日志保留解压后的客户端 JSON 与最后的 completed 事件，不做 Anthropic 折叠。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_native_request_log(
+    store: Arc<SqliteStore>,
+    req: gw_core::provider::NativeRequest,
+    account: Option<Arc<Account>>,
+    client_key: String,
+    end_user: String,
+    is_stream: bool,
+    success: bool,
+    status_code: Option<i64>,
+    error_kind: Option<String>,
+    duration_ms: Option<i64>,
+    ttfb_ms: Option<i64>,
+    usage: Option<ChatUsage>,
+    response_payload: Option<String>,
+    provider: &dyn Provider,
+) {
+    let usage = usage.unwrap_or_default();
+    let (account_id, upstream_payload) = match &account {
+        Some(account) => (
+            account.account_id.clone(),
+            provider
+                .render_native_upstream_payload(&req, account)
+                .map(truncate_log_payload)
+                .unwrap_or_default(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let log = RequestLog {
+        client_key_id: client_key,
+        end_user,
+        account_id,
+        model: req.model.clone(),
+        stream: is_stream,
+        success,
+        status_code,
+        error_kind,
+        duration_ms,
+        ttfb_ms,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+        reported_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
+        real_cache_read_tokens: usage.real_cache_read_tokens,
+        metering_credit: usage.metering_credit,
+        client_payload: truncate_log_payload(req.body.clone()),
+        kiro_payload: upstream_payload,
+        response_payload: response_payload.map(truncate_log_payload).unwrap_or_default(),
+        blobs: Vec::new(),
+    };
+    if let Err(error) = store.insert_request_log(&log, REQUEST_LOG_CAP) {
+        tracing::warn!(%error, account = %log.account_id, "原生 Responses 请求日志落库失败");
+    }
+    if let Err(error) = store.bump_account_counters(&log.account_id, success) {
+        tracing::warn!(%error, account = %log.account_id, "账号计数更新失败");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_native_request_log_blocking(
+    st: &Arc<WorkerState>,
+    req: gw_core::provider::NativeRequest,
+    account: Option<Arc<Account>>,
+    client_key: String,
+    end_user: String,
+    is_stream: bool,
+    success: bool,
+    status_code: Option<i64>,
+    error_kind: Option<String>,
+    duration_ms: Option<i64>,
+    ttfb_ms: Option<i64>,
+    usage: Option<ChatUsage>,
+    response_payload: Option<String>,
+) {
+    let Some(store) = st.store.clone() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let guard = st.pending_writes.enter();
+    let provider = st.provider.clone();
+    handle.spawn_blocking(move || {
+        let _guard = guard;
+        write_native_request_log(
+            store,
+            req,
+            account,
+            client_key,
+            end_user,
+            is_stream,
+            success,
+            status_code,
+            error_kind,
+            duration_ms,
+            ttfb_ms,
+            usage,
+            response_payload,
+            provider.as_ref(),
         );
     });
 }

@@ -8,9 +8,15 @@ import { ErrorNote } from '@/components/ui/error-note'
 import { Modal } from '@/components/ui/modal'
 import { Segment } from '@/components/ui/segment'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Table, TBody, TD, TH, THead, TR } from '@/components/ui/table'
+import { ResponsiveTable, type ResponsiveColumn } from '@/components/ui/responsive-table'
 import { cacheHitView } from '@/features/logs/cacheHit'
-import { clientErrorMessage, isBatchBlocked, isClassifierBlocked, isRefusalRepeat } from '@/features/logs/errorKind'
+import {
+  clientErrorMessage,
+  isBatchBlocked,
+  isClassifierBlocked,
+  isRefusalRepeat,
+  userGuardLabel,
+} from '@/features/logs/errorKind'
 import { useLogDetail, useLogs } from '@/features/logs/hooks'
 import { PayloadView, type PayloadMode } from '@/features/logs/PayloadView'
 import type { LogsSuccessFilter, LogsTimeRange, RequestLogRow } from '@/features/logs/types'
@@ -76,7 +82,7 @@ function CacheHit({ row, subBlock }: { row: RequestLogRow; subBlock: boolean }) 
   const { t } = useI18n()
   const v = cacheHitView(row)
   const sub = subBlock
-    ? 'block font-sans text-[10px] font-normal text-muted-foreground'
+    ? 'block font-sans text-xs font-normal text-muted-foreground'
     : 'ml-1.5 text-xs font-normal text-muted-foreground'
   switch (v.kind) {
     case 'real':
@@ -122,13 +128,17 @@ function StatusBadge({ row }: { row: Pick<RequestLogRow, 'success' | 'error_kind
   if (isRefusalRepeat(row)) {
     return <Badge variant="warning">{t('logs.refusalRepeat')}</Badge>
   }
+  const userGuard = userGuardLabel(row)
+  if (userGuard) {
+    return <Badge variant="warning">{t(userGuard)}</Badge>
+  }
   return (
     <>
       <Badge variant={row.success ? 'success' : 'destructive'}>
         {row.success ? t('logs.filter.success.ok') : t('logs.filter.success.fail')}
       </Badge>
       {!row.success && row.error_kind && (
-        <span className="mt-0.5 block font-mono text-[10px] text-muted-foreground">
+        <span className="mt-0.5 block max-w-40 break-all font-mono text-xs text-muted-foreground md:max-w-none">
           {row.error_kind}
         </span>
       )}
@@ -152,7 +162,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
   ]
 
   return (
-    <Modal open={id !== null} onClose={onClose} title={t('logs.detail.title')} className="max-w-4xl">
+    <Modal open={id !== null} onClose={onClose} title={t('logs.detail.title')} className="md:max-w-4xl">
       {isPending || !data ? (
         <div className="mt-4 space-y-3">
           <Skeleton className="h-24 w-full" />
@@ -164,19 +174,19 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
           {/* Meta row */}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.model')}
               </p>
               <p className="mt-0.5 truncate text-sm font-semibold">{data.model}</p>
             </div>
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.account')}
               </p>
               <p className="mt-0.5 truncate text-sm font-semibold">{data.account_id}</p>
             </div>
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.duration')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">
@@ -189,7 +199,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
               </p>
             </div>
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.status')}
               </p>
               <div className="mt-1">
@@ -213,7 +223,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
           {/* Token row */}
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.input')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">
@@ -224,21 +234,21 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
               </p>
             </div>
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.output')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">{formatInt(data.output_tokens)}</p>
             </div>
             {/* credit:真号本次真实计费(Kiro 原生 metering) */}
             <div className="rounded-2xl bg-acid/15 px-3 py-2">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.credit')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">{formatCredit(data.metering_credit)}</p>
             </div>
             {/* 真:Kiro 服务端真实命中(优化目标) */}
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.real')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">
@@ -247,14 +257,14 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
             </div>
             {/* 报:上报给 NewAPI 的缓存(计费口径) */}
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.reported')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">{formatInt(data.cache_read_tokens)}</p>
             </div>
             {/* 上下文占比 = input / 模型窗口 */}
             <div className="rounded-2xl bg-black/5 px-3 py-2 dark:bg-white/5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                 {t('logs.detail.context')}
               </p>
               <p className="mt-0.5 text-sm font-semibold">
@@ -276,7 +286,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
                 <button
                   type="button"
                   onClick={() => downloadText(`client-${data.id}.json`, data.client_payload)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
                 >
                   <Download className="h-3 w-3" />
                   {t('logs.detail.download')}
@@ -292,7 +302,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
                 <button
                   type="button"
                   onClick={() => downloadText(`kiro-${data.id}.json`, data.kiro_payload)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
                 >
                   <Download className="h-3 w-3" />
                   {t('logs.detail.download')}
@@ -312,7 +322,7 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
                   <button
                     type="button"
                     onClick={() => downloadText(`response-${data.id}.json`, data.response_payload)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-muted-foreground hover:bg-black/5 dark:hover:bg-white/5"
                   >
                     <Download className="h-3 w-3" />
                     {t('logs.detail.download')}
@@ -380,6 +390,20 @@ export default function RequestLogsPage() {
     setModelFilter(trimmed || undefined)
   }
 
+  const columns: ResponsiveColumn<RequestLogRow>[] = [
+    { id: 'time', label: t('logs.col.time'), render: (row) => <span className="text-xs text-muted-foreground">{formatTime(row.created_at)}</span> },
+    { id: 'status', label: t('logs.col.status'), priority: 'desktop', render: (row) => <StatusBadge row={row} /> },
+    { id: 'model', label: t('logs.col.model'), priority: 'primary', className: 'max-w-[200px] truncate font-mono text-xs', render: (row) => <span className="font-mono text-xs">{row.model}</span> },
+    { id: 'endpoint', label: t('logs.col.endpoint'), render: (row) => <span className="text-xs">/v1/messages{row.stream ? ' · 流式' : ''}</span> },
+    { id: 'account', label: t('logs.col.account'), className: 'font-mono text-xs', render: (row) => <span className="font-mono text-xs">{row.account_id}</span> },
+    { id: 'duration', label: t('logs.col.duration'), right: true, render: (row) => <span className="text-xs">{formatDuration(row.duration_ms)}{row.ttfb_ms !== null && <span className="block text-muted-foreground">TTFB {formatDuration(row.ttfb_ms)}</span>}</span> },
+    { id: 'input', label: t('logs.col.input'), right: true, render: (row) => <span className="font-mono text-xs">{formatInt(row.input_tokens)}<span className="block font-sans text-xs text-muted-foreground">{ratioPct(row.input_tokens, contextWindow(row.model), 1)}</span></span> },
+    { id: 'output', label: t('logs.col.output'), right: true, render: (row) => <span className="font-mono text-xs">{formatInt(row.output_tokens)}</span> },
+    { id: 'real', label: t('logs.col.real'), right: true, render: (row) => <span className="font-mono text-xs"><CacheHit row={row} subBlock /></span> },
+    { id: 'reported', label: t('logs.col.reported'), right: true, render: (row) => <span className="font-mono text-xs text-muted-foreground">{formatInt(row.cache_read_tokens)}</span> },
+    { id: 'credit', label: t('logs.col.credit'), right: true, render: (row) => <span className="font-mono text-xs font-semibold">{formatCredit(row.metering_credit)}</span> },
+  ]
+
   return (
     <div className="space-y-6">
       {/* Page hero */}
@@ -430,103 +454,19 @@ export default function RequestLogsPage() {
 
       {/* Logs table */}
       <Card className="overflow-hidden">
-        <Table>
-          <THead>
-            <tr>
-              <TH>{t('logs.col.time')}</TH>
-              <TH>{t('logs.col.status')}</TH>
-              <TH>{t('logs.col.model')}</TH>
-              <TH>{t('logs.col.endpoint')}</TH>
-              <TH>{t('logs.col.account')}</TH>
-              <TH className="text-right">{t('logs.col.duration')}</TH>
-              <TH className="text-right">{t('logs.col.input')}</TH>
-              <TH className="text-right">{t('logs.col.output')}</TH>
-              <TH className="text-right">{t('logs.col.real')}</TH>
-              <TH className="text-right">{t('logs.col.reported')}</TH>
-              <TH className="text-right">{t('logs.col.credit')}</TH>
-            </tr>
-          </THead>
-          <TBody>
-            {isPending ? (
-              Array.from({ length: 8 }).map((_, i) => (
-                <TR key={i}>
-                  {Array.from({ length: 11 }).map((__, j) => (
-                    <TD key={j}>
-                      <Skeleton className="h-4 w-full" />
-                    </TD>
-                  ))}
-                </TR>
-              ))
-            ) : rows.length === 0 ? (
-              <TR>
-                <TD colSpan={11} className="py-10 text-center text-sm text-muted-foreground">
-                  {t('logs.empty')}
-                </TD>
-              </TR>
-            ) : (
-              rows.map((row) => (
-                <TR
-                  key={row.id}
-                  className={cn(
-                    'cursor-pointer',
-                    // 上游分类器拦截的请求整行标红,一眼可见。
-                    isClassifierBlocked(row) &&
-                      'bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 dark:hover:bg-rose-500/15',
-                    // 批量任务拦截:整行琥珀底(请求没落到任何号上,与上游拒答区分开)。
-                    isBatchBlocked(row) &&
-                      'bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/10 dark:hover:bg-amber-500/15',
-                    // 拒答记忆本地拦下的重发:同为没落到号上的本地拒绝,琥珀底。
-                    isRefusalRepeat(row) &&
-                      'bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/10 dark:hover:bg-amber-500/15',
-                  )}
-                  onClick={() => setSelectedId(row.id)}
-                >
-                  <TD className="text-xs text-muted-foreground">{formatTime(row.created_at)}</TD>
-                  <TD>
-                    <StatusBadge row={row} />
-                  </TD>
-                  <TD className="max-w-[200px] truncate font-mono text-xs">{row.model}</TD>
-                  <TD className="text-xs">
-                    <span>/v1/messages</span>
-                    {row.stream && (
-                      <span className="ml-1.5 text-muted-foreground">· 流式</span>
-                    )}
-                  </TD>
-                  <TD className="font-mono text-xs">{row.account_id}</TD>
-                  <TD className="text-right text-xs">
-                    <span>{formatDuration(row.duration_ms)}</span>
-                    {row.ttfb_ms !== null && (
-                      <span className="block text-muted-foreground">
-                        TTFB {formatDuration(row.ttfb_ms)}
-                      </span>
-                    )}
-                  </TD>
-                  <TD className="text-right font-mono text-xs">
-                    {formatInt(row.input_tokens)}
-                    <span className="block font-sans text-[10px] text-muted-foreground">
-                      {ratioPct(row.input_tokens, contextWindow(row.model), 1)}
-                    </span>
-                  </TD>
-                  <TD className="text-right font-mono text-xs">
-                    {formatInt(row.output_tokens)}
-                  </TD>
-                  {/* 命中:上游真实命中,没有就按 Kiro 实扣积分反推 */}
-                  <TD className="text-right font-mono text-xs">
-                    <CacheHit row={row} subBlock />
-                  </TD>
-                  {/* 报:上报给 NewAPI 的缓存(计费口径) */}
-                  <TD className="text-right font-mono text-xs text-muted-foreground">
-                    {formatInt(row.cache_read_tokens)}
-                  </TD>
-                  {/* credit:Kiro 原生计费 = 真号本次真实消耗 */}
-                  <TD className="text-right font-mono text-xs font-semibold">
-                    {formatCredit(row.metering_credit)}
-                  </TD>
-                </TR>
-              ))
-            )}
-          </TBody>
-        </Table>
+        <ResponsiveTable
+          rows={rows}
+          columns={columns}
+          rowKey={(row) => String(row.id)}
+          loading={isPending}
+          empty={t('logs.empty')}
+          onRowClick={(row) => setSelectedId(row.id)}
+          mobileStatus={(row) => <StatusBadge row={row} />}
+          rowClassName={(row) => cn(
+            (isClassifierBlocked(row)) && 'bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 dark:hover:bg-rose-500/15',
+            (isBatchBlocked(row) || isRefusalRepeat(row) || userGuardLabel(row) !== null) && 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/10 dark:hover:bg-amber-500/15',
+          )}
+        />
       </Card>
 
       {/* Pagination */}

@@ -27,6 +27,8 @@ const TURN_DEADLINE: Duration = Duration::from_secs(180);
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const TIMEZONE: &str = "Asia/Tokyo";
 const CWD: &str = "/home/probe/project";
+/// 探针环境块的家目录(生产按号人设派生,见 gw_cursor::workspace)。
+const PROBE_HOME: &str = "/home/probe";
 /// 读文件结果里埋的暗号。
 const SECRET: &str = "蓝色鲸鱼-7731";
 /// 终端结果里埋的输出。
@@ -35,6 +37,8 @@ const SHELL_OUT: &str = "hello-from-probe-5520";
 const READ_ERR: &str = "ENOENT: no such file (probe-err-4417)";
 /// 出错模式:终端输出里埋的标记(退出码 1)。
 const SHELL_ERR_OUT: &str = "fatal: probe-fail-8830";
+/// grep 模式:搜索结果里埋的暗号(内容形态放在匹配行里,文件形态放在文件名里)。
+const GREP_SECRET: &str = "绿色海豚-2468";
 
 fn read_token() -> Option<String> {
     let path = std::env::var("PROBE_TOKEN_FILE").ok()?;
@@ -128,6 +132,47 @@ fn result_frames(id: u64, exec_id: &str, variant: u32, body: &[u8], error: bool)
             top.message(5, &ctl);
             vec![ev(4, Writer::new()), ev(1, out), ev(3, exit), top.into_bytes()]
         }
+        // grep_args → GrepResult{1: GrepSuccess{1 pattern, 2 path, 3 output_mode,
+        //   4 workspace_results: map<路径, GrepUnionResult{2 files | 3 content}>}}。
+        // PROBE_GREP_FORM=files 回文件列表形态,默认回内容形态(按行匹配)。
+        5 => {
+            let pattern = str_field(body, 1);
+            let path = Some(str_field(body, 2)).filter(|p| !p.is_empty()).unwrap_or_else(|| CWD.to_string());
+            let mode = str_field(body, 4);
+            let files_form = std::env::var("PROBE_GREP_FORM").is_ok_and(|f| f == "files");
+            let mut union = Writer::new();
+            if files_form {
+                let mut fr = Writer::new();
+                fr.string(1, &format!("{CWD}/src/{GREP_SECRET}.rs"));
+                fr.string(1, &format!("{CWD}/Cargo.toml"));
+                fr.uint(2, 2);
+                union.message(2, &fr);
+            } else {
+                let mut m = Writer::new();
+                m.uint(1, 42);
+                m.string(2, &format!("let secret = \"{GREP_SECRET}\"; // needle_probe"));
+                let mut fm = Writer::new();
+                fm.string(1, &format!("{CWD}/src/main.rs"));
+                fm.message(2, &m);
+                let mut cr = Writer::new();
+                cr.message(1, &fm);
+                cr.uint(2, 1);
+                cr.uint(3, 1);
+                union.message(3, &cr);
+            }
+            let mut entry = Writer::new();
+            entry.string(1, &path);
+            entry.message(2, &union);
+            let mut succ = Writer::new();
+            succ.string(1, &pattern);
+            succ.string(2, &path);
+            succ.string(3, if mode.is_empty() { if files_form { "files_with_matches" } else { "content" } } else { &mode });
+            succ.message(4, &entry);
+            let mut r = Writer::new();
+            r.message(1, &succ);
+            eprintln!("    → 回 grep 结果({}形态) pattern={pattern:?} path={path:?} mode={mode:?}", if files_form { "文件" } else { "内容" });
+            vec![ecm(id, exec_id, 5, &r)]
+        }
         _ => Vec::new(),
     }
 }
@@ -157,7 +202,15 @@ async fn main() {
     let turn_id = uuid::Uuid::new_v4().to_string();
     let error_mode = std::env::var("PROBE_MODE").is_ok_and(|m| m == "error");
     eprintln!("[模式] {}", if error_mode { "出错结果" } else { "成功结果" });
+    let grep_mode = std::env::var("PROBE_MODE").is_ok_and(|m| m == "grep");
     let prompt = std::env::var("PROBE_PROMPT").unwrap_or_else(|_| {
+        if grep_mode {
+            return format!(
+                "请先用搜索工具(grep)在 {CWD} 里搜索文本 `needle_probe`,要显示匹配的行内容;\
+                 再用按文件名通配查找文件的工具(glob)查找 {CWD} 下的 `**/*.toml`。\
+                 然后只用一句话回答:搜到的匹配行原文是什么、找到了哪些 toml 文件。不要做别的事。"
+            );
+        }
         if error_mode {
             return format!(
                 "请先用读文件工具读取 {CWD}/SECRET.txt,再用终端执行 `git status`。\
@@ -171,7 +224,7 @@ async fn main() {
     });
     let catalog = cli::cli_catalog_lan();
     let frame0 = cli::build_frame0_cli(&prompt, &model, &catalog, &conversation_id, &turn_id, cli::CliTurn::Opening, &[]);
-    let context = cli::build_context_frame_cli("", &token, &conversation_id, TIMEZONE, CWD, &[]);
+    let context = cli::build_context_frame_cli("", &token, &conversation_id, TIMEZONE, &gw_cursor::workspace::CliPaths::new(PROBE_HOME, Some(CWD)), &[]);
     let mut framed: Vec<Vec<u8>> = cli::cli_request_frames(&frame0, &context)
         .iter()
         .map(|(p, c)| if *c { wire::frame_compressed(p).expect("gzip") } else { wire::frame(p) })
@@ -270,6 +323,9 @@ async fn main() {
                     let _ = btx.send(Ok(bytes::Bytes::from(wire::frame(&f)))).await;
                     answered += 1;
                 }
+                if !matches!(variant, 5 | 7 | 14) {
+                    eprintln!("    (没回结果的 exec 分支 {variant},参数体 {}B: {:?})", body.len(), String::from_utf8_lossy(&body).chars().take(300).collect::<String>());
+                }
                 if variant == 7 || variant == 14 {
                     eprintln!("    → 已回{}结果(分支 {variant})", if error_mode { "出错" } else { "成功" });
                 }
@@ -302,7 +358,9 @@ async fn main() {
     hb.abort();
     eprintln!("\n=== 回过 {answered} 帧结果;耗时 {}ms", started.elapsed().as_millis());
     eprintln!("=== 正文: {text}");
-    if error_mode {
+    if grep_mode {
+        eprintln!("=== 读到 grep 暗号: {}", text.contains(GREP_SECRET));
+    } else if error_mode {
         eprintln!(
             "=== 看到读文件错误: {}   看到终端出错输出: {}",
             text.contains("4417"),

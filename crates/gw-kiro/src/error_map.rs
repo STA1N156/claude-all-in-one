@@ -58,9 +58,41 @@ fn is_invalid_model_id(body: &str) -> bool {
 /// 2026-11-06 事故:4 个走老端点的号 13:20 额度用完,这条 400 被当成 BadRequest —— 号不禁用、
 /// 不换号,直接把 400 回给客户(客户看到「请求体无效」),19 分钟失败 557 次。必须排在
 /// 通用 `400 => BadRequest` 之前。
+///
+/// REST 形态的错误体可能只有裸 `reason`、没有 `__type`,所以两个额度 reason 都要单独认
+/// (`OVERAGE_REQUEST_LIMIT_EXCEEDED` = 超额上限也用完,同样是账号级耗尽)。
 fn is_quota_exceeded_400(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    lower.contains("servicequotaexceededexception") || lower.contains("monthly_request_count")
+    lower.contains("servicequotaexceededexception")
+        || lower.contains("monthly_request_count")
+        || lower.contains("overage_request_limit_exceeded")
+}
+
+/// `ServiceQuotaExceededException` 里**唯一不是账号额度**的 reason:单个会话超出上游上限。
+///
+/// 官方 CLI 3.5.0 的 reason 枚举(KAS `ServiceQuotaExceededExceptionReason`)只有三个:
+/// `CONVERSATION_LIMIT_EXCEEDED` / `MONTHLY_REQUEST_COUNT` / `OVERAGE_REQUEST_LIMIT_EXCEEDED`。
+/// 官方错误翻译(`Xge`)只把月度类与 overage 当成额度用尽,`CONVERSATION_LIMIT_EXCEEDED`
+/// 落通用错误、不重试也不动账号。
+///
+/// caio 原先见 `ServiceQuotaExceeded` 一律归 `QuotaExhausted` —— 一个超长会话就能把健康号
+/// **永久禁掉**(额度耗尽不自动恢复),再换号把同一个超长会话喂给下一个号、接着禁。
+/// 所以单独认出来归 `BadRequest`:不换号、不记账号健康、不冷却,并告诉客户新开会话。
+/// 必须排在所有额度判定(402 / 400 ServiceQuotaExceeded)之前。
+fn is_conversation_limit(body: &str) -> bool {
+    body.to_ascii_uppercase().contains("CONVERSATION_LIMIT_EXCEEDED")
+}
+
+/// 会话超限的对外提示。只建议新开会话:conversationId 由客户端会话派生,压缩上下文
+/// (/compact)后会话 ID 不变,未必能解。
+const CONVERSATION_LIMIT_HINT: &str = "当前会话已超出上游单个会话的上限。请新开一个会话后继续";
+
+/// 客户改请求就能解的 400 的对外提示(会话超限 / 媒体与上下文超限)。
+fn bad_request_hint(body: &str) -> Option<&'static str> {
+    if is_conversation_limit(body) {
+        return Some(CONVERSATION_LIMIT_HINT);
+    }
+    media_limit_hint(body)
 }
 
 /// 5xx 响应体是否为**模型级容量不足**。归 `Overloaded`——不惩罚账号 + 不换号 + 同号退避重试。
@@ -92,6 +124,8 @@ fn media_limit_hint(body: &str) -> Option<&'static str> {
         "IMAGE_DIMENSION_EXCEEDED" => "有图片边长超出 8000 像素的上限。请缩小或裁剪图片后重试",
         "DOCUMENT_SIZE_EXCEEDED" => "有文档超出单个 4.5MB 的上限。请拆分文件或分页读取后重试",
         "DOCUMENT_COUNT_EXCEEDED" => "单条消息最多附带 5 个文档。请分成几条消息发送",
+        // 上下文超长(2026-11-19 用户报障:792 条消息 2.5MB 的长会话,客户只看到「请求无效」)。
+        "CONTENT_LENGTH_EXCEEDS_THRESHOLD" => "对话内容超出模型单次请求的上限(上下文过长或附件总量过大)。请压缩上下文(如 /compact)、新开会话或回退到更早的位置后重试",
         _ => return None,
     })
 }
@@ -101,6 +135,10 @@ fn media_limit_hint(body: &str) -> Option<&'static str> {
 /// `status` = HTTP 状态码,`body` = 响应体文本(可空)。
 pub fn classify_chat_error(status: u16, body: &str) -> UpstreamError {
     let kind = match status {
+        // 会话超限:报在 ServiceQuotaExceeded 名下但不是账号额度(见 is_conversation_limit),
+        // 必须先于下面所有额度判定。只认额度类错误会用的 400(老端点)/ 402(新端点);
+        // 401/403/5xx 正文里偶然出现该串不改判。
+        400 | 402 if is_conversation_limit(body) => UpstreamErrorKind::BadRequest,
         402 if is_monthly_limit(body) => UpstreamErrorKind::QuotaExhausted,
         402 => UpstreamErrorKind::QuotaExhausted, // 402 默认按额度耗尽处理
         429 if is_daily_limit(body) => UpstreamErrorKind::RateLimited,
@@ -132,7 +170,7 @@ pub fn classify_chat_error(status: u16, body: &str) -> UpstreamError {
         _ => UpstreamErrorKind::Other,
     };
     let message = format!("kiro generateAssistantResponse 失败: {status} {body}");
-    let err = match media_limit_hint(body) {
+    let err = match bad_request_hint(body) {
         Some(hint) if kind == UpstreamErrorKind::BadRequest => {
             UpstreamError::bad_request_with_hint(message, hint)
         }
@@ -270,6 +308,13 @@ fn responses_error_status(http_status: u16, error_type: &str, code: &str) -> u16
             return 400;
         }
     }
+    // 只有 reason 没有 type 的额度类错误(官方 `inferCreateResponseErrorStatus`:
+    // ServiceQuotaExceeded 的 reason 集合 → 402)。流内事件原先会落到下面的兜底 500、
+    // 被当成服务端错误换号;归 402 后由 classify_chat_error 按 reason 细分(会话超限 /
+    // 月度 / overage)。HTTP 401/403 不改判(那是凭据问题)。
+    if t.is_empty() && SERVICE_QUOTA_REASONS.contains(&upper.as_str()) && !matches!(http_status, 401 | 403) {
+        return 402;
+    }
     // 认不出的错误:HTTP 响应沿用真实状态码(旧协议的判定口径);流内事件没有状态码,
     // 按客户端兜底 500。
     if (200..300).contains(&http_status) {
@@ -278,6 +323,13 @@ fn responses_error_status(http_status: u16, error_type: &str, code: &str) -> u16
         http_status
     }
 }
+
+/// 官方 3.5.0 `ServiceQuotaExceededExceptionReason` 全集(见 [`is_conversation_limit`])。
+const SERVICE_QUOTA_REASONS: [&str; 3] = [
+    "CONVERSATION_LIMIT_EXCEEDED",
+    "MONTHLY_REQUEST_COUNT",
+    "OVERAGE_REQUEST_LIMIT_EXCEEDED",
+];
 
 /// 请求本身超限的错误码(客户端 `Y1p` 集合没解出全集,这里列 caio 已知会出现的那些,
 /// 也正是 [`media_limit_hint`] 能给客户提示的那些)。
@@ -428,6 +480,21 @@ mod tests {
     }
 
     #[test]
+    fn context_length_exceeded_tells_client_to_compact() {
+        // 2026-11-19 线上原文:新协议 413 context_length_exceeded;旧协议 400 reason。
+        let responses = classify_responses_error(
+            413,
+            r#"{"error":{"message":"Input content length exceeds threshold.","type":"invalid_request","param":"input","code":"context_length_exceeded"}}"#,
+        );
+        let legacy = classify_chat_error(400, r#"{"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD"}"#);
+        for e in [responses, legacy] {
+            assert_eq!(e.kind, UpstreamErrorKind::BadRequest);
+            assert!(e.client_message().contains("压缩上下文"), "{}", e.client_message());
+            assert!(!e.kind.worth_switching_account(), "超长换号也没用");
+        }
+    }
+
+    #[test]
     fn unknown_or_non_json_400_keeps_neutral_message() {
         for body in ["Improperly formed request.", r#"{"reason":"SOMETHING_NEW"}"#, r#"{"reason":null}"#] {
             let e = classify_chat_error(400, body);
@@ -559,5 +626,66 @@ mod tests {
         assert_eq!(e.kind, UpstreamErrorKind::QuotaExhausted);
         let e = classify_responses_stream_error(&serde_json::json!({}));
         assert_eq!(e.kind, UpstreamErrorKind::ServerError);
+    }
+    /// 会话超限报在 ServiceQuotaExceeded 名下,但不是账号额度:不能禁号、不换号、不记健康,
+    /// 并给客户「新开会话」的提示。老端点 400 / 新端点 402 / 流内事件三条路都要认。
+    #[test]
+    fn conversation_limit_is_bad_request_not_quota() {
+        let assert_conv_limit = |e: UpstreamError| {
+            assert_eq!(e.kind, UpstreamErrorKind::BadRequest, "{e:?}");
+            assert!(!e.kind.worth_switching_account());
+            assert!(e.kind.spares_account_health());
+            assert!(!e.kind.should_cooldown());
+            assert!(e.client_message().contains("新开一个会话"), "{}", e.client_message());
+        };
+        let aws = r#"{"__type":"com.amazon.aws.codewhisperer#ServiceQuotaExceededException","message":"Conversation limit reached.","reason":"CONVERSATION_LIMIT_EXCEEDED"}"#;
+        assert_conv_limit(classify_chat_error(400, aws));
+        assert_conv_limit(classify_chat_error(402, aws));
+        assert_conv_limit(classify_responses_error(
+            402,
+            r#"{"error":{"type":"insufficient_quota","code":"kiro:conversation_limit_exceeded","message":"x"}}"#,
+        ));
+        assert_conv_limit(classify_responses_error(400, r#"{"error":{"code":"CONVERSATION_LIMIT_EXCEEDED"}}"#));
+        assert_conv_limit(classify_responses_error(402, aws));
+        let e = classify_responses_stream_error(&serde_json::json!({"code":"kiro:conversation_limit_exceeded","message":"x"}));
+        assert_eq!(e.status_code, Some(402), "流内事件按额度类报 402,不是兜底 500");
+        assert_conv_limit(e);
+    }
+
+    /// 同一异常名下真正的额度 reason 照旧禁号换号;流内只有 reason 的事件不再被兜底成 500。
+    #[test]
+    fn monthly_and_overage_reasons_stay_quota_exhausted() {
+        let overage = r#"{"__type":"com.amazon.aws.codewhisperer#ServiceQuotaExceededException","reason":"OVERAGE_REQUEST_LIMIT_EXCEEDED"}"#;
+        assert_eq!(classify_chat_error(400, overage).kind, UpstreamErrorKind::QuotaExhausted);
+        // REST 形态:只有裸 reason、没有 __type,也得认成额度耗尽(不能落进通用 400 不禁号)。
+        for bare in [
+            r#"{"reason":"OVERAGE_REQUEST_LIMIT_EXCEEDED","message":"x"}"#,
+            r#"{"reason":"MONTHLY_REQUEST_COUNT","message":"x"}"#,
+        ] {
+            assert_eq!(classify_chat_error(400, bare).kind, UpstreamErrorKind::QuotaExhausted, "{bare}");
+        }
+        // 会话超限的裸 REST 形态仍是 BadRequest(排在额度判定之前)。
+        assert_eq!(
+            classify_chat_error(400, r#"{"reason":"CONVERSATION_LIMIT_EXCEEDED"}"#).kind,
+            UpstreamErrorKind::BadRequest
+        );
+        assert_eq!(classify_responses_error(402, overage).kind, UpstreamErrorKind::QuotaExhausted);
+        for code in ["MONTHLY_REQUEST_COUNT", "kiro:overage_request_limit_exceeded"] {
+            let e = classify_responses_stream_error(&serde_json::json!({ "code": code }));
+            assert_eq!(e.kind, UpstreamErrorKind::QuotaExhausted, "{code}");
+            assert_eq!(e.status_code, Some(402), "{code}");
+        }
+    }
+
+    /// 会话超限的判定只在额度类状态码上生效:凭据错误与 5xx 正文里出现该串不改判。
+    #[test]
+    fn conversation_limit_marker_does_not_override_auth_or_server_errors() {
+        let body = r#"{"reason":"CONVERSATION_LIMIT_EXCEEDED"}"#;
+        assert_eq!(classify_chat_error(401, body).kind, UpstreamErrorKind::TokenInvalid);
+        assert_eq!(classify_chat_error(500, body).kind, UpstreamErrorKind::ServerError);
+        assert_eq!(
+            classify_responses_error(403, r#"{"error":{"code":"CONVERSATION_LIMIT_EXCEEDED"}}"#).kind,
+            UpstreamErrorKind::TokenInvalid
+        );
     }
 }

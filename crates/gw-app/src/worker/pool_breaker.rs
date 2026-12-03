@@ -52,7 +52,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             EventKind::Suspended => "被封",
             EventKind::Downgraded => "掉 FREE",
@@ -274,6 +274,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// unix 毫秒 → 北京时间 `YYYY-MM-DD HH:MM:SS`(告警邮件用)。
+pub fn beijing_datetime(ms: i64) -> String {
+    let local = ms + BEIJING_OFFSET_MS;
+    let (y, m, d) = civil_from_days(local.div_euclid(DAY_MS));
+    let secs = local.rem_euclid(DAY_MS) / 1000;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
 /// 档位是否算付费档(非空且不含 FREE)。
 pub fn is_paid_title(title: &str) -> bool {
     let t = title.trim();
@@ -294,6 +302,12 @@ pub fn reject_message(trip: &Trip, cfg: &PoolBreakerConfig) -> String {
         cfg.window_secs / 60,
         trip.events.len()
     )
+}
+
+/// webhook 通知正文。
+#[cfg(test)]
+pub fn notify_text(trip: &Trip) -> String {
+    format!("caio 号池熔断,已暂停接单,请到后台查看并手动恢复。{}", describe(trip))
 }
 
 /// 给人看的一句话(日志 / 通知)。
@@ -380,8 +394,9 @@ pub fn snapshot() -> serde_json::Value {
     v
 }
 
-/// 与库对账并执行 IO(热设置同步循环里调用)。返回要发的通知文本(调用方异步发送)。
-pub fn sync_with_store(store: &gw_store::SqliteStore) -> Option<String> {
+/// 与库对账并执行 IO(热设置同步循环里调用)。返回要通知的熔断(这次熔断第一次落库时才有,
+/// 每次熔断恰好一次;调用方异步发 webhook 与告警邮件)。
+pub fn sync_with_store(store: &gw_store::SqliteStore) -> Option<Trip> {
     sync_breaker_with_store(&STATE, store)
 }
 
@@ -409,7 +424,7 @@ pub fn write_reset(store: &gw_store::SqliteStore, at: i64) -> anyhow::Result<()>
     store.upsert_kv(RESET_KEY, &serde_json::json!({ "reset_at": at }).to_string())
 }
 
-fn sync_breaker_with_store(state: &Mutex<Breaker>, store: &gw_store::SqliteStore) -> Option<String> {
+fn sync_breaker_with_store(state: &Mutex<Breaker>, store: &gw_store::SqliteStore) -> Option<Trip> {
     let db = match load_stored(store) {
         Ok(doc) => doc,
         Err(e) => {
@@ -442,8 +457,7 @@ fn sync_breaker_with_store(state: &Mutex<Breaker>, store: &gw_store::SqliteStore
                 return None;
             }
             state.lock().unwrap_or_else(|p| p.into_inner()).mark_persisted(notify);
-            let trip = Trip { at: doc.tripped_at.unwrap_or_default(), events: doc.events };
-            notify.then(|| format!("caio 号池熔断,已暂停接单,请到后台查看并手动恢复。{}", describe(&trip)))
+            notify.then(|| Trip { at: doc.tripped_at.unwrap_or_default(), events: doc.events })
         }
     }
 }
@@ -458,6 +472,13 @@ mod tests {
 
     fn cfg(mode: PoolBreakerMode) -> PoolBreakerConfig {
         PoolBreakerConfig { mode, ..PoolBreakerConfig::default() }
+    }
+
+    #[test]
+    fn beijing_datetime_formats_wall_clock() {
+        assert_eq!(beijing_datetime(T0), "2026-11-09 10:00:00");
+        assert_eq!(beijing_datetime(T0 + 14 * 3_600_000 + 61_000), "2026-11-10 00:01:01", "跨北京日界");
+        assert_eq!(beijing_datetime(0), "1970-01-01 08:00:00");
     }
 
     #[test]
@@ -584,7 +605,8 @@ mod tests {
         for a in ["a", "b", "c"] {
             live.lock().unwrap().note(&c, a, EventKind::Suspended, T0);
         }
-        let text = sync_breaker_with_store(&live, &store).expect("第一次落库要发通知");
+        let trip = sync_breaker_with_store(&live, &store).expect("第一次落库要发通知");
+        let text = notify_text(&trip);
         assert!(text.contains("3 个号出事"), "{text}");
         assert!(sync_breaker_with_store(&live, &store).is_none(), "已同步,不重发");
         let doc: StoredState = serde_json::from_str(&store.get_kv(STATE_KEY).unwrap().unwrap()).unwrap();

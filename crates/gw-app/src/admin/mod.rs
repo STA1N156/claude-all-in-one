@@ -15,10 +15,12 @@ use axum::{Json, Router};
 use gw_store::SqliteStore;
 
 pub(crate) mod accounts;
+mod account_ops;
 mod groups;
 mod keys;
 mod logs;
 mod pool_breaker;
+mod refusals;
 mod settings;
 mod usage;
 
@@ -34,6 +36,8 @@ pub struct AdminState {
     /// system.yaml 启动快照(不可变基线)。settings GET/PUT 在它之上叠 DB overlay
     /// 算"有效值";YAML 本身改动需重启,故快照即足够。
     pub yaml_config: Arc<gw_core::config::SystemConfig>,
+    /// 拒答证据目录索引(拦截审核用);`None` = 未配置,列表为空。
+    pub evidence: Option<Arc<refusals::EvidenceIndex>>,
 }
 
 impl AdminState {
@@ -53,7 +57,14 @@ impl AdminState {
             workers: Arc::new(workers),
             http,
             yaml_config: Arc::new(yaml_config),
+            evidence: None,
         }
+    }
+
+    /// 指定拒答证据目录(控制面库同级的 `refusal-evidence/`,与 worker 端同一规则)。
+    pub fn with_evidence_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.evidence = Some(Arc::new(refusals::EvidenceIndex::new(dir)));
+        self
     }
 }
 
@@ -68,6 +79,7 @@ pub fn admin_api_router(state: AdminState) -> Router {
         .merge(settings::router())
         .merge(logs::router())
         .merge(pool_breaker::router())
+        .merge(refusals::router())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state)
 }

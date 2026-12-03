@@ -370,7 +370,7 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
   }
 
   return (
-    <Modal open={open} onClose={safeClose} title={t('accounts.import.title')} className="max-w-xl">
+    <Modal open={open} onClose={safeClose} title={t('accounts.import.title')} className="md:max-w-xl">
       {result !== null ? (
         // 导入结果:三个数醒目摊开,验活改成按需点。
         <div className="mt-4 space-y-4">

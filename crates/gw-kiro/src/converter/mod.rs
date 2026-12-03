@@ -37,7 +37,7 @@ mod tools;
 
 // 重导出子模块项,使本文件(及测试)无需逐一限定路径即可调用。
 pub use model_map::{
-    advertised_models, clamp_effort_for_model, denies_free, effort_drift, effort_schema_for,
+    advertised_models, clamp_effort_for_model, denies_free, requires_allowlist, effort_drift, effort_schema_for,
     get_context_window_size, has_thinking_suffix, map_model, requires_structured_effort, resolve_base,
     routes_to_anthropic, signature_id_for, tokenizer_for_kiro_model, AdvertisedModel,
     EffortDrift, EffortSchema, SignatureId,
@@ -152,6 +152,70 @@ pub fn derive_conversation_id(
             derive_conversation_id_from_messages(messages, sys_anchor, scope)
         }
     }
+}
+
+/// 发往上游的会话身份:`(conversationId, rootConversationId)`。
+///
+/// 官方客户端(Kiro CLI 3.5.0 / IDE)的子代理用**独立** conversationId、root 指向主对话,
+/// 主对话 self-rooted。caio 以前对带 `metadata.user_id` 会话号的请求一律用「会话号 + 账号盐」,
+/// Claude Code 主代理与并发子代理在同一个号上拿到**同一个** conversationId,root 也相同
+/// (2026-11-24 断流排查:用户反映子代理特别容易断开)。现在:
+///
+/// - **无会话号**:原派生不变(system 锚点 + 前两条 user,主/子本来就不同),self-rooted;
+/// - **有会话号、不是 Claude Code**(system 里没有 Claude Code / Claude Agent SDK 字样),或是
+///   **Claude Code 主代理**(声明了 `Agent`/`Task` 工具):ID 与以前**完全相同**
+///   (在途主会话上线不换 ID),self-rooted;
+/// - **有会话号的 Claude Code 其它线程**(子代理,以及标题/压缩等辅助请求):root = 主对话 ID,
+///   conversationId = root + 线程指纹派生。线程指纹 = system 锚点 + 首条 user 纯文本(+ 媒体摘要),
+///   与调度钉号键 [`thread_key_from_body`] 同口径:跨轮稳定、并发子代理各不相同。
+///
+/// 只影响发给上游的 ID 与按它分键的缓存模拟;调度亲和键([`affinity_key_from_body`])不变。
+pub fn wire_conversation_ids(
+    req: &MessagesRequest,
+    messages: &[crate::anthropic_types::Message],
+    scope: &str,
+) -> (String, String) {
+    let root = derive_conversation_id(req, messages, scope);
+    let has_session = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_ref())
+        .and_then(|user_id| extract_session_id(user_id))
+        .is_some();
+    let system = normalized_client_system(req);
+    if !has_session || !is_claude_code(&system) || is_main_agent(req) {
+        return (root.clone(), root);
+    }
+    let anchor = safe_prefix(&system, SYSTEM_ANCHOR_PREFIX_LEN);
+    let first_user = messages.iter().find(|m| m.role == "user").map(|m| &m.content);
+    let first_text = content_plain_text(first_user);
+    let media = content_media_digest(first_user);
+    let conversation = session::uuid_from_parts(&[
+        b"subagent-root:",
+        root.as_bytes(),
+        b"thread-sys:",
+        anchor.as_bytes(),
+        b"thread-u1:",
+        first_text.as_bytes(),
+        b"thread-m1:",
+        media.as_bytes(),
+    ]);
+    (conversation, root)
+}
+
+/// system 开头是否是 Claude Code(含 Agent SDK)的身份句。只认这类客户端的主/子结构,
+/// 其它带会话号的客户端维持原派生。
+fn is_claude_code(system: &str) -> bool {
+    let head = safe_prefix(system, 4000);
+    head.contains("Claude Code") || head.contains("Claude Agent SDK")
+}
+
+/// Claude Code 主对话的标志:声明了派生子代理的工具(新名 `Agent`,旧名 `Task`)。
+/// 子代理自己拿不到这个工具。
+fn is_main_agent(req: &MessagesRequest) -> bool {
+    req.tools
+        .as_ref()
+        .is_some_and(|tools| tools.iter().any(|t| t.name == "Agent" || t.name == "Task"))
 }
 
 /// 把客户端给的 session id 按账号重新派生成 UUID 形态。
@@ -348,7 +412,8 @@ pub fn convert_request_for(
 
     // 3. 生成会话 ID 和代理 ID。conversationId 派生逻辑抽到 [`derive_conversation_id`]
     //    (worker 会话亲和也复用它,保证 router/sim/亲和三处身份链同源)。
-    let conversation_id = derive_conversation_id(req, messages, scope);
+    //    子代理用独立 conversationId、root 指向主对话(见 [`wire_conversation_ids`])。
+    let (conversation_id, root_conversation_id) = wire_conversation_ids(req, messages, scope);
     // 【2026-06-15 修正·真实缓存全 miss 根因再定位】
     // 2026-06-13 曾删除 agentContinuationId,理由"kiro.rs/static_flow 都不发、发了破缓存"。
     // 复核证伪:kiro.rs **生产一直在发**稳定的 agentContinuationId(converter.rs:670,实测注释
@@ -577,13 +642,14 @@ pub fn convert_request_for(
 
     // 13. 构建 ConversationState。chat_trigger_type=MANUAL 恒发;agentContinuationId + agentTaskType
     // 仅在开关启用时上 wire(默认关,见上方根因注释 + `agent_continuation_enabled`)。
-    let conversation_state = with_agent_continuation_metadata(
+    let mut conversation_state = with_agent_continuation_metadata(
         ConversationState::new(conversation_id)
             .with_chat_trigger_type(chat_trigger_type)
             .with_current_message(current_message)
             .with_history(history),
         agent_continuation_enabled(),
     );
+    conversation_state.root_conversation_id = Some(root_conversation_id);
 
     if !tool_name_map.is_empty() {
         tracing::info!(

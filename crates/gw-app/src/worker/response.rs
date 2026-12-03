@@ -52,6 +52,31 @@ pub(super) async fn finish_web_search_response(
     }
 }
 
+/// 连接级故障的透明重试(2026-11-12):provider 打了 [`UpstreamError::fresh_conn_retry`]
+/// (连接卡死 / 被关,且本请求还没向下游输出任何内容),同号、同一枚租约再发一次 ——
+/// provider 已丢弃坏连接,这次走新连接,客户端无感。每个请求最多一次(调用方记账)。
+///
+/// 被 RPM 准入拦住时返回 `None`:维持原错误,不硬发(与 401 刷新重试同口径)。
+/// 起因:cursor 12 小时 330 次连接卡死、每次带走约 12 个请求,4000 次报错直接到了客户手里。
+pub(super) async fn retry_on_fresh_conn(
+    st: &Arc<WorkerState>,
+    ctx: &CallCtx,
+    req: &ChatRequest,
+    e: &UpstreamError,
+) -> Option<Result<gw_core::provider::ChatStream, UpstreamError>> {
+    let account_id = &ctx.account.account_id;
+    if !st.scheduler.note_upstream_call(account_id, None) {
+        tracing::info!(account = %account_id, "连接卡死透明重试被 RPM 准入拦住,按原错误收尾");
+        return None;
+    }
+    tracing::warn!(account = %account_id, kind = ?e.kind, "连接卡死,同号新连接透明重试: {e}");
+    let r = st.provider.chat(req.clone(), ctx).await;
+    if let Err(e2) = &r {
+        tracing::warn!(account = %account_id, kind = ?e2.kind, "透明重试仍失败: {e2}");
+    }
+    Some(r)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_response(
     st: Arc<WorkerState>,
@@ -115,6 +140,31 @@ pub(super) async fn collect_response(
     store: Option<Arc<SqliteStore>>,
     pending_writes: Option<Arc<PendingWrites>>,
     lease: scheduler::AccountLease,
+    stream: gw_core::provider::ChatStream,
+    req: ChatRequest,
+    client_key: String,
+    account: Arc<Account>,
+    started_at: std::time::Instant,
+    provider: &Arc<dyn Provider>,
+    wire: Wire,
+    retry: Option<(&Arc<WorkerState>, &CallCtx)>,
+    token_retried: bool,
+) -> axum::response::Response {
+    collect_response_inner(
+        scheduler, usage_sink, store, pending_writes, lease, stream, req, client_key, account,
+        started_at, provider, wire, retry, token_retried, false,
+    )
+    .await
+}
+
+/// [`collect_response`] 本体。`conn_retried` 同 [`stream_response_inner`]:401 刷新重试递归时原样带上。
+#[allow(clippy::too_many_arguments)]
+async fn collect_response_inner(
+    scheduler: &AccountScheduler,
+    usage_sink: Option<&Arc<dyn UsageSink>>,
+    store: Option<Arc<SqliteStore>>,
+    pending_writes: Option<Arc<PendingWrites>>,
+    lease: scheduler::AccountLease,
     mut stream: gw_core::provider::ChatStream,
     req: ChatRequest,
     client_key: String,
@@ -124,6 +174,7 @@ pub(super) async fn collect_response(
     wire: Wire,
     retry: Option<(&Arc<WorkerState>, &CallCtx)>,
     token_retried: bool,
+    conn_retried: bool,
 ) -> axum::response::Response {
     /// 非流式抽干的事件数上限(OOM 粗护栏:正常响应 < 数万事件,远低于此;
     /// 超出视为异常上游,回受控错误而非无界吃内存。审查 #3)。
@@ -138,30 +189,51 @@ pub(super) async fn collect_response(
     let mut last_usage: Option<ChatUsage> = None;
     let mut hard_err: Option<UpstreamError> = None;
     let mut over_cap = false;
+    // 连接级故障的透明重试做过没有(每个请求最多一次,见 retry_on_fresh_conn)。
+    let mut conn_retried = conn_retried;
 
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(StreamItem::Sse(ev)) => {
-                if events.len() >= MAX_NONSTREAM_EVENTS {
-                    over_cap = true;
+    loop {
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamItem::Sse(ev)) => {
+                    if events.len() >= MAX_NONSTREAM_EVENTS {
+                        over_cap = true;
+                        break;
+                    }
+                    events.push(ev);
+                }
+                Ok(StreamItem::Usage(u)) => {
+                    last_usage = Some(u);
+                }
+                // 非流式抽干:掐流信号只对流式主链路的软冷却有意义,这里忽略
+                // (响应完整性由下方的 message_stop 折叠校验兜底,行为不变)。
+                Ok(StreamItem::UpstreamCut | StreamItem::UpstreamKeepAlive) => {}
+                Err(e) => {
+                    // 对外只发中性文案(见 upstream_error_response),原文必须在这里落日志,
+                    // 否则这条路径的上游报文就彻底没人记了。
+                    tracing::warn!(account = %account_id, kind = ?e.kind, "非流式抽干时上游错误: {e}");
+                    hard_err = Some(e);
                     break;
                 }
-                events.push(ev);
-            }
-            Ok(StreamItem::Usage(u)) => {
-                last_usage = Some(u);
-            }
-            // 非流式抽干:掐流信号只对流式主链路的软冷却有意义,这里忽略
-            // (响应完整性由下方的 message_stop 折叠校验兜底,行为不变)。
-            Ok(StreamItem::UpstreamCut) => {}
-            Err(e) => {
-                // 对外只发中性文案(见 upstream_error_response),原文必须在这里落日志,
-                // 否则这条路径的上游报文就彻底没人记了。
-                tracing::warn!(account = %account_id, kind = ?e.kind, "非流式抽干时上游错误: {e}");
-                hard_err = Some(e);
-                break;
             }
         }
+        // 连接级故障、一个事件都还没收到:同号新连接透明重试一次,接着抽干。
+        if let (Some(e), Some((st, ctx))) = (&hard_err, retry) {
+            if e.fresh_conn_retry && events.is_empty() && !conn_retried {
+                conn_retried = true;
+                match retry_on_fresh_conn(st, ctx, &req, e).await {
+                    Some(Ok(new_stream)) => {
+                        stream = new_stream;
+                        hard_err = None;
+                        last_usage = None;
+                        continue;
+                    }
+                    Some(Err(e2)) => hard_err = Some(e2),
+                    None => {}
+                }
+            }
+        }
+        break;
     }
 
     // 流内 TokenInvalid(cursor 系 401 以流内错误帧形态到达,主 handler 的同步
@@ -200,7 +272,7 @@ pub(super) async fn collect_response(
                                 Ok(new_stream) => {
                                     tracing::info!(account = %account_id,
                                         "非流式 401 同号刷新成功,透明重试");
-                                    return Box::pin(collect_response(
+                                    return Box::pin(collect_response_inner(
                                         &st.scheduler,
                                         st.usage_sink.as_ref(),
                                         st.store.clone(),
@@ -215,6 +287,7 @@ pub(super) async fn collect_response(
                                         wire,
                                         Some((st, &retry_ctx)),
                                         true,
+                                        conn_retried,
                                     ))
                                     .await;
                                 }
@@ -258,6 +331,9 @@ pub(super) async fn collect_response(
     };
 
     let success = matches!(outcome, Outcome::Ok(_));
+    if conn_retried {
+        tracing::info!(account = %account_id, success, "透明重试的请求收尾(非流式)");
+    }
     // 非流式状态码:成功 200;上游错误与客户端实收同源(见 upstream_status:BadRequest/
     // ModelNotAvailable→400、Overloaded→529、其余 502),折叠失败 502。
     // 详情据此回显,不留空(审查 low#7)。
@@ -279,15 +355,18 @@ pub(super) async fn collect_response(
         // 成功出过完整响应:该线程在这个号上变热,并记下实测输入量(最优控制调度器用)。
         scheduler.note_thread_usage(&lease, last_usage.as_ref().map(|u| u.input_tokens), true);
     } else {
-        let (kind, detail) = match &outcome {
-            Outcome::Upstream(e) => (
-                e.kind,
-                e.to_string().chars().take(300).collect::<String>(),
-            ),
-            _ => (UpstreamErrorKind::ServerError, String::new()),
+        let kind = match &outcome {
+            Outcome::Upstream(e) => e.kind,
+            _ => UpstreamErrorKind::ServerError,
         };
-        if !matches!(&outcome, Outcome::Upstream(e) if !should_report_inference_failure(provider.as_ref(), &account, e)) {
-            scheduler.report_failure_with_detail(&account_id, kind, lease.suspend_gen, &detail);
+        match &outcome {
+            // 带上额度重置时刻:窗口额度用完的号到点自动恢复(见 Scheduler::report_upstream_failure)。
+            Outcome::Upstream(e) => {
+                if should_report_inference_failure(provider.as_ref(), &account, e) {
+                    scheduler.report_upstream_failure(&account_id, e, lease.suspend_gen);
+                }
+            }
+            _ => scheduler.report_failure_with_detail(&account_id, kind, lease.suspend_gen, ""),
         }
         // 防御:理论上 INVALID_MODEL_ID 是首包前 400 走主循环,但若上游 mid-stream 冒出
         // 也在此记 (号,模型) 不可用,与主循环口径一致(不禁号 + 后续选号跳过该号)。
@@ -300,6 +379,7 @@ pub(super) async fn collect_response(
         &account_id,
         &req.model,
         &client_key,
+        &req.end_user,
         last_usage.as_ref(),
         success,
     )
@@ -312,7 +392,7 @@ pub(super) async fn collect_response(
             Outcome::Upstream(e) => Some(e.client_message()),
             _ => None,
         };
-        refusal_guard_record(&req, Some(&*account), success, error_kind.as_deref(), client_message.as_deref());
+        refusal_guard_record(scheduler, &req, &client_key, Some(&*account), success, error_kind.as_deref(), client_message.as_deref());
     }
     // 请求日志落库:detach 到 blocking 线程池(序列化两份报文 + 写库),不延迟非流式响应、
     // 不占用 async worker 线程。store/pending_writes 缺失(测试/降级)→ 跳过。
@@ -557,7 +637,7 @@ pub(super) fn wire_event(f: WireFrame) -> Event {
 pub(super) async fn stream_response(
     st: Arc<WorkerState>,
     lease: scheduler::AccountLease,
-    mut stream: gw_core::provider::ChatStream,
+    stream: gw_core::provider::ChatStream,
     req: ChatRequest,
     client_key: String,
     ctx: CallCtx,
@@ -565,6 +645,27 @@ pub(super) async fn stream_response(
     wire: Wire,
     // 是否已做过一次「流内 401 → 同号刷新重试」(防无限递归)。
     token_retried: bool,
+) -> axum::response::Response {
+    stream_response_inner(
+        st, lease, stream, req, client_key, ctx, started_at, wire, token_retried, false,
+    )
+    .await
+}
+
+/// [`stream_response`] 本体。`conn_retried`:连接级透明重试做过没有 —— 401 刷新重试递归进来时
+/// 要原样带上,否则「每个请求最多一次」会被递归清零(代码审查)。
+#[allow(clippy::too_many_arguments)]
+async fn stream_response_inner(
+    st: Arc<WorkerState>,
+    lease: scheduler::AccountLease,
+    mut stream: gw_core::provider::ChatStream,
+    req: ChatRequest,
+    client_key: String,
+    ctx: CallCtx,
+    started_at: std::time::Instant,
+    wire: Wire,
+    token_retried: bool,
+    conn_retried: bool,
 ) -> axum::response::Response {
     // ctx 只在「流内 401 刷新重试」分支需要(session/cache 亲和键原样带进重试);
     // 其余路径沿用解构出的 account,行为与旧签名一致。
@@ -594,38 +695,63 @@ pub(super) async fn stream_response(
         /// 窗口内流尽:零产出。
         Empty,
     }
-    let deadline = tokio::time::Instant::now() + PEEK_FIRST_ITEM_TIMEOUT;
     let mut buffered: Vec<Result<StreamItem, gw_core::error::UpstreamError>> = Vec::new();
+    // 连接级故障的透明重试做过没有(每个请求最多一次,见 retry_on_fresh_conn)。窥探期内
+    // 客户端连响应头都还没收到,重试后重新窥探即可;缓冲里的前导帧属于失败的那次,丢掉。
+    let mut conn_retried = conn_retried;
     let verdict = loop {
-        // `stream.next()` 取消安全(元素只在 Poll::Ready 时取走),超时丢弃 future
-        // 不会吞掉任何事件 —— 超时的 Commit 只是把缓冲拼回首位,零丢失。
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Err(e))) => break Verdict::Fail(e),
-            Ok(Some(Ok(item))) => {
-                match &item {
-                    // dario 会把上游 error 帧包成 Ok(Sse)(gw-dario chat.rs:510):
-                    // 首内容就是 error 时 Commit 成 200 会把拒答藏回流内,按上游
-                    // 硬错误处理(2026-08-24 codex 复审 blocker#1)。
-                    StreamItem::Sse(ev) if ev.event == "error" => {
-                        let kind = sse_error_event_kind(ev);
-                        break Verdict::Fail(gw_core::error::UpstreamError::new(
-                            kind,
-                            format!("上游流内 error 事件(窥探期): {}", ev.data),
-                        ));
+        let deadline = tokio::time::Instant::now() + PEEK_FIRST_ITEM_TIMEOUT;
+        let v = loop {
+            // `stream.next()` 取消安全(元素只在 Poll::Ready 时取走),超时丢弃 future
+            // 不会吞掉任何事件 —— 超时的 Commit 只是把缓冲拼回首位,零丢失。
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(Err(e))) => break Verdict::Fail(e),
+                Ok(Some(Ok(item))) => {
+                    match &item {
+                        // dario 会把上游 error 帧包成 Ok(Sse)(gw-dario chat.rs:510):
+                        // 首内容就是 error 时 Commit 成 200 会把拒答藏回流内,按上游
+                        // 硬错误处理(2026-08-24 codex 复审 blocker#1)。
+                        StreamItem::Sse(ev) if ev.event == "error" => {
+                            let kind = sse_error_event_kind(ev);
+                            break Verdict::Fail(gw_core::error::UpstreamError::new(
+                                kind,
+                                format!("上游流内 error 事件(窥探期): {}", ev.data),
+                            ));
+                        }
+                        // 内容帧(除 message_start/ping 外的 SSE)才提交 200。
+                        // ping 是保活帧,不证明内容;message_start 见上方 blocker 注释。
+                        StreamItem::Sse(ev) if ev.event != "message_start" && ev.event != "ping" => {
+                            buffered.push(Ok(item));
+                            break Verdict::Commit;
+                        }
+                        // 前导帧(message_start / ping / Usage / UpstreamCut):压缓冲继续窥探。
+                        _ => buffered.push(Ok(item)),
                     }
-                    // 内容帧(除 message_start/ping 外的 SSE)才提交 200。
-                    // ping 是保活帧,不证明内容;message_start 见上方 blocker 注释。
-                    StreamItem::Sse(ev) if ev.event != "message_start" && ev.event != "ping" => {
-                        buffered.push(Ok(item));
-                        break Verdict::Commit;
+                }
+                Ok(None) => break Verdict::Empty,
+                Err(_) => break Verdict::Commit,
+            }
+        };
+        if let Verdict::Fail(e) = &v {
+            if e.fresh_conn_retry && !conn_retried {
+                conn_retried = true;
+                let retry_ctx = CallCtx {
+                    account: account.clone(),
+                    session_id: session_id.clone(),
+                    cache_key: cache_key.clone(),
+                };
+                match retry_on_fresh_conn(&st, &retry_ctx, &req, e).await {
+                    Some(Ok(new_stream)) => {
+                        stream = new_stream;
+                        buffered.clear();
+                        continue;
                     }
-                    // 前导帧(message_start / ping / Usage / UpstreamCut):压缓冲继续窥探。
-                    _ => buffered.push(Ok(item)),
+                    Some(Err(e2)) => break Verdict::Fail(e2),
+                    None => {}
                 }
             }
-            Ok(None) => break Verdict::Empty,
-            Err(_) => break Verdict::Commit,
         }
+        break v;
     };
     let stream: gw_core::provider::ChatStream = match verdict {
         Verdict::Commit => Box::pin(futures::stream::iter(buffered).chain(stream)),
@@ -673,9 +799,9 @@ pub(super) async fn stream_response(
                             Ok(new_stream) => {
                                 tracing::info!(account = %lease.account_id(),
                                     "流内 401 同号刷新成功,透明重试");
-                                return Box::pin(stream_response(
+                                return Box::pin(stream_response_inner(
                                     st, lease, new_stream, req, client_key, retry_ctx,
-                                    started_at, wire, true,
+                                    started_at, wire, true, conn_retried,
                                 ))
                                 .await;
                             }
@@ -794,8 +920,13 @@ pub(super) async fn stream_response(
         cut_epoch: u64,
         /// 当前开着的内容块(决定保活帧的形态)。
         open_block: Option<OpenBlock>,
-        /// 最近一次收到上游事件的时刻(空闲时长的基准)。
-        last_event_at: std::time::Instant,
+        /// 最近一次收到上游事件的时刻(**上游**空闲时长的基准,决定静默中止)。
+        /// 上游保活(`StreamItem::UpstreamKeepAlive`)也算:上游明确说了自己还活着。
+        last_event_at: tokio::time::Instant,
+        /// 下游(客户端)从何时起没收到任何帧:上游内容到达或我方发保活时刷新。
+        /// 与 `last_event_at` 分开:上游只发保活时,上游不算静默,但客户端照样需要我方保活,
+        /// 否则它会按自己的空闲阈值(约 120s)断开(2026-11-24)。
+        downstream_quiet_since: tokio::time::Instant,
         /// 出站线缆转换器。`None` = 原生 Anthropic,转发路径与引入本字段之前逐字节相同。
         conv: Option<OutConv>,
         /// 待下发帧队列:一条上游事件在 OpenAI 侧可能产出多帧,而 `unfold` 每次只能
@@ -803,6 +934,10 @@ pub(super) async fn stream_response(
         pending: std::collections::VecDeque<Event>,
         /// 上游流已耗尽且终止序列已排入 `pending`,排空后即结束。
         drained: bool,
+        /// 透明重试要的调用上下文(同号、同会话亲和键,见 [`retry_on_fresh_conn`])。
+        retry_ctx: CallCtx,
+        /// 连接级故障的透明重试做过没有(窥探期做过的也算;每个请求最多一次)。
+        conn_retried: bool,
     }
 
     // 收尾(账号生命周期上报 + usage 落库)统一放 Drop:无论流跑到 None 正常结束,
@@ -810,6 +945,36 @@ pub(super) async fn stream_response(
     // None 分支),Drop 都会触发,确保 usage 不漏记、账号信号不丢(审查 Skeptic#1/Architect#1)。
     // 生命周期上报是同步的(parking_lot,Drop 内直接做);usage 落库是 async,detach 到运行时
     // 异步执行——既不阻塞 SSE 收尾 poll(审查 Skeptic#2),又不依赖流被读到 EOF。
+    impl StreamCtx {
+        /// 给下游补保活帧,排进 `pending`(主循环开头统一交出),并刷新下游静默计时。
+        ///
+        /// 保活帧**不**进 resp_events:它不是模型回复内容,且对折叠是 no-op,
+        /// 混进去只会平白占掉 RESPONSE_LOG_MAX_BYTES 预算。
+        ///
+        /// OpenAI 线缆有自己的保活形态(空 delta / response.in_progress),
+        /// **不能**把 Anthropic 的零增量喂给转换器 —— 那会在 chat 侧变成一条
+        /// 真的空内容增量、在 responses 侧被算进 output_text 的全量文本。
+        fn push_downstream_keepalive(&mut self) {
+            if let Some(conv) = self.conv.as_mut() {
+                // 已发过终止序列(收到 message_stop 但底层流还没 EOF)→ 静默等 EOF。
+                // 再发保活等于在 [DONE] / response.completed 之后又冒出一帧。
+                // 这里**不能**顺手 drop 上游流:usage 事件常在 message_stop **之后**
+                // 才到(见 gw-cursor),提前切断就是丢计费。
+                if conv.is_finished() {
+                    return;
+                }
+                for f in conv.keepalive() {
+                    self.pending.push_back(wire_event(f));
+                }
+            } else {
+                let ka = keepalive_frame(self.open_block);
+                self.pending
+                    .push_back(Event::default().event(ka.event.clone()).data(ka.data.to_string()));
+            }
+            self.downstream_quiet_since = tokio::time::Instant::now();
+        }
+    }
+
     impl Drop for StreamCtx {
         fn drop(&mut self) {
             // 账号生命周期上报(一次)。Err 分支可能已按具体 kind 上报过(reported=true)。
@@ -873,6 +1038,9 @@ pub(super) async fn stream_response(
                 None
             };
             let success = account_ok && incomplete.is_none();
+            if self.conn_retried {
+                tracing::info!(account = %self.account_id, success, "透明重试的请求收尾(流式)");
+            }
             let duration_ms = Some(self.started_at.elapsed().as_millis() as i64);
             let ttfb_ms = self
                 .first_byte_at
@@ -901,6 +1069,7 @@ pub(super) async fn stream_response(
                     let account_id = self.account_id.clone();
                     let model = self.model.clone();
                     let client_key = self.client_key.clone();
+                    let end_user = self.req.end_user.clone();
                     handle.spawn(async move {
                         let _guard = guard;
                         finalize_usage(
@@ -908,6 +1077,7 @@ pub(super) async fn stream_response(
                             &account_id,
                             &model,
                             &client_key,
+                            &end_user,
                             Some(&u),
                             // 计量口径**不动**:仍用 account_ok 而非更严的 success。
                             // 流没收完但上游已产出的 token 该计还得计,把它改成失败会
@@ -942,6 +1112,11 @@ pub(super) async fn stream_response(
 
     let account_id = lease.account_id().to_string();
     let model = req.model.clone();
+    let retry_ctx = CallCtx {
+        account: account.clone(),
+        session_id,
+        cache_key,
+    };
     // 转换器建好再交给结构体:`req` 会在字段列表中途被 move,而字段按书写顺序求值。
     let conv = OutConv::for_wire(wire, &req.model, &req.body);
     let init = StreamCtx {
@@ -968,10 +1143,13 @@ pub(super) async fn stream_response(
         idle_aborted: false,
         upstream_cut: false,
         open_block: None,
-        last_event_at: std::time::Instant::now(),
+        last_event_at: tokio::time::Instant::now(),
+        downstream_quiet_since: tokio::time::Instant::now(),
         conv,
         pending: std::collections::VecDeque::new(),
         drained: false,
+        retry_ctx,
+        conn_retried,
     };
 
     let sse = futures::stream::unfold(init, |mut ctx| async move {
@@ -995,7 +1173,11 @@ pub(super) async fn stream_response(
             // 取走),超时丢弃这个 future 不会吞掉任何事件。
             let item = match tokio::time::timeout(STREAM_IDLE_KEEPALIVE, ctx.inner.next()).await {
                 Ok(item) => {
-                    ctx.last_event_at = std::time::Instant::now();
+                    let now = tokio::time::Instant::now();
+                    ctx.last_event_at = now;
+                    if !matches!(item, Some(Ok(StreamItem::UpstreamKeepAlive))) {
+                        ctx.downstream_quiet_since = now;
+                    }
                     item
                 }
                 Err(_) => {
@@ -1042,31 +1224,21 @@ pub(super) async fn stream_response(
                         idle_secs = idle.as_secs(),
                         "上游静默,发保活帧维持下游空闲计时"
                     );
-                    // 保活帧**不**进 resp_events:它不是模型回复内容,且对折叠是 no-op,
-                    // 混进去只会平白占掉 RESPONSE_LOG_MAX_BYTES 预算。
-                    //
-                    // OpenAI 线缆有自己的保活形态(空 delta / response.in_progress),
-                    // **不能**把 Anthropic 的零增量喂给转换器 —— 那会在 chat 侧变成一条
-                    // 真的空内容增量、在 responses 侧被算进 output_text 的全量文本。
-                    if let Some(conv) = ctx.conv.as_mut() {
-                        // 已发过终止序列(收到 message_stop 但底层流还没 EOF)→ 静默等 EOF。
-                        // 再发保活等于在 [DONE] / response.completed 之后又冒出一帧。
-                        // 这里**不能**顺手 drop 上游流:usage 事件常在 message_stop **之后**
-                        // 才到(见 gw-cursor),提前切断就是丢计费。
-                        if conv.is_finished() {
-                            continue;
-                        }
-                        for f in conv.keepalive() {
-                            ctx.pending.push_back(wire_event(f));
-                        }
-                        continue;
-                    }
-                    let ka = keepalive_frame(ctx.open_block);
-                    let out = Event::default().event(ka.event.clone()).data(ka.data.to_string());
-                    return Some((Ok::<Event, std::convert::Infallible>(out), ctx));
+                    ctx.push_downstream_keepalive();
+                    continue;
                 }
             };
             match item {
+                // 上游保活:上游空闲计时已在上面刷新(不会被静默中止)。它不转发客户端;
+                // 但上游一直只发保活时上面的超时分支永远不触发,得在这里按**下游**静默时长补保活。
+                Some(Ok(StreamItem::UpstreamKeepAlive)) => {
+                    if !ctx.saw_message_stop
+                        && ctx.downstream_quiet_since.elapsed() >= STREAM_IDLE_KEEPALIVE
+                    {
+                        ctx.push_downstream_keepalive();
+                    }
+                    continue;
+                }
                 Some(Ok(StreamItem::UpstreamCut)) => {
                     // provider 显式上报的「上游静默掐流」前兆:只置标志,**不转发客户端**
                     // (它不是 Anthropic SSE 事件)。收尾在 StreamCtx::drop 的独立分支处理。
@@ -1156,6 +1328,25 @@ pub(super) async fn stream_response(
                     continue; // 不转发客户端,取下一个。
                 }
                 Some(Err(e)) => {
+                    // 连接级故障、客户端还没收到任何上游事件(只收过我方保活帧):同号新连接
+                    // 透明重试一次,新流接着往下转发(见 retry_on_fresh_conn)。
+                    let e = if e.fresh_conn_retry && !ctx.conn_retried && ctx.first_byte_at.is_none() {
+                        ctx.conn_retried = true;
+                        match retry_on_fresh_conn(&ctx.st, &ctx.retry_ctx, &ctx.req, &e).await {
+                            Some(Ok(new_stream)) => {
+                                ctx.inner = new_stream;
+                                ctx.last_usage = None;
+                                ctx.last_event_at = tokio::time::Instant::now();
+                                continue;
+                            }
+                            // 200 已提交,这里没有 401 同号刷新那一套(窥探期 / 非流式才有):重试的
+                            // 同步错误(含 TokenInvalid)若直接上报,一次瞬态 401 就能把号永久禁掉
+                            // (代码审查;同 2026-09-08 事故)。上报与对外仍按原来的连接错误走。
+                            Some(Err(_)) | None => e,
+                        }
+                    } else {
+                        e
+                    };
                     ctx.saw_error = true; // 硬错误 → 本次响应失败(usage success=false)。
                     // 对外只发中性文案,原文只此一处落日志(首包已出,主循环的 chat 失败
                     // 告警不会再覆盖流中错误)。
@@ -1172,12 +1363,7 @@ pub(super) async fn stream_response(
                     if !ctx.reported {
                         ctx.reported = true;
                         if should_report_inference_failure(ctx.st.provider.as_ref(), &ctx.account, &e) {
-                          ctx.st.scheduler.report_failure_with_detail(
-                            &ctx.account_id,
-                            e.kind,
-                            ctx.suspend_gen,
-                            &e.to_string().chars().take(300).collect::<String>(),
-                          );
+                          ctx.st.scheduler.report_upstream_failure(&ctx.account_id, &e, ctx.suspend_gen);
                         }
                     }
                     if let Some(conv) = ctx.conv.as_mut() {

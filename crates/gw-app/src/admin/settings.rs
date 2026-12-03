@@ -45,6 +45,7 @@ fn effective(st: &AdminState, overlay: &SystemSettings) -> SystemSettings {
     // egress_pool 与 default_proxy 同属「不进 SystemConfig」的出口字段,from_effective 不含它,
     // 这里从 overlay 原样回灌(供前端展示当前池)。
     full.egress_pool = overlay.egress_pool.clone();
+    full.codex_prices = overlay.codex_prices.clone();
     full
 }
 
@@ -320,6 +321,17 @@ async fn put_settings(
             }
             continue;
         }
+        // agy 客户端系统提示改写规则:写侧与 worker 读侧同一套解析(gw_core::config::agy_prompt),
+        // 非法正则 / 超限直接拒写,存进去的一定是 worker 认的值。
+        if let Some(r) = gw_core::config::agy_prompt::validate_setting(&k, &v) {
+            match r {
+                Ok(norm) => {
+                    overlay_map.insert(k, norm);
+                }
+                Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+            }
+            continue;
+        }
         // dario 线翻译成 Claude Code 报文的开关:写侧与 worker 读侧同一套规则(gw_core::config::dario_cc)。
         if let Some(r) = gw_core::config::dario_cc::validate_setting(&k, &v) {
             match r {
@@ -330,11 +342,7 @@ async fn put_settings(
             }
             continue;
         }
-        // cursor_tool_guard:内建工具护栏的策略句。空串=清除回内置默认。
-        //
-        // 长度在**写侧**就拦:worker 侧的 `set_tool_guard_policy` 也拦,但那是
-        // 「存进去了、每个 worker 各自拒绝并沿用上一份」——面板上看不出保存的值
-        // 从来没生效过。写侧拦掉才有即时反馈。上限与 gw-cursor 侧同源。
+
         if k == "cursor_tool_guard" {
             match v.as_str() {
                 Some(s) if s.trim().is_empty() => {
@@ -379,6 +387,50 @@ async fn put_settings(
                     return api_error(StatusCode::BAD_REQUEST, "cursor_tool_loop_nudge 须为字符串")
                 }
             }
+            continue;
+        }
+        // cursor_cache_floor_ratio:cursor 模拟缓存命中下限,0~1(gw-cursor 应用侧同一套校验)。
+        if k == "cursor_cache_floor_ratio" {
+            match v.as_f64() {
+                Some(x) => {
+                    if let Err(e) = gw_core::config::validate_cursor_cache_floor_ratio(x) {
+                        return api_error(StatusCode::BAD_REQUEST, &e);
+                    }
+                    overlay_map.insert(k, v);
+                }
+                None => return api_error(StatusCode::BAD_REQUEST, "cursor_cache_floor_ratio 须为数字"),
+            }
+            continue;
+        }
+        // cursor_context_report_mult:报给客户端的上下文放大倍数,1~4(gw-cursor 应用侧同一套校验)。
+        if k == "cursor_context_report_mult" {
+            match v.as_f64() {
+                Some(x) => {
+                    if let Err(e) = gw_core::config::validate_cursor_context_report_mult(x) {
+                        return api_error(StatusCode::BAD_REQUEST, &e);
+                    }
+                    overlay_map.insert(k, v);
+                }
+                None => return api_error(StatusCode::BAD_REQUEST, "cursor_context_report_mult 须为数字"),
+            }
+            continue;
+        }
+        // cursor_thinking_mult:思考系数规则表(gw-cursor 应用侧同一套校验,写侧先拦,
+        // 否则存进去了、worker 拒绝并沿用上一份,面板看不出没生效)。空数组=回内置默认。
+        if k == "cursor_thinking_mult" {
+            let rules = match serde_json::from_value::<Vec<gw_core::config::ThinkingMultRule>>(v.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("cursor_thinking_mult 须为 [{{\"model\":关键字,\"mult\":倍数}}, …]: {e}"),
+                    )
+                }
+            };
+            if let Err(e) = gw_core::config::validate_cursor_thinking_mult(&rules) {
+                return api_error(StatusCode::BAD_REQUEST, &format!("cursor_thinking_mult 不合法: {e}"));
+            }
+            overlay_map.insert(k, v);
             continue;
         }
         // default_proxy:空串=清除;非空=写入边界校验 + 归一(fail-closed,审查 Skeptic#2)。
@@ -802,6 +854,55 @@ mod tests {
         assert_eq!(v["refusal_guard_mode"], "enforce", "拒绝不污染已存值");
     }
 
+    /// 按终端用户的批量检测(单轮量 / 新会话速率 / 暂停时长 / 拒答暂停):默认值、写侧归一化、非法值 400。
+    #[tokio::test]
+    async fn put_per_user_guard_settings() {
+        let (app, _store) = app();
+        let v = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v["batch_guard_volume_mode"], "observe");
+        assert_eq!(v["batch_guard_volume_threshold"], 60);
+        assert_eq!(v["batch_guard_session_mode"], "observe");
+        assert_eq!(v["batch_guard_session_threshold"], 40);
+        assert_eq!(v["batch_guard_user_block_secs"], 1800);
+        assert_eq!(v["refusal_guard_storm_mode"], "enforce", "拒答暂停上线即拦");
+        assert_eq!(v["refusal_guard_storm_threshold"], 3);
+        assert_eq!(v["refusal_guard_storm_window_secs"], 600);
+        assert_eq!(v["refusal_guard_pause_secs"], 600);
+
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"batch_guard_volume_mode":" Enforce ","batch_guard_session_threshold":3,"refusal_guard_storm_mode":"OFF","batch_guard_user_block_secs":600,"refusal_guard_pause_secs":1200}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        assert_eq!(v["batch_guard_volume_mode"], "enforce", "大小写/空白归一");
+        assert_eq!(v["batch_guard_session_threshold"], 3);
+        assert_eq!(v["refusal_guard_storm_mode"], "off");
+        assert_eq!(v["batch_guard_user_block_secs"], 600);
+        assert_eq!(v["refusal_guard_pause_secs"], 1200);
+
+        for bad in [
+            r#"{"batch_guard_volume_mode":"block"}"#,
+            r#"{"batch_guard_session_mode":1}"#,
+            r#"{"batch_guard_volume_threshold":1}"#,
+            r#"{"batch_guard_user_block_secs":10}"#,
+            r#"{"refusal_guard_storm_threshold":0}"#,
+            r#"{"refusal_guard_storm_threshold":1001}"#,
+            r#"{"refusal_guard_pause_secs":30}"#,
+            r#"{"refusal_guard_storm_mode":"pause"}"#,
+        ] {
+            let resp = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(resp.status(), 400, "应拒绝 {bad}");
+        }
+        let v = body_json(app.oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v["batch_guard_volume_mode"], "enforce", "拒绝不污染已存值");
+    }
+
     /// 号池熔断:默认 enforce / 30 分钟 / 3 个号;写侧归一化、非法值 400。
     #[tokio::test]
     async fn put_pool_breaker_settings() {
@@ -1097,6 +1198,7 @@ mod tests {
         assert_eq!(v3["kiro_extra_models"], serde_json::json!([]), "null 清掉 overlay → 回 yaml 基线(空)");
     }
 
+
     #[tokio::test]
     async fn env_normalize_settings_roundtrip_and_validation() {
         let (app, _store) = app();
@@ -1208,6 +1310,32 @@ mod tests {
         assert_eq!(v3["history_thinking_turns"], -1, "被拒的写入不该改动已存值");
     }
 
+
+    #[tokio::test]
+    async fn put_cursor_thinking_mult_validates() {
+        let (app, store) = app();
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"cursor_thinking_mult": [{"model":"fable","mult":2.67},{"model":"claude","mult":4}]}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let j = store.get_settings().unwrap().unwrap();
+        assert!(j.contains("cursor_thinking_mult") && j.contains("2.67"));
+        for bad in [
+            r#"{"cursor_thinking_mult": [{"model":"opus","mult":-1}]}"#,
+            r#"{"cursor_thinking_mult": [{"model":"","mult":2}]}"#,
+            r#"{"cursor_thinking_mult": [{"model":"opus","mult":99}]}"#,
+            r#"{"cursor_thinking_mult": {"opus": 2}}"#,
+        ] {
+            let resp = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(resp.status(), 400, "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn put_rejects_unknown_field() {

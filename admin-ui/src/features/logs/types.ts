@@ -23,6 +23,8 @@ export interface RequestLogRow {
   id: number
   created_at: number
   client_key_id: string
+  /** 下游标注的终端用户(`x-gw-end-user`,如 `yapi:u123`;旧日志 / 没带 = 空串,老后端没有这个字段)。 */
+  end_user?: string
   account_id: string
   model: string
   stream: boolean

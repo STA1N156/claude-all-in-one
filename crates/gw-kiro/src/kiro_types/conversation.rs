@@ -25,6 +25,11 @@ pub struct ConversationState {
     pub current_message: CurrentMessage,
     /// 会话 ID
     pub conversation_id: String,
+    /// 主对话的 conversationId(子代理指向主对话;主对话 = 自身,None 也按自身处理)。
+    /// 只给 `/v1/responses` 的 `kiro:root_conversation_id` 用;旧协议报文不发
+    /// (`serde(skip)`,旧协议 wire 零变化)。2026-11-24 起。
+    #[serde(skip)]
+    pub root_conversation_id: Option<String>,
     /// 历史消息列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Message>,
@@ -39,6 +44,7 @@ impl ConversationState {
             chat_trigger_type: None,
             current_message: CurrentMessage::default(),
             conversation_id: conversation_id.into(),
+            root_conversation_id: None,
             history: Vec::new(),
         }
     }

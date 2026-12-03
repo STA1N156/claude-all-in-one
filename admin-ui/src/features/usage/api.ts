@@ -1,6 +1,14 @@
 import { api } from '@/lib/api'
 
-import type { AccountUsage, KeyUsage, ModelUsage, UsageFilter, UsageSummary } from './types'
+import type {
+  AccountUsage,
+  KeyUsage,
+  ModelUsage,
+  UsageFilter,
+  UsageSummary,
+  WindowCost,
+  WindowCostRequest,
+} from './types'
 
 /** Time part of the query string. Backend priority: from/to > all > days. */
 function timeParams(filter: UsageFilter): Record<string, string | number> {
@@ -64,5 +72,11 @@ export async function fetchAccountCreditTotals(ids: string[]): Promise<AccountUs
   const response = await api.get<AccountUsage[]>('/usage/by-account', {
     params: { all: 'true', ids: ids.join(',') },
   })
+  return response.data
+}
+
+/** Quota windows priced at official API list price (accounts page, agy rows). Same order as `items`. */
+export async function fetchWindowCosts(items: WindowCostRequest[]): Promise<WindowCost[]> {
+  const response = await api.post<WindowCost[]>('/usage/window-cost', items)
   return response.data
 }

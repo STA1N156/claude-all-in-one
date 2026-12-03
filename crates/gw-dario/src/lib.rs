@@ -270,6 +270,9 @@ impl Provider for DarioProvider {
     }
 
     async fn chat(&self, mut req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
+        // 协议模式 agy 号发给客户端的 thinking 块带 `agyw1.` 签名包(谷歌签名);同一段对话换到
+        // dario 时,直通路径会把它原样发给 Anthropic、触发签名校验失败。先剥掉。
+        strip_agy_wire_thinking(&mut req.body);
         // 报文环境标准化(按当次号的人设;dario 不改客户端系统提示词里的环境段,只能在这里做)。
         // 纯改 body、不碰网络,放在最前面:翻译要基于标准化之后的报文。
         gw_core::envnorm::apply_for(self.family(), &mut req.body, &ctx.account);
@@ -509,5 +512,53 @@ mod tests {
         assert!(normalize_dario_proxy("socks5://h:1080").is_err());
         assert!(normalize_dario_proxy("http://").is_err());
         assert!(normalize_dario_proxy("not a url").is_err());
+    }
+}
+
+
+/// 剥掉历史里带 `agyw1.` 签名包(agy 协议模式的谷歌签名)的 thinking 块;只剩这一块的 assistant
+/// 消息补一个空文本块,保持消息结构合法。
+pub fn strip_agy_wire_thinking(body: &mut serde_json::Value) {
+    let Some(msgs) = body.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
+        return;
+    };
+    for m in msgs.iter_mut() {
+        if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = m.get_mut("content").and_then(serde_json::Value::as_array_mut) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|b| {
+            !(b.get("type").and_then(serde_json::Value::as_str) == Some("thinking")
+                && b.get("signature")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.starts_with("agyw1.")))
+        });
+        if before > 0 && blocks.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": ""}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod agy_wire_strip_tests {
+    #[test]
+    fn 剥掉_agy_协议模式签名的思考块_其他不动() {
+        let mut body = serde_json::json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "signature": "agyw1.abc.def"},
+                {"type": "thinking", "thinking": "c", "signature": "ErUBCkYICBgC"},
+                {"type": "text", "text": "a"}
+            ]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": "agyw1.x.y"}]}
+        ]});
+        super::strip_agy_wire_thinking(&mut body);
+        let a = &body["messages"][1]["content"];
+        assert_eq!(a.as_array().unwrap().len(), 2);
+        assert_eq!(a[0]["signature"], "ErUBCkYICBgC", "Anthropic 自家签名保留");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "text", "只剩被剥块时补空文本");
     }
 }

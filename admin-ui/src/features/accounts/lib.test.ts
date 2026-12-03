@@ -82,6 +82,8 @@ describe('provider 展示标签(筛选器选项与表格 provider 列共用)', (
     expect(providerTabLabel('kiro')).toBe('Kiro')
     expect(providerTabLabel('claude-dario')).toBe('ccmax')
     expect(providerTabLabel('cursor')).toBe('Cursor')
+    expect(providerTabLabel('agy')).toBe('Antigravity')
+    expect(providerTabLabel('codex')).toBe('Codex')
   })
 
   it('空 provider 显示占位符,未知 provider 原样返回', () => {
@@ -91,10 +93,12 @@ describe('provider 展示标签(筛选器选项与表格 provider 列共用)', (
 })
 
 describe('provider 配额口径(决定账号页配额列语义)', () => {
-  it('kiro = 积分,claude-dario = 5h/7d 窗口,cursor = 官方美元额度(同 credits 列)', () => {
+  it('kiro = 积分,claude-dario = 5h/7d 窗口,cursor = 官方美元额度(同 credits 列),agy = none', () => {
     expect(quotaKindForProvider('kiro')).toBe('credits')
     expect(quotaKindForProvider('claude-dario')).toBe('windows')
     expect(quotaKindForProvider('cursor')).toBe('credits')
+    expect(quotaKindForProvider('agy')).toBe('windows')
+    expect(quotaKindForProvider('codex')).toBe('windows')
   })
 
   it('未知 provider 回落积分口径(历史行为)', () => {
@@ -277,30 +281,31 @@ describe('provider 筛选项', () => {
     return { ...row(account_id, 1), provider }
   }
 
-  it('库里一个 cursor 号都没有时，Cursor 标签仍然出现（计数 0）', () => {
-    // 2026-08-09 线上就是这个形态：kiro=380 / claude-dario=2 / cursor=0。
-    // 旧实现按现有账号 GROUP BY，Cursor 标签不出现，看起来像"部署缺了东西"，
-    // 而"能不能上第一个 cursor 号"恰恰是要验证的第一件事。
+  it('库里一个 cursor/agy 号都没有时，常驻标签仍然出现（计数 0）', () => {
     const tabs = buildProviderTabs([pRow('k1', 'kiro'), pRow('d1', 'claude-dario')])
     expect(tabs).toEqual([
       { provider: 'kiro', count: 1 },
       { provider: 'claude-dario', count: 1 },
       { provider: 'cursor', count: 0 },
+      { provider: 'agy', count: 0 },
+      { provider: 'codex', count: 0 },
     ])
   })
 
-  it('库里完全没有账号时，三个已知 provider 全部常驻', () => {
+  it('库里完全没有账号时，五个已知 provider 全部常驻', () => {
     expect(buildProviderTabs([]).map((t) => t.provider)).toEqual([
       'kiro',
       'claude-dario',
       'cursor',
+      'agy',
+      'codex',
     ])
     expect(buildProviderTabs(undefined).every((t) => t.count === 0)).toBe(true)
   })
 
-  it('顺序固定 kiro→ccmax→cursor，与输入顺序无关', () => {
-    const tabs = buildProviderTabs([pRow('c1', 'cursor'), pRow('k1', 'kiro')])
-    expect(tabs.map((t) => t.provider)).toEqual(['kiro', 'claude-dario', 'cursor'])
+  it('顺序固定 kiro→ccmax→cursor→agy，与输入顺序无关', () => {
+    const tabs = buildProviderTabs([pRow('a1', 'agy'), pRow('c1', 'cursor'), pRow('k1', 'kiro')])
+    expect(tabs.map((t) => t.provider)).toEqual(['kiro', 'claude-dario', 'cursor', 'agy', 'codex'])
   })
 
   it('计数正确累加', () => {
@@ -312,6 +317,7 @@ describe('provider 筛选项', () => {
     expect(tabs.find((t) => t.provider === 'kiro')?.count).toBe(2)
     expect(tabs.find((t) => t.provider === 'cursor')?.count).toBe(1)
     expect(tabs.find((t) => t.provider === 'claude-dario')?.count).toBe(0)
+    expect(tabs.find((t) => t.provider === 'agy')?.count).toBe(0)
   })
 
   it('后端新增而前端还没跟上的 provider 不被吞掉，排在已知项之后', () => {
@@ -320,6 +326,8 @@ describe('provider 筛选项', () => {
       'kiro',
       'claude-dario',
       'cursor',
+      'agy',
+      'codex',
       'acme',
       'zeta',
     ])
@@ -404,9 +412,19 @@ describe('状态推导（配置 × 运行态 merge）', () => {
     expect(deriveAccountStatus(r, undefined)).toEqual({ kind: 'disabled' })
   })
 
-  it('runtime 退役/观察期归入异常分桶,不进「已停用」桶', () => {
-    expect(accountStatusBucket({ kind: 'retired' })).toBe('abnormal')
-    expect(accountStatusBucket({ kind: 'probation' })).toBe('abnormal')
+  it('额度窗口用完 → quota_window 带剩余秒数(到点自动恢复,区别于永久的额度耗尽)', () => {
+    const live = { ...rt('quota_window'), status: { ...rt('quota_window').status, cooldown_remaining_secs: 4672 } }
+    expect(deriveAccountStatus(row('a', 1), live)).toEqual({ kind: 'quota_window', secs: 4672 })
+    expect(deriveAccountStatus(row('a', 1), rt('quota_exhausted'))).toEqual({ kind: 'quota_exhausted' })
+  })
+
+  it('状态分桶与巡检口径一致：退役禁用、观察期冷却、周期额度用完单列', () => {
+    expect(accountStatusBucket({ kind: 'retired' })).toBe('disabled')
+    expect(accountStatusBucket({ kind: 'probation' })).toBe('cooling')
+    expect(accountStatusBucket({ kind: 'quota_exhausted' })).toBe('exhausted')
+    expect(accountStatusBucket({ kind: 'offline' })).toBe('abnormal')
+    expect(accountStatusBucket({ kind: 'invalid_refresh_token' })).toBe('abnormal')
+    expect(accountStatusBucket({ kind: 'too_many_failures' })).toBe('abnormal')
     expect(accountStatusBucket({ kind: 'disabled' })).toBe('disabled')
   })
 

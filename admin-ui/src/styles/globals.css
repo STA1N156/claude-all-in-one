@@ -147,6 +147,13 @@ body {
   background-color: rgba(255, 255, 255, 0.4);
 }
 
+.scrollbar-none {
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
 /* Firefox 兼容 */
 * {
   scrollbar-width: thin;

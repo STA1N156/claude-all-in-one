@@ -138,6 +138,10 @@ pub(super) const ENV_CWD: u32 = 11; // 1.2.1.2.4.11 工作目录
 
 // ── 模型(1.9 / 1.14)内部 ──────────────────────────────────────────────────
 pub(super) const MODEL_NAME: u32 = 1;
+/// `agent.v1.RequestedModel.max_mode`(bool)。1M 上下文属于 MAX 模式:目录里 `context=1m` 的参数组合
+/// 全标 `isMaxMode`,上限也叫 `context_token_limit_for_max_mode`。只改参数不开它,服务端仍按 300k 压缩
+/// (2026-11-11 上线 1m 参数后 12 分钟实测:压缩比例 6.7% → 6.2%,没变)。
+pub(super) const MODEL_MAX_MODE: u32 = 2;
 pub(super) const MODEL_PARAMS: u32 = 3; // repeated {1:key, 2:val}
 pub(super) const PARAM_KEY: u32 = 1;
 pub(super) const PARAM_VAL: u32 = 2;
@@ -303,10 +307,25 @@ impl Model {
         self
     }
 
+    /// 是否走 MAX 模式:参数里选了 1M 上下文(`context=1m`)。
+    ///
+    /// 官方目录里 `context=1m` 的组合全是 `isMaxMode`;要关某个模型的 MAX 模式,用热设置
+    /// `cursor_extra_models` 把它的 context 改回 300k 即可,不需要单独开关。
+    pub fn max_mode(&self) -> bool {
+        self.params
+            .iter()
+            .any(|(k, v)| k == "context" && v.eq_ignore_ascii_case("1m"))
+    }
+
     /// `pub(crate)`:CLI 形态的首轮 `1.14` 目录复用同一编码(见 `cli.rs`)。
+    ///
+    /// 字段按编号顺序写(1 名字 → 2 max_mode → 3 参数),与官方 protobuf-es 序列化一致。
     pub(crate) fn encode(&self) -> Writer {
         let mut w = Writer::new();
         w.string(MODEL_NAME, &self.name);
+        if self.max_mode() {
+            w.bool(MODEL_MAX_MODE, true);
+        }
         for (k, v) in &self.params {
             let mut p = Writer::new();
             p.string(PARAM_KEY, k);

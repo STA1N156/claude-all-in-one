@@ -44,6 +44,9 @@ pub struct ChatRequest {
     pub stream: bool,
     /// 原始 Anthropic 请求体(权威源,provider 负责转换为上游格式)。
     pub body: serde_json::Value,
+    /// 网关元数据:下游标注的终端用户(`x-gw-end-user`,已清洗;没带 = 空串)。只给入口策略
+    /// 与请求日志 / 用量落库用,**不进上游报文**,provider 不该读它。
+    pub end_user: String,
 }
 
 impl ChatRequest {
@@ -53,11 +56,15 @@ impl ChatRequest {
             .and_then(|m| m.as_str())
             .unwrap_or_default()
             .to_string();
-        let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+        let stream = body
+            .get("stream")
+            .and_then(|s| s.as_bool())
+            .unwrap_or(false);
         Self {
             model,
             stream,
             body,
+            end_user: String::new(),
         }
     }
 }
@@ -156,6 +163,19 @@ pub struct AccountQuota {
     /// composer 随后也不可用,而后台额度栏一片空白(FREE 的 `planUsage` 没有
     /// `includedSpend`/`limit`)——没有这个字段就只能靠翻上游报文才看得出是降级。
     pub plan_tier: Option<String>,
+    /// **可用重置卡张数**(Codex `wham/usage` 的 `rate_limit_reset_credits.available_count`)。
+    /// 一张卡清空该号的 5h/周窗口。`None` = 该 provider 无此概念或上游没给。
+    pub reset_credits: Option<i64>,
+}
+
+/// 用一张重置卡的结果(上游原样回传)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetCreditOutcome {
+    /// 上游结果码:`reset`(已重置)/ `nothing_to_reset`(窗口本来就没用)/
+    /// `no_credit`(没卡)/ `already_redeemed`(同一请求号已兑过)。未知值原样保留。
+    pub code: String,
+    /// 实际被清空的窗口数。
+    pub windows_reset: i64,
 }
 
 /// 超额(on-demand / usage-based pricing)额度快照。
@@ -187,13 +207,24 @@ pub struct QuotaWindow {
     pub percent_used: f64,
     /// 该窗口重置的 unix 秒(可空;Anthropic 只给统一的 `reset`,各窗口共用)。
     pub reset_at: Option<i64>,
+    /// 窗口长度(秒)。`reset_at - window_secs` = 本窗口起点,admin 据此统计窗口内用量。
+    /// `None` = provider 没声明(前端不做窗口折算)。
+    pub window_secs: Option<i64>,
+    /// 本窗口额度管哪些模型(落库模型名前缀,如 `gemini-`)。空 = 未声明。
+    pub model_prefixes: Vec<String>,
+    /// 在 `model_prefixes` 里再排除的前缀(如 Pro 号 Gemini 池不含有独立额度的 argon)。
+    pub exclude_prefixes: Vec<String>,
 }
 
 impl AccountQuota {
     /// 由已用/上限构造,自动算 remaining(**不 clamp**:超额时为负,反映已超出多少)与 percent。
     pub fn from_used_limit(used: f64, limit: f64) -> Self {
         let remaining = limit - used;
-        let percent_used = if limit > 0.0 { used / limit * 100.0 } else { 0.0 };
+        let percent_used = if limit > 0.0 {
+            used / limit * 100.0
+        } else {
+            0.0
+        };
         Self {
             used,
             limit,
@@ -203,6 +234,7 @@ impl AccountQuota {
             windows: Vec::new(),
             on_demand: None,
             plan_tier: None,
+            reset_credits: None,
         }
     }
 
@@ -220,6 +252,7 @@ impl AccountQuota {
             windows,
             on_demand: None,
             plan_tier: None,
+            reset_credits: None,
         }
     }
 }
@@ -242,6 +275,12 @@ pub enum StreamItem {
     /// message_stop 收尾(如 Kiro 的 tracker.finish()),把真正的掐流掩盖掉
     /// (codex 对抗评审#1/#3)。
     UpstreamCut,
+    /// 「上游还活着但暂时没内容」(provider 显式 opt-in,目前仅 Kiro 新协议的 `kiro:keep_alive`)。
+    ///
+    /// gw-app 只拿它刷新**上游**空闲计时(不触发静默中止),绝不转发客户端;给客户端的
+    /// 保活仍由 worker 按下游静默时长自己发。2026-11-24 起:以前 Kiro 把它当噪声丢掉,
+    /// 上游长思考期间只发保活时会被 300s 硬空闲误杀(官方 CLI 3.5.0 把它计入活动)。
+    UpstreamKeepAlive,
 }
 
 /// Provider::chat 返回的事件流。
@@ -249,6 +288,61 @@ pub enum StreamItem {
 /// 流正常结束 = `None`;中途上游错误 = `Err(UpstreamError)`(能否重试由
 /// gw-app 结合 committed 状态判断,见模块文档 H1)。
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<StreamItem, UpstreamError>> + Send>>;
+
+/// 原生 OpenAI 线缆类型。当前仅支持 Responses，避免经过 Anthropic 中间格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeWire {
+    Responses,
+}
+
+/// 原生 Responses 请求，body 保留客户端原始 JSON 文本。
+#[derive(Debug, Clone)]
+pub struct NativeRequest {
+    pub wire: NativeWire,
+    /// 网关注入的请求级 ID，用于关联实际上游报文与请求日志。
+    pub request_id: String,
+    pub body: String,
+    /// 已由 router/worker 按白名单筛过的客户端请求头。
+    pub headers: Vec<(String, String)>,
+    pub model: String,
+    pub stream: bool,
+}
+
+impl NativeRequest {
+    pub fn from_responses_body(
+        body: String,
+        headers: Vec<(String, String)>,
+    ) -> Result<Self, serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        let model = value
+            .get("model")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let stream = value
+            .get("stream")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Ok(Self {
+            wire: NativeWire::Responses,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            body,
+            headers,
+            model,
+            stream,
+        })
+    }
+}
+
+/// 原生 Responses 流元素，上游响应头必须第一个产出。
+#[derive(Debug, Clone)]
+pub enum NativeItem {
+    ResponseHeaders(Vec<(String, String)>),
+    Frame(bytes::Bytes),
+    Usage(ChatUsage),
+}
+
+pub type NativeStream = Pin<Box<dyn Stream<Item = Result<NativeItem, UpstreamError>> + Send>>;
 
 /// 单次调用的上下文(由调度层装配,provider 只读)。
 ///
@@ -300,6 +394,22 @@ pub trait Provider: Send + Sync {
     /// 已知被接纳则标注 Submitted。gw-app 结合送达事实、输出阶段和预算决定恢复。
     async fn chat(&self, req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError>;
 
+    /// 是否支持原生 Responses 通道。默认不支持，现有 provider 无需修改。
+    fn native_responses(&self) -> bool {
+        false
+    }
+
+    /// 原生 Responses 请求入口。默认明确拒绝，不改变现有 provider 行为。
+    async fn chat_native(
+        &self,
+        _req: NativeRequest,
+        _ctx: &CallCtx,
+    ) -> Result<NativeStream, UpstreamError> {
+        Err(UpstreamError::bad_request(
+            "该 provider 不支持原生 /v1/responses 通道",
+        ))
+    }
+
     /// 从请求派生**会话亲和键**(worker 据此把同会话钉到组内同一账号)。
     ///
     /// 默认 `None` = 无亲和(每次按负载选号)。Kiro 覆盖为派生的 conversationId
@@ -329,6 +439,11 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// 账号当前是否可接请求；快速、无副作用的运行状态检查。
+    fn account_routable(&self, _account: &Account) -> bool {
+        true
+    }
+
     /// 刷新账号凭据(token),返回更新后的 `Account`。
     ///
     /// **回写契约(H4)**:返回的 `Account` 由 **gw-app 负责写回 store**;provider
@@ -337,6 +452,11 @@ pub trait Provider: Send + Sync {
     /// 覆盖 token。**出口契约**:刷新必须与该账号发包走同一出口(防封铁律)——实现应
     /// 用与 chat 相同的按账号出口解析(账号专属代理 → 默认代理 → 进程源 IP,见 [`CallCtx`])。
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError>;
+
+    /// access_token 到期前主动刷新的提前量；Codex 与官方客户端一致使用 300 秒。
+    fn refresh_lead_secs(&self) -> u64 {
+        60
+    }
 
     /// 轮询 provider 侧捕获的「外部 token 轮换」,取走上报表(清空语义)。
     ///
@@ -350,7 +470,10 @@ pub trait Provider: Send + Sync {
     /// 已删除的 sandchat 驱动当年的 `sand_agent_id` 缓存),worker 跳过 token CAS 直接 merge 落库。
     fn poll_token_updates(
         &self,
-    ) -> Vec<(String, std::collections::BTreeMap<String, serde_json::Value>)> {
+    ) -> Vec<(
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    )> {
         Vec::new()
     }
 
@@ -440,9 +563,23 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// 原生 Responses 请求日志的上游报文；默认复用现有渲染入口。
+    fn render_native_upstream_payload(
+        &self,
+        req: &NativeRequest,
+        account: &Account,
+    ) -> Option<String> {
+        let body = serde_json::from_str(&req.body).ok()?;
+        self.render_upstream_payload(&ChatRequest::from_anthropic_body(body), account)
+    }
+
     /// `/v1/models` 对外目录按本 worker 持有的账号再裁一次(默认原样)。
     /// 例:cursor 纯 bot 池只出 bot 能接的那一项,免得客户端点到接不了的模型。
-    fn models_for_accounts(&self, list: Vec<ModelInfo>, _accounts: &[Arc<Account>]) -> Vec<ModelInfo> {
+    fn models_for_accounts(
+        &self,
+        list: Vec<ModelInfo>,
+        _accounts: &[Arc<Account>],
+    ) -> Vec<ModelInfo> {
         list
     }
 
@@ -490,6 +627,30 @@ pub trait Provider: Send + Sync {
         Err(UpstreamError::new(
             UpstreamErrorKind::Other,
             "该 provider 不支持设置超额额度",
+        ))
+    }
+
+    /// 是否支持「重置卡」(Codex 的 rate-limit reset credit)。默认 `false`。
+    /// 与 [`Self::consume_reset_credit`] 必须同进退(理由同 [`Self::on_demand_supported`])。
+    fn reset_credit_supported(&self) -> bool {
+        false
+    }
+
+    /// 用掉该号的**一张重置卡**,清空它的 5h/周窗口。
+    ///
+    /// ⚠️ 写操作且不可逆(卡用掉就没了):只能由 admin 面板的显式运维动作触发,
+    /// 绝不放进任何轮询/自动路径。出口契约同 refresh:与该账号发包走同一出口、同一身份。
+    ///
+    /// `redeem_request_id` 是**幂等键**:同一次人工确认(含它的任何重试)必须复用同一个值,
+    /// 上游据此对重复提交回 `already_redeemed` 而不是再扣一张。由调用方(面板)生成。
+    async fn consume_reset_credit(
+        &self,
+        _account: &Account,
+        _redeem_request_id: &str,
+    ) -> Result<ResetCreditOutcome, UpstreamError> {
+        Err(UpstreamError::new(
+            UpstreamErrorKind::Other,
+            "该 provider 不支持重置卡",
         ))
     }
 
@@ -581,7 +742,10 @@ mod tests {
 
     #[test]
     fn sse_event_wire_format() {
-        let e = SseEvent::new("message_start", serde_json::json!({"type": "message_start"}));
+        let e = SseEvent::new(
+            "message_start",
+            serde_json::json!({"type": "message_start"}),
+        );
         let wire = e.to_wire().unwrap();
         assert!(wire.starts_with("event: message_start\n"));
         assert!(wire.contains("data: {"));
@@ -593,5 +757,91 @@ mod tests {
         let u = ChatUsage::default();
         assert_eq!(u.input_tokens, 0);
         assert_eq!(u.cache_read_tokens, 0);
+    }
+
+    struct DefaultProvider;
+
+    #[async_trait]
+    impl Provider for DefaultProvider {
+        fn family(&self) -> &'static str {
+            "default"
+        }
+
+        fn account_schema(&self) -> &'static [FieldSpec] {
+            &[]
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, UpstreamError> {
+            Ok(Vec::new())
+        }
+
+        async fn chat(
+            &self,
+            _req: ChatRequest,
+            _ctx: &CallCtx,
+        ) -> Result<ChatStream, UpstreamError> {
+            unimplemented!("默认 native 测试不经过 Anthropic 入口")
+        }
+
+        async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> {
+            Ok(account.clone())
+        }
+    }
+
+    #[test]
+    fn native_request_reads_model_and_stream_without_changing_body() {
+        let body = r#"{"model":"gpt-test","stream":true,"input":[]}"#;
+        let request = NativeRequest::from_responses_body(body.to_owned(), Vec::new()).unwrap();
+        assert_eq!(request.wire, NativeWire::Responses);
+        assert_eq!(request.model, "gpt-test");
+        assert!(request.stream);
+        assert_eq!(request.body, body);
+    }
+
+    #[test]
+    fn native_request_ids_are_unique_per_request() {
+        let first = NativeRequest::from_responses_body(
+            r#"{"model":"gpt-test","input":[]}"#.to_owned(),
+            Vec::new(),
+        )
+        .unwrap();
+        let second = NativeRequest::from_responses_body(
+            r#"{"model":"gpt-test","input":[]}"#.to_owned(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        assert!(!first.request_id.is_empty());
+    }
+
+    #[test]
+    fn native_defaults_reject_without_changing_existing_providers() {
+        let provider = DefaultProvider;
+        assert!(!provider.native_responses());
+        let request = NativeRequest::from_responses_body(
+            r#"{"model":"gpt-test","input":[]}"#.to_owned(),
+            Vec::new(),
+        )
+        .unwrap();
+        let account = Arc::new(Account {
+            account_id: "a".to_owned(),
+            provider: "default".to_owned(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: Default::default(),
+        });
+        let error = match futures::executor::block_on(provider.chat_native(
+            request,
+            &CallCtx {
+                account,
+                session_id: String::new(),
+                cache_key: String::new(),
+            },
+        )) {
+            Err(error) => error,
+            Ok(_) => panic!("默认 chat_native 应拒绝"),
+        };
+        assert_eq!(error.kind, UpstreamErrorKind::BadRequest);
     }
 }

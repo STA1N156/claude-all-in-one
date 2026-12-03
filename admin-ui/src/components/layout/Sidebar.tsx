@@ -11,6 +11,7 @@ import {
   Moon,
   ScrollText,
   Settings,
+  ShieldAlert,
   Sun,
   Users,
   Zap,
@@ -42,14 +43,23 @@ interface NavItem {
   icon: LucideIcon
 }
 
-const navItems: NavItem[] = [
-  { to: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard },
-  { to: '/usage', labelKey: 'nav.usage', icon: BarChart3 },
-  { to: '/accounts', labelKey: 'nav.accounts', icon: Users },
-  { to: '/keys', labelKey: 'nav.apiKeys', icon: KeyRound },
-  { to: '/groups', labelKey: 'nav.groups', icon: FolderKanban },
-  { to: '/settings', labelKey: 'nav.settings', icon: Settings },
-  { to: '/logs', labelKey: 'nav.logs', icon: ScrollText },
+const navSections: Array<{ labelKey: I18nKey; items: NavItem[] }> = [
+  { labelKey: 'nav.section.overview', items: [
+    { to: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard },
+    { to: '/usage', labelKey: 'nav.usage', icon: BarChart3 },
+    { to: '/logs', labelKey: 'nav.logs', icon: ScrollText },
+  ] },
+  { labelKey: 'nav.section.upstream', items: [
+    { to: '/accounts', labelKey: 'nav.accounts', icon: Users },
+    { to: '/groups', labelKey: 'nav.groups', icon: FolderKanban },
+  ] },
+  { labelKey: 'nav.section.customers', items: [
+    { to: '/keys', labelKey: 'nav.apiKeys', icon: KeyRound },
+    { to: '/refusals', labelKey: 'nav.refusals', icon: ShieldAlert },
+  ] },
+  { labelKey: 'nav.section.system', items: [
+    { to: '/settings', labelKey: 'nav.settings', icon: Settings },
+  ] },
 ]
 
 function readInitialCollapsed(): boolean {
@@ -218,54 +228,40 @@ export function Sidebar({ mobileOpen, onMobileClose }: SidebarProps) {
       </div>
 
       {/* Menu items */}
-      <nav className="flex-1 space-y-1.5 overflow-y-auto px-2.5 py-4">
-        {navItems.map((item) => {
-          const Icon = item.icon
-          const active = isActive(item.to)
-          const label = t(item.labelKey)
-          return (
-            <button
-              key={item.to}
-              type="button"
-              onClick={() => handleNavigate(item.to)}
-              className={cn(
-                'group relative w-full flex items-center overflow-hidden rounded-xl text-sm font-medium transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-acid/50',
-                active
-                  ? 'text-ink'
-                  : 'text-white/60 hover:bg-white/10 hover:text-white',
-                effectiveCollapsed ? 'justify-center p-2.5' : 'gap-3 px-4 py-2.5',
-              )}
-              title={effectiveCollapsed ? label : undefined}
-            >
-              {/* Active pill: acid block, the brand signature */}
-              {active && (
-                <motion.span
-                  layoutId="sidebar-active-pill"
-                  className="absolute inset-0 rounded-xl bg-acid"
-                  transition={{ type: 'spring', stiffness: 380, damping: 32 }}
-                />
-              )}
-              <Icon className={cn('relative z-10 h-5 w-5 shrink-0', active && 'text-ink')} />
-              <AnimatePresence initial={false}>
-                {!effectiveCollapsed && (
-                  <motion.span
-                    key="label"
-                    initial={{ opacity: 0, x: -8 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -8 }}
-                    transition={{ duration: 0.15 }}
-                    className={cn(
-                      'relative z-10 whitespace-nowrap',
-                      active && 'font-semibold text-ink',
+      <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 py-4">
+        {navSections.map((section) => (
+          <div key={section.labelKey} className="space-y-1.5">
+            {!effectiveCollapsed && <p className="px-3 text-xs font-semibold text-white/35">{t(section.labelKey)}</p>}
+            {section.items.map((item) => {
+              const Icon = item.icon
+              const active = isActive(item.to)
+              const label = t(item.labelKey)
+              return (
+                <button
+                  key={item.to}
+                  type="button"
+                  onClick={() => handleNavigate(item.to)}
+                  className={cn(
+                    'group relative flex w-full items-center overflow-hidden rounded-xl text-sm font-medium transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-acid/50',
+                    active ? 'text-ink' : 'text-white/60 hover:bg-white/10 hover:text-white',
+                    effectiveCollapsed ? 'justify-center p-2.5' : 'gap-3 px-4 py-2.5',
+                  )}
+                  title={effectiveCollapsed ? label : undefined}
+                >
+                  {active && <motion.span layoutId="sidebar-active-pill" className="absolute inset-0 rounded-xl bg-acid" transition={{ type: 'spring', stiffness: 380, damping: 32 }} />}
+                  <Icon className={cn('relative z-10 h-5 w-5 shrink-0', active && 'text-ink')} />
+                  <AnimatePresence initial={false}>
+                    {!effectiveCollapsed && (
+                      <motion.span key="label" initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} transition={{ duration: 0.15 }} className={cn('relative z-10 whitespace-nowrap', active && 'font-semibold text-ink')}>
+                        {label}
+                      </motion.span>
                     )}
-                  >
-                    {label}
-                  </motion.span>
-                )}
-              </AnimatePresence>
-            </button>
-          )
-        })}
+                  </AnimatePresence>
+                </button>
+              )
+            })}
+          </div>
+        ))}
       </nav>
 
       {/* Footer: theme / language / logout */}

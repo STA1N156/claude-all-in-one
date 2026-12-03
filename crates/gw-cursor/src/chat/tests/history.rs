@@ -425,12 +425,12 @@ fn 模拟缓存走真实转换链路第二轮命中() {
     let key = "acc-1\x1fconv-1";
 
     let fps1 = fps_of(&body1);
-    let (r1, gen1) = store.peek_at(key, "claude-fable-5", &fps1, t0);
+    let r1 = store.peek_at(key, "claude-fable-5", &fps1, t0);
     assert_eq!(r1.cache_read_tokens, 0, "首轮冷启动必须 0 命中");
-    assert!(store.commit_at(key, "claude-fable-5", fps1, t0, gen1));
+    store.commit_at(key, "claude-fable-5", fps1, t0);
 
     let fps2 = fps_of(&body2);
-    let (r2, _) = store.peek_at(
+    let r2 = store.peek_at(
         key,
         "claude-fable-5",
         &fps2,

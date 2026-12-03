@@ -33,10 +33,12 @@
 //! 4. **tokenize 后比对**:每条消息/每 2KB chunk 一个指纹(内容哈希 + 位置编码),
 //!    与上一轮指纹序列求最长公共前缀,覆盖 token 数 = cache_read。
 //! 5. **5 分钟 TTL**:对齐 Anthropic ephemeral 缓存;过期 → 下次冷启动全 miss。
-//! 6. **peek/commit 两步 + 代际 CAS**:构造时 peek 拿计费值,成功收尾才 commit
+//! 6. **peek/commit 两步**:构造时 peek 拿计费值,成功收尾才 commit
 //!    (与 ConvRegistry confirm/forget 同语义;内建工具截断路径也算成功 ——
-//!    截的是响应,请求轮服务端已处理,与 confirm 保持一致)。commit 带代际号
-//!    compare-and-set:同会话并发请求后完成的提交直接丢弃,不乱序覆盖。
+//!    截的是响应,请求轮服务端已处理,与 confirm 保持一致)。
+//! 7. **每个键存多段前缀**(2026-11-11,[`MAX_PREFIXES_PER_KEY`]):子代理/并行智能体与主对话
+//!    同会话号,各占一段、各命中各的;命中取同模型未过期各段的最长公共前缀。单链会话只有一段,
+//!    结果与旧的「只存上一轮」一致。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -154,6 +156,47 @@ pub fn reported_cache_read(total: u64, hit: u64, sim_total: u64, b: CacheBilling
     (reported.round().max(0.0) as u64).min(total)
 }
 
+// ── cursor 模拟命中下限(热设置 `cursor_cache_floor_ratio`)───────────────────────
+//
+// 为什么要它:模拟器每个会话键只存「上一条成功请求」的指纹。Claude Code 的子代理、工作流
+// 并行智能体与主对话带同一个会话号,挤在同一个键里互相覆盖 —— 2026-11-11 01:48~01:58 线上:
+// 没有子代理的会话模拟命中 99.6%,有子代理的会话主对话 82.1%、子代理 47.3%;输入超过
+// 10 万却被判 0 命中的 27 条里 24 条前一条是别的智能体(约 500 万 token 按缓存写收)。真实上游
+// 按内容缓存、各命中各的。当晚先上了默认下限 85% 兜底;用户反馈隔很久的请求、一次性小请求也被
+// 抬到 85%、收入大幅缩水,于是改成每键多段前缀([`MAX_PREFIXES_PER_KEY`])根治,下限默认回到 0
+// (`gw_core::config::CURSOR_CACHE_FLOOR_RATIO_DEFAULT`),热设置保留备用。
+//
+// 只管下限,不接 [`reported_cache_read`] 的倍率/上限:接上限 0.94 会把现在 98% 命中的正常会话
+// 压到 94%(多收)。kiro 的 `cache_floor_ratio` 不受影响。
+
+static CURSOR_FLOOR_BITS: AtomicU64 =
+    AtomicU64::new(gw_core::config::CURSOR_CACHE_FLOOR_RATIO_DEFAULT.to_bits());
+
+/// 当前生效的 cursor 模拟命中下限(0~1)。
+pub fn cursor_floor() -> f64 {
+    f64::from_bits(CURSOR_FLOOR_BITS.load(Ordering::Relaxed))
+}
+
+/// 热调下限;非法值(非有限数、不在 0~1)拒绝并保留当前值。
+pub fn set_cursor_floor(v: f64) -> Result<(), String> {
+    gw_core::config::validate_cursor_cache_floor_ratio(v)?;
+    let old = CURSOR_FLOOR_BITS.swap(v.to_bits(), Ordering::Relaxed);
+    if old != v.to_bits() {
+        tracing::info!(floor = v, "cursor 模拟缓存命中下限已更新");
+    }
+    Ok(())
+}
+
+/// 模拟命中套下限:`max(hit, total × floor)`,封顶 `total`。`total` 为 0 时恒 0。
+pub fn floored_cache_read(total: u64, hit: u64, floor: f64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let floor = if floor.is_finite() { floor.clamp(0.0, 1.0) } else { 0.0 };
+    let min = (total as f64 * floor).round() as u64;
+    hit.max(min).min(total)
+}
+
 /// 单条消息/单个 chunk 的指纹:内容哈希 + 估算 token 数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsgFingerprint {
@@ -191,16 +234,38 @@ pub fn prefix_cache_read(prev: &[MsgFingerprint], curr: &[MsgFingerprint]) -> u6
     hit
 }
 
-/// 单会话的缓存状态:上一轮指纹序列 + 模型 + 最后访问时间 + 代际号。
+/// 每个会话键最多存几段前缀(超了淘汰最久没用的那段)。
+///
+/// 为什么是多段:Claude Code 的子代理、工作流并行智能体与主对话带同一个会话号,落在同一个键里。
+/// 只存一段时它们互相覆盖 —— 2026-11-11 用 1340 条线上请求离线回放:有子代理的会话只存 1 段命中
+/// 36.7%,存 4 段 92.3%,存 16 段 96.4%;没有子代理的会话三者都是 99.8%(单链,结果不变)。
+/// 真实上游按内容缓存,各段互不覆盖。
+pub const MAX_PREFIXES_PER_KEY: usize = 16;
+
+/// 会话键下的一段前缀:某个对话最近一次成功请求的指纹序列。
 #[derive(Debug, Clone)]
-struct SessionEntry {
+struct PrefixEntry {
     model: String,
     prev: Vec<MsgFingerprint>,
     last_seen: Instant,
-    /// 代际号:peek 时读出、commit 时比对(compare-and-set)。同会话的两个并发
-    /// 请求都基于同一旧状态 peek,后完成的 commit 会因代际不匹配被丢弃 ——
-    /// 否则乱序覆盖会让模拟表里的「上一轮」与服务端真实会话顺序脱节。
-    gen: u64,
+}
+
+/// 单会话键的缓存状态:最多 [`MAX_PREFIXES_PER_KEY`] 段前缀。
+#[derive(Debug, Clone, Default)]
+struct SessionEntry {
+    prefixes: Vec<PrefixEntry>,
+}
+
+impl SessionEntry {
+    /// 键的最后访问时间 = 各段里最近的那个(键级 LRU 用)。
+    fn last_seen(&self) -> Option<Instant> {
+        self.prefixes.iter().map(|p| p.last_seen).max()
+    }
+}
+
+/// `prev` 整段是不是 `curr` 的前缀(本轮是在那段之后接着聊)。
+fn is_prefix_of(prev: &[MsgFingerprint], curr: &[MsgFingerprint]) -> bool {
+    prev.len() <= curr.len() && prev.iter().zip(curr).all(|(a, b)| a.hash == b.hash)
 }
 
 /// 模拟结果。
@@ -212,13 +277,11 @@ pub struct SimResult {
     pub total_tokens: u32,
 }
 
-/// 按会话键索引的缓存状态表(LRU + TTL)。
+/// 按会话键索引的缓存状态表(键级 LRU + 段级 TTL)。
 pub struct CacheSimStore {
     inner: Mutex<HashMap<String, SessionEntry>>,
     ttl_secs: AtomicU64,
     max_sessions: AtomicUsize,
-    /// 代际号分配器(全局单调递增即可,只用于同键的新旧比较)。
-    next_gen: AtomicU64,
 }
 
 impl CacheSimStore {
@@ -227,7 +290,6 @@ impl CacheSimStore {
             inner: Mutex::new(HashMap::new()),
             ttl_secs: AtomicU64::new(ENTRY_TTL_SECS),
             max_sessions: AtomicUsize::new(MAX_SESSIONS),
-            next_gen: AtomicU64::new(1),
         }
     }
 
@@ -260,107 +322,108 @@ impl CacheSimStore {
         self.max_sessions.load(Ordering::Relaxed).max(1)
     }
 
-    /// 读一半:只算「若上一轮已建立,本轮能命中多少」,**不写状态**。
-    ///
-    /// 返回模拟结果 + 当前条目的代际号(无条目 = 0),代际号要原样传给
-    /// [`Self::commit_at`] 做 compare-and-set:同会话并发请求里,后完成的
-    /// commit 若发现代际已被别人推进,直接丢弃,防止乱序覆盖。
+    /// 读一半:本轮能命中多少 = 键下**同模型、未过期**的各段里,与本轮最长公共前缀的那段。
+    /// **不写状态**。
     ///
     /// 生产路径在请求构造时调用它拿计费值;状态提交见 [`Self::commit_at`]。
     /// 拆开的原因:模拟状态必须与 `ConvRegistry` 的成功语义一致 —— 本轮失败时
     /// 服务端没落下这一轮(注册表 forget,下轮 Opening 重铺),若失败前就把指纹
     /// 写进模拟表,会出现「服务端冷启动重铺、本地却按热状态折扣」的错位。
-    pub fn peek_at(
-        &self,
-        session_key: &str,
-        model: &str,
-        curr: &[MsgFingerprint],
-        now: Instant,
-    ) -> (SimResult, u64) {
+    pub fn peek_at(&self, session_key: &str, model: &str, curr: &[MsgFingerprint], now: Instant) -> SimResult {
         let total_tokens: u64 = curr.iter().map(|m| m.tokens as u64).sum();
         let ttl = self.ttl();
         // 毒化即恢复:纯计费缓存,绝不能让它变成请求的 panic 点。
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (cache_read, gen) = match map.get(session_key) {
-            Some(entry) => {
-                let hit = if entry.model == model && now.duration_since(entry.last_seen) <= ttl {
-                    prefix_cache_read(&entry.prev, curr)
-                } else {
-                    0
-                };
-                (hit, entry.gen)
-            }
-            None => (0, 0),
-        };
-        (
-            SimResult {
-                cache_read_tokens: cache_read.min(total_tokens).min(u32::MAX as u64) as u32,
-                total_tokens: total_tokens.min(u32::MAX as u64) as u32,
-            },
-            gen,
-        )
+        let cache_read = map
+            .get(session_key)
+            .map(|entry| {
+                entry
+                    .prefixes
+                    .iter()
+                    .filter(|p| p.model == model && now.duration_since(p.last_seen) <= ttl)
+                    .map(|p| prefix_cache_read(&p.prev, curr))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        SimResult {
+            cache_read_tokens: cache_read.min(total_tokens).min(u32::MAX as u64) as u32,
+            total_tokens: total_tokens.min(u32::MAX as u64) as u32,
+        }
     }
 
-    /// 写一半:本轮**成功收尾**后把指纹存为下一轮的"上一轮"。失败轮绝不调用。
+    /// 写一半:本轮**成功收尾**后记下本轮指纹。失败轮绝不调用。
     ///
-    /// `expect_gen` 必须是本轮 peek 读到的代际号;表中条目已被别的并发请求推进
-    /// (或被淘汰)时本次提交直接丢弃(返回 false)——乱序覆盖会让模拟表的
-    /// 「上一轮」与服务端真实会话顺序脱节,宁可少记一轮(保守方向:下个请求
-    /// 照常 peek,只是命中按别人的上一轮算)。
-    pub fn commit_at(
-        &self,
-        session_key: &str,
-        model: &str,
-        curr: Vec<MsgFingerprint>,
-        now: Instant,
-        expect_gen: u64,
-    ) -> bool {
+    /// - 键下有同模型的段**整段是本轮的前缀**(本轮在它之后接着聊)→ 用本轮替换它
+    ///   (有多段取最长的);单链会话因此永远只有一段,与旧的「只存上一轮」逐条一致。
+    /// - 否则新增一段(子代理、并行智能体、/compact 后的新分支);超过
+    ///   [`MAX_PREFIXES_PER_KEY`] 淘汰最久没用的段。
+    ///
+    /// 不再有代际号:只存一段时要防并发请求乱序覆盖;存多段后乱序提交只是多一段/替换
+    /// 自己那条链,不会让别的对话失忆。
+    pub fn commit_at(&self, session_key: &str, model: &str, curr: Vec<MsgFingerprint>, now: Instant) {
         let ttl = self.ttl();
         let cap = self.max_sessions();
-        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cur_gen = map.get(session_key).map(|e| e.gen).unwrap_or(0);
-        if cur_gen != expect_gen {
-            return false;
+        let entry = map.entry(session_key.to_string()).or_default();
+        entry.prefixes.retain(|p| now.duration_since(p.last_seen) <= ttl);
+        let extended = entry
+            .prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.model == model && is_prefix_of(&p.prev, &curr))
+            .max_by_key(|(_, p)| p.prev.len())
+            .map(|(i, _)| i);
+        let fresh = PrefixEntry { model: model.to_string(), prev: curr, last_seen: now };
+        match extended {
+            Some(i) => entry.prefixes[i] = fresh,
+            None => {
+                entry.prefixes.push(fresh);
+                if entry.prefixes.len() > MAX_PREFIXES_PER_KEY {
+                    if let Some(oldest) = entry
+                        .prefixes
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| p.last_seen)
+                        .map(|(i, _)| i)
+                    {
+                        entry.prefixes.swap_remove(oldest);
+                    }
+                }
+            }
         }
-        map.insert(
-            session_key.to_string(),
-            SessionEntry {
-                model: model.to_string(),
-                prev: curr,
-                last_seen: now,
-                gen,
-            },
-        );
         if map.len() > cap {
             evict(&mut map, now, ttl, cap);
         }
-        true
     }
 
     /// 观测一次请求:peek + commit 合一,**仅供测试**摆状态用;
     /// 生产必须走 peek/commit 两步(见 [`Self::peek_at`])。
     #[cfg(test)]
-    pub fn observe_at(
-        &self,
-        session_key: &str,
-        model: &str,
-        curr: Vec<MsgFingerprint>,
-        now: Instant,
-    ) -> SimResult {
-        let (r, gen) = self.peek_at(session_key, model, &curr, now);
-        self.commit_at(session_key, model, curr, now, gen);
+    pub fn observe_at(&self, session_key: &str, model: &str, curr: Vec<MsgFingerprint>, now: Instant) -> SimResult {
+        let r = self.peek_at(session_key, model, &curr, now);
+        self.commit_at(session_key, model, curr, now);
         r
+    }
+
+    /// 键下现存几段(测试用)。
+    #[cfg(test)]
+    fn prefix_count(&self, session_key: &str) -> usize {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(session_key).map_or(0, |e| e.prefixes.len())
     }
 }
 
-/// 清理过期条目;仍超量则按 last_seen 最旧优先淘汰到容量内。
+/// 清理过期段与空键;键数仍超量则按键的最后访问时间淘汰最旧的。
 fn evict(map: &mut HashMap<String, SessionEntry>, now: Instant, ttl: Duration, cap: usize) {
-    map.retain(|_, e| now.duration_since(e.last_seen) <= ttl);
+    map.retain(|_, e| {
+        e.prefixes.retain(|p| now.duration_since(p.last_seen) <= ttl);
+        !e.prefixes.is_empty()
+    });
     while map.len() > cap {
         if let Some(oldest_key) = map
             .iter()
-            .min_by_key(|(_, e)| e.last_seen)
+            .min_by_key(|(_, e)| e.last_seen())
             .map(|(k, _)| k.clone())
         {
             map.remove(&oldest_key);
@@ -377,15 +440,13 @@ pub fn global() -> &'static CacheSimStore {
 }
 
 /// 业务入口(读):用全局状态表算本轮模拟 cache_read,不写状态。
-/// 返回的代际号要原样传给 [`commit`]。
-pub fn peek(session_key: &str, model: &str, curr: &[MsgFingerprint]) -> (SimResult, u64) {
+pub fn peek(session_key: &str, model: &str, curr: &[MsgFingerprint]) -> SimResult {
     global().peek_at(session_key, model, curr, Instant::now())
 }
 
 /// 业务入口(写):本轮成功收尾后,用全局状态表提交本轮指纹。
-/// `expect_gen` 来自本轮的 [`peek`];代际不匹配 = 并发乱序,丢弃。
-pub fn commit(session_key: &str, model: &str, curr: Vec<MsgFingerprint>, expect_gen: u64) -> bool {
-    global().commit_at(session_key, model, curr, Instant::now(), expect_gen)
+pub fn commit(session_key: &str, model: &str, curr: Vec<MsgFingerprint>) {
+    global().commit_at(session_key, model, curr, Instant::now())
 }
 
 /// 从稳定语义层抽取指纹序列:`system` → `tools` → `to_turns` 逐条消息
@@ -524,64 +585,101 @@ mod tests {
         }
     }
 
-    /// 同会话并发:两个请求基于同一旧状态 peek,后完成的 commit 必须被
-    /// 代际 CAS 拒掉,表里的「上一轮」保持是先完成那个的(审查高危#1)。
+    /// 同会话两个并发请求各自提交:两段都留下,各命中各的(旧版只存一段时后完成的被丢弃)。
     #[test]
-    fn concurrent_out_of_order_commit_is_rejected() {
+    fn concurrent_commits_keep_both_prefixes() {
         let store = CacheSimStore::new();
         let t0 = Instant::now();
-        // A、B 同时 peek(都看到空表,gen=0)
-        let (ra, gen_a) = store.peek_at("s", "m", &[fp(1, 100)], t0);
-        let (_rb, gen_b) = store.peek_at("s", "m", &[fp(2, 200)], t0);
-        assert_eq!((ra.cache_read_tokens, gen_a, gen_b), (0, 0, 0));
-        // B 先完成:提交成功,代际推进。
-        assert!(store.commit_at(
-            "s",
-            "m",
-            vec![fp(2, 200)],
-            t0 + Duration::from_secs(1),
-            gen_b
-        ));
-        // A 后完成:代际已变,提交必须被拒,表内容仍是 B 的。
-        assert!(!store.commit_at(
-            "s",
-            "m",
-            vec![fp(1, 100)],
-            t0 + Duration::from_secs(2),
-            gen_a
-        ));
-        let (r, _g) = store.peek_at(
-            "s",
-            "m",
-            &[fp(2, 200), fp(3, 50)],
-            t0 + Duration::from_secs(3),
-        );
-        assert_eq!(
-            r.cache_read_tokens, 200,
-            "下一个请求应命中 B 的内容(先完成者)"
-        );
+        assert_eq!(store.peek_at("s", "m", &[fp(1, 100)], t0).cache_read_tokens, 0);
+        store.commit_at("s", "m", vec![fp(2, 200)], t0 + Duration::from_secs(1));
+        store.commit_at("s", "m", vec![fp(1, 100)], t0 + Duration::from_secs(2));
+        assert_eq!(store.prefix_count("s"), 2);
+        let t3 = t0 + Duration::from_secs(3);
+        assert_eq!(store.peek_at("s", "m", &[fp(2, 200), fp(3, 50)], t3).cache_read_tokens, 200);
+        assert_eq!(store.peek_at("s", "m", &[fp(1, 100), fp(3, 50)], t3).cache_read_tokens, 100);
     }
 
-    /// 串行轮次代际链不断:每轮 commit 用本轮 peek 的 gen,必须永远成功。
+    /// 单链会话(没有子代理):每轮接着上一轮聊,永远只有一段,命中与旧版逐轮一致。
     #[test]
-    fn serial_rounds_commit_chain_never_breaks() {
+    fn serial_rounds_keep_single_prefix() {
         let store = CacheSimStore::new();
         let t0 = Instant::now();
         let mut prev: Vec<MsgFingerprint> = vec![fp(1, 10)];
+        let mut expect_hit = 0u32;
         for i in 0..5 {
-            let (_r, gen) = store.peek_at("s", "m", &prev, t0 + Duration::from_secs(i * 10));
-            prev.push(fp(100 + i as u64, 20));
-            assert!(
-                store.commit_at(
-                    "s",
-                    "m",
-                    prev.clone(),
-                    t0 + Duration::from_secs(i * 10 + 1),
-                    gen
-                ),
-                "第 {i} 轮串行 commit 必须成功"
-            );
+            let r = store.observe_at("s", "m", prev.clone(), t0 + Duration::from_secs(i * 10));
+            assert_eq!(r.cache_read_tokens, expect_hit, "第 {i} 轮");
+            expect_hit = r.total_tokens;
+            prev.push(fp(100 + i, 20));
+            assert_eq!(store.prefix_count("s"), 1, "单链只存一段");
         }
+    }
+
+    /// 2026-11-11 线上形态:主对话与子代理交替(同会话号、同模型、system 不同)。
+    /// 旧版子代理一来就把主对话冲掉,主对话下一轮判 0 命中;现在各命中各的。
+    #[test]
+    fn subagent_interleaving_does_not_evict_main_conversation() {
+        let store = CacheSimStore::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let main1 = vec![fp(1, 30_000), fp(2, 150_000)];
+        let sub1 = vec![fp(9, 5_000), fp(10, 2_000)];
+        store.observe_at("s", "opus", main1.clone(), at(0));
+        store.observe_at("s", "opus", sub1.clone(), at(5));
+        let mut main2 = main1.clone();
+        main2.push(fp(3, 1_000));
+        assert_eq!(store.observe_at("s", "opus", main2, at(10)).cache_read_tokens, 180_000);
+        let mut sub2 = sub1.clone();
+        sub2.push(fp(11, 500));
+        assert_eq!(store.observe_at("s", "opus", sub2, at(15)).cache_read_tokens, 7_000);
+        assert_eq!(store.prefix_count("s"), 2);
+    }
+
+    /// 工作流并行智能体:同一个启动提示词(开头相同)各自往下聊,各自命中自己的整段,
+    /// 不只是大家共有的开头。
+    #[test]
+    fn parallel_agents_with_shared_start_hit_their_own_chain() {
+        let store = CacheSimStore::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let start = vec![fp(1, 50_000)];
+        let mut a = start.clone();
+        a.push(fp(100, 3_000));
+        let mut b = start.clone();
+        b.push(fp(200, 4_000));
+        store.observe_at("s", "m", a.clone(), at(0));
+        store.observe_at("s", "m", b.clone(), at(1));
+        a.push(fp(101, 1_000));
+        b.push(fp(201, 1_000));
+        assert_eq!(store.observe_at("s", "m", a, at(2)).cache_read_tokens, 53_000);
+        assert_eq!(store.observe_at("s", "m", b, at(3)).cache_read_tokens, 54_000);
+        assert_eq!(store.prefix_count("s"), 2);
+    }
+
+    /// 每键段数有上限,满了淘汰最久没用的段。
+    #[test]
+    fn per_key_prefix_cap_evicts_oldest() {
+        let store = CacheSimStore::new();
+        let t0 = Instant::now();
+        for i in 0..(MAX_PREFIXES_PER_KEY as u64 + 1) {
+            store.commit_at("s", "m", vec![fp(1000 + i, 10)], t0 + Duration::from_secs(i));
+        }
+        assert_eq!(store.prefix_count("s"), MAX_PREFIXES_PER_KEY);
+        let t = t0 + Duration::from_secs(100);
+        assert_eq!(store.peek_at("s", "m", &[fp(1000, 10)], t).cache_read_tokens, 0, "最老的被淘汰");
+        assert_eq!(store.peek_at("s", "m", &[fp(1001, 10)], t).cache_read_tokens, 10);
+    }
+
+    /// 隔很久才来的请求:段已过期,冷启动(不因为存了多段就放宽 TTL)。
+    #[test]
+    fn long_gap_is_miss_even_with_multiple_prefixes() {
+        let store = CacheSimStore::new();
+        store.set_ttl_secs(1800);
+        let t0 = Instant::now();
+        store.observe_at("s", "m", vec![fp(1, 100)], t0);
+        store.observe_at("s", "m", vec![fp(2, 100)], t0 + Duration::from_secs(10));
+        let r = store.observe_at("s", "m", vec![fp(1, 100), fp(3, 10)], t0 + Duration::from_secs(1900));
+        assert_eq!(r.cache_read_tokens, 0);
     }
 
     #[test]
@@ -822,6 +920,29 @@ mod tests {
         assert!(reported_cache_read(1000, 500, 1000, inf) <= 1000);
         // total=0 / sim_total=0 都不能 panic 或除零
         assert_eq!(reported_cache_read(0, 0, 0, nan), 0);
+    }
+
+    #[test]
+    fn cursor_下限_不足补到下限_够了不动_封顶总输入() {
+        assert_eq!(floored_cache_read(1000, 0, 0.85), 850, "冷启动/被子代理冲掉也按 85%");
+        assert_eq!(floored_cache_read(1000, 500, 0.85), 850);
+        assert_eq!(floored_cache_read(1000, 980, 0.85), 980, "高于下限的原样报,不压低");
+        assert_eq!(floored_cache_read(1000, 5000, 0.85), 1000, "封顶总输入");
+        assert_eq!(floored_cache_read(0, 0, 0.85), 0);
+        assert_eq!(floored_cache_read(1000, 300, 0.0), 300, "下限 0 = 原始命中");
+        assert_eq!(floored_cache_read(1000, 300, f64::NAN), 300, "NaN 当 0");
+        assert_eq!(floored_cache_read(1000, 300, 2.0), 1000, "超过 1 按 1");
+    }
+
+    /// 只喂非法值和默认值:合法的非默认值会改进程全局,干扰并行测试。
+    #[test]
+    fn cursor_下限_热调拒绝非法值() {
+        let before = cursor_floor();
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            assert!(set_cursor_floor(bad).is_err(), "{bad}");
+        }
+        assert_eq!(cursor_floor().to_bits(), before.to_bits());
+        assert!(set_cursor_floor(gw_core::config::CURSOR_CACHE_FLOOR_RATIO_DEFAULT).is_ok());
         assert_eq!(
             reported_cache_read(1000, 500, 0, CacheBilling::default()),
             0

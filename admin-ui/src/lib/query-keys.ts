@@ -1,5 +1,6 @@
 import type { LogsFilter } from '@/features/logs/types'
-import type { UsageFilter } from '@/features/usage/types'
+import type { RefusalsFilter } from '@/features/refusals/types'
+import type { UsageFilter, WindowCostRequest } from '@/features/usage/types'
 
 export const queryKeys = {
   usage: {
@@ -10,6 +11,8 @@ export const queryKeys = {
     byKey: (filter: UsageFilter) => ['usage', 'by-key', filter] as const,
     byAccount: (filter: UsageFilter) => ['usage', 'by-account', filter] as const,
     accountCredits: (ids: string[]) => ['usage', 'account-credits', ids] as const,
+    windowCost: (keys: string[], items: WindowCostRequest[]) =>
+      ['usage', 'window-cost', keys, items] as const,
   },
   keys: {
     /** API Key 域根 key，mutation 成功后整域 invalidate。 */
@@ -45,5 +48,11 @@ export const queryKeys = {
     root: ['logs'] as const,
     list: (filter: LogsFilter, page: number) => ['logs', 'list', filter, page] as const,
     detail: (id: number) => ['logs', 'detail', id] as const,
+  },
+  refusals: {
+    /** 拦截审核域根 key;下结论/保留/禁用 key 后整域 invalidate。 */
+    root: ['refusals'] as const,
+    list: (filter: RefusalsFilter, page: number) => ['refusals', 'list', filter, page] as const,
+    detail: (name: string) => ['refusals', 'detail', name] as const,
   },
 } as const

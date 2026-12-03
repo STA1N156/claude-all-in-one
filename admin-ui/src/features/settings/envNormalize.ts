@@ -1,7 +1,7 @@
 import type { SystemSettings, SystemSettingsPatch } from './types'
 
 /** 可开关的线路（与后端 `gw_core::envnorm::KNOWN_FAMILIES` 一致）。 */
-export const ENV_NORMALIZE_FAMILIES = ['claude-dario', 'kiro', 'cursor'] as const
+export const ENV_NORMALIZE_FAMILIES = ['claude-dario', 'kiro', 'cursor', 'agy', 'codex'] as const
 export type EnvNormalizeFamily = (typeof ENV_NORMALIZE_FAMILIES)[number]
 
 /** 后端默认值。旧版本后端不返回这些字段时按它显示，patch 也按它比较。 */

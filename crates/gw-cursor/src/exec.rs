@@ -170,7 +170,7 @@ pub(crate) fn encode_list_mcp_resources_result(id: u64, exec_id: &str) -> Vec<u8
 const VAR_SHELL: u32 = 2;
 const VAR_WRITE: u32 = 3;
 const VAR_DELETE: u32 = 4;
-const VAR_GREP: u32 = 5;
+pub(crate) const VAR_GREP: u32 = 5;
 pub(crate) const VAR_READ: u32 = 7;
 const VAR_LS: u32 = 8;
 const VAR_DIAGNOSTICS: u32 = 9;
@@ -192,12 +192,42 @@ pub(crate) enum Builtin {
     Write { path: String, text: String },
     Delete { path: String },
     Ls { path: String },
-    Grep { pattern: String, path: String, glob: String },
+    Grep { pattern: String, path: String, glob: String, opts: crate::run::GrepOpts },
     Fetch { url: String },
     Diagnostics,
     WriteShellStdin,
     /// 子代理:翻成调用方自己的子代理工具(OpenCode `task` / Claude Code `Task`)。
     Subagent { tool_call_id: String, subagent_type: String, prompt: String },
+}
+
+/// 可缺的字符串字段(`opt: true`):没有或为空 → None。
+fn opt_str_field(body: &[u8], field: u32) -> Option<String> {
+    Some(str_field(body, field)).filter(|s| !s.is_empty())
+}
+
+/// 可缺的数值字段(int32 / bool 都是 varint)。
+fn opt_varint_field(body: &[u8], field: u32) -> Option<u64> {
+    Reader::new(body).find_map(|(f, v)| match (f, v) {
+        (ff, PbValue::Varint(n)) if ff == field => Some(n),
+        _ => None,
+    })
+}
+
+/// `GrepArgs` 的其余选项(字段号见 [`run::GrepOpts`])。负数(int32 按 varint 编码会很大)当没给。
+fn grep_opts(b: &[u8]) -> crate::run::GrepOpts {
+    let num = |f| opt_varint_field(b, f).and_then(|n| u32::try_from(n).ok());
+    let flag = |f| opt_varint_field(b, f).map(|n| n != 0);
+    crate::run::GrepOpts {
+        output_mode: opt_str_field(b, 4),
+        context_before: num(5),
+        context_after: num(6),
+        context: num(7),
+        case_insensitive: flag(8),
+        file_type: opt_str_field(b, 9),
+        head_limit: num(10),
+        multiline: flag(11),
+        offset: num(16),
+    }
 }
 
 fn str_field(body: &[u8], field: u32) -> String {
@@ -225,6 +255,7 @@ impl ExecFrame<'_> {
                 pattern: str_field(b, 1),
                 path: str_field(b, 2),
                 glob: str_field(b, 3),
+                opts: grep_opts(b),
             },
             VAR_FETCH => Builtin::Fetch { url: str_field(b, 1) },
             VAR_DIAGNOSTICS => Builtin::Diagnostics,
@@ -266,11 +297,12 @@ impl Builtin {
                 let p = if nonempty(path) { path.clone() } else { ".".to_string() };
                 Some(B::ListDir { id, path: p })
             }
-            Builtin::Grep { pattern, path, glob } if nonempty(pattern) => Some(B::Grep {
+            Builtin::Grep { pattern, path, glob, opts } if nonempty(pattern) => Some(B::Grep {
                 id,
                 pattern: pattern.clone(),
                 path: Some(path.clone()).filter(|p| nonempty(p)),
                 glob: Some(glob.clone()).filter(|g| nonempty(g)),
+                opts: opts.clone(),
             }),
             Builtin::Subagent { tool_call_id, subagent_type, prompt } if nonempty(prompt) => {
                 // 服务端给的 tool_call_id 就是模型侧的 id(toolu_…),有就沿用。
@@ -357,19 +389,31 @@ pub(crate) fn stream_close_frame(id: u64) -> Vec<u8> {
 
 /// 可挂流续跑的自带工具 exec:`(挂起种类, tool_call_id)`。
 ///
-/// 只认两种(2026-11-10 实验号实测结果格式服务端认、模型读得到,见 `crate::held::PendingKind`):
-/// 读文件 `read_args`(7,`ReadArgs{1 path, 2 tool_call_id}`)与流式终端 `shell_stream_args`
-/// (14,`ShellArgs{1 command, 2 working_directory, 4 tool_call_id}`)。普通终端 `shell_args`(2)
-/// CLI 实测从不出现、结果格式也没验证过,不挂。
+/// 认三种(实验号实测结果格式服务端认、模型读得到,见 `crate::held::PendingKind`):
+/// 读文件 `read_args`(7,`ReadArgs{1 path, 2 tool_call_id}`)、流式终端 `shell_stream_args`
+/// (14,`ShellArgs{1 command, 2 working_directory, 4 tool_call_id}`)、搜索 `grep_args`
+/// (5,`GrepArgs{1 pattern, 2 path, 3 glob, 4 output_mode, 14 tool_call_id}`;自带 glob 的界面帧
+/// 之后来的也是它,2026-11-11 探针)。普通终端 `shell_args`(2) CLI 实测从不出现、结果格式也没
+/// 验证过,不挂。
 /// 缺 `tool_call_id` 不认 —— 配不上界面帧那次调用就不挂,宁可退回旧行为也不把结果配错调用。
 pub(crate) fn holdable_exec(f: &ExecFrame) -> Option<(crate::held::PendingKind, String)> {
     use crate::held::PendingKind as K;
     let (kind, call_id) = match f.variant {
         VAR_READ => (K::Read { path: str_field(f.body, 1) }, str_field(f.body, 2)),
         VAR_SHELL_STREAM => (K::ShellStream { cwd: str_field(f.body, 2) }, str_field(f.body, 4)),
+        VAR_GREP => (grep_kind(f)?, str_field(f.body, 14)),
         _ => return None,
     };
     (!call_id.trim().is_empty()).then_some((kind, call_id))
+}
+
+/// `grep_args` 帧 → 挂起种类(不要求 tool_call_id:exec 形态的自带 grep 由我方合成调用 id)。
+pub(crate) fn grep_kind(f: &ExecFrame) -> Option<crate::held::PendingKind> {
+    (f.variant == VAR_GREP).then(|| crate::held::PendingKind::Grep {
+        pattern: str_field(f.body, 1),
+        path: str_field(f.body, 2),
+        output_mode: str_field(f.body, 4),
+    })
 }
 
 /// 拒绝内建工具时给模型看的理由。
@@ -682,10 +726,10 @@ mod tests {
     #[test]
     fn grep与列目录交给调用方工具表落地() {
         use crate::run::BuiltinCall as B;
-        let b = Builtin::Grep { pattern: "it's".into(), path: "".into(), glob: "*.py".into() };
+        let b = Builtin::Grep { pattern: "it's".into(), path: "".into(), glob: "*.py".into(), opts: Default::default() };
         assert_eq!(
             b.to_builtin_call("x"),
-            Some(B::Grep { id: "x".into(), pattern: "it's".into(), path: None, glob: Some("*.py".into()) })
+            Some(B::Grep { id: "x".into(), pattern: "it's".into(), path: None, glob: Some("*.py".into()), opts: Default::default() })
         );
         let b = Builtin::Ls { path: "".into() };
         assert_eq!(b.to_builtin_call("y"), Some(B::ListDir { id: "y".into(), path: ".".into() }));
@@ -796,5 +840,29 @@ mod tests {
             ]
         );
         assert!(!is_handshake(&frame));
+    }
+
+    /// exec 帧里的 `GrepArgs` 其余选项要解出来(字段号照 cursor-agent 打包的 schema)。
+    #[test]
+    fn grep_args_选项解析() {
+        let mut w = Writer::new();
+        w.string(1, "TODO");
+        w.string(4, "content");
+        w.uint(7, 3);
+        w.bool(8, true);
+        w.string(9, "rust");
+        w.uint(10, 20);
+        let body = w.into_bytes();
+        let o = grep_opts(&body);
+        assert_eq!(o.output_mode.as_deref(), Some("content"));
+        assert_eq!(o.context, Some(3));
+        assert_eq!(o.case_insensitive, Some(true));
+        assert_eq!(o.file_type.as_deref(), Some("rust"));
+        assert_eq!(o.head_limit, Some(20));
+        assert_eq!((o.context_before, o.context_after, o.multiline, o.offset), (None, None, None, None));
+        // 负数 int32(varint 编成很大的数)当没给。
+        let mut w = Writer::new();
+        w.uint(10, u64::MAX);
+        assert_eq!(grep_opts(&w.into_bytes()).head_limit, None);
     }
 }
