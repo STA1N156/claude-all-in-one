@@ -3,17 +3,20 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ErrorNote } from '@/components/ui/error-note'
 import { LocalCacheCard } from '@/features/settings/components/LocalCacheCard'
 import { SchedulerAlgorithmCard } from '@/features/settings/components/SchedulerAlgorithmCard'
+import { SettingFields } from '@/features/settings/components/SettingFields'
 import { NumberField, SettingsField, SettingsSaveBar, ToggleField } from '@/features/settings/components/SettingsFormShared'
 import { settingsInputClass } from '@/features/settings/legacyForm'
+import { SCHEDULER_EXTRA_FIELDS, visibleSettingFields } from '@/features/settings/settingSchema'
 import { THINKING_EFFORTS } from '@/features/settings/types'
 import { useLegacySettingsController } from '@/features/settings/useLegacySettingsController'
 import { useI18n } from '@/lib/i18n'
 
 export default function GeneralSettingsPage() {
   const { t } = useI18n()
-  const controller = useLegacySettingsController()
+  const controller = useLegacySettingsController(SCHEDULER_EXTRA_FIELDS)
   const { data, isLoading, loadError, mutation, form, schedulerForm, saved, formError,
     schedulerErrors, groupOptions, set, setScheduler,
+    additionalDraft, additionalErrors, changeAdditionalDraft,
     setPolicyRow, addPolicyRow, removePolicyRow, handleSubmit } = controller
   const disabled = isLoading || form === null
 
@@ -52,6 +55,9 @@ export default function GeneralSettingsPage() {
             <NumberField label={t('settings.field.maxSwitchAttempts')} value={form?.max_switch_attempts ?? ''} onChange={(value) => set('max_switch_attempts', value)} disabled={disabled} min={1} hint={t('settings.field.maxSwitchAttemptsHint')} />
             <NumberField label={t('settings.field.rpmWaitMs')} value={form?.rpm_wait_ms ?? ''} onChange={(value) => set('rpm_wait_ms', value)} disabled={disabled} hint={t('settings.field.rpmWaitMsHint')} />
             <div className="sm:col-span-2 lg:col-span-3"><ToggleField label={t('settings.field.quotaPollEnabled')} checked={form?.quota_poll_enabled ?? false} onChange={(value) => set('quota_poll_enabled', value)} disabled={disabled} /></div>
+            {data && visibleSettingFields(data, SCHEDULER_EXTRA_FIELDS).length > 0 && (
+              <div className="sm:col-span-2 lg:col-span-3"><SettingFields fields={visibleSettingFields(data, SCHEDULER_EXTRA_FIELDS)} draft={additionalDraft} errors={additionalErrors} disabled={disabled} onChange={changeAdditionalDraft} /></div>
+            )}
           </CardContent>
         </Card>
         <SchedulerAlgorithmCard form={schedulerForm} errors={schedulerErrors} disabled={isLoading || schedulerForm === null} onChange={setScheduler} />

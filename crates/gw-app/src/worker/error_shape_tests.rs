@@ -9,7 +9,7 @@ fn every_error_kind_emits_a_string_error_type() {
     for kind in [
         K::TokenInvalid, K::RateLimited, K::TemporarilyBlocked, K::QuotaExhausted,
         K::Network, K::ServerError, K::Overloaded, K::BadRequest,
-        K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::Other,
+        K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::SignatureInvalid, K::Other,
     ] {
         let e = UpstreamError::new(kind, "x");
         for (path, body) in [
@@ -31,6 +31,19 @@ fn every_error_kind_emits_a_string_error_type() {
 #[test]
 fn content_filtered_kind_constant_matches_debug_name() {
     assert_eq!(CONTENT_FILTERED_KIND, format!("{:?}", K::ContentFiltered));
+}
+
+/// 伪造签名(12-06):会话拦截按 error_kind 字面量认它,对外 400 + invalid_request_error,不冷却、不换号、不惩罚账号。
+#[test]
+fn signature_invalid_mappings_are_locked() {
+    let k = K::SignatureInvalid;
+    assert_eq!(super::request_log::SIGNATURE_INVALID_KIND, format!("{k:?}"));
+    assert_eq!(k.to_string(), "signature_invalid");
+    assert!(!k.should_cooldown() && !k.worth_switching_account() && k.spares_account_health());
+    assert_eq!(super::errors::upstream_status(k), StatusCode::BAD_REQUEST);
+    let body = upstream_error_payload(&UpstreamError::new(k, "x"));
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("思考签名无效"), "{body}");
 }
 
 #[test]

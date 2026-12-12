@@ -601,6 +601,34 @@ pub fn settle_usage(up: StepUpstream, sim: SimResult, est_output: u64) -> ChatUs
     }
 }
 
+/// 直连路径(agy-wire 直接读谷歌 `usageMetadata`)的结算:**上游给全了就照实记**。
+///
+/// 与 [`settle_usage`] 的唯一区别在 `Full` 且缓存读为 0:那里按模拟命中比例补缓存(ACP 时代
+/// 官方 agy 进程常拆不出缓存,0 不可信);直连路径的 0 是谷歌明确报的「这次没命中」(典型是
+/// 换号后重建),照实记 0。2026-12-11 线上 1 小时:谷歌报 0 的 1221 轮里 711 轮被模拟补成命中
+/// 共 9900 万 token,计费缓存 84% 而实际 64%。`TotalOnly` / `None`(缺数字)仍回退模拟。
+pub fn settle_usage_exact(up: StepUpstream, sim: SimResult, est_output: u64) -> ChatUsage {
+    match up {
+        StepUpstream::Full {
+            input_total,
+            cached_read,
+            cached_write,
+            output,
+        } if input_total > 0 => {
+            let cr = cached_read.min(input_total);
+            ChatUsage {
+                input_tokens: input_total,
+                output_tokens: output.max(1),
+                cache_read_tokens: cr,
+                cache_creation_tokens: cached_write.min(input_total - cr),
+                real_cache_read_tokens: cr,
+                metering_credit: 0.0,
+            }
+        }
+        other => settle_usage(other, sim, est_output),
+    }
+}
+
 /// 将入库口径 [`ChatUsage`](`input_tokens` 为总上下文)转换为 Anthropic SSE `message_delta.usage`
 /// 线上规范口径(`input_tokens` 为未命中缓存的新增部分,避免下游 `new-api` 重复计收缓存部分)。
 pub fn chat_usage_to_sse_delta(u: &ChatUsage) -> Value {
@@ -728,6 +756,37 @@ mod tests {
         let full = SimResult { cache_read_tokens: 100, total_tokens: 100 };
         let u_cap = settle_usage(StepUpstream::TotalOnly { input_total: 50 }, full, 1);
         assert_eq!(u_cap.cache_read_tokens, 49);
+    }
+    #[test]
+    fn 直连路径_上游给全时缓存照实记_0就是0_缺数字才回退模拟() {
+        let sim = SimResult { cache_read_tokens: 30_000, total_tokens: 40_000 };
+        // 谷歌报命中:与旧口径一致
+        let hit = settle_usage_exact(
+            StepUpstream::Full { input_total: 40_000, cached_read: 30_000, cached_write: 0, output: 500 },
+            sim,
+            120,
+        );
+        assert_eq!((hit.input_tokens, hit.cache_read_tokens, hit.real_cache_read_tokens, hit.output_tokens), (40_000, 30_000, 30_000, 500));
+        // 谷歌明确报 0:不再按模拟补(旧口径这里会给 36_000)
+        let miss = settle_usage_exact(
+            StepUpstream::Full { input_total: 48_000, cached_read: 0, cached_write: 0, output: 500 },
+            sim,
+            120,
+        );
+        assert_eq!((miss.input_tokens, miss.cache_read_tokens, miss.real_cache_read_tokens), (48_000, 0, 0));
+        // 缓存读超过总输入时钳到总输入
+        let over = settle_usage_exact(
+            StepUpstream::Full { input_total: 100, cached_read: 500, cached_write: 0, output: 0 },
+            sim,
+            1,
+        );
+        assert_eq!((over.cache_read_tokens, over.output_tokens), (100, 1));
+        // 只有总量 / 什么都没有:与旧口径逐字段相同
+        for up in [StepUpstream::TotalOnly { input_total: 10_000 }, StepUpstream::None] {
+            let a = settle_usage_exact(up, sim, 80);
+            let b = settle_usage(up, sim, 80);
+            assert_eq!((a.input_tokens, a.cache_read_tokens, a.output_tokens, a.real_cache_read_tokens), (b.input_tokens, b.cache_read_tokens, b.output_tokens, b.real_cache_read_tokens));
+        }
     }
     #[test]
     fn 上游用量类别名_诊断日志区分真实未命中与拆不出() {

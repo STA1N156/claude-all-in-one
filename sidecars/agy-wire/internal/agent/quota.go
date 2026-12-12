@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 )
 
@@ -48,6 +49,9 @@ func (d *Daemon) wireQuota(ctx context.Context) (any, error) {
 		switch {
 		case err == nil:
 			summary = b
+			cs.mu.Lock()
+			at = cs.quotaAt
+			cs.mu.Unlock()
 		case summary == nil:
 			return nil, err
 		default:
@@ -57,5 +61,9 @@ func (d *Daemon) wireQuota(ctx context.Context) (any, error) {
 	if lca == nil {
 		return nil, errors.New("loadCodeAssist 还没有成功过,暂时拿不到档位")
 	}
-	return map[string]json.RawMessage{"loadCodeAssist": lca, "summary": summary}, nil
+	return map[string]json.RawMessage{
+		"loadCodeAssist":  lca,
+		"summary":         summary,
+		"fetchedAtUnixMs": []byte(strconv.FormatInt(at.UnixMilli(), 10)),
+	}, nil
 }

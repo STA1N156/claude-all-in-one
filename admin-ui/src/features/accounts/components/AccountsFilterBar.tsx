@@ -26,6 +26,8 @@ interface AccountsFilterBarProps {
   sortKey: AccountSortKey
   onSortChange: (v: AccountSortKey) => void
   statusDisabled?: boolean
+  hideFree?: boolean
+  onHideFreeChange?: (v: boolean) => void
 }
 
 export function AccountsFilterBar({
@@ -41,6 +43,8 @@ export function AccountsFilterBar({
   sortKey,
   onSortChange,
   statusDisabled = false,
+  hideFree = false,
+  onHideFreeChange,
 }: AccountsFilterBarProps) {
   const { t } = useI18n()
   const statusOptions = [
@@ -91,6 +95,17 @@ export function AccountsFilterBar({
         <span className="hidden text-xs font-medium text-muted-foreground md:block">{t('filter.sort')}</span>
         <Segment options={sortOptions} value={sortKey} onChange={onSortChange} mobileSelect="always" />
       </div>
+      {onHideFreeChange && (
+        <label className="order-5 col-span-2 flex min-h-9 cursor-pointer items-center gap-2 text-sm md:col-span-1">
+          <input
+            type="checkbox"
+            className="size-4 accent-primary"
+            checked={hideFree}
+            onChange={(event) => onHideFreeChange(event.target.checked)}
+          />
+          {t('filter.hideFree')}
+        </label>
+      )}
     </div>
   )
 }

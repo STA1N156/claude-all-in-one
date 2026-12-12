@@ -10,7 +10,7 @@ use gw_core::account::{Account, FieldSpec, FieldType};
 use gw_core::config::ImageConfig;
 use gw_core::error::{RequestDelivery, UpstreamError, UpstreamErrorKind};
 use gw_core::model::ModelInfo;
-use gw_core::provider::{AccountQuota, CallCtx, ChatRequest, ChatStream, Provider};
+use gw_core::provider::{AccountQuota, CallCtx, ChatRequest, ChatStream, Provider, QuotaSnapshot};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
@@ -60,6 +60,9 @@ pub struct AgyProvider {
     /// 账号是否有**独立的 Argon 周额度组**(Pro 号;Ultra 的 argon 算在 Gemini 组里)。
     /// 取自最近一次额度快照,决定 argon 额度用完时只停 argon 还是停整个号。
     argon_pool_separate: parking_lot::Mutex<std::collections::HashMap<String, bool>>,
+    /// 每个号最近一份额度快照(带上游查询时刻)。进程退出后面板与调度仍能看到最后一次的额度,
+    /// (见 [`Provider::passive_account_quota`])。
+    last_quota: parking_lot::Mutex<std::collections::HashMap<String, QuotaSnapshot>>,
 }
 
 impl AgyProvider {
@@ -69,11 +72,31 @@ impl AgyProvider {
         self.argon_pool_separate.lock().insert(account_id.to_string(), separate);
     }
 
+    /// 旧版 sidecar 的快照可用于展示，时间未知时按 UNIX_EPOCH 处理。
+    fn store_quota_snapshot(&self, account_id: &str, quota: &AccountQuota, observed_at: Option<std::time::SystemTime>) {
+        self.last_quota.lock().insert(
+            account_id.to_string(),
+            QuotaSnapshot {
+                quota: quota.clone(),
+                observed_at: observed_at.unwrap_or(std::time::UNIX_EPOCH),
+            },
+        );
+    }
+
     /// Pro 号的 Argon 只有独立的周额度:argon 用完时 Gemini 池可能还有余量,不能禁整个号,
     /// 改报「模型不可用」,只让这个号暂时不接 argon(worker 记 (号,模型) 不可用标记并换号)。
-    fn scope_pool_quota(&self, account_id: &str, upstream_model: &str, e: UpstreamError) -> UpstreamError {
-        let separate = self.argon_pool_separate.lock().get(account_id).copied().unwrap_or(false);
-        scope_argon_pool_quota(separate, upstream_model, e)
+    ///
+    /// 开流前的报错和**流里的报错**都要改报:Gemini 已经吐了思考/正文、后面的模型步骤才撞额度时,
+    /// 报错是从流里出来的,不改报的话 worker 仍按 `QuotaExhausted` 整号冷却(审查 12-06 阻断项)。
+    fn scope_pool_quota(
+        &self,
+        account: &Account,
+        upstream_model: &str,
+        result: Result<ChatStream, UpstreamError>,
+    ) -> Result<ChatStream, UpstreamError> {
+        let separate = self.argon_pool_separate.lock().get(&account.account_id).copied().unwrap_or(false);
+        let claude_enabled = crate::models::account_claude_enabled(account);
+        scope_pool_quota_result(separate, claude_enabled, upstream_model, result)
     }
     /// 符合 `gw_app::registry::ProviderFactory` 签名的同步工厂方法。
     pub fn from_config(
@@ -154,6 +177,7 @@ impl AgyProvider {
             web_search_enabled: AtomicBool::new(true),
             hold_tool_streams: AtomicBool::new(true),
             argon_pool_separate: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            last_quota: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -175,23 +199,68 @@ impl AgyProvider {
 /// 见 [`AgyProvider::scope_pool_quota`]:额度用完时,只要用完的是独立额度池,就改报「模型不可用」
 /// (只停这个号的这个模型),不让整个号冷却:
 /// - 有独立 Argon 组(`argon_separate`,Pro 号)的 argon 请求;
-/// - Claude / GPT-OSS(两种号都单独走 Claude/GPT 的 5 小时 + 周额度池,和 Gemini 无关)。
+/// - Claude / GPT-OSS(两种号都单独走 Claude/GPT 的 5 小时 + 周额度池,和 Gemini 无关);
+/// - 开了 Claude(`claude_enabled`)的号上的 Gemini 请求(2026-12-06 用户定「Gemini 用完只屏蔽 Gemini,
+///   Claude 继续用」):此前整号冷却到 Gemini 周额度重置,号上几乎没用的 Claude 额度跟着闲置两三天。
+///   整组停 `gemini-`;Pro 号若有独立 Argon 组,argon 也会被一起停到 Gemini 重置(前缀标记表达不了
+///   「除去 argon」,比原来整号停仍是少停)。没开 Claude 的号照旧整号冷却 —— 停了 Gemini 它也接不了别的,
+///   留着 `quota_window` 状态面板上更好认。
 ///
 /// 其余原样返回。
-fn scope_argon_pool_quota(argon_separate: bool, upstream_model: &str, e: UpstreamError) -> UpstreamError {
+///
+/// **只有协议模式(`agy_driver = "wire2"`)的请求经过这里**。官方驱动(ACP)路径不改报:Claude 额度用完
+/// 仍按整号的窗口额度冷却(连 Gemini 一起停)。要补的话不能只在返回处套一层 —— 挂起轮实际跑的模型
+/// 是 `HeldTurnState.current_model`,可能和这次请求里的模型不同;已开流后的报错也不经过外层返回值。
+/// 2026-12-06 线上在用的 agy 号全部是 wire2,先留着。
+///
+/// 改报后的错误带两样东西交给调度器(2026-12-06;此前两样都丢了,标记一律固定停 6 小时,
+/// 而且 opus 撞一次、sonnet 还要再撞一次):
+/// - 上游给的额度重置时刻:标记到那时到期,不多停;
+/// - 这个额度池包含的模型名前缀:整个池一起停。
+/// [`scope_argon_pool_quota`] 套到整个返回值上:开流前的报错改报,流里冒出的每个报错也改报。
+fn scope_pool_quota_result(
+    argon_separate: bool,
+    claude_enabled: bool,
+    upstream_model: &str,
+    result: Result<ChatStream, UpstreamError>,
+) -> Result<ChatStream, UpstreamError> {
+    match result {
+        Err(e) => Err(scope_argon_pool_quota(argon_separate, claude_enabled, upstream_model, e)),
+        Ok(stream) => {
+            use futures::StreamExt as _;
+            let model = upstream_model.to_string();
+            Ok(Box::pin(stream.map(move |item| {
+                item.map_err(|e| scope_argon_pool_quota(argon_separate, claude_enabled, &model, e))
+            })))
+        }
+    }
+}
+
+fn scope_argon_pool_quota(argon_separate: bool, claude_enabled: bool, upstream_model: &str, e: UpstreamError) -> UpstreamError {
+    /// 独立 Argon 额度组的模型名前缀。
+    const ARGON_PREFIX: &str = "gemini-4-argon";
+    /// Gemini 额度组的模型名前缀(与额度快照 `Pool::Gemini` 的 `model_prefixes` 一致)。
+    const GEMINI_PREFIX: &str = "gemini-";
     if e.kind != UpstreamErrorKind::QuotaExhausted {
         return e;
     }
-    let pool = if crate::models::is_non_gemini_model(upstream_model) {
-        "Claude/GPT 额度池用完,只停该模型、不停整个号"
-    } else if argon_separate && upstream_model.starts_with("gemini-4-argon") {
-        "Pro 号的 Argon 周额度用完,只停 argon、不停整个号"
+    let (pool, scope): (&str, &[&str]) = if crate::models::is_non_gemini_model(upstream_model) {
+        ("Claude/GPT 额度池用完,只停该模型、不停整个号", crate::models::NON_GEMINI_PREFIXES)
+    } else if argon_separate && upstream_model.starts_with(ARGON_PREFIX) {
+        ("Pro 号的 Argon 周额度用完,只停 argon、不停整个号", &[ARGON_PREFIX])
+    } else if claude_enabled && upstream_model.starts_with(GEMINI_PREFIX) {
+        ("Gemini 额度池用完,只停 Gemini、Claude/GPT 照常接", &[GEMINI_PREFIX])
     } else {
         return e;
     };
-    UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, format!("{pool}: {}", e.message))
+    let scoped = UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, format!("{pool}: {}", e.message))
         .with_status(429)
         .with_delivery(e.delivery)
+        .with_unavailable_scope(scope.iter().copied());
+    match e.quota_resets_at {
+        Some(t) => scoped.with_quota_resets_at(t),
+        None => scoped,
+    }
 }
 
 #[async_trait]
@@ -338,6 +407,23 @@ impl Provider for AgyProvider {
         affinity_with_anchor(&self.session_registry, &req.body)
     }
 
+    /// 调度钉号键 = 会话亲和键(按会话计,子代理与主会话钉在同一个号上)。
+    /// 最优控制调度器据此记「这个会话在哪些号上热」、按号数活跃会话(每号会话上限)。
+    fn thread_key(&self, req: &ChatRequest) -> Option<String> {
+        affinity_with_anchor(&self.session_registry, &req.body)
+    }
+
+    /// agy 用最优控制调度(2026-12-11):谷歌隐式缓存按号隔离、同号可保持十几分钟,换号后
+    /// 重建几乎全冷,且「号收到别人生成的历史」是封号特征;旧版「粘 1.5 秒、等不到就换」在号池
+    /// 变动时把换号率推到 22%–52%。计价模型见 gw-app `cost_index::CostModel::AGY`。
+    fn cost_index_capable(&self) -> bool {
+        true
+    }
+
+    fn cost_model(&self) -> gw_core::CostModelKind {
+        gw_core::CostModelKind::Agy
+    }
+
     fn account_supports_model(&self, account: &Account, model: &str) -> bool {
         self.catalog.account_supports_model(account, model)
     }
@@ -410,11 +496,39 @@ impl Provider for AgyProvider {
         Ok(updated)
     }
 
-    /// 供管理台导入「验活」(`POST /admin/api/accounts/{id}/quota`)与启动只读检查使用:
-    /// - 若该账号尚未启动守护进程或尚未探测可用模型,走专属代理执行一次纯控制面
-    ///   `initialize` + `session/new` + `session/close`(零对话、零 Token 消耗!),
-    ///   既可当场揪出 `invalid_grant` 失效死号并回写新 `access_token`,又预热了常驻进程与分账号模型表;
-    /// - 一旦该账号已完成过预热与模型探测,直接 0ms 返回 `Ok(None)`,使后台周期配额轮询零开销。
+    fn quota_is_passive(&self) -> bool {
+        true
+    }
+
+    async fn passive_account_quota(&self, account: &Account) -> Option<QuotaSnapshot> {
+        self.last_quota.lock().get(&account.account_id).cloned()
+    }
+
+    /// 将后台额度查询分散在一个时间段内，避免集中启动连接。
+    fn quota_refresh_delay(&self, account_id: &str, first: bool) -> Option<std::time::Duration> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let configured = std::env::var("AGY_QUOTA_REFRESH_SECS").ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(90 * 60);
+        if configured == 0 {
+            return None;
+        }
+        let interval = configured.clamp(30 * 60, 4 * 60 * 60);
+        let mut hasher = DefaultHasher::new();
+        account_id.hash(&mut hasher);
+        let spread = if first { 10 * 60 } else { interval / 5 };
+        let offset = hasher.finish() % spread;
+        Some(std::time::Duration::from_secs(if first { 60 + offset } else { interval - spread / 2 + offset }))
+    }
+
+    async fn scheduled_quota_refresh(&self, account: &Account) -> Option<QuotaSnapshot> {
+        if let Err(e) = self.account_quota(account).await {
+            tracing::warn!(account = %account.account_id, "agy 定时刷新额度失败: {e}");
+        }
+        self.passive_account_quota(account).await
+    }
+
+    /// 调用上游查询额度，成功后更新供后台读取的快照。
     async fn account_quota(
         &self,
         account: &Account,
@@ -436,9 +550,10 @@ impl Provider for AgyProvider {
         // 两种客户端指纹(1.5.11 对照报告「应该改 #3」)。失败只记日志、不影响账号健康。
         if crate::acp::agy_driver_is_wire(account) {
             return match daemon.wire_quota().await {
-                Ok((lca, summary)) => {
-                    let q = crate::quota::build_quota(&lca, &summary);
+                Ok(w) => {
+                    let q = crate::quota::build_quota(&w.lca, &w.summary);
                     self.note_quota_pools(&account.account_id, &q);
+                    self.store_quota_snapshot(&account.account_id, &q, w.fetched_at);
                     Ok(Some(q))
                 }
                 Err(e) => {
@@ -457,6 +572,7 @@ impl Provider for AgyProvider {
         match crate::quota::fetch_quota(&at, proxy.as_deref()).await {
             Ok(q) => {
                 self.note_quota_pools(&account.account_id, &q);
+                self.store_quota_snapshot(&account.account_id, &q, Some(std::time::SystemTime::now()));
                 Ok(Some(q))
             }
             Err(e) => {
@@ -583,7 +699,7 @@ impl Provider for AgyProvider {
                 .daemon_pool
                 .get_or_spawn(&ctx.account, &self.session_registry)
                 .await?;
-            return crate::acp::wire_chat::chat_via_wire(
+            let wired = crate::acp::wire_chat::chat_via_wire(
                 daemon,
                 crate::acp::wire_chat::WireChatArgs {
                     account: ctx.account.clone(),
@@ -601,8 +717,8 @@ impl Provider for AgyProvider {
                     pool: self.daemon_pool.clone(),
                 },
             )
-            .await
-            .map_err(|e| self.scope_pool_quota(&ctx.account.account_id, &resolved_model.upstream_model, e));
+            .await;
+            return self.scope_pool_quota(&ctx.account, &resolved_model.upstream_model, wired);
         }
 
         // 压缩请求撞上挂起的工具轮:不能像普通续跑那样把结果写回挂着的调用、指令并在结果后面
@@ -1061,21 +1177,73 @@ mod tests {
     #[test]
     fn pro_号_argon_额度用完只停_argon() {
         let q = || UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Individual quota reached").with_quota_resets_at(1);
-        let e = scope_argon_pool_quota(true, "gemini-4-argon-high", q());
+        let e = scope_argon_pool_quota(true, false, "gemini-4-argon-high", q());
         assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable, "Pro 号 argon 周额度用完只停 argon");
+        assert_eq!(e.quota_resets_at, Some(1), "改报后要保留重置时刻,标记才能到点恢复");
+        assert_eq!(e.unavailable_scope, vec!["gemini-4-argon".to_string()], "只停 argon 这一组");
         // Ultra(argon 在 Gemini 组里)或非 argon 模型:整号的窗口额度用完,原样交给调度器按重置时刻冷却。
-        assert_eq!(scope_argon_pool_quota(false, "gemini-4-argon-high", q()).kind, UpstreamErrorKind::QuotaExhausted);
-        let g = scope_argon_pool_quota(true, "gemini-4-neon-high", q());
+        assert_eq!(scope_argon_pool_quota(false, false, "gemini-4-argon-high", q()).kind, UpstreamErrorKind::QuotaExhausted);
+        let g = scope_argon_pool_quota(true, false, "gemini-4-neon-high", q());
         assert_eq!(g.kind, UpstreamErrorKind::QuotaExhausted);
         assert_eq!(g.quota_resets_at, Some(1), "原样保留重置时刻");
         // Claude / GPT-OSS 是独立额度池:不论 Pro / Ultra 都只停该模型,Gemini 照常接。
         for m in ["claude-opus-5-5-high", "claude-sonnet-5-5-low", "gpt-oss-120b-medium"] {
             for sep in [true, false] {
-                assert_eq!(scope_argon_pool_quota(sep, m, q()).kind, UpstreamErrorKind::ModelNotAvailable, "{m}");
+                let e = scope_argon_pool_quota(sep, false, m, q());
+                assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable, "{m}");
+                assert_eq!(e.quota_resets_at, Some(1), "{m}: 改报后要保留重置时刻");
+                assert_eq!(
+                    e.unavailable_scope,
+                    vec!["claude-".to_string(), "gpt-oss-".to_string()],
+                    "{m}: Claude / GPT-OSS 共用一个额度池,整池一起停"
+                );
             }
         }
+        // 上游没给重置时刻:照旧改报,不编时间(调度器退回固定存活期)。
+        let no_reset = UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Third-party quota reached");
+        let e = scope_argon_pool_quota(false, false, "claude-opus-5-5-high", no_reset);
+        assert_eq!((e.kind, e.quota_resets_at), (UpstreamErrorKind::ModelNotAvailable, None));
         let other = UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "x");
-        assert_eq!(scope_argon_pool_quota(true, "claude-opus-5-5-high", other).message, "x", "非额度错误原样返回");
+        assert_eq!(scope_argon_pool_quota(true, false, "claude-opus-5-5-high", other).message, "x", "非额度错误原样返回");
+    }
+
+    #[test]
+    fn 开了_claude_的号_gemini_额度用完只停_gemini() {
+        let q = || UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Individual quota reached").with_quota_resets_at(7);
+        for m in ["gemini-4-carbon-high", "gemini-4-neon-low", "gemini-3.8-flash-tiered", "gemini-pro-orchestrator"] {
+            for sep in [true, false] {
+                let e = scope_argon_pool_quota(sep, true, m, q());
+                assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable, "{m}: 号不冷却,只停 Gemini");
+                assert_eq!(e.quota_resets_at, Some(7), "{m}: 标记到 Gemini 重置时刻");
+                assert_eq!(e.unavailable_scope, vec!["gemini-".to_string()], "{m}: 整组停 Gemini");
+            }
+        }
+        // Pro 号 argon 自己的周额度用完:仍只停 argon(独立组优先于 Gemini 组)。
+        let a = scope_argon_pool_quota(true, true, "gemini-4-argon-high", q());
+        assert_eq!(a.unavailable_scope, vec!["gemini-4-argon".to_string()]);
+        // Claude 额度用完不受开关影响:仍只停 Claude/GPT。
+        let c = scope_argon_pool_quota(false, true, "claude-opus-5-5-high", q());
+        assert_eq!(c.unavailable_scope, vec!["claude-".to_string(), "gpt-oss-".to_string()]);
+        // 没开 Claude 的号:Gemini 用完照旧整号冷却。
+        assert_eq!(scope_argon_pool_quota(false, false, "gemini-4-carbon-high", q()).kind, UpstreamErrorKind::QuotaExhausted);
+        // 非额度错误原样返回。
+        let other = UpstreamError::new(UpstreamErrorKind::Overloaded, "busy");
+        assert_eq!(scope_argon_pool_quota(false, true, "gemini-4-carbon-high", other).kind, UpstreamErrorKind::Overloaded);
+    }
+
+    #[tokio::test]
+    async fn 流里冒出的_gemini_额度用完也改报() {
+        use futures::StreamExt as _;
+        let err = UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Individual quota reached").with_quota_resets_at(9);
+        let stream: ChatStream = Box::pin(futures::stream::iter(vec![Err(err)]));
+        let mut out = scope_pool_quota_result(false, true, "gemini-4-carbon-high", Ok(stream)).unwrap();
+        let e = out.next().await.unwrap().err().unwrap();
+        assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable, "流中报错同样只停 Gemini");
+        assert_eq!(e.unavailable_scope, vec!["gemini-".to_string()]);
+        assert_eq!(e.quota_resets_at, Some(9));
+        // 开流前的报错同样改报;正常数据项原样透传。
+        let pre = scope_pool_quota_result(false, true, "gemini-4-carbon-high", Err(UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "q")));
+        assert_eq!(pre.err().unwrap().kind, UpstreamErrorKind::ModelNotAvailable);
     }
 
     /// 2026-11-21:热设置清空 agy_binary_path 要回到默认路径,不能留着上一次的实验路径。

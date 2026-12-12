@@ -370,8 +370,12 @@ async fn collect_response_inner(
         }
         // 防御:理论上 INVALID_MODEL_ID 是首包前 400 走主循环,但若上游 mid-stream 冒出
         // 也在此记 (号,模型) 不可用,与主循环口径一致(不禁号 + 后续选号跳过该号)。
-        if kind == UpstreamErrorKind::ModelNotAvailable {
-            scheduler.mark_model_unavailable(&account_id, &req.model);
+        // (`kind` 只有来自上游报错时才会是 ModelNotAvailable;带着报错登记,重置时刻 / 额度池范围
+        // 一并交给调度器,见 note_model_unavailable。)
+        if let Outcome::Upstream(e) = &outcome {
+            if e.kind == UpstreamErrorKind::ModelNotAvailable {
+                scheduler.note_model_unavailable(&account_id, &req.model, e);
+            }
         }
     }
     finalize_usage(
@@ -1365,6 +1369,8 @@ async fn stream_response_inner(
                         if should_report_inference_failure(ctx.st.provider.as_ref(), &ctx.account, &e) {
                           ctx.st.scheduler.report_upstream_failure(&ctx.account_id, &e, ctx.suspend_gen);
                         }
+                        // 流中才冒出「模型不可用」:登记,后续请求不再撞这个号(其它报错是空操作)。
+                        ctx.st.scheduler.note_model_unavailable(&ctx.account_id, &ctx.model, &e);
                     }
                     if let Some(conv) = ctx.conv.as_mut() {
                         for f in conv.fail(&sse_error_payload(&e)) {

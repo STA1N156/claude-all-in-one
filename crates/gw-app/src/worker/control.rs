@@ -69,6 +69,7 @@ pub(super) async fn health(State(st): State<Arc<WorkerState>>) -> impl IntoRespo
         // 设置热调的实况:本 worker **真正在用**的值 + 最近一次同步的结果。
         // 面板据此回答「我保存的设置到底生效没有」—— 见 [`SettingsSync`]。
         "settings": settings_view(&st),
+        // feature 分组只报聚合计数与最近错误类型，不报单号配置或凭据。
         // 批量任务拦截实况:模式、累计判定/拦截数、当前已判定的模板(开头 40 字)。
         "batch_guard": gates::batch_guard::snapshot(std::time::Instant::now()),
         // 逐条筛查(探针 / 超大输入)累计命中与拦截数。
@@ -178,12 +179,15 @@ pub(super) async fn refresh_account(
             // rt 永久失效(TokenInvalid)→ 立即标 invalid_refresh_token 禁用,仪表盘即时
             // 见死号、不再被路由到;transient(网络/5xx)→ 仅计失败数(救号一键清)。
             // 不在此换号/重试(人工动作就是要看这一次结果)。
-            st.scheduler.report_failure_with_detail(
-                &id,
-                e.kind,
-                gen,
-                &e.to_string().chars().take(300).collect::<String>(),
-            );
+            // 本地等待超时(刷新还在后台跑)等连带失败不是账号故障,不计入账号健康。
+            if !e.collateral_failure {
+                st.scheduler.report_failure_with_detail(
+                    &id,
+                    e.kind,
+                    gen,
+                    &e.to_string().chars().take(300).collect::<String>(),
+                );
+            }
             // 运维端点:人工点"刷新"就是要看这一次的真实失败原因。
             admin_error_response(&e)
         }
@@ -655,17 +659,14 @@ pub(super) async fn models_local(
         Err(e) => return admin_error_response(&e),
     };
     let marks = st.scheduler.model_marks_for(&id);
-    let mark_secs: std::collections::HashMap<&str, u64> = marks
-        .iter()
-        .map(|m| (m.model.as_str(), m.remaining_secs))
-        .collect();
     let mut in_catalog: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let models: Vec<serde_json::Value> = catalog
         .iter()
         .map(|m| {
             in_catalog.insert(m.id.as_str());
             let supported = st.provider.account_supports_model(&account, &m.id);
-            let mark = mark_secs.get(m.id.as_str()).copied();
+            // 走调度器的匹配(含额度池的前缀标记,如 `claude-*`),与选号时跳过谁同一口径。
+            let mark = st.scheduler.model_mark_remaining_secs(&id, &m.id);
             serde_json::json!({
                 "id": m.id,
                 "display_name": m.display_name,
@@ -676,11 +677,18 @@ pub(super) async fn models_local(
         })
         .collect();
     // 目录外的标记(上游新模型/请求变体名打不中目录行)单独透出,不悄悄丢掉。
+    // 额度池的前缀标记(`claude-*`)也在这里:它不是目录里的某一行,带 `prefix` / `quota`
+    // 让调用方分得清「一组模型的额度用完」和「一个目录外的模型名」。
     let off_catalog_marks: Vec<serde_json::Value> = marks
         .iter()
-        .filter(|m| !in_catalog.contains(m.model.as_str()))
+        .filter(|m| m.prefix || !in_catalog.contains(m.model.as_str()))
         .map(|m| {
-            serde_json::json!({"model": m.model, "remaining_secs": m.remaining_secs})
+            serde_json::json!({
+                "model": m.model,
+                "remaining_secs": m.remaining_secs,
+                "quota": m.quota,
+                "prefix": m.prefix,
+            })
         })
         .collect();
     Json(serde_json::json!({

@@ -39,15 +39,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use gw_core::config::batch_guard::{mode_str, BatchGuardMode};
+use gw_core::config::batch_guard::{self as bg_cfg, mode_str, BatchGuardConfig, BatchGuardMode};
 use gw_core::normalize::strip_leading_billing_lines;
 
 use super::batch_guard;
 
-/// 探针判据的 `max_tokens` 上限(含)。
-pub const PROBE_MAX_TOKENS: u64 = 64;
-/// 超大输入判据:估算输入严格大于它即拒。取值依据见模块文档「超大输入」。
-pub const OVERSIZE_TOKENS: u64 = 1_500_000;
+/// 探针判据的 `max_tokens` 上限(含)默认值;热设置 `batch_guard_screen_probe_max_tokens`。
+pub const PROBE_MAX_TOKENS: u64 = bg_cfg::DEFAULT_SCREEN_PROBE_MAX_TOKENS;
+/// 超大输入判据默认值:估算输入严格大于它即拒;热设置 `batch_guard_screen_oversize_tokens`。
+/// 取值依据见模块文档「超大输入」。
+pub const OVERSIZE_TOKENS: u64 = bg_cfg::DEFAULT_SCREEN_OVERSIZE_TOKENS;
 
 /// 请求日志 `error_kind` 列里的标记。
 pub const LOG_KIND_PROBE: &str = "ProbeBlocked";
@@ -66,7 +67,33 @@ pub const REPEAT_MESSAGE: &str = "检测到客户端在没有收到回复的情�
 /// 同样两段「继续」引导再重发,5 分钟内追加了 56 条(两段各 28 次)。号已经出问题时这种客户端
 /// 不会停,只会一直撞号。正常客户端把多段内容合进一条 user 消息、或者偶尔连发两条,不会把
 /// **同一段文字**在一次请求里重复 3 次。
-pub const REPEAT_MIN: usize = 3;
+///
+/// 默认值;热设置 `batch_guard_screen_repeat_min`。
+pub const REPEAT_MIN: usize = bg_cfg::DEFAULT_SCREEN_REPEAT_MIN as usize;
+
+/// 三条判据的阈值(来自热设置)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Limits {
+    probe_max_tokens: u64,
+    oversize_tokens: u64,
+    repeat_min: usize,
+}
+
+impl Limits {
+    fn from_cfg(cfg: &BatchGuardConfig) -> Self {
+        Self {
+            probe_max_tokens: cfg.screen_probe_max_tokens,
+            oversize_tokens: cfg.screen_oversize_tokens,
+            repeat_min: (cfg.screen_repeat_min as usize).max(2),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { probe_max_tokens: PROBE_MAX_TOKENS, oversize_tokens: OVERSIZE_TOKENS, repeat_min: REPEAT_MIN }
+    }
+}
 
 /// 命中了哪一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -155,7 +182,7 @@ pub fn snapshot() -> Snapshot {
 pub fn check(body: &serde_json::Value, count: &dyn Fn(&str) -> u64) -> Verdict {
     let cfg = batch_guard::current();
     let mode = MODE_OVERRIDE.with(|m| m.get()).unwrap_or(cfg.mode);
-    let verdict = check_with(mode, &cfg.allow_prefixes, body, count);
+    let verdict = check_limits(mode, &cfg.allow_prefixes, Limits::from_cfg(&cfg), body, count);
     if let Verdict::Hit { rule, block, .. } = verdict {
         match rule {
             Rule::Probe => PROBE_HITS.fetch_add(1, Ordering::Relaxed),
@@ -169,9 +196,20 @@ pub fn check(body: &serde_json::Value, count: &dyn Fn(&str) -> u64) -> Verdict {
     verdict
 }
 
+#[cfg(test)]
 fn check_with(
     mode: BatchGuardMode,
     allow_prefixes: &[String],
+    body: &serde_json::Value,
+    count: &dyn Fn(&str) -> u64,
+) -> Verdict {
+    check_limits(mode, allow_prefixes, Limits::default(), body, count)
+}
+
+fn check_limits(
+    mode: BatchGuardMode,
+    allow_prefixes: &[String],
+    limits: Limits,
     body: &serde_json::Value,
     count: &dyn Fn(&str) -> u64,
 ) -> Verdict {
@@ -184,30 +222,31 @@ fn check_with(
         }
     }
     let block = mode == BatchGuardMode::Enforce;
-    if is_probe(body) {
+    if is_probe(body, limits.probe_max_tokens) {
         return Verdict::Hit { rule: Rule::Probe, block, est_tokens: 0 };
     }
-    if is_repeat_continuation(body) {
+    if is_repeat_continuation(body, limits.repeat_min) {
         return Verdict::Hit { rule: Rule::RepeatContinuation, block, est_tokens: 0 };
     }
-    let est = estimate_capped(body, count, OVERSIZE_TOKENS);
-    if est > OVERSIZE_TOKENS {
+    let est = estimate_capped(body, count, limits.oversize_tokens);
+    if est > limits.oversize_tokens {
         return Verdict::Hit { rule: Rule::Oversize, block, est_tokens: est };
     }
     Verdict::Pass
 }
 
-/// 探针:单轮 + 不带 tools + 没有 system + `max_tokens ≤ 64`。缺 `max_tokens` 不算(认不出就放行)。
-fn is_probe(body: &serde_json::Value) -> bool {
+/// 探针:单轮 + 不带 tools + 没有 system + `max_tokens ≤ probe_max_tokens`(默认 64)。
+/// 缺 `max_tokens` 不算(认不出就放行)。
+fn is_probe(body: &serde_json::Value, probe_max_tokens: u64) -> bool {
     let single_turn = body.get("messages").and_then(|m| m.as_array()).is_some_and(|m| m.len() == 1);
     let has_tools = body.get("tools").and_then(|t| t.as_array()).is_some_and(|t| !t.is_empty());
-    let small = body.get("max_tokens").and_then(|v| v.as_u64()).is_some_and(|n| n <= PROBE_MAX_TOKENS);
+    let small = body.get("max_tokens").and_then(|v| v.as_u64()).is_some_and(|n| n <= probe_max_tokens);
     single_turn && !has_tools && small && !has_system(body)
 }
 
 /// 自动续写循环:最后一条 assistant 之后的连续 user 消息里,同一段(去首尾空白后非空的)
-/// 文字出现 ≥ [`REPEAT_MIN`] 次。tool_result 不算(并行工具结果本来就可能相同)。
-fn is_repeat_continuation(body: &serde_json::Value) -> bool {
+/// 文字出现 ≥ `repeat_min` 次(默认 [`REPEAT_MIN`])。tool_result 不算(并行工具结果本来就可能相同)。
+fn is_repeat_continuation(body: &serde_json::Value, repeat_min: usize) -> bool {
     let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
         return false;
     };
@@ -233,7 +272,7 @@ fn is_repeat_continuation(body: &serde_json::Value) -> bool {
             }
             let n = counts.entry(t).or_insert(0);
             *n += 1;
-            if *n >= REPEAT_MIN {
+            if *n >= repeat_min {
                 return true;
             }
         }
@@ -365,7 +404,7 @@ mod tests {
         let body = repeat_body(vec![steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
             steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
             steer("<goal_context> Goal mode active.")]);
-        assert!(is_repeat_continuation(&body));
+        assert!(is_repeat_continuation(&body, REPEAT_MIN));
         let v = check_with(BatchGuardMode::Enforce, &[], &body, &|t| t.len() as u64);
         assert!(matches!(v, Verdict::Hit { rule: Rule::RepeatContinuation, block: true, .. }), "{v:?}");
     }
@@ -374,15 +413,15 @@ mod tests {
     fn 自动续写循环_正常情况不拦() {
         // 两次重复、不同内容、assistant 之前的重复、并行相同的 tool_result 都不算。
         let u = |s: &str| serde_json::json!({"role":"user","content":s});
-        assert!(!is_repeat_continuation(&repeat_body(vec![u("继续"), u("继续")])));
-        assert!(!is_repeat_continuation(&repeat_body(vec![u("a"), u("b"), u("c")])));
+        assert!(!is_repeat_continuation(&repeat_body(vec![u("继续"), u("继续")]), REPEAT_MIN));
+        assert!(!is_repeat_continuation(&repeat_body(vec![u("a"), u("b"), u("c")]), REPEAT_MIN));
         let mut early = vec![u("继续"), u("继续"), u("继续"), serde_json::json!({"role":"assistant","content":"ok"}), u("新问题")];
-        assert!(!is_repeat_continuation(&repeat_body(std::mem::take(&mut early))));
+        assert!(!is_repeat_continuation(&repeat_body(std::mem::take(&mut early)), REPEAT_MIN));
         let tr = serde_json::json!({"role":"user","content":[
             {"type":"tool_result","tool_use_id":"1","content":"ok"},
             {"type":"tool_result","tool_use_id":"2","content":"ok"},
             {"type":"tool_result","tool_use_id":"3","content":"ok"}]});
-        assert!(!is_repeat_continuation(&repeat_body(vec![tr])));
+        assert!(!is_repeat_continuation(&repeat_body(vec![tr]), REPEAT_MIN));
     }
 
     use super::*;
@@ -577,5 +616,20 @@ mod tests {
                 assert!(!lower.contains(kw), "{msg} 含禁用关键词 {kw}");
             }
         }
+    }
+
+    #[test]
+    fn 阈值热设置生效() {
+        let cfg = BatchGuardConfig { screen_probe_max_tokens: 200, screen_oversize_tokens: 100, screen_repeat_min: 2, ..Default::default() };
+        let lim = Limits::from_cfg(&cfg);
+        let hit = |b: &serde_json::Value| check_limits(BatchGuardMode::Enforce, &[], lim, b, &chars);
+        assert!(matches!(hit(&probe_body(128)), Verdict::Hit { rule: Rule::Probe, .. }), "max_tokens 128 ≤ 200 判探针");
+        assert_eq!(check_with(BatchGuardMode::Enforce, &[], &probe_body(128), &chars), Verdict::Pass, "默认 64 不拦 128");
+        let u = |s: &str| json!({"role":"user","content":s});
+        assert!(matches!(hit(&repeat_body(vec![u("继续"), u("继续")])), Verdict::Hit { rule: Rule::RepeatContinuation, .. }));
+        let long = json!({"model":"m","max_tokens":4096,"system":"sys","messages":[{"role":"user","content":"x".repeat(500)}]});
+        assert!(matches!(hit(&long), Verdict::Hit { rule: Rule::Oversize, .. }));
+        let lim1 = Limits::from_cfg(&BatchGuardConfig { screen_repeat_min: 1, ..Default::default() });
+        assert_eq!(lim1.repeat_min, 2, "至少 2 次才算重复");
     }
 }

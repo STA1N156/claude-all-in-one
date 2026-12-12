@@ -152,8 +152,8 @@ pub fn spawn_trip_alert(trip: &Trip, breaker: &PoolBreakerConfig) {
 
 /// 邮件标题与正文(纯函数,测试直接用)。
 pub fn compose(trip: &Trip, breaker: &PoolBreakerConfig) -> (String, String) {
-    let window_min = breaker.window_secs / 60;
-    let reason = format!("{window_min} 分钟内 {} 个号被封或掉 FREE", trip.events.len());
+    let window_min = super::pool_breaker::trip_window_secs(trip, breaker) / 60;
+    let reason = format!("{window_min} 分钟内 {} 个号{}", trip.events.len(), super::pool_breaker::trip_what(trip));
     let subject = format!("[caio] Kiro 号池已熔断（原因：{reason}）");
     let mut body = String::new();
     let _ = writeln!(body, "熔断时间:{}(北京时间)", beijing_datetime(trip.at));
@@ -294,6 +294,15 @@ mod tests {
         assert!(body.contains("- 2026-11-09 10:00:00  acc-a  被封"), "{body}");
         assert!(body.contains("acc-b  掉 FREE"), "{body}");
         assert!(body.contains("恢复接单"), "{body}");
+    }
+
+    #[test]
+    fn compose_names_model_restriction_and_its_window() {
+        let mut t = trip();
+        t.events[1].kind = EventKind::ModelRestricted;
+        let (subject, body) = compose(&t, &PoolBreakerConfig::default());
+        assert_eq!(subject, "[caio] Kiro 号池已熔断（原因：360 分钟内 3 个号被封、掉 FREE 或掉模型）");
+        assert!(body.contains("acc-b  掉模型"), "{body}");
     }
 
     #[test]

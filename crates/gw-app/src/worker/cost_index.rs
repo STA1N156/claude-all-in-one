@@ -94,6 +94,72 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// 单线程记住的热号数上限(一个线程同时热在很多号上本身就说明在乱跳)。
 const MAX_TOUCHES_PER_THREAD: usize = 8;
 
+/// agy(谷歌隐式前缀缓存)的热度曲线,横轴以 [`CostModel::AGY`] 的 600 秒 TTL 为单位。
+///
+/// 2026-12-11 线上同号续写实测(约 3300 轮):5 分钟内缓存占输入 94–96%,5–10 分钟 88%,
+/// 10–20 分钟 78%,20–30 分钟样本少(约一半);换到陌生号 1–4%。陌生号几乎全冷,所以热度≈命中率。
+const AGY_WARMTH_CURVE: [(f64, f64); 5] = [(0.0, 0.95), (0.5, 0.94), (1.0, 0.88), (2.0, 0.75), (3.0, 0.5)];
+
+/// 一个上游的计价模型。调度器按 worker 的 provider 选一套([`gw_core::CostModelKind`]);
+/// 指数公式、平局规则、等待逻辑对所有上游相同,只有这些标定值不同。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CostModel {
+    /// 每请求基础代价。
+    pub base: f64,
+    /// 缓存命中 / 冷启动时每 10 万输入 token 的代价。
+    pub rate_warm: f64,
+    pub rate_cold: f64,
+    /// 冷预填比命中多出的首包秒数,每 10 万输入 token。
+    pub cold_prefill_secs_per_100k: f64,
+    /// 热度曲线 `(距上次 / TTL, 热度)`。
+    pub warmth_curve: &'static [(f64, f64)],
+    /// 记住「线程在哪些号上跑过」的时长(TTL 的倍数)。
+    pub memory_ttls: f64,
+    /// 本上游自己的缓存 TTL;`None` = 用全局 `cost_index_cache_ttl_secs`(Kiro,热调)。
+    pub cache_ttl: Option<Duration>,
+    /// 已经有家的线程改去陌生号的额外代价(与积分同量纲)。agy:陌生号收到一段不是它生成的
+    /// 历史,是封号特征之一;计进来以后热号忙时更愿意等,而不是一冲突就搬家。Kiro 为 0。
+    pub hop_penalty: f64,
+    /// 是否启用每号会话上限([`CiParams::thread_cap`],设置键 `agy_max_active_threads`)。
+    pub thread_cap: bool,
+}
+
+impl CostModel {
+    /// Kiro:2026-09-30 生产计费标定(积分),逐字沿用原常量。
+    pub const KIRO: Self = Self {
+        base: CREDIT_BASE,
+        rate_warm: RATE_WARM,
+        rate_cold: RATE_COLD,
+        cold_prefill_secs_per_100k: COLD_PREFILL_SECS_PER_100K,
+        warmth_curve: &WARMTH_CURVE,
+        memory_ttls: MEMORY_TTLS,
+        cache_ttl: None,
+        hop_penalty: 0.0,
+        thread_cap: false,
+    };
+    /// agy:2026-12-11 标定。冷热价差按谷歌缓存价约 0.1 倍(与 Kiro 的冷热差同一量级,
+    /// 所以全局 κ / η 可以共用);TTL 600 秒,记忆 3 个 TTL(30 分钟,同 affinity_ttl)。
+    /// 换号代价 3.0 ≈ κ=0.2 时多等 15 秒,封顶仍是 `cost_index_max_wait_ms`。
+    pub const AGY: Self = Self {
+        base: 0.05,
+        rate_warm: 0.1,
+        rate_cold: 1.0,
+        cold_prefill_secs_per_100k: 1.0,
+        warmth_curve: &AGY_WARMTH_CURVE,
+        memory_ttls: 3.0,
+        cache_ttl: Some(Duration::from_secs(600)),
+        hop_penalty: 3.0,
+        thread_cap: true,
+    };
+
+    pub fn of(kind: gw_core::CostModelKind) -> Self {
+        match kind {
+            gw_core::CostModelKind::Kiro => Self::KIRO,
+            gw_core::CostModelKind::Agy => Self::AGY,
+        }
+    }
+}
+
 /// 号型计价档位。企业号每积分更贵(由 [`CiParams::enterprise_price`] 给出倍数)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PriceClass {
@@ -127,6 +193,10 @@ pub(crate) struct CiParams {
     /// 向上迁移」与「更优层优先」本来就是同一件事的两种说法,拆成两个旋钮只会出现
     /// 「允许迁移但不认层」这种没有意义的组合。
     pub strict_tiers: bool,
+    /// 计价模型(默认 Kiro;调度器按 provider 用 [`Self::with_model`] 换)。
+    pub model: CostModel,
+    /// 每号同时会话上限,0 = 不限。只在 `model.thread_cap` 时保留(见 [`Self::with_model`])。
+    pub thread_cap: u32,
 }
 
 impl CiParams {
@@ -147,7 +217,21 @@ impl CiParams {
             max_wait: Duration::from_millis(c.cost_index_max_wait_ms.min(120_000)),
             cache_ttl: Duration::from_secs(c.cost_index_cache_ttl_secs.clamp(1, 3600)),
             strict_tiers: c.affinity_migrate_up,
+            model: CostModel::KIRO,
+            thread_cap: c.agy_max_active_threads,
         }
+    }
+
+    /// 换成某个上游的计价模型:上游自带 TTL 时覆盖全局缓存有效期;没开会话上限的模型清零上限。
+    pub fn with_model(mut self, m: CostModel) -> Self {
+        self.model = m;
+        if let Some(t) = m.cache_ttl {
+            self.cache_ttl = t;
+        }
+        if !m.thread_cap {
+            self.thread_cap = 0;
+        }
+        self
     }
 
     pub fn price(&self, class: PriceClass) -> f64 {
@@ -175,19 +259,27 @@ pub(crate) struct Cand {
     pub inflight: usize,
     /// 最后被选中的时刻(平局时再按最久未用排,与旧版 LRU 相容)。
     pub last_selected: Option<Instant>,
+    /// 本线程已在别的号上有家、而这是个陌生号:选它要付 [`CostModel::hop_penalty`]。
+    pub hop: bool,
 }
 
 /// 距该号上次为本线程起跑 `age` 后,回到该号的热度(见 [`WARMTH_CURVE`])。
 /// 超过记忆时长(`MEMORY_TTLS` 个 TTL)返回 0。
 pub(crate) fn warmth(age: Duration, ttl: Duration) -> f64 {
+    warmth_with(age, ttl, &CostModel::KIRO)
+}
+
+/// 同 [`warmth`],按指定计价模型的曲线与记忆时长。
+pub(crate) fn warmth_with(age: Duration, ttl: Duration, m: &CostModel) -> f64 {
     let r = age.as_secs_f64() / ttl.as_secs_f64().max(1e-3);
-    if r > MEMORY_TTLS {
+    if r > m.memory_ttls {
         return 0.0;
     }
-    WARMTH_CURVE
+    let curve = m.warmth_curve;
+    curve
         .windows(2)
         .find(|seg| r <= seg[1].0)
-        .map_or(WARMTH_CURVE[WARMTH_CURVE.len() - 1].1, |seg| {
+        .map_or(curve[curve.len() - 1].1, |seg| {
             let ((r0, w0), (r1, w1)) = (seg[0], seg[1]);
             w0 + (w1 - w0) * (r - r0) / (r1 - r0)
         })
@@ -195,11 +287,13 @@ pub(crate) fn warmth(age: Duration, ttl: Duration) -> f64 {
 
 /// 预期代价(积分当量)。冷的那部分 `(1-w)` 同时付积分差与冷预填多出的时间。
 pub(crate) fn index(c: &Cand, x: u64, p: &CiParams) -> f64 {
+    let m = &p.model;
     let w = c.warmth.clamp(0.0, 1.0);
     let x5 = x as f64 / 1e5;
-    p.price(c.class) * (CREDIT_BASE + x5 * (w * RATE_WARM + (1.0 - w) * RATE_COLD))
-        + p.kappa * (c.wait.as_secs_f64() + (1.0 - w) * COLD_PREFILL_SECS_PER_100K * x5)
+    p.price(c.class) * (m.base + x5 * (w * m.rate_warm + (1.0 - w) * m.rate_cold))
+        + p.kappa * (c.wait.as_secs_f64() + (1.0 - w) * m.cold_prefill_secs_per_100k * x5)
         + c.p429 * (p.kappa * T_RETRY_SECS + p.eta)
+        + if c.hop { m.hop_penalty } else { 0.0 }
 }
 
 /// 决策结果。`Go(i)` 的 i 是传入切片的下标。
@@ -357,6 +451,8 @@ pub(crate) struct CiState {
     last_sweep: Instant,
     pool: [DecayedRate; 2],
     ln_dur: f64,
+    /// 记忆时长(TTL 的倍数),随计价模型([`CostModel::memory_ttls`]);默认 Kiro 的 6。
+    memory_ttls: f64,
     /// 号 → 近一个 TTL 内以它为「家」(最近一次跑在它上面)的线程数。清扫时重算
     /// (至多滞后 [`SWEEP_EVERY`]);两次清扫之间新派到冷号的线程由 [`Self::note_new_home`] 先记上。
     active: HashMap<String, u32>,
@@ -380,6 +476,7 @@ impl CiState {
                 DecayedRate::new(POOL_PRIOR_ENTERPRISE),
             ],
             ln_dur: DUR_INIT_SECS.ln(),
+            memory_ttls: MEMORY_TTLS,
             active: HashMap::new(),
             pending: HashMap::new(),
         }
@@ -387,7 +484,7 @@ impl CiState {
 
     /// 距该号上次为本线程起跑多久;没跑过或已超过记忆时长返回 `None`。
     pub fn touch_age(&self, key: &str, account: &str, now: Instant, ttl: Duration) -> Option<Duration> {
-        let memory = ttl.mul_f64(MEMORY_TTLS);
+        let memory = ttl.mul_f64(self.memory_ttls);
         self.warm.get(key).and_then(|w| {
             w.touches
                 .iter()
@@ -401,6 +498,11 @@ impl CiState {
     #[cfg(test)]
     pub fn is_warm(&self, key: &str, account: &str, now: Instant, ttl: Duration) -> bool {
         self.touch_age(key, account, now, ttl).is_some_and(|age| age <= ttl)
+    }
+
+    /// 换计价模型时同步记忆时长(调度器装能力时调一次)。
+    pub fn set_memory_ttls(&mut self, m: f64) {
+        self.memory_ttls = m;
     }
 
     /// 近期以该号为家的活跃线程数(见 `active` 字段)。
@@ -451,7 +553,7 @@ impl CiState {
             return;
         }
         self.last_sweep = now;
-        let keep = ttl.mul_f64(MEMORY_TTLS) + SWEEP_EVERY;
+        let keep = ttl.mul_f64(self.memory_ttls) + SWEEP_EVERY;
         self.warm
             .retain(|_, w| now.saturating_duration_since(w.last_seen) <= keep);
         self.active.clear();
@@ -475,6 +577,44 @@ impl CiState {
                 *self.active.entry(account.clone()).or_insert(0) += 1;
             }
         }
+    }
+
+    /// 线程此刻计在哪个号名下(活跃期 `ttl` 内):换号途中、新家首轮还没跑完(`pending` 比最近一次
+    /// 成功更晚)时算新家。没在活跃期内返回 `None`。每号会话上限([`CiParams::thread_cap`])按它计数。
+    fn effective_home(&self, key: &str, now: Instant, ttl: Duration) -> Option<&str> {
+        let home = self
+            .warm
+            .get(key)
+            .filter(|w| now.saturating_duration_since(w.last_seen) <= ttl)
+            .and_then(|w| w.touches.iter().max_by_key(|(_, t)| *t));
+        let pend = self
+            .pending
+            .get(key)
+            .filter(|(_, at)| now.saturating_duration_since(*at) <= ttl);
+        match (home, pend) {
+            (Some((h, ht)), Some((p, pat))) => Some(if pat >= ht { p.as_str() } else { h.as_str() }),
+            (Some((h, _)), None) => Some(h.as_str()),
+            (None, Some((p, _))) => Some(p.as_str()),
+            (None, None) => None,
+        }
+    }
+
+    /// 本线程此刻是否正计在 `account` 名下(会话上限对它豁免:回自己此刻的家不算新增)。
+    pub fn counts_toward(&self, key: &str, account: &str, now: Instant, ttl: Duration) -> bool {
+        self.effective_home(key, now, ttl) == Some(account)
+    }
+
+    /// 每号会话上限用的**精确**计数:按当前时刻现算(不等 30 秒一次的清扫,过期的会话立刻让出名额),
+    /// 换号途中的线程只计新家。`active`(平局排序用)保持原口径不动。
+    pub fn cap_counts(&self, now: Instant, ttl: Duration) -> HashMap<String, u32> {
+        let mut out: HashMap<String, u32> = HashMap::new();
+        let keys: std::collections::HashSet<&String> = self.warm.keys().chain(self.pending.keys()).collect();
+        for k in keys {
+            if let Some(h) = self.effective_home(k, now, ttl) {
+                *out.entry(h.to_string()).or_insert(0) += 1;
+            }
+        }
+        out
     }
 
     pub fn threads(&self) -> usize {
@@ -543,6 +683,7 @@ mod tests {
             active: 0,
             inflight: 0,
             last_selected: None,
+            hop: false,
         }
     }
 
@@ -920,4 +1061,53 @@ mod tests {
         assert_eq!(p.cache_ttl, Duration::from_secs(1));
     }
 
+    // ── 2026-12-11:按上游区分计价模型(agy)──
+
+    #[test]
+    fn kiro_model_is_the_original_constants() {
+        let m = CostModel::KIRO;
+        assert_eq!((m.base, m.rate_warm, m.rate_cold, m.cold_prefill_secs_per_100k), (CREDIT_BASE, RATE_WARM, RATE_COLD, COLD_PREFILL_SECS_PER_100K));
+        assert_eq!((m.memory_ttls, m.cache_ttl, m.hop_penalty, m.thread_cap), (MEMORY_TTLS, None, 0.0, false));
+        assert_eq!(params().model, CostModel::KIRO, "默认参数用 Kiro 模型");
+        for secs in [0, 60, 299, 330, 600, 1799, 1801] {
+            let a = Duration::from_secs(secs);
+            let ttl = Duration::from_secs(300);
+            assert_eq!(warmth(a, ttl), warmth_with(a, ttl, &CostModel::KIRO));
+        }
+    }
+
+    #[test]
+    fn agy_warmth_follows_google_cache_measurements() {
+        let ttl = Duration::from_secs(600);
+        let w = |m: u64| warmth_with(Duration::from_secs(m * 60), ttl, &CostModel::AGY);
+        assert!((w(0) - 0.95).abs() < 1e-9);
+        assert!((w(5) - 0.94).abs() < 1e-9, "5 分钟仍有约 94%");
+        assert!((w(10) - 0.88).abs() < 1e-9);
+        assert!((w(20) - 0.75).abs() < 1e-9);
+        assert!((w(30) - 0.5).abs() < 1e-9);
+        assert_eq!(w(31), 0.0, "超过 3 个 TTL(30 分钟)遗忘");
+    }
+
+    #[test]
+    fn with_model_overrides_ttl_and_keeps_cap_only_for_agy() {
+        let c = SchedulerConfig { agy_max_active_threads: 8, cost_index_cache_ttl_secs: 300, ..SchedulerConfig::default() };
+        let kiro = CiParams::from_config(&c).with_model(CostModel::KIRO);
+        assert_eq!((kiro.thread_cap, kiro.cache_ttl), (0, Duration::from_secs(300)), "Kiro 不认会话上限,TTL 用全局");
+        let agy = CiParams::from_config(&c).with_model(CostModel::AGY);
+        assert_eq!((agy.thread_cap, agy.cache_ttl), (8, Duration::from_secs(600)));
+        assert_eq!(agy.model, CostModel::AGY);
+    }
+
+    #[test]
+    fn hop_penalty_only_for_cold_candidates_of_threads_with_a_home() {
+        let p = params().with_model(CostModel::AGY);
+        let stranger = cand(false, 0);
+        let mut hop = stranger.clone();
+        hop.hop = true;
+        let d = index(&hop, 100_000, &p) - index(&stranger, 100_000, &p);
+        assert!((d - CostModel::AGY.hop_penalty).abs() < 1e-9);
+        // Kiro 模型的换号代价为 0:排序与改造前完全一致。
+        let k = params();
+        assert!((index(&hop, 100_000, &k) - index(&stranger, 100_000, &k)).abs() < 1e-12);
+    }
 }

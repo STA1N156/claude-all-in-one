@@ -362,6 +362,21 @@ fn preferred_load(a: &Account) -> Option<f64> {
         .filter(|n| n.is_finite() && *n > 0.0)
 }
 
+/// 账号级「同时会话上限」的键(`extra.max_active_threads`,非负整数,0 = 该号不限)。
+///
+/// 只对开了会话上限的计价模型生效(agy,见 `cost_index::CostModel::thread_cap`)。写了就覆盖全局默认
+/// `agy_max_active_threads`。走账号 extra 是为了**热调**:PATCH `extra_merge` 写进去,worker 30 秒
+/// 同步就生效,不用重启;线上旧 router 收不了新的系统设置键,账号 extra 它照收(2026-12-11 用户:
+/// 「把这个改成热设置,不然改一个参数就重启」)。
+pub(crate) const MAX_ACTIVE_THREADS_KEY: &str = "max_active_threads";
+
+fn account_thread_cap(a: &Account) -> Option<u32> {
+    a.extra
+        .get(MAX_ACTIVE_THREADS_KEY)
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u64::from(u32::MAX)) as u32)
+}
+
 
 /// 第 k 次连续 suspend 的冷却时长:`base * 2^(k-1)` 封顶 cap,再叠 ±20% 抖动。
 ///
@@ -740,6 +755,10 @@ pub struct AccountStatusSnapshot {
     /// 此刻的忙碌度(见 [`CredentialState::busy_level`]):最近 2 分钟平均同时在跑数与此刻在途数取大。
     /// 与 `preferred_load` 对照即知它此刻是否还在接新会话。
     pub busy_level: f64,
+    /// 近一个缓存 TTL 内以该号为家的会话(线程)数(只有最优控制调度器维护;agy 的会话上限按它算)。
+    pub active_threads: u32,
+    /// 该号生效的同时会话上限(账号 extra `max_active_threads` 优先,否则全局默认);0 = 不限 / 不适用。
+    pub thread_cap: u32,
     /// 该号当前生效的**有效**每分钟上限:`extra.rpm_limit` 与暖机上限取 min
     /// (无视图快照按 default_rank 口径,见 effective_rpm_limit 注释);`None` = 不限。
     pub rpm_limit: Option<u32>,
@@ -760,14 +779,115 @@ pub struct AccountStatusSnapshot {
     pub model_unavailable: Vec<ModelUnavailableMark>,
     /// 过载避让窗口内上游报过载的次数(没开避让的 worker 恒 0)。巡检据此看哪些是「热号」。
     pub recent_overloads: usize,
+    /// 距这个号最近一次**真正起跑**(领到并发许可)过了多少秒;本进程启动后还没用过 = `None`。
+    /// 后台配额轮询据此区分活跃号与闲置号(闲置号很少查,见 worker `quota_poll_due`)。
+    pub idle_secs: Option<u64>,
 }
 
 /// 一条 `(账号,模型)` 不可用标记的对外快照(见 [`AccountScheduler::model_unavailable`])。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelUnavailableMark {
+    /// 模型名;`prefix` 为 true 时是模型名前缀加 `*`(同一额度池的一组模型,如 `claude-*`)。
     pub model: String,
     /// 标记剩余存活秒数(到期自动重探)。
     pub remaining_secs: u64,
+    /// 这条标记来自**独立额度池用完**且上游给了重置时刻(到点恢复),而不是「该号没有这个模型」。
+    pub quota: bool,
+    /// 这条标记按模型名前缀匹配(`model` 形如 `claude-*`),不是一个能直接请求的模型名。
+    pub prefix: bool,
+}
+
+/// 标记表的键里「标的是哪个 / 哪些模型」那一半。
+///
+/// 前缀与完整模型名是两种键,不靠字符串里有没有 `*` 区分:客户端传来的模型名若恰好是
+/// `claude-*`,既不能被当成前缀,也不能和真正的前缀标记落到同一个键上互相覆盖
+/// (覆盖后要么整个额度池被提前放行,要么一个字面模型名的标记被放大成整池)。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MarkKey {
+    /// 完整模型名,要求完全相等(客户端请求里的原样字符串)。
+    Exact(String),
+    /// 模型名前缀(小写,不带 `*`),同一额度池的一组模型。
+    Prefix(String),
+}
+
+impl MarkKey {
+    /// 这个键是否盖住模型 `model`。
+    fn covers(&self, model: &str) -> bool {
+        match self {
+            Self::Exact(m) => m == model,
+            Self::Prefix(p) => model_has_prefix(model, p),
+        }
+    }
+
+    /// 对外展示用的名字:前缀键加 `*`。
+    fn label(&self) -> String {
+        match self {
+            Self::Exact(m) => m.clone(),
+            Self::Prefix(p) => format!("{p}*"),
+        }
+    }
+}
+
+/// 标记表里的一条记录。
+#[derive(Debug, Clone, Copy)]
+struct ModelMark {
+    /// 打标时刻。
+    at: Instant,
+    /// 明确的到期时刻:上游给了额度重置时刻时才有。没有 = 按固定存活期(`at + ttl`)到期。
+    until: Option<Instant>,
+}
+
+impl ModelMark {
+    /// 普通标记:按固定存活期到期。
+    #[cfg(test)]
+    fn plain(at: Instant) -> Self {
+        Self { at, until: None }
+    }
+
+    /// 在 `now` 这一刻还剩多久到期;已到期返回 `None`。
+    fn remaining(&self, now: Instant, ttl: Duration) -> Option<Duration> {
+        let left = self.until.unwrap_or(self.at + ttl).saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// 模型名是否以 `prefix` 开头。先去掉首尾空白和 `models/` 前缀,再忽略大小写比较 ——
+/// 与 provider 归一化模型名的口径一致(如 gw-agy `normalize_model_id`:`models/` 区分大小写,
+/// 其余转小写),客户端写 `Claude-Opus-5-5` 也算 `claude-` 一组。
+fn model_has_prefix(model: &str, prefix: &str) -> bool {
+    let m = model.trim();
+    let m = m.strip_prefix("models/").unwrap_or(m).as_bytes();
+    let p = prefix.as_bytes();
+    m.len() >= p.len() && m[..p.len()].eq_ignore_ascii_case(p)
+}
+
+/// 往标记表写一条。同一个键上已有**还没到期**的旧标记时,按「谁带着上游给的明确重置时刻」合并:
+/// - 两条都有明确时刻:留到期更晚的。同一个额度池有 5 小时与周两个窗口,并发请求的报错带着不同的
+///   重置时刻乱序到达时,不能让到期早的把到期晚的覆盖掉(号会被提前放回去再撞一次)。
+/// - 旧的有明确时刻、新的没有:留旧的。缺信息的不能顶掉有信息的(既不能把 5 天缩成固定存活期,
+///   也不能把 2 小时拉长成固定存活期)。
+/// - 新的有明确时刻、旧的没有:用新的。旧的截止时刻只是固定存活期的估计,不拿它和明确时刻比早晚。
+/// - 都没有:用新的(与改动前一致,重新打标即刷新)。
+fn put_mark(
+    marks: &mut HashMap<(String, MarkKey), ModelMark>,
+    ttl: Duration,
+    account_id: &str,
+    key: MarkKey,
+    mark: ModelMark,
+) {
+    let slot = (account_id.to_string(), key);
+    if let Some(old) = marks.get(&slot) {
+        let keep_old = old.remaining(mark.at, ttl).is_some()
+            && match (old.until, mark.until) {
+                (Some(old_until), Some(new_until)) => old_until >= new_until,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+        if keep_old {
+            return;
+        }
+    }
+    marks.insert(slot, mark);
 }
 
 /// 全组的排队实况(面板展示用)。
@@ -852,6 +972,9 @@ pub struct QueueStats {
     pub ci_fallbacks: u64,
     /// 线程热度表当前条目数。
     pub ci_threads: usize,
+    /// 每号会话上限(agy):新会话因所有号都满而排队的次数(每次切片 +1)与最终报繁忙的次数。
+    pub ci_thread_cap_waits: u64,
+    pub ci_thread_cap_rejects: u64,
 }
 
 /// [`AccountScheduler::sync_accounts`] 的变更统计(日志用)。
@@ -928,7 +1051,17 @@ fn rpm_wait_budget(queue_wait: Duration, rpm_wait: Duration) -> Duration {
 /// `(账号, 模型)` 不可用标记(INVALID_MODEL_ID)的存活时长:到期后重新放行该号服务该
 /// 模型(重探一次)。AWS 把新模型滚动到该区域后自动恢复;重探即使仍不支持也只失败 1 次
 /// 即再标记,代价极小。6h 足够低频重探又不长期误锁。
+///
+/// 这是**默认值**;实际用热设置 `model_unavailable_ttl_secs`(2026-12-03 起,存在
+/// [`AccountScheduler::model_unavailable_ttl_secs`] 原子量里,选号热路径不取 tuning 锁)。
+#[cfg(test)]
 const MODEL_UNAVAILABLE_TTL: Duration = Duration::from_secs(6 * 3600);
+/// 热设置下限:太短等于不标记,每次都会再撞一次不可用的号。
+const MODEL_UNAVAILABLE_TTL_MIN_SECS: u64 = 60;
+
+fn clamp_model_ttl(secs: u64) -> u64 {
+    secs.max(MODEL_UNAVAILABLE_TTL_MIN_SECS)
+}
 
 /// 模型级过载窗口时长。收到显式 `MODEL_TEMPORARILY_UNAVAILABLE` 后的这段时间内,
 /// 该模型的通用 5xx 也按过载处理(见 `AccountScheduler::model_overloaded`)。
@@ -1120,6 +1253,9 @@ enum CiPick {
     Wait(Duration, Arc<std::sync::atomic::AtomicU32>),
     /// 没有可用候选(或等待预算已尽仍无能立刻起跑的号):本次取号退回旧版循环。
     Exhausted,
+    /// 开了每号会话上限(agy):能接本线程的号全都满了(或等待预算已尽仍起不来)。
+    /// **不退回旧版循环**(旧版不认上限,会把会话塞给已满的号);由取号循环排队或报繁忙。
+    ThreadCapFull,
 }
 
 impl AccountLease {
@@ -1152,6 +1288,8 @@ pub enum AcquireError {
     /// 必须是 **503**。若把成员过滤混进 `supports` 谓词就会退化成 NoModelSupport→400,
     /// 客户端(SDK/NewAPI 对 400 不重试)会当成自己请求非法而放弃。
     GroupEmpty,
+    /// 开了每号会话上限(agy `agy_max_active_threads`):所有号的会话都满了,排队到上限仍没空位。
+    ThreadCapFull,
 }
 
 impl std::fmt::Display for AcquireError {
@@ -1173,6 +1311,9 @@ impl std::fmt::Display for AcquireError {
             AcquireError::GroupEmpty => {
                 write!(f, "本分组未配置任何可服务该模型的账号,请检查分组成员")
             }
+            AcquireError::ThreadCapFull => {
+                write!(f, "组内所有账号同时会话数已达上限(agy_max_active_threads),排队超时")
+            }
         }
     }
 }
@@ -1192,6 +1333,7 @@ impl AcquireError {
             AcquireError::AllBusy | AcquireError::AllRpmLimited => {
                 "当前请求量较大,请稍后重试"
             }
+            AcquireError::ThreadCapFull => "Gemini 号池繁忙,请稍后重试",
             // 503:我方配置/运行态(无账号/全禁用),客户只能等运维。
             AcquireError::AllDisabled | AcquireError::Empty | AcquireError::GroupEmpty => {
                 "服务暂时不可用,请稍后重试"
@@ -1286,11 +1428,13 @@ pub struct AccountScheduler {
     /// 调度参数(可热更:admin 设置面板改后 worker 30s 轮询经 [`Self::update_tuning`] 替换;
     /// **已生效的冷却**用绝对 `Instant`,不受改参影响,只影响其后新设的冷却/阈值判定)。
     tuning: RwLock<Tuning>,
+    /// `(号,模型)` 不可用标记的存活秒数(热设置 `model_unavailable_ttl_secs`)。
+    model_unavailable_ttl_secs: std::sync::atomic::AtomicU64,
     /// `(账号, 模型)` → 该号返回过 `INVALID_MODEL_ID`(模型在其区域/订阅档未上线)的时刻。
-    /// 选号时把命中且未过 [`MODEL_UNAVAILABLE_TTL`] 的 `(号,模型)` 从合格集剔除,让请求
+    /// 选号时把命中且未过标记存活期(热设置 `model_unavailable_ttl_secs`)的 `(号,模型)` 从合格集剔除,让请求
     /// 路由到有该模型的号,同时**不禁用**该号(它仍能服务其它模型)。TTL 到期后重新放行
     /// (AWS 区域上线新模型后自动恢复);仅内存,重启即清、重新学习。规模小(仅区域受限对)。
-    model_unavailable: Mutex<HashMap<(String, String), Instant>>,
+    model_unavailable: Mutex<HashMap<(String, MarkKey), ModelMark>>,
     /// **模型级过载窗口**:`模型 → 最近一次收到上游显式过载信号的时刻`。
     ///
     /// 用途见 gw-app `correct_overload_kind`:上游有时报容量不足会带
@@ -1319,6 +1463,8 @@ pub struct AccountScheduler {
     /// (单元测试、cursor/dario worker)。只有生产 kiro worker 构造时经
     /// [`Self::with_cost_index`] 注入 —— 所以既有调度测试一行不改、行为不变。
     cost_index: Option<Arc<dyn Fn(&Account) -> PriceClass + Send + Sync>>,
+    /// 最优控制调度器的计价模型(随能力注入;默认 Kiro)。见 [`ci::CostModel`]。
+    cost_model: ci::CostModel,
     /// 是否启用过载避让(只有 codex worker 在 startup 打开)。窗口长度在 tuning 里可热调。
     overload_steering: bool,
     /// 最优控制调度器共享状态(线程热度表 / 池级 429 率 / 耗时中位数)。锁序 `entries → ci`,
@@ -1333,6 +1479,8 @@ pub struct AccountScheduler {
     ci_waits: std::sync::atomic::AtomicU64,
     ci_wait_ms: std::sync::atomic::AtomicU64,
     ci_fallbacks: std::sync::atomic::AtomicU64,
+    ci_thread_cap_waits: std::sync::atomic::AtomicU64,
+    ci_thread_cap_rejects: std::sync::atomic::AtomicU64,
 }
 
 impl AccountScheduler {
@@ -1365,12 +1513,14 @@ impl AccountScheduler {
             affinity_spill_total: std::sync::atomic::AtomicU64::new(0),
             affinity: Mutex::new(HashMap::new()),
             tuning: RwLock::new(Tuning::from(cfg)),
+            model_unavailable_ttl_secs: std::sync::atomic::AtomicU64::new(clamp_model_ttl(cfg.model_unavailable_ttl_secs)),
             model_unavailable: Mutex::new(HashMap::new()),
             model_overloaded: Mutex::new(HashMap::new()),
             pending_lifecycle: Mutex::new(HashMap::new()),
             suspend_lifecycle_enabled,
             lifecycle_store: RwLock::new(None),
             cost_index: None,
+            cost_model: ci::CostModel::KIRO,
             overload_steering: false,
             ci: Mutex::new(ci::CiState::new(Instant::now())),
             ci_decisions: std::sync::atomic::AtomicU64::new(0),
@@ -1381,17 +1531,35 @@ impl AccountScheduler {
             ci_waits: std::sync::atomic::AtomicU64::new(0),
             ci_wait_ms: std::sync::atomic::AtomicU64::new(0),
             ci_fallbacks: std::sync::atomic::AtomicU64::new(0),
+            ci_thread_cap_waits: std::sync::atomic::AtomicU64::new(0),
+            ci_thread_cap_rejects: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// 赋予本调度器「最优控制调度器」能力(号型计价分类器)。只在生产 kiro worker 构造时调用;
     /// 真正生效还要设置 `scheduler_algorithm = cost_index`(默认即是),见 [`Self::cost_index_active`]。
     pub fn with_cost_index(
-        mut self,
+        self,
         classify: impl Fn(&Account) -> PriceClass + Send + Sync + 'static,
     ) -> Self {
+        self.with_cost_index_model(classify, ci::CostModel::KIRO)
+    }
+
+    /// 同 [`Self::with_cost_index`],并指定计价模型(agy 用 [`ci::CostModel::AGY`])。
+    pub fn with_cost_index_model(
+        mut self,
+        classify: impl Fn(&Account) -> PriceClass + Send + Sync + 'static,
+        model: ci::CostModel,
+    ) -> Self {
         self.cost_index = Some(Arc::new(classify));
+        self.cost_model = model;
+        self.ci.lock().set_memory_ttls(model.memory_ttls);
         self
+    }
+
+    /// 本调度器生效的最优控制参数(全局热设置 + 本上游的计价模型)。
+    fn ci_params(&self) -> CiParams {
+        self.tuning.read().ci.with_model(self.cost_model)
     }
 
     /// 打开**过载避让**(codex 专属):新会话优先挑窗口内没报过上游过载的号。
@@ -1493,6 +1661,15 @@ impl AccountScheduler {
     /// 不动任何账号运行态(已生效冷却/失败计数保留),只影响其后的判定。
     pub fn update_tuning(&self, cfg: &SchedulerConfig) {
         *self.tuning.write() = Tuning::from(cfg);
+        self.model_unavailable_ttl_secs.store(
+            clamp_model_ttl(cfg.model_unavailable_ttl_secs),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// 当前 `(号,模型)` 不可用标记的存活时长。
+    fn model_unavailable_ttl(&self) -> Duration {
+        Duration::from_secs(self.model_unavailable_ttl_secs.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// 构造 + 按落库的 suspend 生命周期水合运行态(重启不丢退避进度、不重抽抖动):
@@ -2378,7 +2555,7 @@ impl AccountScheduler {
         // 分层取舍全在 `p.strict_tiers`(= `affinity_migrate_up`)里,本函数不再单独读它。
         let (warmup, p) = {
             let t = self.tuning.read();
-            (t.warmup.clone(), t.ci)
+            (t.warmup.clone(), t.ci.with_model(self.cost_model))
         };
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
@@ -2406,7 +2583,15 @@ impl AccountScheduler {
             /// 开了中档目标负载(见 [`preferred_load`]);此刻忙不忙只在新会话时才算。
             preferred: bool,
             waiters: Arc<std::sync::atomic::AtomicU32>,
+            /// 本线程此刻正计在该号名下(会话上限对它豁免)。
+            counted_here: bool,
+            /// 开了会话上限且该号已满、本线程又不计在它名下:不能派。
+            over_cap: bool,
         }
+        // 每号会话上限(agy):按当前时刻现算的精确计数(见 `CiState::cap_counts`)。上限本身逐号取:
+        // 账号 extra `max_active_threads`(热调)优先,没写用全局 `agy_max_active_threads`。
+        let cap_model = p.model.thread_cap;
+        let cap_counts = cap_model.then(|| state.cap_counts(now, p.cache_ttl));
         let mut rows: Vec<Row> = Vec::new();
         for e in entries.values_mut() {
             let base_wait = match Self::entry_gate(e, now, supports, view, &warmup, now_unix) {
@@ -2456,13 +2641,20 @@ impl AccountScheduler {
                 wait = wait.max(ci::busy_wait(&elapsed, waiters_ahead, dmed));
             }
             let age = key.and_then(|k| state.touch_age(k, &e.account.account_id, now, p.cache_ttl));
-            let warmth = age.map_or(0.0, |a| ci::warmth(a, p.cache_ttl));
+            let warmth = age.map_or(0.0, |a| ci::warmth_with(a, p.cache_ttl, &p.model));
             let hot = age.is_some_and(|a| a <= p.cache_ttl);
             // draining(软冷却)号只留住仍在 TTL 内的热线程;过了 TTL 的老家按陌生号对待 ——
             // 否则记忆时长(30 分钟)几乎覆盖整个软冷却期,它照样被老线程拉回来接活(代码评审)。
             let touched = warmth > 0.0 && (hot || !draining);
             let pool = rates[if class == PriceClass::Personal { 0 } else { 1 }];
             let preferred = preferred_load(&e.account).is_some();
+            let counted_here = key.is_some_and(|k| state.counts_toward(k, &e.account.account_id, now, p.cache_ttl));
+            let row_cap = if cap_model { account_thread_cap(&e.account).unwrap_or(p.thread_cap) } else { 0 };
+            let over_cap = row_cap > 0
+                && !counted_here
+                && cap_counts
+                    .as_ref()
+                    .is_some_and(|m| m.get(&e.account.account_id).copied().unwrap_or(0) >= row_cap);
             rows.push(Row {
                 id: e.account.account_id.clone(),
                 cand: ci::Cand {
@@ -2474,18 +2666,31 @@ impl AccountScheduler {
                     active: state.active_threads(&e.account.account_id),
                     inflight: inflight_n,
                     last_selected: e.last_selected_at,
+                    hop: false,
                 },
                 draining,
                 touched,
                 hot,
                 preferred,
                 waiters: e.ci_waiters.clone(),
+                counted_here,
+                over_cap,
             });
         }
+        // 会话上限:已满、本线程又不计在它名下的号整个拿掉 —— 包括本线程 30 分钟记忆里跑过、
+        // 但已安静超过活跃期(或家不可用要搬去)的号:回去也算新增一个会话(Kimi 审查 [高])。
+        let capped_out = rows.iter().filter(|r| r.over_cap).count();
+        rows.retain(|r| !r.over_cap);
         if rows.is_empty() {
-            return CiPick::Exhausted;
+            return if capped_out > 0 { CiPick::ThreadCapFull } else { CiPick::Exhausted };
         }
         let any_touched = rows.iter().any(|r| r.touched);
+        // 已经有家的线程改去陌生号要付换号代价(Kiro 的模型里为 0,不影响排序)。
+        if any_touched {
+            for r in rows.iter_mut().filter(|r| !r.touched) {
+                r.cand.hop = true;
+            }
+        }
         // 中档优先只管**新会话**落点(本线程在记忆时长内没在任何号上跑过)。对已经有家的
         // 线程不抬层:严格分层打开时,一个空着名额、能立刻起跑的冷号会把准入层压到最低,
         // 把老会话从热号上拉走 —— 那就成了「所有请求都往中档号上挤」。
@@ -2541,12 +2746,17 @@ impl AccountScheduler {
                 }
             }
         }
+        if picks.is_empty() {
+            // rows 非空 ⇒ 要么有跑过的号、要么冷池非空,这里只是兜底。
+            return if capped_out > 0 { CiPick::ThreadCapFull } else { CiPick::Exhausted };
+        }
         let cands: Vec<ci::Cand> = picks.iter().map(|&i| rows[i].cand.clone()).collect();
         match ci::decide(&cands, x, &p, immediate_only) {
             ci::Decision::Go(j) => {
                 let i = picks[j];
                 let chosen = rows[i].cand.clone();
                 let (chosen_touched, chosen_hot) = (rows[i].touched, rows[i].hot);
+                let chosen_counted = rows[i].counted_here;
                 let id = rows[i].id.clone();
                 let Some(lease) = Self::lease_locked(&mut entries, &id, now) else {
                     // 理论不可达(锁内看到空位且无人能在锁外领许可);保守地短等后重评。
@@ -2565,7 +2775,11 @@ impl AccountScheduler {
                     e.rpm_note_selected(now, limit);
                 }
                 state.note_pool(chosen.class, now, true, false);
-                if !chosen_touched {
+                // 开了会话上限时:只要本线程此刻不计在该号名下(新会话、安静过期后回来、搬家)
+                // 就立刻登记,首轮还在跑时也占住名额,并发进来的新会话不会把号挤爆。
+                // 没开上限(Kiro)保持原口径:只有没跑过的号才登记。
+                let register = if cap_model { !chosen_counted } else { !chosen_touched };
+                if register {
                     state.note_new_home(&id, key, now);
                 }
                 use std::sync::atomic::Ordering::Relaxed;
@@ -2597,6 +2811,9 @@ impl AccountScheduler {
                 CiPick::Lease(lease)
             }
             ci::Decision::Wait(j, d) => CiPick::Wait(d, rows[picks[j]].waiters.clone()),
+            // 确有号因会话上限被拿掉时不退回旧版(它不认上限):交给取号循环报繁忙。
+            // 没有号被上限拿掉 = 普通的忙,照旧退回旧版(那里给出正确的等待与错误口径)。
+            ci::Decision::Nothing if capped_out > 0 => CiPick::ThreadCapFull,
             ci::Decision::Nothing => CiPick::Exhausted,
         }
     }
@@ -2879,6 +3096,23 @@ impl AccountScheduler {
                         self.ci_waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.ci_wait_ms
                             .fetch_add(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(d).await;
+                        continue;
+                    }
+                    CiPick::ThreadCapFull => {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        if immediate_only {
+                            self.ci_thread_cap_rejects.fetch_add(1, Relaxed);
+                            return Err(AcquireError::ThreadCapFull);
+                        }
+                        // 排队:按切片睡,回来重新评估(有号的会话数回落 / 有线程过期就能进)。
+                        // 与其它等待分支一样不消耗 `attempts`;由 `ci_deadline` / 请求级截止保证终止。
+                        _ci_waiter = None;
+                        self.ci_thread_cap_waits.fetch_add(1, Relaxed);
+                        let d = ci::WAIT_SLICE
+                            .max(MIN_TIER_HOLD)
+                            .min(budget_cap)
+                            .min(ci_deadline.saturating_duration_since(now).max(MIN_TIER_HOLD));
                         tokio::time::sleep(d).await;
                         continue;
                     }
@@ -3332,6 +3566,8 @@ impl AccountScheduler {
             ci_waits: self.ci_waits.load(std::sync::atomic::Ordering::Relaxed),
             ci_wait_ms: self.ci_wait_ms.load(std::sync::atomic::Ordering::Relaxed),
             ci_fallbacks: self.ci_fallbacks.load(std::sync::atomic::Ordering::Relaxed),
+            ci_thread_cap_waits: self.ci_thread_cap_waits.load(std::sync::atomic::Ordering::Relaxed),
+            ci_thread_cap_rejects: self.ci_thread_cap_rejects.load(std::sync::atomic::Ordering::Relaxed),
             // 锁序 entries → ci(上面已持 entries)。
             ci_threads: self.ci.lock().threads(),
             ..Default::default()
@@ -3727,18 +3963,19 @@ impl AccountScheduler {
     /// 锁顺序 entries → model_unavailable(与 eligible_ids → supports 谓词一致);
     /// 调用方不得在持有 entries 锁之外的地方反向取锁。
     fn live_model_marks(&self, now: Instant) -> HashMap<String, Vec<ModelUnavailableMark>> {
+        let ttl = self.model_unavailable_ttl();
         let mut by_account: HashMap<String, Vec<ModelUnavailableMark>> = HashMap::new();
-        for ((a, m), t) in self.model_unavailable.lock().iter() {
-            // elapsed = 标记已存活时长(now - t);方向写反(t - now)会恒饱和为 0,
-            // 导致过期标记滤不掉、剩余时间恒为 TTL(审查 [高])。
-            let elapsed = now.saturating_duration_since(*t);
-            if elapsed < MODEL_UNAVAILABLE_TTL {
+        for ((a, m), mark) in self.model_unavailable.lock().iter() {
+            // 剩余 = 到期时刻 - now(饱和);方向写反会恒为 0 或恒为满值,过期标记滤不掉(审查 [高])。
+            if let Some(left) = mark.remaining(now, ttl) {
                 by_account
                     .entry(a.clone())
                     .or_default()
                     .push(ModelUnavailableMark {
-                        model: m.clone(),
-                        remaining_secs: (MODEL_UNAVAILABLE_TTL - elapsed).as_secs(),
+                        model: m.label(),
+                        remaining_secs: left.as_secs(),
+                        quota: mark.until.is_some(),
+                        prefix: matches!(m, MarkKey::Prefix(_)),
                     });
             }
         }
@@ -3761,12 +3998,23 @@ impl AccountScheduler {
         // 快照无视图(全池观测),暖机 rank 按 default_rank 口径(取舍见
         // effective_rpm_limit 注释);rpm_limit 字段报的是**有效**上限(含暖机 min)。
         let warmup = self.tuning.read().warmup.clone();
+        // 调参锁不能在 entries 锁里取(与 update_tuning 的锁序相反),先读好。
+        let (cap_ttl, cap_default) = {
+            let p = self.ci_params();
+            (p.cache_ttl, p.thread_cap)
+        };
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
         Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
         // 未过期的模型不可用标记按账号归拢(锁顺序 entries → model_unavailable,
         // 与 eligible_ids → supports 谓词里的取锁顺序一致)。
         let mut marks_by_account = self.live_model_marks(now);
+        // 锁序 entries → ci。开了会话上限的模型报准入用的精确计数,否则报平局用的近似计数。
+        let ci_state = self.ci.lock();
+        let cap_counts = self
+            .cost_model
+            .thread_cap
+            .then(|| ci_state.cap_counts(now, cap_ttl));
         let mut snap: Vec<AccountStatusSnapshot> = entries
             .values_mut()
             .map(|e| {
@@ -3799,6 +4047,15 @@ impl AccountScheduler {
                     queue_enabled: queue_enabled(&e.account),
                     preferred_load: preferred_load(&e.account),
                     busy_level: busy,
+                    active_threads: match &cap_counts {
+                        Some(m) => m.get(&e.account.account_id).copied().unwrap_or(0),
+                        None => ci_state.active_threads(&e.account.account_id),
+                    },
+                    thread_cap: if self.cost_model.thread_cap {
+                        account_thread_cap(&e.account).unwrap_or(cap_default)
+                    } else {
+                        0
+                    },
                     rpm_limit: e.effective_rpm_limit(e.default_rank, &warmup, now_unix, None),
                     rpm_used: e.rpm_used(now),
                     warmup_phase: e.warmup_phase(e.default_rank, &warmup, now_unix, None),
@@ -3809,6 +4066,7 @@ impl AccountScheduler {
                         .unwrap_or_default(),
                     recent_overloads: overload_window
                         .map_or(0, |w| Self::overloads_within(e, now, w)),
+                    idle_secs: e.last_start_at.map(|t| now.saturating_duration_since(t).as_secs()),
                 }
             })
             .collect();
@@ -3850,7 +4108,7 @@ impl AccountScheduler {
         if self.cost_index.is_none() {
             return;
         }
-        let ttl = self.tuning.read().ci.cache_ttl;
+        let ttl = self.ci_params().cache_ttl;
         let now = Instant::now();
         let mut state = self.ci.lock();
         // 这里也要清扫:热度表在两种算法下都写,而 select_ci 只在新算法生效时才跑。
@@ -4141,6 +4399,11 @@ impl AccountScheduler {
     /// 按上游错误原样上报:与 [`Self::report_failure_with_detail`] 相同,另外带上
     /// [`UpstreamError::quota_resets_at`](额度窗口的重置时刻),让窗口额度用完的号到点自动恢复。
     pub fn report_upstream_failure(&self, id: &str, err: &gw_core::error::UpstreamError, gen: u64) {
+        // 掉模型(上游限制该号使用某模型)计入号池熔断。放在这里:所有失败出口都经过它,
+        // 不依赖各出口有没有 (号,模型) 标记。每个号在窗口内只计一次(熔断器自己去重)。
+        if err.model_restriction {
+            super::pool_breaker::note(id, super::pool_breaker::EventKind::ModelRestricted);
+        }
         let detail: String = err.to_string().chars().take(300).collect();
         self.report_failure_full(id, err.kind, gen, &detail, err.quota_resets_at);
     }
@@ -4372,7 +4635,9 @@ impl AccountScheduler {
             UpstreamErrorKind::BadRequest
             | UpstreamErrorKind::ModelNotAvailable
             | UpstreamErrorKind::Overloaded
-            | UpstreamErrorKind::ContentFiltered => {}
+            | UpstreamErrorKind::ContentFiltered
+            // 伪造签名是客户的问题,号本身健康。
+            | UpstreamErrorKind::SignatureInvalid => {}
         }
         drop(entries);
         // 即时落库(B4):把"崩溃丢转换"窗口从 30s sync 周期压到毫秒级;
@@ -4459,18 +4724,81 @@ impl AccountScheduler {
         true
     }
 
+    /// 只打一条「完整模型名 + 固定存活期」的标记。正式代码的各失败出口都走
+    /// [`Self::note_model_unavailable`](带着上游报错);这个只留给测试直接造标记。
+    #[cfg(test)]
     pub fn mark_model_unavailable(&self, account_id: &str, model: &str) {
-        self.model_unavailable
-            .lock()
-            .insert((account_id.to_string(), model.to_string()), Instant::now());
+        let ttl = self.model_unavailable_ttl();
+        put_mark(
+            &mut self.model_unavailable.lock(),
+            ttl,
+            account_id,
+            MarkKey::Exact(model.to_string()),
+            ModelMark { at: Instant::now(), until: None },
+        );
     }
 
-    /// `(账号, 模型)` 是否在 [`MODEL_UNAVAILABLE_TTL`] 内被标记不可用(选号过滤谓词用)。
-    /// 表规模小(仅区域受限对),线性扫描避免每次选号为查询分配 key String。
+    /// 按上游报错登记 `(账号, 模型)` 不可用。报错不是 `ModelNotAvailable` 时什么都不做,
+    /// 所以各失败出口可以无条件调用。
+    /// 比 [`Self::mark_model_unavailable`] 多认两样东西(都没有时两者等价):
+    /// - [`UpstreamError::quota_resets_at`](gw_core::error::UpstreamError::quota_resets_at):
+    ///   独立额度池用完,标记到重置时刻(外加 [`QUOTA_WINDOW_MARGIN`])到期,不按固定存活期多停。
+    ///   时刻远得不像窗口额度(见 [`quota_window_cooldown`])时退回固定存活期。
+    /// - [`UpstreamError::unavailable_scope`](gw_core::error::UpstreamError::unavailable_scope):
+    ///   同一额度池的模型按前缀整组登记。请求的模型若不在这些前缀里(别名),另记一条完整模型名,
+    ///   保证发起这次请求的模型名一定被跳过 —— 否则会在同一个号上反复撞。
+    ///
+    /// 2026-12-06 线上:agy 的 Claude 5 小时额度用完,上游说 2~3 小时后重置,标记却固定停 6 小时;
+    /// 且 opus、sonnet 各撞一次才都停下。
+    pub fn note_model_unavailable(&self, account_id: &str, model: &str, err: &gw_core::error::UpstreamError) {
+        if err.kind != UpstreamErrorKind::ModelNotAvailable {
+            return;
+        }
+        let ttl = self.model_unavailable_ttl();
+        let now = Instant::now();
+        let mark = ModelMark {
+            at: now,
+            until: quota_window_cooldown(err.quota_resets_at, unix_now()).map(|left| now + left),
+        };
+        let mut marks = self.model_unavailable.lock();
+        let mut covered = false;
+        for prefix in err.unavailable_scope.iter().filter(|p| !p.is_empty()) {
+            covered |= model_has_prefix(model, prefix);
+            put_mark(&mut marks, ttl, account_id, MarkKey::Prefix(prefix.clone()), mark);
+        }
+        if !covered {
+            put_mark(&mut marks, ttl, account_id, MarkKey::Exact(model.to_string()), mark);
+        }
+    }
+
+    /// `(账号, 模型)` 是否被标记不可用且标记还没到期(选号过滤谓词用)。
+    /// 表规模小(仅区域受限对 + 额度池前缀),线性扫描避免每次选号为查询分配 key String。
     pub fn is_model_unavailable(&self, account_id: &str, model: &str) -> bool {
-        self.model_unavailable.lock().iter().any(|((a, m), t)| {
-            a == account_id && m == model && t.elapsed() < MODEL_UNAVAILABLE_TTL
+        self.is_model_unavailable_at(account_id, model, Instant::now())
+    }
+
+    /// [`Self::is_model_unavailable`] 的带时刻版本(测试用它推进时间,不去改标记里的 `Instant`)。
+    fn is_model_unavailable_at(&self, account_id: &str, model: &str, now: Instant) -> bool {
+        let ttl = self.model_unavailable_ttl();
+        self.model_unavailable.lock().iter().any(|((a, key), mark)| {
+            a == account_id && key.covers(model) && mark.remaining(now, ttl).is_some()
         })
+    }
+
+    /// `(账号, 模型)` 上生效标记的剩余秒数(多条都盖住时取最长的);没有生效标记返回 `None`。
+    /// 与 [`Self::is_model_unavailable`] 同一套匹配,供 worker `models/local` 端点逐个模型展示。
+    pub fn model_mark_remaining_secs(&self, account_id: &str, model: &str) -> Option<u64> {
+        self.model_mark_remaining_at(account_id, model, Instant::now()).map(|left| left.as_secs())
+    }
+
+    fn model_mark_remaining_at(&self, account_id: &str, model: &str, now: Instant) -> Option<Duration> {
+        let ttl = self.model_unavailable_ttl();
+        self.model_unavailable
+            .lock()
+            .iter()
+            .filter(|((a, key), _)| a == account_id && key.covers(model))
+            .filter_map(|(_, mark)| mark.remaining(now, ttl))
+            .max()
     }
 
     /// 记一次该模型的**显式**上游过载信号(收到 `Overloaded` 时调用),开启
@@ -4613,6 +4941,23 @@ mod tests {
     }
 
     #[test]
+    fn model_unavailable_ttl_hot_setting() {
+        // 热设置缩短 TTL 后,已存活超过新 TTL 的标记立即失效;下限 60s。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.model_unavailable.lock().insert(
+            ("a".to_string(), MarkKey::Exact("claude-opus-5".to_string())),
+            ModelMark::plain(Instant::now() - Duration::from_secs(600)),
+        );
+        assert!(s.is_model_unavailable("a", "claude-opus-5"), "默认 6h 内仍标记");
+        let cfg = SchedulerConfig { model_unavailable_ttl_secs: 300, ..SchedulerConfig::default() };
+        s.update_tuning(&cfg);
+        assert!(!s.is_model_unavailable("a", "claude-opus-5"), "TTL 改成 300s 后 600s 前的标记已过期");
+        assert!(s.status_snapshot()[0].model_unavailable.is_empty());
+        s.update_tuning(&SchedulerConfig { model_unavailable_ttl_secs: 0, ..SchedulerConfig::default() });
+        assert_eq!(s.model_unavailable_ttl(), Duration::from_secs(60), "下限 60s");
+    }
+
+    #[test]
     fn status_snapshot_mark_ttl_counts_down_and_expired_marks_vanish() {
         // 对抗"剩余时间不递减、过期不消失"(方向写反时两个都破,且范围内的断言抓不住)。
         let s = sched(vec![acct("a", 2, None)]);
@@ -4620,13 +4965,13 @@ mod tests {
             let mut marks = s.model_unavailable.lock();
             // 已存活 TTL-10s → 剩余应 ≈10s。
             marks.insert(
-                ("a".to_string(), "claude-opus-5".to_string()),
-                Instant::now() - (MODEL_UNAVAILABLE_TTL - Duration::from_secs(10)),
+                ("a".to_string(), MarkKey::Exact("claude-opus-5".to_string())),
+                ModelMark::plain(Instant::now() - (MODEL_UNAVAILABLE_TTL - Duration::from_secs(10))),
             );
             // 已过期 → 不得出现在快照。
             marks.insert(
-                ("a".to_string(), "claude-sonnet-5".to_string()),
-                Instant::now() - (MODEL_UNAVAILABLE_TTL + Duration::from_secs(60)),
+                ("a".to_string(), MarkKey::Exact("claude-sonnet-5".to_string())),
+                ModelMark::plain(Instant::now() - (MODEL_UNAVAILABLE_TTL + Duration::from_secs(60))),
             );
         }
         let snap = s.status_snapshot();
@@ -4639,6 +4984,263 @@ mod tests {
             "剩余应≈10s(递减),实际 {}",
             m.remaining_secs
         );
+    }
+
+    /// 独立额度池用完改报的「模型不可用」:带重置时刻 + 池范围。
+    fn pool_quota_err(resets_in_secs: i64) -> gw_core::error::UpstreamError {
+        gw_core::error::UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "Claude/GPT 额度池用完")
+            .with_quota_resets_at(unix_now() + resets_in_secs)
+            .with_unavailable_scope(["claude-", "gpt-oss-"])
+    }
+
+    /// 从现在起过了 `secs` 秒的时刻(只做加法:Instant 减大数在刚开机的机器上会越界)。
+    fn after(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn pool_quota_mark_expires_at_upstream_reset_not_fixed_ttl() {
+        // 2026-12-06 线上:上游说 2h13m 后重置,标记却固定停 6h。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(8000));
+        assert!(s.is_model_unavailable("a", "claude-opus-5-5"));
+        let snap = s.status_snapshot();
+        let m = &snap[0].model_unavailable;
+        assert!(!m.is_empty() && m.iter().all(|x| x.quota && x.prefix), "来自额度池的前缀标记要标出来: {m:?}");
+        let want = 8000 + QUOTA_WINDOW_MARGIN.as_secs();
+        for x in m {
+            assert!((want - 5..=want).contains(&x.remaining_secs), "剩余应≈重置时刻+余量,实际 {}", x.remaining_secs);
+        }
+        // 重置时刻之前一直停着;过了重置时刻 + 余量就恢复(远早于固定 6h)。
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(want - 60)));
+        assert!(
+            !s.is_model_unavailable_at("a", "claude-opus-5-5", after(want + 5)),
+            "到重置时刻就该恢复,不该等满固定存活期"
+        );
+        assert!(s.live_model_marks(after(want + 5)).is_empty());
+        assert!(want + 5 < MODEL_UNAVAILABLE_TTL.as_secs(), "这条用例要求重置时刻早于固定存活期");
+    }
+
+    #[test]
+    fn pool_quota_mark_outlives_fixed_ttl_when_reset_is_later() {
+        // 周额度用完:5 天后才重置,过了固定存活期也不能放回去白撞。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+        let past_ttl = after(MODEL_UNAVAILABLE_TTL.as_secs() + 3600);
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", past_ttl), "重置时刻没到,仍应跳过");
+        let left = s.model_mark_remaining_at("a", "claude-opus-5-5", past_ttl).expect("仍有生效标记");
+        assert!(left > Duration::from_secs(4 * 86_400), "剩余应按重置时刻算,实际 {left:?}");
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(5 * 86_400 + 120)), "过了重置时刻恢复");
+    }
+
+    #[test]
+    fn pool_quota_mark_covers_whole_pool_but_not_other_models() {
+        // opus 撞了额度 → 同池的 sonnet / gpt-oss 一起停;Gemini 与别的号不受影响。
+        let s = sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(3600));
+        for m in ["claude-opus-5-5", "claude-sonnet-5-5-medium", "gpt-oss-120b", "models/Claude-Sonnet-5-5", " claude-opus-5-5-high "] {
+            assert!(s.is_model_unavailable("a", m), "{m} 与 opus 同池,应一起停");
+            assert!(s.model_mark_remaining_secs("a", m).is_some(), "{m}");
+        }
+        for m in ["gemini-4-carbon", "gemini-4-carbon-high", "claudex", "gpt-6-sol", "claude", ""] {
+            assert!(!s.is_model_unavailable("a", m), "{m:?} 不在这个额度池里");
+            assert_eq!(s.model_mark_remaining_secs("a", m), None, "{m:?}");
+        }
+        assert!(!s.is_model_unavailable("b", "claude-opus-5-5"), "别的号不受影响");
+        // 快照里是两条前缀标记,而不是每个模型名一条。
+        let keys: Vec<String> = s.status_snapshot()[0].model_unavailable.iter().map(|m| m.model.clone()).collect();
+        assert_eq!(keys, vec!["claude-*".to_string(), "gpt-oss-*".to_string()]);
+    }
+
+    #[test]
+    fn pool_quota_mark_always_covers_the_requested_model() {
+        // 请求用的是不在池前缀里的别名:另记一条完整模型名,否则会在同一个号上反复撞。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "opus-latest", &pool_quota_err(3600));
+        assert!(s.is_model_unavailable("a", "opus-latest"));
+        assert!(s.is_model_unavailable("a", "claude-sonnet-5-5"));
+        assert!(!s.is_model_unavailable("a", "opus-latest-2"), "完整模型名标记不按前缀匹配");
+        // 别名那条也跟着重置时刻到期,而不是固定存活期。
+        assert!(!s.is_model_unavailable_at("a", "opus-latest", after(3600 + QUOTA_WINDOW_MARGIN.as_secs() + 5)));
+    }
+
+    #[test]
+    fn note_model_unavailable_without_reset_or_scope_equals_plain_mark() {
+        // 普通的「该号没有这个模型」:只停这一个模型名,按固定存活期到期。
+        let ttl = MODEL_UNAVAILABLE_TTL.as_secs();
+        let s = sched(vec![acct("a", 2, None)]);
+        let plain = gw_core::error::UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "INVALID_MODEL_ID");
+        s.note_model_unavailable("a", "claude-opus-5-5", &plain);
+        assert!(s.is_model_unavailable("a", "claude-opus-5-5"));
+        assert!(!s.is_model_unavailable("a", "claude-sonnet-5-5"), "没带范围就只停请求的模型");
+        let m = &s.status_snapshot()[0].model_unavailable[0];
+        assert!(!m.quota && !m.prefix && m.model == "claude-opus-5-5", "{m:?}");
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl - 10)), "固定存活期内仍标记");
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl + 10)), "过了固定存活期失效");
+
+        // 重置时刻远得不像窗口额度(>8 天):不信它,退回固定存活期。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(30 * 86_400));
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl - 10)));
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl + 10)), "离谱的重置时刻按固定存活期处理");
+        assert!(!s.status_snapshot()[0].model_unavailable[0].quota);
+    }
+
+    #[test]
+    fn note_model_unavailable_ignores_other_error_kinds() {
+        // 各失败出口无条件调用:不是 ModelNotAvailable 的报错(哪怕带着范围)不得留下任何标记。
+        let s = sched(vec![acct("a", 2, None)]);
+        let quota = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "x")
+            .with_quota_resets_at(unix_now() + 3600)
+            .with_unavailable_scope(["claude-"]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &quota);
+        s.note_model_unavailable("a", "claude-opus-5-5", &gw_core::error::UpstreamError::new(UpstreamErrorKind::ServerError, "x"));
+        assert!(!s.is_model_unavailable("a", "claude-opus-5-5"));
+        assert!(s.status_snapshot()[0].model_unavailable.is_empty());
+    }
+
+    #[test]
+    fn literal_star_model_name_neither_acts_as_prefix_nor_collides_with_pool_mark() {
+        // 客户端传来的模型名恰好是 `claude-*`:只能精确匹配,不能借此把一整组模型标掉。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.mark_model_unavailable("a", "claude-*");
+        assert!(s.is_model_unavailable("a", "claude-*"));
+        assert!(!s.is_model_unavailable("a", "claude-opus-5-5"));
+
+        // 与真正的额度池前缀标记同时存在,两个顺序都不能互相覆盖。
+        for pool_first in [true, false] {
+            let s = sched(vec![acct("a", 2, None)]);
+            if pool_first {
+                s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+                s.mark_model_unavailable("a", "claude-*");
+            } else {
+                s.mark_model_unavailable("a", "claude-*");
+                s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+            }
+            let past_ttl = after(MODEL_UNAVAILABLE_TTL.as_secs() + 60);
+            assert!(
+                s.is_model_unavailable_at("a", "claude-sonnet-5-5", past_ttl),
+                "额度池标记不能被字面模型名的标记冲掉(pool_first={pool_first})"
+            );
+            assert!(
+                !s.is_model_unavailable_at("a", "claude-*", after(5 * 86_400 + 120)),
+                "两条标记各自到期后都应失效(pool_first={pool_first})"
+            );
+            let snap = s.status_snapshot();
+            let marks = &snap[0].model_unavailable;
+            assert_eq!(marks.iter().filter(|m| m.model == "claude-*" && m.prefix).count(), 1, "{marks:?}");
+            assert_eq!(marks.iter().filter(|m| m.model == "claude-*" && !m.prefix).count(), 1, "{marks:?}");
+        }
+    }
+
+    #[test]
+    fn later_reset_is_not_shortened_by_an_earlier_one() {
+        // 同一个池的两个窗口(5 小时 / 周)的报错乱序到达:保留到期更晚的那条。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+        s.note_model_unavailable("a", "claude-sonnet-5-5", &pool_quota_err(3600));
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(2 * 86_400)), "短窗口的报错不能把周窗口的标记缩短");
+        let left = s.model_mark_remaining_at("a", "claude-opus-5-5", Instant::now()).expect("仍有生效标记");
+        assert!(left > Duration::from_secs(5 * 86_400 - 60), "留下的应是周窗口那条,实际剩余 {left:?}");
+        // 反过来:更晚的重置时刻要能把更早的顶掉。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(3600));
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(2 * 86_400)));
+        // 旧标记已经到期:新标记无条件生效(用带范围的普通标记顶替不了的只是「还活着且更晚」的)。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.model_unavailable.lock().insert(
+            ("a".to_string(), MarkKey::Prefix("claude-".to_string())),
+            ModelMark { at: Instant::now(), until: Some(Instant::now()) },
+        );
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(3600));
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(1800)));
+    }
+
+    #[test]
+    fn explicit_reset_and_fixed_ttl_marks_merge_by_information_not_by_deadline() {
+        let ttl = MODEL_UNAVAILABLE_TTL.as_secs();
+        let margin = QUOTA_WINDOW_MARGIN.as_secs();
+        // 同一个额度池的报错,但上游这次没带重置时刻(只能按固定存活期)。
+        let no_reset = || {
+            gw_core::error::UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "Claude/GPT 额度池用完")
+                .with_unavailable_scope(["claude-", "gpt-oss-"])
+        };
+
+        // 先没时刻(固定 6h),后来上游说 2h 后重置:用明确时刻,不能因为旧标记「到期更晚」就继续停满 6h。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &no_reset());
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(7200));
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(7200 - 60)));
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(7200 + margin + 5)), "应按明确的重置时刻恢复");
+        assert!(s.status_snapshot()[0].model_unavailable.iter().all(|m| m.quota), "快照要显示为额度标记");
+
+        // 已有明确时刻(5 天后),后到一条没带时刻的:不能被改成固定 6h(会提前放回去撞)。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(5 * 86_400));
+        s.note_model_unavailable("a", "claude-opus-5-5", &no_reset());
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl + 3600)), "明确的重置时刻不能被固定存活期顶掉");
+
+        // 已有明确时刻(2h 后),后到一条没带时刻的:也不能被拉长成固定 6h。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(7200));
+        s.note_model_unavailable("a", "claude-opus-5-5", &no_reset());
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(7200 + margin + 5)), "明确的 2h 不能被拉长成 6h");
+
+        // 都没带时刻:后一条照旧生效(与改动前「重新打标即刷新」一致)。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &no_reset());
+        s.note_model_unavailable("a", "claude-opus-5-5", &no_reset());
+        assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl - 10)));
+        assert!(!s.is_model_unavailable_at("a", "claude-opus-5-5", after(ttl + 10)));
+    }
+
+    #[test]
+    fn exact_key_marks_follow_the_same_merge_rule() {
+        // 完整模型名的键与前缀键共用同一套合并规则,这里直接走 Exact 键把四种组合过一遍。
+        let ttl = MODEL_UNAVAILABLE_TTL.as_secs();
+        let margin = QUOTA_WINDOW_MARGIN.as_secs();
+        let left = |s: &AccountScheduler| s.model_mark_remaining_at("a", "m", Instant::now()).map(|d| d.as_secs());
+        let s = sched(vec![acct("a", 2, None)]);
+        // 旧的固定标记已经活了 100s → 再打一次固定标记:刷新回满值(None / None 用新的)。
+        s.model_unavailable.lock().insert(
+            ("a".to_string(), MarkKey::Exact("m".to_string())),
+            ModelMark::plain(Instant::now() - Duration::from_secs(100)),
+        );
+        assert!(left(&s).is_some_and(|x| x <= ttl - 100));
+        s.mark_model_unavailable("a", "m");
+        assert!(left(&s).is_some_and(|x| x > ttl - 5), "固定标记重新打标应刷新,实际 {:?}", left(&s));
+        // 带明确重置时刻(无范围)的报错:顶掉固定标记(None / Some 用新的)。
+        let with_reset = |secs: i64| {
+            gw_core::error::UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "x")
+                .with_quota_resets_at(unix_now() + secs)
+        };
+        s.note_model_unavailable("a", "m", &with_reset(7200));
+        assert!(left(&s).is_some_and(|x| (7200 + margin - 5..=7200 + margin).contains(&x)), "{:?}", left(&s));
+        // 之后的固定标记不能顶掉明确时刻(Some / None 留旧的)。
+        s.mark_model_unavailable("a", "m");
+        assert!(left(&s).is_some_and(|x| x <= 7200 + margin), "{:?}", left(&s));
+        // 更早的明确时刻也顶不掉更晚的;更晚的可以(Some / Some 留较晚的)。
+        s.note_model_unavailable("a", "m", &with_reset(600));
+        assert!(left(&s).is_some_and(|x| x > 7000), "{:?}", left(&s));
+        s.note_model_unavailable("a", "m", &with_reset(4 * 86_400));
+        assert!(left(&s).is_some_and(|x| x > 4 * 86_400 - 5), "{:?}", left(&s));
+        // 旧标记已到期:新标记无条件生效,哪怕它没带时刻。
+        s.model_unavailable.lock().insert(
+            ("a".to_string(), MarkKey::Exact("m".to_string())),
+            ModelMark { at: Instant::now(), until: Some(Instant::now()) },
+        );
+        assert_eq!(left(&s), None);
+        s.mark_model_unavailable("a", "m");
+        assert!(left(&s).is_some_and(|x| x > ttl - 5));
+    }
+
+    #[test]
+    fn reset_account_clears_pool_quota_marks() {
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(3600));
+        assert!(s.reset_account("a"));
+        assert!(!s.is_model_unavailable("a", "claude-sonnet-5-5"), "救号要连额度池标记一起清");
     }
 
     #[test]
@@ -7199,7 +7801,7 @@ mod tests {
         const ALL: &[K] = &[
             K::TokenInvalid, K::RateLimited, K::TemporarilyBlocked, K::QuotaExhausted,
             K::Network, K::ServerError, K::Overloaded, K::BadRequest,
-            K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::Other,
+            K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::SignatureInvalid, K::Other,
         ];
         for &kind in ALL {
             // 两个号:避免单号被禁时"全灭自愈"重置计数,掩盖真实惩罚行为。
@@ -8643,5 +9245,196 @@ mod tests {
             assert_eq!(e.inflight.lock().len(), 0);
             assert_eq!(e.ci_waiters.load(std::sync::atomic::Ordering::Relaxed), 0);
         }
+    }
+
+    // ── 2026-12-11:agy 用最优控制调度 + 每号会话上限 ──
+
+    fn agy_sched(accounts: Vec<Arc<Account>>, cap: u32) -> AccountScheduler {
+        let cfg = SchedulerConfig {
+            cost_index_start_spacing_ms: 0,
+            agy_max_active_threads: cap,
+            ..SchedulerConfig::default()
+        };
+        AccountScheduler::new(accounts, &cfg).with_cost_index_model(ci_class, ci::CostModel::AGY)
+    }
+
+    /// a 上挂 h1/h2、b 上挂 h3/h4,都在 10 分钟内说过话(上限按这个数)。
+    fn agy_seed_threads(s: &AccountScheduler) {
+        let now = Instant::now();
+        let mut st = s.ci.lock();
+        for (t, a) in [("h1", "a"), ("h2", "a"), ("h3", "b"), ("h4", "b")] {
+            st.touch(t, a, now, None, now);
+        }
+        st.age_for_test(Duration::from_secs(31));
+        st.maybe_sweep(Instant::now(), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn agy_thread_cap_blocks_new_threads_but_lets_existing_threads_home() {
+        let s = agy_sched(vec![acct("a", 4, None), acct("b", 4, None)], 2);
+        agy_seed_threads(&s);
+        assert!(matches!(ci_pick(&s, &hints("n1", 50_000), false), CiPick::ThreadCapFull), "两个号都满 2 个会话,新会话进不来");
+        let CiPick::Lease(l) = ci_pick(&s, &hints("h1", 50_000), false) else { panic!("老会话回家不受上限限制") };
+        assert_eq!(l.account_id(), "a");
+        drop(l);
+        let snap = s.status_snapshot();
+        assert!(snap.iter().all(|x| x.active_threads == 2), "快照报每号活跃会话数: {:?}", snap.iter().map(|x| x.active_threads).collect::<Vec<_>>());
+        // 上限热调大到 3:新会话可以进了,且计入新家。
+        s.update_tuning(&SchedulerConfig { cost_index_start_spacing_ms: 0, agy_max_active_threads: 3, ..SchedulerConfig::default() });
+        let CiPick::Lease(l) = ci_pick(&s, &hints("n1", 50_000), false) else { panic!("上限调大后应能进") };
+        assert_eq!(s.ci.lock().active_threads(l.account_id()), 3);
+        drop(l);
+        // 上限 0 = 不限。
+        s.update_tuning(&SchedulerConfig { cost_index_start_spacing_ms: 0, agy_max_active_threads: 0, ..SchedulerConfig::default() });
+        assert!(matches!(ci_pick(&s, &hints("n2", 50_000), false), CiPick::Lease(_)));
+    }
+
+    #[tokio::test]
+    async fn agy_thread_cap_queues_then_reports_busy_without_legacy_fallback() {
+        let s = agy_sched(vec![acct("a", 4, None), acct("b", 4, None)], 2);
+        agy_seed_threads(&s);
+        let h = PickHints { pin_key: Some("n1"), input_tokens_est: 10_000, ci_wait_deadline: Some(Instant::now() + Duration::from_millis(300)) };
+        let r = s.acquire_with_hints(Some("n1"), &h, |_| true, None, true, None).await;
+        assert_eq!(r.err(), Some(AcquireError::ThreadCapFull));
+        let q = s.queue_stats();
+        assert!(q.ci_thread_cap_waits >= 1, "先排队再报繁忙");
+        assert_eq!(q.ci_thread_cap_rejects, 1);
+        assert_eq!(q.ci_fallbacks, 0, "不退回不认上限的旧版循环");
+        assert_eq!(AcquireError::ThreadCapFull.client_message(), "Gemini 号池繁忙,请稍后重试");
+    }
+
+    #[test]
+    fn kiro_ignores_agy_thread_cap() {
+        let s = ci_sched_with(vec![acct("a", 4, None), acct("b", 4, None)], |c| c.agy_max_active_threads = 1);
+        agy_seed_threads(&s);
+        assert!(matches!(ci_pick(&s, &hints("n1", 50_000), false), CiPick::Lease(_)), "Kiro 设了也不生效");
+    }
+
+    /// 与 `ci_busy_warm_account_big_context_waits_small_context_moves` 对照:Kiro 下 3 万上下文
+    /// 会直接换冷号;agy 计了换号代价,热号忙时等它,新会话照常立刻去空闲号。
+    #[test]
+    fn agy_busy_home_small_context_waits_instead_of_hopping() {
+        let s = agy_sched(vec![acct("a", 1, None), acct("b", 1, None)], 0);
+        ci_fast_dmed(&s);
+        let held = s.try_lease("a").unwrap();
+        {
+            let now = Instant::now();
+            s.ci.lock().touch("t1", "a", now, None, now);
+        }
+        match ci_pick(&s, &hints("t1", 30_000), false) {
+            CiPick::Wait(d, _) => assert!(d <= ci::WAIT_SLICE && !d.is_zero()),
+            _ => panic!("agy 老会话应等热号,不换号"),
+        }
+        let CiPick::Lease(l) = ci_pick(&s, &hints("fresh", 30_000), false) else { panic!("新会话不付换号代价") };
+        assert_eq!(l.account_id(), "b");
+        drop((l, held));
+    }
+
+    // ── Kimi 审查修正(12-11):上限只豁免「此刻计在该号名下」的会话;按当前时刻现算;只在真被上限挡时报会话满 ──
+
+    #[test]
+    fn agy_dormant_thread_returning_to_full_home_is_capped() {
+        let s = agy_sched(vec![acct("a", 4, None), acct("b", 4, None)], 2);
+        {
+            let now = Instant::now();
+            let mut st = s.ci.lock();
+            st.touch("d1", "a", now, None, now); // d1 在 a 上说过话
+            st.age_for_test(Duration::from_secs(660)); // 安静 11 分钟:已出活跃期,仍在 30 分钟记忆里
+            let now = Instant::now();
+            for (t, a) in [("h1", "a"), ("h2", "a"), ("h3", "b"), ("h4", "b")] {
+                st.touch(t, a, now, None, now);
+            }
+        }
+        assert!(matches!(ci_pick(&s, &hints("d1", 50_000), false), CiPick::ThreadCapFull), "回来算新增会话,a、b 都满");
+        assert!(matches!(ci_pick(&s, &hints("h1", 50_000), false), CiPick::Lease(_)), "此刻计在 a 名下的照常回家");
+    }
+
+    #[test]
+    fn agy_thread_moving_off_unavailable_home_cannot_overfill_previous_account() {
+        let s = agy_sched(vec![acct("a", 4, None), acct("b", 4, None)], 2);
+        {
+            let now = Instant::now();
+            let mut st = s.ci.lock();
+            st.touch("m", "b", now, None, now); // m 先在 b 跑过
+            st.age_for_test(Duration::from_secs(60));
+            let now = Instant::now();
+            st.touch("m", "a", now, None, now); // 现在的家是 a
+            for (t, a) in [("h3", "b"), ("h4", "b")] {
+                st.touch(t, a, now, None, now);
+            }
+        }
+        // a 不可用(额度用完等):m 只能去 b,而 b 已满 2 个、m 不计在 b 名下。
+        let pick = s.select_ci(&hints("m", 50_000), &|acc: &Account| acc.account_id != "a", None, Instant::now(), false);
+        assert!(matches!(pick, CiPick::ThreadCapFull), "搬去以前跑过的号也受上限");
+    }
+
+    #[test]
+    fn agy_expired_threads_free_slots_without_waiting_for_sweep() {
+        let s = agy_sched(vec![acct("a", 4, None)], 2);
+        let t0 = Instant::now();
+        {
+            let mut st = s.ci.lock();
+            let seen = t0.checked_sub(Duration::from_secs(590)).unwrap();
+            st.touch("h1", "a", seen, None, seen);
+            st.touch("h2", "a", seen, None, seen);
+        }
+        assert!(matches!(s.select_ci(&hints("n1", 50_000), &|_| true, None, t0, false), CiPick::ThreadCapFull));
+        // 15 秒后两个会话都过了 10 分钟活跃期;30 秒一次的清扫还没到,准入照样立刻放行。
+        let later = t0 + Duration::from_secs(15);
+        assert!(matches!(s.select_ci(&hints("n1", 50_000), &|_| true, None, later, false), CiPick::Lease(_)));
+    }
+
+    #[test]
+    fn agy_plain_busy_without_cap_pressure_is_not_reported_as_cap_full() {
+        let s = agy_sched(vec![acct("a", 1, None)], 8);
+        let held = s.try_lease("a").unwrap();
+        {
+            let now = Instant::now();
+            s.ci.lock().touch("t1", "a", now, None, now);
+        }
+        // 等待预算已尽、唯一的号并发满,但会话数远没到上限:是普通的忙,照旧退回旧版。
+        assert!(matches!(ci_pick(&s, &hints("t1", 50_000), true), CiPick::Exhausted));
+        drop(held);
+    }
+
+    // ── 12-11:每号会话上限可按号热调(账号 extra `max_active_threads`)──
+
+    fn cap_acct(id: &str, concurrency: u32, cap: u64) -> Arc<Account> {
+        let mut a = (*acct(id, concurrency, None)).clone();
+        a.extra.insert(MAX_ACTIVE_THREADS_KEY.to_string(), serde_json::json!(cap));
+        Arc::new(a)
+    }
+
+    #[test]
+    fn agy_account_extra_overrides_global_thread_cap() {
+        // 全局默认 10,a 单独限 1:a 已有 1 个会话就不再接新会话,新会话去 b。
+        let s = agy_sched(vec![cap_acct("a", 4, 1), acct("b", 4, None)], 10);
+        {
+            let now = Instant::now();
+            s.ci.lock().touch("h1", "a", now, None, now);
+        }
+        let CiPick::Lease(l) = ci_pick(&s, &hints("n1", 50_000), false) else { panic!() };
+        assert_eq!(l.account_id(), "b");
+        drop(l);
+        let snap = s.status_snapshot();
+        let cap_of = |id: &str| snap.iter().find(|x| x.account_id == id).unwrap().thread_cap;
+        assert_eq!((cap_of("a"), cap_of("b")), (1, 10), "快照报每号生效上限");
+        // 热调:sync 进来 a 的新 extra(上限 0 = 该号不限),全局即使只有 1 也照样放行。
+        s.update_tuning(&SchedulerConfig { cost_index_start_spacing_ms: 0, agy_max_active_threads: 1, ..SchedulerConfig::default() });
+        s.update_account(cap_acct("a", 4, 0));
+        s.update_account(cap_acct("b", 4, 0));
+        let CiPick::Lease(l) = ci_pick(&s, &hints("n2", 50_000), false) else { panic!("extra 上限 0 = 该号不限") };
+        drop(l);
+    }
+
+    #[test]
+    fn kiro_ignores_account_thread_cap() {
+        let s = ci_sched(vec![cap_acct("a", 4, 1)]);
+        {
+            let now = Instant::now();
+            s.ci.lock().touch("h1", "a", now, None, now);
+        }
+        assert!(matches!(ci_pick(&s, &hints("n1", 50_000), false), CiPick::Lease(_)), "Kiro 不认账号上限");
+        assert_eq!(s.status_snapshot()[0].thread_cap, 0);
     }
 }

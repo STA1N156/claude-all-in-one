@@ -373,6 +373,10 @@ fn assistant_items(message: &AssistantMessage) -> Vec<ResponseInput> {
 /// - 签名思考 → `{"reasoningText":{"text":…,"signature":…}}`;客户端只回放 text 与 signature
 ///   都非空的思考(`K$s`),缺一个就整条不发;
 /// - redacted → `{"redactedContent":"<base64>"}`(caio 存的就是 base64 原文)。
+pub(crate) fn replays_reasoning(reasoning: &ReasoningContent) -> bool {
+    reasoning_item(reasoning).is_some()
+}
+
 fn reasoning_item(reasoning: &ReasoningContent) -> Option<ResponseInput> {
     let encrypted_content = match reasoning {
         ReasoningContent::ReasoningText { reasoning_text } => {

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// 排空结束后等 usage/请求日志等异步落库收尾的上限(与刷新任务分开计)。
+const SHUTDOWN_PENDING_WRITES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 排空结束后等在途刷新任务的上限:刷新任务总时长有硬上限,按它等就一定等得到
+/// (多留 5 秒给落库)。容器 `stop_grace_period` 要大于「排空 + 本等待 + 兜底落库」。
+const SHUTDOWN_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(
+    refresh_flight::REFRESH_TASK_HARD_TIMEOUT.as_secs() + 5,
+);
+
 pub async fn run(
     instance: u32,
     instances_path: &Path,
@@ -119,10 +127,12 @@ pub async fn run(
     // 全量 503 的状态,而它原本的唯一痕迹是一行启动日志 —— 事后没人翻得到。
     let mut initial_settings_error = String::new();
     let mut initial_settings_unknown: Vec<String> = Vec::new();
-    let initial_default_proxy: Option<String> = match store
-        .as_ref()
-        .and_then(|s| s.get_settings().ok().flatten())
-    {
+    // 只读**一次**设置:读取结果同时决定 overlay 与「拒答证据能否清理」(两次读之间可能
+    // 一成一败,Kimi 第三轮审查)。Ok(None) = 库里没有 overlay,也算读取成功。
+    let settings_read = store.as_ref().map(|s| s.get_settings());
+    let settings_read_ok = matches!(settings_read, Some(Ok(_)));
+    let mut refusal_cfg_applied = false;
+    let initial_default_proxy: Option<String> = match settings_read.and_then(|r| r.ok().flatten()) {
         Some(json) => match serde_json::from_str::<gw_core::config::SystemSettings>(&json) {
             Ok(s) => {
                 if !s.unknown.is_empty() {
@@ -189,14 +199,21 @@ pub async fn run(
             tracing::error!("批量任务拦截配置启动初载失败,本进程沿用内置默认(observe): {e}");
         }
         // 拒答记忆:同理启动即载入。
-        if let Err(e) = gates::refusal_guard::set_config(&effective_system.refusal_guard) {
-            tracing::error!("拒答记忆配置启动初载失败,本进程沿用内置默认(observe): {e}");
+        match gates::refusal_guard::set_config(&effective_system.refusal_guard) {
+            Ok(()) => refusal_cfg_applied = true,
+            Err(e) => tracing::error!("拒答记忆配置启动初载失败,本进程沿用内置默认(observe): {e}"),
         }
         // 号池熔断:同理启动即载入。
         if let Err(e) = super::pool_breaker::set_config(&effective_system.pool_breaker) {
             tracing::error!("号池熔断配置启动初载失败,本进程沿用内置默认(enforce): {e}");
         }
     }
+    // 拒答证据启动清理:必须在拒答配置初载之后(保留期 / 总量上限是热设置),且只在
+    // 确认拿到了有效配置时才删 —— 库打不开 / 设置读不出 / 解析失败 / 应用失败时都跳过。
+    if settings_read_ok && initial_settings_error.is_empty() && refusal_cfg_applied {
+        super::gates::refusal_evidence::confirm_config();
+    }
+    super::gates::refusal_evidence::startup_purge();
 
     // Fix6: For dario workers, filter out accounts that fail validate_account
     // (missing access_token + refresh_token) before they enter the scheduler.
@@ -319,13 +336,17 @@ pub async fn run(
     // 可对单个 worker 急停(重启该 worker 生效),不改设置里的选择。
     let scheduler = if cost_index_allowed(provider.as_ref()) {
         let pricing = provider.clone();
-        scheduler.with_cost_index(move |a| {
-            if pricing.enterprise_priced(a) {
-                cost_index::PriceClass::Enterprise
-            } else {
-                cost_index::PriceClass::Personal
-            }
-        })
+        let model = cost_index::CostModel::of(provider.cost_model());
+        scheduler.with_cost_index_model(
+            move |a| {
+                if pricing.enterprise_priced(a) {
+                    cost_index::PriceClass::Enterprise
+                } else {
+                    cost_index::PriceClass::Personal
+                }
+            },
+            model,
+        )
     } else {
         scheduler
     };
@@ -339,6 +360,7 @@ pub async fn run(
     tracing::info!(
         cost_index_capable = scheduler.cost_index_capable(),
         algorithm = scheduler.active_algorithm(),
+        cost_model = ?provider.cost_model(),
         "调度器就绪"
     );
     if lifecycle_enabled {
@@ -359,6 +381,7 @@ pub async fn run(
             rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: store.clone(),
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -519,7 +542,11 @@ pub async fn run(
                         };
                         // 拒答记忆:同一条原则(失败保留上一份 + 说出来)。不清记账状态。
                         let apply_err = match gates::refusal_guard::set_config(&eff.refusal_guard) {
-                            Ok(()) => apply_err,
+                            Ok(()) => {
+                                // 轮询成功应用 = 有效配置已确认,证据周期清理从此可以删。
+                                gates::refusal_evidence::confirm_config();
+                                apply_err
+                            }
                             Err(e) => {
                                 tracing::error!("拒答记忆配置未应用(沿用上一份有效值): {e}");
                                 let msg = format!("拒答记忆未应用: {e}");
@@ -549,11 +576,9 @@ pub async fn run(
         });
     }
 
-    // static_flow 式后台配额轮询:worker 自身每 240–300s(带抖动)兜底刷新一遍账号配额,
-    // **不依赖 /health 被打**。目的:① 复刻真实 Kiro IDE 每 ~5min 一次 getUsageLimits 的
-    // ambient 流量(防封——纯反代账号在两次聊天间对上游静默是最易被审计的指纹);② 让配额
-    // 面板在无人看 dashboard 时也保持新鲜。被 /health(60s TTL)刚刷过的账号本轮自动跳过,
-    // 不产生双倍流量;上游并发仍受 quota_sem(3)节流。
+    // 后台额度轮询按账号活跃度分档，健康检查只读最近一次快照。
+    // 停用账号跳过额度查询，按更长间隔维护凭据。
+    // 上游并发仍受 quota_sem(3)节流。
     //
     // 启停:**始终 spawn**,每轮读 `scheduler.quota_poll_enabled()` 热开关(经 SchedulerConfig
     // + 30s settings overlay 热生效——设置面板可即时启停,无需重启;对抗审查 Architect#5/
@@ -578,8 +603,15 @@ pub async fn run(
         tracing::info!(
             min = QUOTA_POLL_MIN_SECS,
             max = QUOTA_POLL_MAX_SECS,
-            "后台配额轮询已就绪(static_flow 式 ambient getUsageLimits;启停经设置面板热控)"
+            "后台配额轮询已就绪(启停经设置面板热控)"
         );
+    }
+
+    // 被动额度 provider(agy)的定时主动刷新:每个号错峰排期、到点单独触发(2026-12-11)。
+    // 上面的轮询对它们只读快照;这里才会真正拉起进程查一次。provider 关闭时什么都不排。
+    if state.provider.quota_is_passive() {
+        state.spawn_quota_refresh_scheduler(std::time::Duration::from_secs(QUOTA_POLL_WARMUP_SECS));
+        tracing::info!("被动额度定时刷新已就绪(每号错峰排期,间隔由 provider 决定)");
     }
 
     // 启动预热:缺订阅档位的账号后台拉一次配额(getUsageLimits 只读,安全;quick 例外,
@@ -668,18 +700,42 @@ pub async fn run(
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&wcfg.listen).await?;
+    // 停机时序(2026-12-07 重启丢凭据审查):
+    // 1. 收到信号**立刻**停止接新连接(graceful future 马上完成),不再放进会触发新刷新的请求;
+    // 2. 同时在后台先落库一次脏凭据(登记进 pending_writes):排空可能比容器停机宽限期还长,
+    //    不能等排空完才落库;
+    // 3. 排空在途流式响应;期间完成的刷新在刷新任务里自己落库;
+    // 4. 刷新任务表封口(配额轮询等后台任务此后不能再起新刷新),再按刷新任务总上限
+    //    等在途刷新——包括客户端已断开、但还在后台等上游
+    //    响应的刷新(见 `refresh_flight`),否则进程退出会把它们连同新 RT 一起掐掉;
+    //    再等 usage 等普通异步落库;
+    // 5. 最后兜底再落库一次。
+    let shutdown_state = state.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(crate::shutdown_signal("worker"))
+        .with_graceful_shutdown(async move {
+            crate::shutdown_signal("worker").await;
+            if let Some(store) = shutdown_state.store.clone() {
+                let in_flight = shutdown_state.pending_writes.enter();
+                let st = shutdown_state.clone();
+                tokio::spawn(async move {
+                    let _in_flight = in_flight;
+                    flush_dirty_extras(&st.scheduler, &store, &st.refresh_locks, "停机信号").await;
+                });
+            }
+        })
         .await?;
 
-    // 排空后先等 Drop 里 detach 的 usage/quota 落库任务收尾(graceful shutdown 只等
-    // 响应体,不等这些 spawn 任务;5s 上限防极端卡死)。
-    if !state
-        .pending_writes
-        .wait_idle(std::time::Duration::from_secs(5))
-        .await
-    {
-        tracing::warn!("停机:5s 内仍有 usage 落库任务未完成,最后一批记录可能丢失");
+    if !state.refresh_flights.close_and_wait(SHUTDOWN_REFRESH_WAIT).await {
+        tracing::warn!(
+            wait_secs = SHUTDOWN_REFRESH_WAIT.as_secs(),
+            "停机:仍有凭证刷新任务未完成,新凭据可能丢失"
+        );
+    }
+    if !state.pending_writes.wait_idle(SHUTDOWN_PENDING_WRITES_WAIT).await {
+        tracing::warn!(
+            wait_secs = SHUTDOWN_PENDING_WRITES_WAIT.as_secs(),
+            "停机:仍有 usage 落库任务未完成,最后一批记录可能丢失"
+        );
     }
     // 最后机会落盘脏 extra:30s 重试循环随进程退出被 drop,「刷新成功但 DB 回写
     // 失败」的 rolling token 若不在此落盘,退出即丢(账号下次只能拿旧 token 刷新,

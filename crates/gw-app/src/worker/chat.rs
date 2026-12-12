@@ -46,8 +46,8 @@ pub(super) fn parse_group_header(headers: &HeaderMap) -> Result<Option<String>, 
     Ok(Some(name.to_string()))
 }
 
-/// 该 provider 的 worker 是否赋予最优控制调度能力:只给 kiro(计费模型只在 Kiro 上标定过),
-/// 且未被环境变量急停。
+/// 该 provider 的 worker 是否赋予最优控制调度能力:只给标定过计价模型的上游(kiro;
+/// 2026-12-11 起 agy,见 `cost_index::CostModel`),且未被环境变量急停。
 pub(super) fn cost_index_allowed(provider: &dyn Provider) -> bool {
     provider.cost_index_capable() && cost_index_env_enabled()
 }
@@ -540,7 +540,10 @@ pub(super) async fn handle_chat(
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(account = %account_id, kind = ?e.kind, "凭证刷新失败: {e}");
-                st.scheduler.report_upstream_failure(&account_id, &e, suspend_gen);
+                // 本地等待超时(刷新还在后台跑)等连带失败不是账号故障,不计入账号健康。
+                if !e.collateral_failure {
+                    st.scheduler.report_upstream_failure(&account_id, &e, suspend_gen);
+                }
                 drop(lease);
                 if !e.kind.worth_switching_account()
                     || retry_started.elapsed() >= RETRY_DEADLINE
@@ -781,6 +784,9 @@ pub(super) async fn handle_chat(
                                 if !e2.collateral_failure {
                                     st.scheduler.report_upstream_failure(&account_id, &e2, suspend_gen);
                                 }
+                                // 刷新后重试才报「模型不可用」也要登记:下面会换号重试,不登记的话
+                                // 亲和可能把同一个号再选回来(switch_cap 对这类错误放宽到全组)。
+                                st.scheduler.note_model_unavailable(&account_id, &req.model, &e2);
                                 drop(lease);
                                 if e2.delivery.may_have_executed()
                                     || !e2.kind.worth_switching_account()
@@ -796,7 +802,10 @@ pub(super) async fn handle_chat(
                     Err(re) => {
                         // 刷新失败:invalid_grant→永久禁用;transient→换号重试。
                         tracing::warn!(account = %account_id, kind = ?re.kind, "同号刷新失败: {re}");
-                        st.scheduler.report_upstream_failure(&account_id, &re, suspend_gen);
+                        // 本地等待超时(刷新还在后台跑)等连带失败不是账号故障,不计入账号健康。
+                        if !re.collateral_failure {
+                            st.scheduler.report_upstream_failure(&account_id, &re, suspend_gen);
+                        }
                         drop(lease);
                         if !re.kind.worth_switching_account()
                             || retry_started.elapsed() >= RETRY_DEADLINE
@@ -817,8 +826,9 @@ pub(super) async fn handle_chat(
                 }
                 // 该号对本模型不可用(INVALID_MODEL_ID):记 (号,模型) 不可用,后续选号跳过它、
                 // 路由到有该模型的号(该号**不禁用**,仍服务其它模型)。
+                // 独立额度池用完改报的(带重置时刻 / 池范围)按上游给的时刻、整池登记,见 note_model_unavailable。
                 if kind == UpstreamErrorKind::ModelNotAvailable {
-                    st.scheduler.mark_model_unavailable(&account_id, &req.model);
+                    st.scheduler.note_model_unavailable(&account_id, &req.model, &e);
                 }
                 drop(lease);
                 if !kind.worth_switching_account()
@@ -878,6 +888,11 @@ pub(super) fn fail_pre_first_byte(
     if report_failure && should_report_inference_failure(st.provider.as_ref(), account, e) {
         st.scheduler.report_upstream_failure(lease.account_id(), e, lease.suspend_gen);
     }
+    // 流式请求的「模型不可用」多半从这里出去(正文形态的限制提示在流开头才认得出来):
+    // 同样要记 (号,模型) 不可用,否则这个号会被一直派到同一个模型上(12-06 八个号反复撞)。
+    // 不看 report_failure:零产出流也要登记。不是 ModelNotAvailable 时是空操作;
+    // 额度池范围 / 重置时刻(agy)由 note_model_unavailable 一并处理。
+    st.scheduler.note_model_unavailable(lease.account_id(), &req.model, e);
     if let (Some(sink), Some(u)) = (st.usage_sink.clone(), usage.clone()) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let guard = st.pending_writes.enter();

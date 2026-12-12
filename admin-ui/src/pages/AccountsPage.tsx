@@ -42,6 +42,7 @@ import {
   countAccountHealth,
   matchesAccountHealth,
   matchesAccountStatus,
+  isFreeTier,
   matchesTierFilter,
   mergeRuntimeByAccount,
   providerTabLabel,
@@ -101,6 +102,14 @@ export default function AccountsPage() {
     } catch {}
     return 'created_desc'
   })
+  // 「隐藏 FREE 号」同样只存本机。
+  const [hideFree, setHideFree] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('caioAccountsHideFree') === '1' } catch { return false }
+  })
+  const handleHideFreeChange = (value: boolean) => {
+    try { window.localStorage.setItem('caioAccountsHideFree', value ? '1' : '0') } catch {}
+    setHideFree(value)
+  }
   const handleSortChange = (key: AccountSortKey) => {
     try { window.localStorage.setItem('caioAccountsSort', key) } catch {}
     setSortKey(key)
@@ -136,8 +145,11 @@ export default function AccountsPage() {
     [accountsQuery.data, providerFilter],
   )
   const tierRows = useMemo(
-    () => providerRows.filter((row) => matchesTierFilter(row, runtimeByAccount.get(row.account_id), tierFilter)),
-    [providerRows, runtimeByAccount, tierFilter],
+    () => providerRows.filter((row) => {
+      const runtime = runtimeByAccount.get(row.account_id)
+      return matchesTierFilter(row, runtime, tierFilter) && !(hideFree && isFreeTier(row, runtime))
+    }),
+    [providerRows, runtimeByAccount, tierFilter, hideFree],
   )
   const healthCounts = useMemo(
     () => countAccountHealth(tierRows, runtimeByAccount, runtimeState, {
@@ -217,6 +229,7 @@ export default function AccountsPage() {
     }
     activeFilters.push(`${t('filter.status')}：${statusLabels[statusFilter]}`)
   }
+  if (hideFree) activeFilters.push(t('filter.hideFree'))
   if (!runtimeFiltersPaused && concurrencyFilter !== 'all') {
     activeFilters.push(`${t('table.concurrency')}：${t(concurrencyFilter === 'full' ? 'accounts.health.full' : 'accounts.health.concurrencyAnomaly')}`)
   }
@@ -225,6 +238,7 @@ export default function AccountsPage() {
     setStatusFilter('all')
     setConcurrencyFilter('all')
     setTierFilter('all')
+    handleHideFreeChange(false)
   }
   const filteredEmpty = (accountsQuery.data?.length ?? 0) > 0 && filteredRows.length === 0 && activeFilters.length > 0
     ? (
@@ -241,7 +255,7 @@ export default function AccountsPage() {
   // 任一筛选/排序变化时重置到第 1 页
   useEffect(() => {
     setPage(1)
-  }, [statusFilter, providerFilter, tierFilter, concurrencyFilter, sortKey, pageSize])
+  }, [statusFilter, providerFilter, tierFilter, concurrencyFilter, sortKey, pageSize, hideFree])
 
   // 页码在渲染期钳到有效范围(不写回 state):筛选变化或 15s 运行态轮询令结果集缩小时,
   // 避免停留在越界的空白页(审查 H1/M1)。故意不走 setPage——否则每次运行态轮询都会把
@@ -531,6 +545,8 @@ export default function AccountsPage() {
         sortKey={sortKey}
         onSortChange={handleSortChange}
         statusDisabled={runtimeFiltersPaused}
+        hideFree={hideFree}
+        onHideFreeChange={handleHideFreeChange}
       />
 
       <AccountsTable

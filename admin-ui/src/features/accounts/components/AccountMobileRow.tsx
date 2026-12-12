@@ -44,7 +44,7 @@ type BadgeVariant = 'default' | 'success' | 'warning' | 'destructive' | 'muted'
 function tierVariant(tier: string): BadgeVariant {
   if (tier === 'FREE') return 'destructive'
   if (tier === 'ULTRA') return 'default'
-  if (['PRO', 'PRO LITE', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS'].includes(tier)) return 'success'
+  if (['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT'].includes(tier)) return 'success'
   return 'muted'
 }
 

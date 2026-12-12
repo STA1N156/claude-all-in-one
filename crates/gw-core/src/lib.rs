@@ -67,6 +67,6 @@ pub use account::{Account, FieldSpec, FieldType};
 pub use error::{UpstreamError, UpstreamErrorKind};
 pub use model::{MachineIdentity, ModelInfo};
 pub use provider::{
-    CallCtx, ChatRequest, ChatStream, ChatUsage, Provider, SseEvent, StreamItem,
+    CallCtx, ChatRequest, ChatStream, ChatUsage, CostModelKind, Provider, SseEvent, StreamItem,
 };
 pub use routing::RoutingContext;

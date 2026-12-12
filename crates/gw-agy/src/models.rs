@@ -39,9 +39,19 @@ pub const AGY_CONTEXT_LIMIT_TOKENS: u64 = 240_000;
 /// 取 450k(11-16 用户定,比 512k 留足余量给 agy 自己的系统提示与工具定义)。
 pub const AGY_GEMINI4_CONTEXT_LIMIT_TOKENS: u64 = 450_000;
 
+/// 与 gemini-4 同档(对外 450k / 拦截 500k)的模型族。
+///
+/// Claude(2026-12-05 加,用户定「和 gemini 一样」):此前落到默认 240k/250k,客户反馈「agy Claude 上下文只有 250k」。
+/// 谷歌给 agy 的 Claude 目录是 1M 窗口(实验 `CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k`,
+/// 官方 agy 到 840k 才自己压缩);wire2 不做服务端压缩,超了照样 400 让客户端自己压缩。
+fn uses_gemini4_tier(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gemini-4") || m.starts_with("claude-")
+}
+
 /// 某模型(客户端名或上游名均可)在本通道的上下文硬上限。
 pub fn context_limit_for(model: &str) -> u64 {
-    if model.trim().to_ascii_lowercase().starts_with("gemini-4") {
+    if uses_gemini4_tier(model) {
         AGY_GEMINI4_CONTEXT_LIMIT_TOKENS
     } else {
         AGY_CONTEXT_LIMIT_TOKENS
@@ -55,12 +65,12 @@ pub fn context_limit_for(model: &str) -> u64 {
 /// 校准后的预测值,不是本地估算。
 pub const AGY_GEMINI4_UPSTREAM_LIMIT_TOKENS: u64 = 500_000;
 
-/// 其他模型(3.8 Flash 等,agy 在 256000 压缩)按谷歌实际 token 计的拦截线。
+/// 其他模型(3.8 Flash、GPT-OSS 等,agy 在 256000 压缩)按谷歌实际 token 计的拦截线(Claude 已归 gemini-4 档,见 `uses_gemini4_tier`)。
 pub const AGY_UPSTREAM_LIMIT_TOKENS: u64 = 250_000;
 
 /// 某模型按「谷歌实际 input token」计的拦截线(网关硬拦用这个)。
 pub fn upstream_context_limit_for(model: &str) -> u64 {
-    if model.trim().to_ascii_lowercase().starts_with("gemini-4") {
+    if uses_gemini4_tier(model) {
         AGY_GEMINI4_UPSTREAM_LIMIT_TOKENS
     } else {
         AGY_UPSTREAM_LIMIT_TOKENS
@@ -81,11 +91,7 @@ pub fn context_too_long_message(estimated_tokens: u64, limit: u64) -> String {
 
 /// 默认暴露的 Gemini 模型列表(底座置顶 + Gemini 4 Ultra 系列)。
 pub const DEFAULT_GEMINI_MODELS: &[&str] = &[
-    // Gemini 3.8 Flash (Pro + Ultra 通用底座)
-    "gemini-3.8-flash",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
+    // Gemini 3.8 Flash 已下架(2026-12-05:号目录只剩 gemini-3.8-flash-tiered,网关恒 503;用户定取消),不再对外列出。
     // Gemini 4 Carbon (Ultra)
     "gemini-4-carbon",
     "gemini-4-carbon-high",
@@ -129,7 +135,7 @@ const FAMILY_ALIASES: &[(&str, &str)] = &[
 /// 2026-11-21 用户要求接入。先只给显式开了 [`AGY_CLAUDE_FLAG`] 的号用(官方 agy 与 agy-wire
 /// 驱动都行);其余号一律不接,
 /// 对外 `/v1/models` 也不列(除非 `agy_extra_models` 热配置显式加了)。
-const NON_GEMINI_PREFIXES: &[&str] = &["claude-", "gpt-oss-"];
+pub(crate) const NON_GEMINI_PREFIXES: &[&str] = &["claude-", "gpt-oss-"];
 
 /// 账号级开关:`extra.agy_claude = true` 才接 Claude / GPT-OSS。
 pub const AGY_CLAUDE_FLAG: &str = "agy_claude";
@@ -144,7 +150,7 @@ pub fn is_non_gemini_model(norm_model: &str) -> bool {
 /// 2026-11-21:agy 1.5.13 静态分析确认 Pro 号上的 Claude / GPT-OSS 仍走 cloudcode 的 Gemini 报文
 /// (同端点、同外壳,只差模型 ID、labels、maxOutputTokens 与 thinking 字段),agy-wire 已按目录补齐,
 /// 不再限定官方 agy。agy-wire 必须是带 Claude 支持的版本(目录解析 apiProvider / thinkingBudget)。
-fn account_claude_enabled(account: &Account) -> bool {
+pub(crate) fn account_claude_enabled(account: &Account) -> bool {
     match account.extra.get(AGY_CLAUDE_FLAG) {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
@@ -533,6 +539,19 @@ mod tests {
         assert!(m.contains("450k"));
         assert_eq!(context_limit_for("gemini-4-argon-medium"), 450_000);
         assert_eq!(context_limit_for("gemini-3.8-flash"), 240_000);
+    }
+
+    #[test]
+    fn claude_与_gemini4_同档上下文上限_gpt_oss_不变() {
+        for m in ["claude-opus-5-5", "claude-sonnet-5-5-high", " Claude-Opus-5-5-low "] {
+            assert_eq!(context_limit_for(m), 450_000, "{m}");
+            assert_eq!(upstream_context_limit_for(m), 500_000, "{m}");
+        }
+        assert_eq!(upstream_context_limit_for("gemini-4-neon-high"), 500_000);
+        assert_eq!(context_limit_for("gpt-oss-120b-medium"), 240_000);
+        assert_eq!(upstream_context_limit_for("gpt-oss-120b-medium"), 250_000);
+        let m = context_too_long_message(512_345, upstream_context_limit_for("claude-opus-5-5-high"));
+        assert!(m.starts_with("prompt is too long: 512345 tokens > 500000 maximum"));
     }
 
     #[test]

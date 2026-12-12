@@ -101,7 +101,10 @@ pub(super) async fn native_entry(
         let account = match st.ensure_credentialed(lease.account.clone()).await {
             Ok(account) => account,
             Err(error) => {
-                st.scheduler.report_upstream_failure(&account_id, &error, lease.suspend_gen);
+                // 本地等待超时(刷新还在后台跑)等连带失败不是账号故障,不计入账号健康。
+                if !error.collateral_failure {
+                    st.scheduler.report_upstream_failure(&account_id, &error, lease.suspend_gen);
+                }
                 drop(lease);
                 if !error.kind.worth_switching_account()
                     || retry_started.elapsed() >= RETRY_DEADLINE
@@ -140,7 +143,7 @@ pub(super) async fn native_entry(
                 }
                 release_affinity_on_overload(&st, affinity_key.as_deref(), &account_id, &error);
                 if kind == UpstreamErrorKind::ModelNotAvailable {
-                    st.scheduler.mark_model_unavailable(&account_id, &req.model);
+                    st.scheduler.note_model_unavailable(&account_id, &req.model, &error);
                 }
                 drop(lease);
                 if error.delivery.may_have_executed()
@@ -580,6 +583,8 @@ async fn finish_native_response(
                         &error,
                         ctx.lease.as_ref().map_or(0, |lease| lease.suspend_gen),
                     );
+                    // 已开流后才冒出「模型不可用」:登记,后续请求不再撞这个号(其它报错是空操作)。
+                    ctx.st.scheduler.note_model_unavailable(&ctx.account.account_id, &ctx.req.model, &error);
                     release_affinity_on_overload(
                         &ctx.st,
                         ctx.affinity_key.as_deref(),
@@ -644,6 +649,8 @@ async fn native_terminal_error(
     if should_report_inference_failure(st.provider.as_ref(), &account, &error) {
         st.scheduler.report_upstream_failure(&account.account_id, &error, lease.suspend_gen);
     }
+    // 终态报错是「模型不可用」时登记(其它报错是空操作),后续请求不再撞这个号。
+    st.scheduler.note_model_unavailable(&account.account_id, &req.model, &error);
     release_affinity_on_overload(st, affinity_key, &account.account_id, &error);
     spawn_native_request_log_blocking(
         st,
@@ -898,6 +905,7 @@ mod tests {
             rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
             usage_sink: None,
             pending_writes: PendingWrites::new(),
+            refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
             store: None,
             quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),

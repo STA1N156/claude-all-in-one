@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { buildSettingPatch, createSettingDraft, PROVIDER_SETTING_FIELDS, rawProviderFields, visibleSettingFields } from './settingSchema'
+import { buildSettingPatch, createSettingDraft, GUARD_SETTING_FIELDS, PROVIDER_SETTING_FIELDS, rawProviderFields, SCHEDULER_EXTRA_FIELDS, visibleSettingFields } from './settingSchema'
 import type { SystemSettings } from './types'
 
 const settings = (values: Record<string, unknown>) => values as unknown as SystemSettings
@@ -62,5 +62,21 @@ describe('渠道设置描述表', () => {
     expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('pattern 须为 1–1000 字节')
     draft.agy_prompt_rewrites = '{}'
     expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('须为规则数组')
+  })
+})
+
+describe('12-03 新增设置项', () => {
+  it('号级拒答冷却与调度补充项可见、越界报错、合法值进补丁', () => {
+    const original = {
+      refusal_guard_account_threshold: 3, refusal_guard_account_cooldown_secs: 7200,
+      batch_guard_screen_repeat_min: 3, model_unavailable_ttl_secs: 21600,
+    } as unknown as SystemSettings
+    const fields = [...GUARD_SETTING_FIELDS, ...SCHEDULER_EXTRA_FIELDS]
+    expect(visibleSettingFields(original, fields).map((f) => f.key).sort()).toEqual(
+      ['batch_guard_screen_repeat_min', 'model_unavailable_ttl_secs', 'refusal_guard_account_cooldown_secs', 'refusal_guard_account_threshold'])
+    const draft = { ...createSettingDraft(original, fields), refusal_guard_account_threshold: '5', batch_guard_screen_repeat_min: '1', model_unavailable_ttl_secs: '3600' }
+    const { patch, errors } = buildSettingPatch(fields, draft, original)
+    expect(patch).toEqual({ refusal_guard_account_threshold: 5, model_unavailable_ttl_secs: 3600 })
+    expect(errors.batch_guard_screen_repeat_min).toBeTruthy()
   })
 })

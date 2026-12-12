@@ -672,7 +672,7 @@ impl WirePump {
         let acp_usage: AcpTurnUsage = val.get("usage").cloned().and_then(|u| serde_json::from_value(u).ok()).unwrap_or_default();
         let est_out = ((emitted_chars as u64) / 4).max(1);
         let up = finished_upstream(Some(&acp_usage), 0, step_used, est_out, usage_events);
-        let usage = crate::cache_sim::settle_usage(up, self.sim, est_out);
+        let usage = crate::cache_sim::settle_usage_exact(up, self.sim, est_out);
         // 记下本轮「本地估算 → 谷歌实际」,下一轮按真实比例拦超长(见 `ctx_calib`)。
         crate::ctx_calib::observe(&self.conv, &self.model, self.sim.total_tokens, usage.input_tokens);
         if let Some(fps) = self.sim_fps.take() {

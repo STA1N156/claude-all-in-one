@@ -1017,6 +1017,10 @@ pub struct SchedulerConfig {
     /// 的号;都报过就挑次数最少的。只是偏好、不封禁:并发满或全部过载时照常回落。
     #[serde(default = "default_codex_overload_steer_secs")]
     pub codex_overload_steer_secs: u64,
+    /// (号,模型)被上游判「模型不可用」(含号被限制使用该模型)后,多久内不再把该模型派给
+    /// 这个号(秒,默认 6h)。到期自动再试。
+    #[serde(default = "default_model_unavailable_ttl_secs")]
+    pub model_unavailable_ttl_secs: u64,
     /// worker 后台配额轮询开关(默认开)。复刻真实 Kiro IDE 每 ~5min 一次 getUsageLimits 的
     /// ambient 流量(防封)+ 让配额面板无人看 dashboard 时也新鲜。与冷却阈值同放 SchedulerConfig
     /// 是为复用既有 30s 热应用路径——admin 设置面板可即时启停轮询,无需重启(对抗审查 Architect#5)。
@@ -1187,6 +1191,14 @@ pub struct SchedulerConfig {
     /// 线程在哪些号上跑过记 6 倍长(默认 30 分钟),过了 TTL 仍会优先回原号。
     #[serde(default = "default_cost_index_cache_ttl_secs")]
     pub cost_index_cache_ttl_secs: u64,
+    /// agy 每个号同时最多服务的会话(线程)数,0 = 不限。只有 agy worker 读它(计价模型
+    /// `CostModel::AGY` 打开了会话上限),Kiro 设了也不生效。会话 = 近 10 分钟有请求的线程。
+    /// 新会话(或家已不可用必须搬走的会话)不派给到达上限的号;全满时最多排队
+    /// `cost_index_max_wait_ms`,仍满则报繁忙。2026-12-11 当晚先后上过 8 / 10 的硬上限,用户觉得问题多、
+    /// 决定取消,只留最优控制调度 —— 默认 0(关)。要临时启用:账号 extra `max_active_threads`(热调,
+    /// 见 gw-app `scheduler::MAX_ACTIVE_THREADS_KEY`),或 router 升级后热设本键。
+    #[serde(default = "default_agy_max_active_threads")]
+    pub agy_max_active_threads: u32,
 }
 
 fn default_cost_index_kappa() -> f64 {
@@ -1212,6 +1224,9 @@ fn default_cost_index_enterprise_price() -> f64 {
 }
 fn default_cost_index_cache_ttl_secs() -> u64 {
     300
+}
+fn default_agy_max_active_threads() -> u32 {
+    0
 }
 
 fn default_rate_limit_cooldown_secs() -> u64 {
@@ -1306,6 +1321,9 @@ fn default_affinity_migrate_up() -> bool {
 fn default_codex_overload_steer_secs() -> u64 {
     300
 }
+fn default_model_unavailable_ttl_secs() -> u64 {
+    6 * 3600
+}
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -1322,6 +1340,7 @@ impl Default for SchedulerConfig {
             affinity_hold_ms: default_affinity_hold_ms(),
             affinity_migrate_up: default_affinity_migrate_up(),
             codex_overload_steer_secs: default_codex_overload_steer_secs(),
+            model_unavailable_ttl_secs: default_model_unavailable_ttl_secs(),
             quota_poll_enabled: default_quota_poll_enabled(),
             max_switch_attempts: default_max_switch_attempts(),
             queue_wait_ms: default_queue_wait_ms(),
@@ -1346,6 +1365,7 @@ impl Default for SchedulerConfig {
             cost_index_max_wait_ms: default_cost_index_max_wait_ms(),
             cost_index_enterprise_price: default_cost_index_enterprise_price(),
             cost_index_cache_ttl_secs: default_cost_index_cache_ttl_secs(),
+            agy_max_active_threads: default_agy_max_active_threads(),
         }
     }
 }
@@ -1576,6 +1596,9 @@ pub struct SystemSettings {
     /// 详见 [`SchedulerConfig::codex_overload_steer_secs`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_overload_steer_secs: Option<u64>,
+    /// 号+模型「不可用」标记时长(秒)。详见 [`SchedulerConfig::model_unavailable_ttl_secs`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unavailable_ttl_secs: Option<u64>,
     /// worker 后台配额轮询热开关(None = 用 yaml 基线默认 true)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_poll_enabled: Option<bool>,
@@ -1625,6 +1648,8 @@ pub struct SystemSettings {
     pub cost_index_enterprise_price: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_index_cache_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_max_active_threads: Option<u32>,
     // —— image ——
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_enabled: Option<bool>,
@@ -1717,6 +1742,12 @@ pub struct SystemSettings {
     pub batch_guard_session_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_guard_user_block_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_screen_probe_max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_screen_oversize_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_guard_screen_repeat_min: Option<u32>,
     /// 拒答记忆:`off` / `observe`(只记录) / `enforce`(钉号 + 本地拒答)。详见 [`crate::config::refusal_guard`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_guard_mode: Option<String>,
@@ -1749,6 +1780,10 @@ pub struct SystemSettings {
     pub refusal_guard_account_window_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_guard_account_cooldown_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_evidence_retention_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_guard_evidence_max_mb: Option<u64>,
     /// 号池熔断:`off` / `observe`(只记录) / `enforce`(暂停接单)。详见 [`crate::config::pool_breaker`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_breaker_mode: Option<String>,
@@ -1851,6 +1886,7 @@ impl SystemSettings {
         if let Some(v) = self.affinity_hold_ms { base.scheduler.affinity_hold_ms = v; }
         if let Some(v) = self.affinity_migrate_up { base.scheduler.affinity_migrate_up = v; }
         if let Some(v) = self.codex_overload_steer_secs { base.scheduler.codex_overload_steer_secs = v; }
+        if let Some(v) = self.model_unavailable_ttl_secs { base.scheduler.model_unavailable_ttl_secs = v; }
         if let Some(v) = self.quota_poll_enabled { base.scheduler.quota_poll_enabled = v; }
         if let Some(v) = self.warmup_enabled { base.scheduler.warmup_enabled = v; }
         if let Some(v) = self.warmup_phase1_hours { base.scheduler.warmup_phase1_hours = v; }
@@ -1876,6 +1912,7 @@ impl SystemSettings {
         if let Some(v) = self.cost_index_max_wait_ms { base.scheduler.cost_index_max_wait_ms = v; }
         if let Some(v) = self.cost_index_enterprise_price { base.scheduler.cost_index_enterprise_price = v; }
         if let Some(v) = self.cost_index_cache_ttl_secs { base.scheduler.cost_index_cache_ttl_secs = v; }
+        if let Some(v) = self.agy_max_active_threads { base.scheduler.agy_max_active_threads = v; }
         if let Some(v) = self.image_enabled { base.image.enabled = v; }
         if let Some(v) = self.image_max_long_edge { base.image.max_long_edge = v; }
         if let Some(v) = self.image_max_pixels_single { base.image.max_pixels_single = v; }
@@ -1945,6 +1982,9 @@ impl SystemSettings {
         }
         if let Some(v) = self.batch_guard_session_threshold { base.batch_guard.session_threshold = v; }
         if let Some(v) = self.batch_guard_user_block_secs { base.batch_guard.user_block_secs = v; }
+        if let Some(v) = self.batch_guard_screen_probe_max_tokens { base.batch_guard.screen_probe_max_tokens = v; }
+        if let Some(v) = self.batch_guard_screen_oversize_tokens { base.batch_guard.screen_oversize_tokens = v; }
+        if let Some(v) = self.batch_guard_screen_repeat_min { base.batch_guard.screen_repeat_min = v; }
         // 拒答记忆:同批量拦截的口径(非法 mode 忽略,数值由 worker 侧 set_config 把关)。
         if let Some(v) = &self.refusal_guard_mode {
             if let Ok(m) = crate::config::batch_guard::parse_mode(v) {
@@ -1970,6 +2010,8 @@ impl SystemSettings {
         if let Some(v) = self.refusal_guard_account_threshold { base.refusal_guard.account_threshold = v; }
         if let Some(v) = self.refusal_guard_account_window_secs { base.refusal_guard.account_window_secs = v; }
         if let Some(v) = self.refusal_guard_account_cooldown_secs { base.refusal_guard.account_cooldown_secs = v; }
+        if let Some(v) = self.refusal_guard_evidence_retention_hours { base.refusal_guard.evidence_retention_hours = v; }
+        if let Some(v) = self.refusal_guard_evidence_max_mb { base.refusal_guard.evidence_max_mb = v; }
         // 号池熔断:同批量拦截的口径(非法 mode 忽略,数值由 worker 侧 set_config 把关)。
         if let Some(v) = &self.pool_breaker_mode {
             if let Ok(m) = crate::config::batch_guard::parse_mode(v) {
@@ -2056,6 +2098,7 @@ impl SystemSettings {
             affinity_hold_ms: Some(cfg.scheduler.affinity_hold_ms),
             affinity_migrate_up: Some(cfg.scheduler.affinity_migrate_up),
             codex_overload_steer_secs: Some(cfg.scheduler.codex_overload_steer_secs),
+            model_unavailable_ttl_secs: Some(cfg.scheduler.model_unavailable_ttl_secs),
             quota_poll_enabled: Some(cfg.scheduler.quota_poll_enabled),
             warmup_enabled: Some(cfg.scheduler.warmup_enabled),
             warmup_phase1_hours: Some(cfg.scheduler.warmup_phase1_hours),
@@ -2076,6 +2119,7 @@ impl SystemSettings {
             cost_index_max_wait_ms: Some(cfg.scheduler.cost_index_max_wait_ms),
             cost_index_enterprise_price: Some(cfg.scheduler.cost_index_enterprise_price),
             cost_index_cache_ttl_secs: Some(cfg.scheduler.cost_index_cache_ttl_secs),
+            agy_max_active_threads: Some(cfg.scheduler.agy_max_active_threads),
             image_enabled: Some(cfg.image.enabled),
             image_max_long_edge: Some(cfg.image.max_long_edge),
             image_max_pixels_single: Some(cfg.image.max_pixels_single),
@@ -2112,6 +2156,9 @@ impl SystemSettings {
             batch_guard_session_mode: Some(crate::config::batch_guard::mode_str(cfg.batch_guard.session_mode).to_string()),
             batch_guard_session_threshold: Some(cfg.batch_guard.session_threshold),
             batch_guard_user_block_secs: Some(cfg.batch_guard.user_block_secs),
+            batch_guard_screen_probe_max_tokens: Some(cfg.batch_guard.screen_probe_max_tokens),
+            batch_guard_screen_oversize_tokens: Some(cfg.batch_guard.screen_oversize_tokens),
+            batch_guard_screen_repeat_min: Some(cfg.batch_guard.screen_repeat_min),
             refusal_guard_mode: Some(crate::config::batch_guard::mode_str(cfg.refusal_guard.mode).to_string()),
             refusal_guard_retries: Some(cfg.refusal_guard.retries),
             refusal_guard_ttl_secs: Some(cfg.refusal_guard.ttl_secs),
@@ -2126,6 +2173,8 @@ impl SystemSettings {
             refusal_guard_account_threshold: Some(cfg.refusal_guard.account_threshold),
             refusal_guard_account_window_secs: Some(cfg.refusal_guard.account_window_secs),
             refusal_guard_account_cooldown_secs: Some(cfg.refusal_guard.account_cooldown_secs),
+            refusal_guard_evidence_retention_hours: Some(cfg.refusal_guard.evidence_retention_hours),
+            refusal_guard_evidence_max_mb: Some(cfg.refusal_guard.evidence_max_mb),
             pool_breaker_mode: Some(crate::config::batch_guard::mode_str(cfg.pool_breaker.mode).to_string()),
             pool_breaker_window_secs: Some(cfg.pool_breaker.window_secs),
             pool_breaker_threshold: Some(cfg.pool_breaker.threshold),
@@ -2742,6 +2791,27 @@ workers:
     }
 
 
+    #[test]
+    fn settings_new_hot_keys_overlay_roundtrip() {
+        let mut base = SystemConfig::default();
+        let o: SystemSettings = serde_json::from_value(serde_json::json!({
+            "model_unavailable_ttl_secs": 1800,
+            "batch_guard_screen_probe_max_tokens": 100,
+            "batch_guard_screen_oversize_tokens": 2_000_000,
+            "batch_guard_screen_repeat_min": 4,
+            "refusal_guard_evidence_retention_hours": 168,
+            "refusal_guard_evidence_max_mb": 1024,
+        })).unwrap();
+        assert!(o.unknown.is_empty(), "{:?}", o.unknown);
+        o.apply_to(&mut base);
+        assert_eq!(base.scheduler.model_unavailable_ttl_secs, 1800);
+        assert_eq!((base.batch_guard.screen_probe_max_tokens, base.batch_guard.screen_oversize_tokens, base.batch_guard.screen_repeat_min), (100, 2_000_000, 4));
+        assert_eq!((base.refusal_guard.evidence_retention_hours, base.refusal_guard.evidence_max_mb), (168, 1024));
+        let echo = serde_json::to_value(SystemSettings::from_effective(&SystemConfig::default(), None)).unwrap();
+        assert_eq!(echo["model_unavailable_ttl_secs"], 21600);
+        assert_eq!(echo["batch_guard_screen_repeat_min"], 3);
+        assert_eq!(echo["refusal_guard_evidence_max_mb"], 300);
+    }
 
     #[test]
     fn settings_q_endpoint_default_off_overlay_and_roundtrip() {

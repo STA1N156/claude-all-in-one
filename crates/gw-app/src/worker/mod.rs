@@ -15,7 +15,10 @@ mod chat;
 mod native;
 mod control;
 mod account_ops;
+mod quota_refresh;
 mod errors;
+mod refresh_flight;
+mod refresh_guard;
 mod request_log;
 mod response;
 mod startup;
@@ -24,6 +27,7 @@ use chat::*;
 use native::*;
 use control::*;
 use errors::*;
+use refresh_guard::{refreshed_extra_delta, REFRESH_TOKEN_KEY};
 use request_log::*;
 use response::*;
 use gates::{
@@ -141,10 +145,12 @@ struct WorkerState {
     usage_sink: Option<Arc<dyn UsageSink>>,
     /// 在途异步 usage 落库登记(停机排空时等它们收尾)。
     pending_writes: Arc<PendingWrites>,
+    /// 按账号共享的单飞刷新任务表 + 在途刷新计数(停机按刷新总上限等它们落库)。
+    refresh_flights: Arc<refresh_flight::RefreshFlights>,
     /// 控制面库(账号事实源):刷新后回写 rolling refresh_token、30s 周期 sync 账号集。
     /// None = 库打开失败(降级:账号只来自 yaml 启动快照,改动需重启)。
     store: Option<Arc<SqliteStore>>,
-    /// 账号配额缓存(account_id → (配额或 None, 上次**尝试**时刻)),TTL [`QUOTA_TTL`]。
+    /// 账号配额缓存(account_id → (配额或 None, 上次**尝试**时刻)),由后台 sweep 按活跃度刷新。
     /// 关键:成功与失败都写入时刻 → 失败也受 TTL 节流(否则每次 /health 都重打上游,
     /// 审查 Skeptic#5)。value 的 `Option` 为 None 表示"查过但失败/无配额"。
     quota_cache: parking_lot::Mutex<
@@ -169,8 +175,6 @@ struct WorkerState {
     _client: reqwest::Client,
 }
 
-/// 配额缓存 TTL:被查看时每账号 ≤1 次/分钟打上游(只读 getUsageLimits,安全)。
-const QUOTA_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// 配额刷新最大并发(stampede 护栏):上百账号同时被查看也只 N 个在打上游。
 const QUOTA_MAX_CONCURRENCY: usize = 3;
 /// 额度窗口冷却提前解除的门槛:**每个**窗口的已用比例都低于它才算额度已恢复。
@@ -187,13 +191,85 @@ fn quota_has_headroom(q: &AccountQuota) -> bool {
             .all(|w| w.percent_used.is_finite() && w.percent_used < QUOTA_LIFT_MAX_PERCENT)
 }
 
+/// 把一个过去的墙钟时刻换算成单调时钟时刻(被动额度快照的上游查询时刻 → `lift_quota_window`)。
+/// 时刻在未来(墙钟回拨/快照异常)或早于单调时钟起点 → `None`(调用方保守地不解除冷却)。
+fn instant_from_system_time(t: std::time::SystemTime) -> Option<std::time::Instant> {
+    let age = std::time::SystemTime::now().duration_since(t).ok()?;
+    std::time::Instant::now().checked_sub(age)
+}
+
 /// 后台配额轮询一轮间隔下/上限(秒)。🟢 对齐 static_flow(240–300s + 抖动)。
 /// worker 自身每轮兜底刷新一遍账号配额,不依赖 /health 被打。
-/// ⚠️ 与 [`QUOTA_TTL`](=60s)耦合:轮询用 `QUOTA_POLL_MIN_SECS` 作 stale floor,必须 **>
-/// `QUOTA_TTL`**,否则会和 /health 路径重复打点(被 /health 在 floor 内刷过的账号本轮才会跳过)。
-/// 调整任一常量时检查二者关系(对抗审查 Architect#7)。
+/// 也是活跃号的额度查询间隔(闲置号见 [`QUOTA_IDLE_POLL_SECS`])。
 const QUOTA_POLL_MIN_SECS: u64 = 240;
 const QUOTA_POLL_MAX_SECS: u64 = 300;
+/// 闲置号(近 [`QUOTA_ACTIVE_WINDOW_SECS`] 内没起跑过)的额度查询间隔。
+///
+/// 2026-12-12 排查「没人用的号也掉模型」:旧逻辑下 router 高频轮询 worker `/health`,每次都给
+/// **全部**号(含 1200+ 停用号)里缓存超 60 秒的查一次 getUsageLimits,查额度要有效令牌 → 每个号
+/// 每小时刷新一次令牌、全天候不停。真实 IDE 只在有人用时才和上游通信,这种「几千个号 24 小时被查
+/// 额度、刷令牌」的形态本身就像在批量操作账号。现在:`/health` 只读缓存;活跃号照旧每轮查;
+/// 闲置号隔很久才查一次;停用号不查额度,只做低频 RT 保活(见 [`RT_KEEPALIVE_SECS`])。
+const QUOTA_IDLE_POLL_SECS: u64 = 6 * 3600;
+/// 「活跃号」窗口:这么久内起跑过的号按 [`QUOTA_POLL_MIN_SECS`] 正常轮询额度。
+const QUOTA_ACTIVE_WINDOW_SECS: u64 = 1800;
+/// 停用号的 RT 保活间隔:距上次换到令牌超过这么久才刷新一次(防 RT 长期不用失效),不查额度。
+/// 上游没给 RT 的失效时间,取保守值;以前是每小时一次。
+const RT_KEEPALIVE_SECS: i64 = 3 * 86400;
+/// 每轮 sweep 最多给几个停用号做 RT 保活:摊开,不在同一时刻集中刷一批号。
+const RT_KEEPALIVE_PER_SWEEP: usize = 5;
+
+/// 停用号 RT 保活的上次**尝试**时刻(本进程内)。RT 已死的号刷新失败后令牌过期时刻不会前进,
+/// 不记尝试时刻就会每轮被重新选中、再失败一次,还占满保活名额(2026-12-12 上线后实测 5 个死号
+/// 每 5 分钟各失败一次)。这里只做退避,不改号的状态:失效判定可能被号池熔断计数。
+static RT_KEEPALIVE_TRIED: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// 停用号保活时上游明确判定 RT 已失效(TokenInvalid)后,在号的 extra 里记下这条 RT 的指纹。
+/// 之后**不再对这条 RT 刷新**(用户 12-12:「失败的就不再刷新了」);号重新导入换了新 RT 时指纹对不上,
+/// 自动恢复保活,不用手动清标记。网络抖动等临时失败不记,只按 [`RT_KEEPALIVE_SECS`] 退避。
+const RT_DEAD_FP_KEY: &str = "rt_dead_fp";
+
+/// refresh_token 的指纹(sha256 前 16 个十六进制字符),只用来比对是不是同一条 RT,不可逆推。
+fn rt_fingerprint(rt: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(rt.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 这个号当前的 RT 是不是已被确认失效(标记的指纹与当前 RT 一致)。没有 RT 的号也不保活。
+fn rt_marked_dead(dead_fp: Option<&str>, rt: Option<&str>) -> bool {
+    match rt.filter(|r| !r.is_empty()) {
+        None => true,
+        Some(rt) => dead_fp.is_some_and(|fp| fp == rt_fingerprint(rt)),
+    }
+}
+
+/// 距上次保活尝试够不够久(没试过 = 够)。
+fn rt_keepalive_backoff_over(last_tried: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last_tried.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= RT_KEEPALIVE_SECS as u64)
+}
+
+/// 后台轮询该不该给这个(未停用的)号查额度。`idle_secs` = 距上次起跑秒数(本进程没用过 = None),
+/// `cache_age` = 距上次查询(成功或失败)多久(从没查过 = None)。
+fn quota_poll_due(idle_secs: Option<u64>, cache_age: Option<std::time::Duration>) -> bool {
+    let Some(age) = cache_age else {
+        return true; // 从没查过:查一次,补齐面板与订阅档位。
+    };
+    let active = idle_secs.is_some_and(|s| s <= QUOTA_ACTIVE_WINDOW_SECS);
+    let floor = if active { QUOTA_POLL_MIN_SECS } else { QUOTA_IDLE_POLL_SECS };
+    age.as_secs() >= floor
+}
+
+/// 停用号该不该做一次 RT 保活。`expires_at` = 当前 access token 的过期时刻(unix 秒;换票时写入,
+/// 约等于上次刷新时刻 + 1 小时)。没有过期信息的号按「该刷」处理一次(刷完就有了)。
+fn rt_keepalive_due(expires_at: Option<i64>, now_unix: i64) -> bool {
+    match expires_at {
+        Some(exp) => now_unix - exp >= RT_KEEPALIVE_SECS - 3600,
+        None => true,
+    }
+}
+
 /// 启动后首轮配额 sweep 的短延迟:让启动握手/warm 先跑,但远早于 240s,避免"重启后无人看
 /// dashboard 时前几分钟配额全空"的冷启动窗口(对抗审查 Skeptic#5)。
 const QUOTA_POLL_WARMUP_SECS: u64 = 20;
@@ -229,13 +305,21 @@ impl WorkerState {
     /// 4. 刷新失败 → 原样返回 [`UpstreamError`](保留 kind:invalid_grant=TokenInvalid 永久,
     ///    网络/5xx/429=对应 transient,由调用方据 kind 决定禁用 vs 重试)。
     async fn ensure_credentialed(
-        &self,
+        self: &Arc<Self>,
         account: Arc<Account>,
     ) -> Result<Arc<Account>, gw_core::error::UpstreamError> {
         if has_fresh_token(self.provider.as_ref(), &account) {
             return Ok(account);
         }
-        self.refresh_locked(account).await
+        let st = Arc::clone(self);
+        let account_id = account.account_id.clone();
+        let flight = self.refresh_flights.join_or_start(
+            self,
+            &account_id,
+            refresh_flight::FlightKind::Refresh,
+            move || async move { st.refresh_locked(account).await },
+        );
+        refresh_flight::wait_for(flight).await
     }
 
     /// 强制刷新该账号一次:**无条件**走单飞锁 + 上游 refresh_auth,忽略 token 新鲜度。
@@ -243,17 +327,28 @@ impl WorkerState {
     /// 人工“刷新 token”按钮用——操作者要真正向上游换一次,以验证 refresh_token 可用 /
     /// 轮换 rt 后立即拿到新 access_token。锁内取 scheduler 最新副本作基底(拿当前 rolling
     /// refresh_token、不抹并发 merge 字段),不因 fresh 提前返回。
+    /// 该号已有在途刷新时加入它(结果就是一次真实刷新),不再另起一次。
     async fn force_refresh(
-        &self,
+        self: &Arc<Self>,
         account: Arc<Account>,
     ) -> Result<Arc<Account>, gw_core::error::UpstreamError> {
-        let lock = self.refresh_lock(&account.account_id);
-        let _guard = lock.lock().await;
-        let base = self
-            .scheduler
-            .account(&account.account_id)
-            .unwrap_or(account);
-        self.do_refresh_and_persist(base).await
+        let st = Arc::clone(self);
+        let account_id = account.account_id.clone();
+        let flight = self.refresh_flights.join_or_start(
+            self,
+            &account_id,
+            refresh_flight::FlightKind::Refresh,
+            move || async move {
+                let lock = st.refresh_lock(&account.account_id);
+                let _guard = lock.lock().await;
+                let base = st
+                    .scheduler
+                    .account(&account.account_id)
+                    .unwrap_or(account);
+                st.do_refresh_and_persist(base).await
+            },
+        );
+        refresh_flight::wait_for(flight).await
     }
 
     /// chat 收 403 TokenInvalid 后的同号刷新:**仅当** scheduler 现存 access_token 仍是
@@ -264,7 +359,46 @@ impl WorkerState {
     /// 必再失败。改用 CAS 后:同账号 N 个并发 403,第一个刷新换掉 token,其余进锁后发现
     /// token 已变 → 直接用新的、不再各自重刷,避免放大 token 交换 / rolling refresh_token
     /// (审查 Skeptic#2 / Architect#3)。
+    ///
+    /// 走按号共享的单飞任务(见 [`refresh_flight`]):加入的若是别人的普通刷新、结果仍是
+    /// 这枚被拒 token(它判 token 还新鲜、没真刷),再起一次自己的。
     async fn refresh_after_rejection(
+        self: &Arc<Self>,
+        account: Arc<Account>,
+        rejected_token: Option<&str>,
+    ) -> Result<Arc<Account>, gw_core::error::UpstreamError> {
+        let rejected = rejected_token.map(str::to_owned);
+        let first = self
+            .rejection_flight(account.clone(), rejected.clone(), refresh_flight::FlightKind::Refresh)
+            .await;
+        match first {
+            // 加入的是别人的普通刷新且它没换 token:第二次只与其它 403 重刷共享,
+            // 不会再加入普通刷新(那条只看有效期、可能又原样交回被拒 token)。最多两次。
+            Ok(got) if got.extra_str("access_token") == rejected.as_deref() => {
+                self.rejection_flight(account, rejected, refresh_flight::FlightKind::RejectionRetry)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    async fn rejection_flight(
+        self: &Arc<Self>,
+        account: Arc<Account>,
+        rejected: Option<String>,
+        kind: refresh_flight::FlightKind,
+    ) -> Result<Arc<Account>, gw_core::error::UpstreamError> {
+        let st = Arc::clone(self);
+        let account_id = account.account_id.clone();
+        let flight = self.refresh_flights.join_or_start(self, &account_id, kind, move || async move {
+            st.refresh_after_rejection_locked(account, rejected.as_deref())
+                .await
+        });
+        refresh_flight::wait_for(flight).await
+    }
+
+    /// [`Self::refresh_after_rejection`] 的锁内主体(在共享刷新任务里运行)。
+    async fn refresh_after_rejection_locked(
         &self,
         account: Arc<Account>,
         rejected_token: Option<&str>,
@@ -371,8 +505,12 @@ impl WorkerState {
             }
         };
 
-        let delta = refreshed.extra.iter().filter(|(k, v)| base.extra.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        let delta = refreshed_extra_delta(&base, &refreshed)?;
+        tracing::info!(
+            account = %base.account_id,
+            rt_changed = delta.contains_key(REFRESH_TOKEN_KEY),
+            "凭证刷新成功"
+        );
         self.scheduler.queue_extra_for_credentials(&base, delta);
         persist_pending_extra(&self.scheduler, self.store.as_deref(), &base.account_id, "认证刷新");
         Ok(self.scheduler.account(&base.account_id).unwrap_or(refreshed))
@@ -414,23 +552,18 @@ impl WorkerState {
         Some((src_id, Arc::new(cand)))
     }
 
-    /// 读账号配额缓存;命中(<TTL,含失败记录)直接返回,陈旧/缺失则触发**后台**刷新
-    /// (去重)并返回当前缓存值(可能旧/None)。**不阻塞 /health**:只读查询在后台跑。
+    /// `/health` 用:只读账号配额缓存(可能旧 / None),**不触发上游调用**。
+    ///
+    /// 上游配额(Kiro getUsageLimits 等)只由后台 sweep 按活跃度查(见 `sweep_stale_quotas`)。
+    /// 以前这里缓存超 60 秒就后台查一次,而 router 高频轮询 /health → 全部号(含停用号)全天候被查
+    /// 额度、每小时刷新一次令牌(2026-12-12 排查「没人用的号也掉模型」时发现)。
+    /// 例外:配额是本地廉价读的 provider(`quota_is_local`,如 dario 从流量捕获的内存快照)照旧每次
+    /// 后台刷新,让刚捕获的快照尽快上面板;本地刷新不打上游。
     fn quota_cached_or_refresh(self: &Arc<Self>, account_id: &str) -> Option<AccountQuota> {
-        let now = std::time::Instant::now();
-        let cached = self.quota_cache.lock().get(account_id).cloned();
-        // fresh 看"上次尝试时刻"(成功或失败都算),失败也受 TTL 节流。
-        // 例外:provider 的配额是本地廉价读(quota_is_local,如 dario 从流量捕获的内存快照)
-        // 时**永不视为 fresh** → 每次都后台刷新,使刚捕获的快照下一轮(~一个前端轮询)就上面板,
-        // 不被陈旧 None/旧值挡满一个 TTL(对抗审查 #1)。本地刷新无昂贵上游往返,节流无意义。
-        let fresh = !self.provider.quota_is_local()
-            && cached
-                .as_ref()
-                .is_some_and(|(_, at)| now.duration_since(*at) < QUOTA_TTL);
-        if !fresh {
+        if self.provider.quota_is_local() {
             self.spawn_quota_refresh(account_id.to_string());
         }
-        cached.and_then(|(q, _)| q)
+        self.quota_cache.lock().get(account_id).cloned().and_then(|(q, _)| q)
     }
 
     /// 后台刷新某账号配额(去重:同账号同时只一个在途)。无 tokio 上下文则跳过。
@@ -457,6 +590,10 @@ impl WorkerState {
             Ok(p) => p,
             Err(_) => return, // 信号量被关闭(停机),放弃。
         };
+        if self.provider.quota_is_passive() {
+            self.refresh_quota_passive(account_id).await;
+            return;
+        }
         let started = std::time::Instant::now();
         // 开始时记下 worker 配额缓存代际:期间该号用过重置卡,这份结果就不写缓存(见 account_ops)。
         let epoch = account_ops::quota_epoch(account_id);
@@ -466,32 +603,8 @@ impl WorkerState {
                 self.scheduler.lift_quota_window(account_id, started);
             }
         }
-        // 顺手回填订阅档位:getUsageLimits 的 subscriptionTitle 是模型能力过滤
-        // (FREE 不给 opus)的数据源——只导了 rt 的账号缺 subscription_title,
-        // 首次配额查询后在此收敛。
         if let Ok(Some(q)) = &result {
-            // **优先 `plan_tier`,`currency` 只是兜底**。历史实现只看 currency,而那是个
-            // 展示标签:kiro 恰好把档位名放在那里,cursor 写死 `"USD"` —— 于是每个 cursor
-            // 号的 `subscription_title` 都被填成 `"USD"`,档位永远看不出来,而且因为
-            // `warm_subscription_titles` 只补「缺这个字段」的号,填错一次就再也不复查
-            // (详见 `AccountQuota::plan_tier` 的文档)。kiro 侧 plan_tier 为 None,
-            // 走 currency 分支,行为逐字节不变。
-            if let Some(title) = q.plan_tier.as_ref().or(q.currency.as_ref()) {
-                // 号池熔断:付费档掉成 FREE 也算一次「出事」(用户口径:掉 FREE 也算封号)。
-                // 只在跑 Kiro 号池的 worker 上生效(`pool_breaker::enabled`)。
-                let previous = self
-                    .scheduler
-                    .account(account_id)
-                    .and_then(|a| a.extra_str("subscription_title").map(str::to_string));
-                if previous.as_deref().is_some_and(pool_breaker::is_paid_title)
-                    && pool_breaker::is_free_title(title)
-                    && self.scheduler.is_in_service(account_id)
-                {
-                    tracing::warn!(account = %account_id, from = ?previous, to = %title, "账号档位掉成 FREE");
-                    pool_breaker::note(account_id, pool_breaker::EventKind::Downgraded);
-                }
-                self.backfill_subscription_title(account_id, title).await;
-            }
+            self.note_quota_title(account_id, q).await;
         }
         let value = match result {
             Ok(q) => q, // Some(配额) 或 None(账号已不在/无配额)
@@ -502,6 +615,71 @@ impl WorkerState {
         };
         // 写时刻(成功 Some / 失败或无 None),fresh 判定据此节流。代际变了(期间用过卡)不写。
         account_ops::store_worker_quota_if_current(self, account_id, epoch, value);
+    }
+
+    /// 被动额度读取(provider 声明 [`Provider::quota_is_passive`],如 agy):只读 provider 手里
+    /// 已有的快照,不刷新凭据、不拉起进程、不打上游。
+    ///
+    /// 解除额度冷却用快照的**上游查询时刻**作 `observed_at`:快照早于冷却开始就不解除
+    /// (旧快照里的「还有余量」不能把刚用满的号放出来)。
+    async fn refresh_quota_passive(self: &Arc<Self>, account_id: &str) {
+        let epoch = account_ops::quota_epoch(account_id);
+        let Some(account) = self.scheduler.account(account_id) else {
+            account_ops::store_worker_quota_if_current(self, account_id, epoch, None);
+            return;
+        };
+        let snap = self.provider.passive_account_quota(&account).await;
+        self.apply_quota_snapshot(account_id, epoch, snap).await;
+    }
+
+    /// 被动读取与定时刷新共用:快照有余量且**上游查询时刻**晚于额度冷却开始才解除冷却,
+    /// 回填档位,写 worker 额度缓存(代际变了不写)。
+    async fn apply_quota_snapshot(
+        &self,
+        account_id: &str,
+        epoch: u64,
+        snap: Option<gw_core::provider::QuotaSnapshot>,
+    ) {
+        if let Some(s) = &snap {
+            if quota_has_headroom(&s.quota) {
+                if let Some(observed) = instant_from_system_time(s.observed_at) {
+                    self.scheduler.lift_quota_window(account_id, observed);
+                }
+            }
+            self.note_quota_title(account_id, &s.quota).await;
+        }
+        account_ops::store_worker_quota_if_current(self, account_id, epoch, snap.map(|s| s.quota));
+    }
+
+    /// 额度结果里带的档位:回填 `subscription_title`,并在付费档掉成 FREE 时记号池熔断事件。
+    ///
+    /// 顺手回填订阅档位:getUsageLimits 的 subscriptionTitle 是模型能力过滤
+    /// (FREE 不给 opus)的数据源——只导了 rt 的账号缺 subscription_title,
+    /// 首次配额查询后在此收敛。
+    async fn note_quota_title(&self, account_id: &str, q: &AccountQuota) {
+        // **优先 `plan_tier`,`currency` 只是兜底**。历史实现只看 currency,而那是个
+        // 展示标签:kiro 恰好把档位名放在那里,cursor 写死 `"USD"` —— 于是每个 cursor
+        // 号的 `subscription_title` 都被填成 `"USD"`,档位永远看不出来,而且因为
+        // `warm_subscription_titles` 只补「缺这个字段」的号,填错一次就再也不复查
+        // (详见 `AccountQuota::plan_tier` 的文档)。kiro 侧 plan_tier 为 None,
+        // 走 currency 分支,行为逐字节不变。
+        let Some(title) = q.plan_tier.as_ref().or(q.currency.as_ref()) else {
+            return;
+        };
+        // 号池熔断:付费档掉成 FREE 也算一次「出事」(用户口径:掉 FREE 也算封号)。
+        // 只在跑 Kiro 号池的 worker 上生效(`pool_breaker::enabled`)。
+        let previous = self
+            .scheduler
+            .account(account_id)
+            .and_then(|a| a.extra_str("subscription_title").map(str::to_string));
+        if previous.as_deref().is_some_and(pool_breaker::is_paid_title)
+            && pool_breaker::is_free_title(title)
+            && self.scheduler.is_in_service(account_id)
+        {
+            tracing::warn!(account = %account_id, from = ?previous, to = %title, "账号档位掉成 FREE");
+            pool_breaker::note(account_id, pool_breaker::EventKind::Downgraded);
+        }
+        self.backfill_subscription_title(account_id, title).await;
     }
 
     /// 配额发现字段与认证刷新共用账号锁和待写增量入口。
@@ -569,6 +747,9 @@ impl WorkerState {
     /// 的账号自带该字段,不产生任何调用。
     fn warm_subscription_titles(self: &Arc<Self>) {
         for snap in self.scheduler.status_snapshot() {
+            if snap.disabled {
+                continue; // 停用号不打上游(启用后首轮 sweep 会补)。
+            }
             let Some(acc) = self.scheduler.account(&snap.account_id) else { continue };
             if acc.extra_str("subscription_title").is_none() {
                 self.spawn_quota_refresh(snap.account_id);
@@ -579,28 +760,63 @@ impl WorkerState {
     /// 后台配额轮询的单轮(在轮询任务内**顺序内联**执行,不再 per-account spawn——避免上万
     /// 账号周期性创建上万个仅挂在 semaphore 上的 task,对抗审查 Architect#1)。
     ///
-    /// 对**未禁用**且**距上次尝试 ≥ `QUOTA_POLL_MIN_SECS`** 的账号顺序刷新一次 getUsageLimits
-    /// (只读,安全;**例外 quick**:它的 account_quota 是记忆复查,可能关记忆开关、清空记忆条目):
-    /// - **跳过 disabled 账号**(人工隔离 / invalid_refresh_token / quota_exhausted / 配置禁用):
-    ///   禁用即"不再使用",不该对其周期性打上游/试刷 token(对抗审查 Skeptic#4 / Architect#2 /
-    ///   Minimalist#2)。
-    /// - 与 /health 路径经 `quota_inflight` 去重(同账号同时只一个在途);被 /health
-    ///   (TTL=[`QUOTA_TTL`]=60s)在 floor 内刷过的账号本轮自然跳过 → 不双倍打点。
-    /// - 顺序处理:后台 sweep 不赶时间;`quota_sem` 仍护 /health 侧并发。
+    /// 这是上游配额的**唯一**周期性来源(`/health` 只读缓存,见 `quota_cached_or_refresh`),按活跃度分档
+    /// (只读 getUsageLimits;**例外 quick**:它的 account_quota 是记忆复查,可能关记忆开关、清空记忆条目):
+    /// - 未停用的号:近 [`QUOTA_ACTIVE_WINDOW_SECS`] 起跑过 → 每 [`QUOTA_POLL_MIN_SECS`] 查一次;
+    ///   闲置号 → 每 [`QUOTA_IDLE_POLL_SECS`] 查一次;从没查过 → 查一次。
+    /// - 额度窗口冷却中的号(`quota_window`):按活跃号查,查到有余量就提前解除冷却。
+    /// - 其余停用号(人工隔离 / invalid_refresh_token / 配置禁用…):**不查额度**,只在距上次换票超过
+    ///   [`RT_KEEPALIVE_SECS`] 时刷新一次令牌保活 RT,每轮最多 [`RT_KEEPALIVE_PER_SWEEP`] 个。
+    /// - 被动额度的 provider(agy,`quota_is_passive`):只读本地快照不打上游,未停用号与额度冷却中的号
+    ///   每 [`QUOTA_POLL_MIN_SECS`] 读一次,其余停用号跳过,不做 RT 保活。
+    /// - 与手动查询经 `quota_inflight` 去重(同账号同时只一个在途);顺序处理,`quota_sem` 护并发。
     async fn sweep_stale_quotas(self: &Arc<Self>) {
-        let floor = std::time::Duration::from_secs(QUOTA_POLL_MIN_SECS);
         let now = std::time::Instant::now();
-        let due: Vec<String> = self
-            .scheduler
-            .status_snapshot()
-            .into_iter()
-            .filter(|s| !s.disabled)
-            .map(|s| s.account_id)
-            .filter(|id| match self.quota_cache.lock().get(id) {
-                Some((_, at)) => now.duration_since(*at) >= floor,
-                None => true, // 从未查过 → 该刷。
-            })
-            .collect();
+        let now_unix = now_unix();
+        // 被动读额度(agy 等,`quota_is_passive`)不打上游、不刷凭据:未停用号按活跃号间隔照读
+        // (读的是本地快照,无需按闲置分档),停用号除额度冷却外直接跳过,不做 RT 保活。
+        let passive = self.provider.quota_is_passive();
+        let mut due: Vec<String> = Vec::new();
+        let mut keepalive: Vec<Arc<Account>> = Vec::new();
+        for s in self.scheduler.status_snapshot() {
+            let age = self
+                .quota_cache
+                .lock()
+                .get(&s.account_id)
+                .map(|(_, at)| now.duration_since(*at));
+            if s.disabled {
+                // 额度窗口冷却中的号要靠查额度提前解除(刚在用的活跃号),按活跃号查。
+                if s.reason == "quota_window" {
+                    if age.is_none_or(|a| a.as_secs() >= QUOTA_POLL_MIN_SECS) {
+                        due.push(s.account_id);
+                    }
+                    continue;
+                }
+                // 其余停用号:不查额度,只做低频 RT 保活(被动额度的 provider 不保活)。
+                if !passive
+                    && keepalive.len() < RT_KEEPALIVE_PER_SWEEP
+                    && rt_keepalive_backoff_over(RT_KEEPALIVE_TRIED.lock().get(&s.account_id).copied(), now)
+                {
+                    if let Some(acc) = self.scheduler.account(&s.account_id) {
+                        let exp = acc.extra_str("expires_at").and_then(parse_rfc3339_unix);
+                        let dead = rt_marked_dead(acc.extra_str(RT_DEAD_FP_KEY), acc.extra_str("refresh_token"));
+                        if !self.provider.refresh_exempt(&acc) && !dead && rt_keepalive_due(exp, now_unix) {
+                            RT_KEEPALIVE_TRIED.lock().insert(s.account_id.clone(), now);
+                            keepalive.push(acc);
+                        }
+                    }
+                }
+                continue;
+            }
+            let poll = if passive {
+                age.is_none_or(|a| a.as_secs() >= QUOTA_POLL_MIN_SECS)
+            } else {
+                quota_poll_due(s.idle_secs, age)
+            };
+            if poll {
+                due.push(s.account_id);
+            }
+        }
         for id in due {
             // 与 /health 触发去重:已在途则跳过,否则同账号并发两次 getUsageLimits。
             if !self.quota_inflight.lock().insert(id.clone()) {
@@ -608,6 +824,20 @@ impl WorkerState {
             }
             self.refresh_quota_once(&id).await;
             self.quota_inflight.lock().remove(&id);
+        }
+        for acc in keepalive {
+            let id = acc.account_id.clone();
+            let rt = acc.extra_str("refresh_token").unwrap_or("").to_string();
+            match self.force_refresh(acc).await {
+                Ok(_) => tracing::info!(account = %id, "停用号 RT 保活刷新成功"),
+                Err(e) if e.kind == UpstreamErrorKind::TokenInvalid && !rt.is_empty() => {
+                    // RT 已死:记下指纹,这条 RT 以后不再刷新(换了新 RT 自动恢复)。
+                    tracing::warn!(account = %id, "停用号 RT 已失效,不再保活: {e}");
+                    self.persist_extra_field(&id, RT_DEAD_FP_KEY, serde_json::json!(rt_fingerprint(&rt)), "停用号 RT 失效标记")
+                        .await;
+                }
+                Err(e) => tracing::warn!(account = %id, "停用号 RT 保活刷新失败(临时,{} 天后再试): {e}", RT_KEEPALIVE_SECS / 86400),
+            }
         }
     }
 
@@ -1078,6 +1308,8 @@ fn is_loopback_listen(listen: &str) -> bool {
 /// - 其余 → 502
 #[cfg(test)]
 mod error_shape_tests;
+#[cfg(test)]
+mod refresh_detach_tests;
 
 #[cfg(test)]
 mod tests;
@@ -1109,5 +1341,50 @@ mod quota_lift_tests {
         assert!(!quota_has_headroom(&quota(&[97.0])), "贴线不算,防来回");
         assert!(!quota_has_headroom(&quota(&[f64::NAN])));
         assert!(!quota_has_headroom(&quota(&[])), "没有分窗口数据不算");
+    }
+
+    /// 2026-12-12:后台额度轮询按活跃度分档。活跃号照旧 ~4 分钟一查;闲置号 6 小时一查;没查过的查一次。
+    #[test]
+    fn quota_poll_due_by_activity() {
+        let secs = std::time::Duration::from_secs;
+        assert!(quota_poll_due(None, None), "从没查过:查一次");
+        assert!(quota_poll_due(Some(60), Some(secs(QUOTA_POLL_MIN_SECS))), "活跃号到点就查");
+        assert!(!quota_poll_due(Some(60), Some(secs(QUOTA_POLL_MIN_SECS - 1))), "活跃号未到点不查");
+        assert!(!quota_poll_due(Some(QUOTA_ACTIVE_WINDOW_SECS + 1), Some(secs(3600))), "闲置号 1 小时内不再查");
+        assert!(!quota_poll_due(None, Some(secs(3600))), "本进程没用过的号也算闲置");
+        assert!(quota_poll_due(Some(QUOTA_ACTIVE_WINDOW_SECS + 1), Some(secs(QUOTA_IDLE_POLL_SECS))), "闲置号到 6 小时查");
+    }
+
+    /// 停用号只在距上次换票超过保活间隔时才刷新一次令牌(以前每小时一次)。
+    #[test]
+    fn rt_keepalive_only_near_interval() {
+        let now = 1_800_000_000;
+        assert!(!rt_keepalive_due(Some(now + 3000), now), "刚换过票(令牌还没过期)不刷");
+        assert!(!rt_keepalive_due(Some(now - 86400), now), "一天前换的票不刷");
+        assert!(!rt_keepalive_due(Some(now - (RT_KEEPALIVE_SECS - 3600) + 1), now));
+        assert!(rt_keepalive_due(Some(now - (RT_KEEPALIVE_SECS - 3600)), now), "到保活间隔就刷");
+        assert!(rt_keepalive_due(None, now), "没有过期信息的刷一次");
+    }
+
+    /// RT 已确认失效的号不再保活;换了新 RT(指纹不同)恢复;没有 RT 的号不保活。
+    #[test]
+    fn rt_dead_mark_matches_current_rt_only() {
+        let fp = rt_fingerprint("old-rt");
+        assert!(rt_marked_dead(Some(&fp), Some("old-rt")), "同一条 RT 已死:不再刷新");
+        assert!(!rt_marked_dead(Some(&fp), Some("new-rt")), "换了新 RT:恢复保活");
+        assert!(!rt_marked_dead(None, Some("old-rt")), "没有标记:正常保活");
+        assert!(rt_marked_dead(None, None), "没有 RT:不保活");
+        assert!(rt_marked_dead(None, Some("")), "空 RT:不保活");
+        assert_eq!(rt_fingerprint("x").len(), 16);
+    }
+
+    /// 保活失败(RT 已死)的号不会每轮重试:同一号两次尝试至少隔 RT_KEEPALIVE_SECS。
+    #[test]
+    fn rt_keepalive_backoff_after_attempt() {
+        let now = std::time::Instant::now();
+        let gap = std::time::Duration::from_secs(RT_KEEPALIVE_SECS as u64);
+        assert!(rt_keepalive_backoff_over(None, now), "没试过可以试");
+        assert!(!rt_keepalive_backoff_over(Some(now), now + std::time::Duration::from_secs(300)), "5 分钟后不重试");
+        assert!(rt_keepalive_backoff_over(Some(now), now + gap), "过了保活间隔可以再试");
     }
 }

@@ -194,20 +194,37 @@ fn account_scope(account_id: &str, machine_id: &str) -> String {
     machine_id.to_string()
 }
 
-/// 剥离全历史 assistant 消息的 `reasoningContent`(`THINKING_SIGNATURE_INVALID` 兜底,
-/// 对齐官方客户端 Z4:验签失败 → 剥 reasoning 重试一次)。返回是否有实际剥离
-/// (没有则重试无意义,直接走原错误路径)。
-fn strip_reasoning_from_history(req: &mut KiroRequest) -> bool {
-    let mut stripped = false;
-    for msg in &mut req.conversation_state.history {
-        if let crate::kiro_types::conversation::Message::Assistant(a) = msg {
-            if a.assistant_response_message.reasoning_content.is_some() {
-                a.assistant_response_message.reasoning_content = None;
-                stripped = true;
+/// 历史里是否带了客户端回传的思考(`reasoningContent`)。
+///
+/// 上游回 `THINKING_SIGNATURE_INVALID` 时,只有历史里确实带了思考,才能把错误归给
+/// 「客户端回传的签名无效」;没带思考却报这个码属于异常,走普通错误分类。
+fn history_has_reasoning(req: &KiroRequest, responses: bool) -> bool {
+    req.conversation_state.history.iter().any(|msg| match msg {
+        crate::kiro_types::conversation::Message::Assistant(a) => {
+            match &a.assistant_response_message.reasoning_content {
+                // 新协议会丢掉空文本/空签名/空密文的思考(见 responses::reasoning_item),
+                // 口径必须与实际发出去的报文一致,否则没发思考也会被当成伪造签名。
+                Some(r) if responses => crate::responses::replays_reasoning(r),
+                Some(_) => true,
+                None => false,
             }
         }
+        _ => false,
+    })
+}
+
+fn signature_rejection(status: u16, body_text: &str, history_has_reasoning: bool) -> Option<UpstreamError> {
+    if status != 400
+        || !history_has_reasoning
+        || !body_text.to_ascii_uppercase().contains("THINKING_SIGNATURE_INVALID")
+    {
+        return None;
     }
-    stripped
+    let shown: String = body_text.chars().take(300).collect();
+    Some(UpstreamError::new(
+        UpstreamErrorKind::SignatureInvalid,
+        format!("上游验签失败(THINKING_SIGNATURE_INVALID) status={status} body={shown}"),
+    ))
 }
 
 pub async fn chat_stream(
@@ -280,7 +297,7 @@ pub async fn chat_stream(
         },
     };
     if responses {
-        // 每个用户轮次一个新 ID;下面的验签重试复用同一个 kiro_req,ID 不变(与客户端一致)。
+        // 每个用户轮次一个新 ID。
         crate::responses::fresh_continuation_id(&mut kiro_req);
     }
     let mut body = serialize_for_wire(&kiro_req, responses)
@@ -369,53 +386,25 @@ pub async fn chat_stream(
             .with_delivery(gw_core::error::RequestDelivery::Unknown))?;
 
     let status = resp.status();
-    let mut resp = resp;
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
-        // 验签失败兜底(2026-08-19,对齐官方客户端 Z4):历史里带去的 reasoningContent
-        // 签名过期/不被上游接受时,剥掉全历史 reasoningContent 原样重试一次 ——
-        // 请求本体没坏,只是推理存证失效,不应让整个会话失败。
-        // 新协议的错误码是小写 code(`…thinking_signature_invalid`),大小写不敏感地认。
-        if status.as_u16() == 400
-            && body_text.to_ascii_uppercase().contains("THINKING_SIGNATURE_INVALID")
-            && strip_reasoning_from_history(&mut kiro_req)
-        {
-            tracing::warn!(
-                "上游 THINKING_SIGNATURE_INVALID,已剥离全历史 reasoningContent 重试一次"
-            );
-            let stripped_body = serialize_for_wire(&kiro_req, responses).map_err(|e| {
-                UpstreamError::new(
-                    UpstreamErrorKind::Other,
-                    format!("序列化 KiroRequest(剥离 reasoning 重试)失败: {e}"),
-                )
-            })?;
-            let resp2 = build().body(stripped_body).send().await.map_err(|e| {
-                UpstreamError::network(format!("{op} 重试请求失败: {e}"))
-                    .with_delivery(gw_core::error::RequestDelivery::Unknown)
-            })?;
-            let status2 = resp2.status();
-            if status2.is_success() {
-                resp = resp2;
-            } else {
-                let body2 = resp2.text().await.unwrap_or_default();
-                return Err(classify(status2.as_u16(), &body2));
-            }
-        } else {
-            let err = classify(status.as_u16(), &body_text);
-            // 只记**报文格式/体积类**的确定性 400("Improperly formed request")。
-            //
-            // ⚠️ 短语门**不足以**区分「报文坏」与「账号坏」:2026-08-02 实测,`profileArn` 缺失的
-            // 账号(krs-52)对任何请求都回同样的 "Improperly formed request." —— 账号问题穿着
-            // 报文问题的外衣。所以这里只做**记录**,真正判毒由 `poison_memo` 按「同一 body 在
-            // ≥2 个不同账号上都失败」裁决;单账号失败仅留痕,交给账号生命周期处理。
-            if status.as_u16() == 400
-                && err.kind == UpstreamErrorKind::BadRequest
-                && body_text.contains("Improperly formed")
-            {
-                crate::poison_memo::remember(poison_fp, &account.account_id, body_text.trim());
-            }
+        if let Some(err) = signature_rejection(status.as_u16(), &body_text, history_has_reasoning(&kiro_req, responses)) {
             return Err(err);
         }
+        let err = classify(status.as_u16(), &body_text);
+        // 只记**报文格式/体积类**的确定性 400("Improperly formed request")。
+        //
+        // ⚠️ 短语门**不足以**区分「报文坏」与「账号坏」:2026-08-02 实测,`profileArn` 缺失的
+        // 账号(krs-52)对任何请求都回同样的 "Improperly formed request." —— 账号问题穿着
+        // 报文问题的外衣。所以这里只做**记录**,真正判毒由 `poison_memo` 按「同一 body 在
+        // ≥2 个不同账号上都失败」裁决;单账号失败仅留痕,交给账号生命周期处理。
+        if status.as_u16() == 400
+            && err.kind == UpstreamErrorKind::BadRequest
+            && body_text.contains("Improperly formed")
+        {
+            crate::poison_memo::remember(poison_fp, &account.account_id, body_text.trim());
+        }
+        return Err(err);
     }
 
     // 6. 流式读响应字节 → eventstream 解码 → Anthropic SSE StreamItem
@@ -1115,7 +1104,7 @@ fn async_stream_like(
                     }
                 }
                 Some("reasoningContentEvent") => {
-                    let held = opening.release();
+                    let held = opening.on_reasoning();
                     if !held.is_empty() {
                         for ev in tracker.on_text(&held) {
                             if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
@@ -1283,7 +1272,7 @@ fn async_stream_like(
         // 只发一次;正常 finish 路径(有终止信号)不发。
         // 传输错误(读流 Err)不发:那条路已有 Err → report_failure 的既有口径兜底,
         // 再发会让同一次故障进两套体系(codex 对抗评审#2:隔离原则)。
-        if saw_upstream_payload && !saw_terminal && stop_reason.is_none() {
+        if saw_upstream_payload && !saw_terminal && stop_reason.is_none() && !opening.is_restriction() {
             tracing::warn!(model = %model,
                 "上游静默掐流:见过 payload 但无终止事件就 EOF,上报 upstream_cut");
             let _ = tx.send(Ok(StreamItem::UpstreamCut)).await;
@@ -1299,12 +1288,19 @@ fn async_stream_like(
                     UpstreamErrorKind::ModelNotAvailable,
                     "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)",
                 )
-                .with_status(400)))
+                .with_status(400)
+                .as_model_restriction()))
                 .await;
             return;
         }
+        // 上游给了 CONTENT_FILTERED:扣住的文字一律不下发(扣着的只可能是提示的开头);是拒答原话
+        // (12-06 正文形态,全句或只到一部分)就作为拒答说明走下面的报错(上游这时多半不带 explanation)。
+        let held_refusal = match &refusal {
+            Some(_) => opening.refusal_text().map(str::to_owned),
+            None => None,
+        };
         let held = opening.release();
-        if !held.is_empty() {
+        if refusal.is_none() && !held.is_empty() {
             for ev in tracker.on_text(&held) {
                 if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
                     return;
@@ -1312,42 +1308,43 @@ fn async_stream_like(
             }
         }
 
-        // 拒答判定要的「是否已有答案」必须在 finish() 之前取:thinking-only 兜底会补一个空格
-        // 正文(text_opened 置真),output 又把推理也算进去 —— 两者都不代表客户拿到了答案。
-        let answered = tracker.text_opened || tracker.has_tool_use;
-
-        // --- 收尾:关掉任何开着的块(thinking/text)+ thinking-only 兜底 ---
-        let finish_events = tracker.finish();
-
-        // ④' 分类器拒答:没给出正文/工具调用 → 终态 Err(ContentFiltered),文案带上游类别与
-        // 说明(客户能看懂为什么、该怎么办;账号不受罚、不换号,见 UpstreamErrorKind 注释)。
-        // 已有正文/工具调用 → 按 Anthropic 原生语义 stop_reason=refusal 收尾(客户端认得)。
-        // 判据刻意不用 produced_any_content() / output:只有推理、没有答案时,客户真正
-        // 需要的是那句拒答原因,而不是一条空消息(判据 `answered` 见 finish() 之前)。
+        // ④' 分类器拒答:**一律报错**(2026-12-06 用户定「被拒绝一定要报错给用户」)。以前已有
+        // 正文/工具调用时按 `stop_reason=refusal` 正常收尾,客户拿到 200 + 半截回答(或一句拒答
+        // 原话)且照常计费,看不出被拒。现在终态都是 Err(ContentFiltered):首包前 = 400,
+        // 已开流 = SSE error(invalid_request_error,客户端不自动重试);不发 Usage、不计费。
+        // 文案带上游类别与说明(说明缺席时用扣住的拒答原话)。账号不受罚、不换号(见
+        // UpstreamErrorKind 注释);会话拦截 / 号级冷却按 error_kind 照常记账。
         // 必须排在空响应检测之前:否则零产出拒答又会落回笼统的 EmptyResponse。
         if let Some(r) = &refusal {
+            let explanation = match (&r.explanation, &held_refusal) {
+                (e, Some(text)) if e.is_empty() => text.clone(),
+                (e, _) => e.clone(),
+            };
             // 说明原文是上游给的(不是客户内容),记下来:11-29 追查时它是唯一线索、却没落日志。
-            let explanation: String = r.explanation.chars().take(300).collect();
-            tracing::warn!(model = %model, category = %r.category, answered, explanation = %explanation, "上游分类器拒答");
-            if !answered && is_model_restriction(&r.explanation) {
+            let shown: String = explanation.chars().take(300).collect();
+            let answered = tracker.text_opened || tracker.has_tool_use;
+            tracing::warn!(model = %model, category = %r.category, answered,
+                text_form = held_refusal.is_some(), explanation = %shown, "上游分类器拒答");
+            if is_model_restriction(&explanation) {
                 tracing::warn!(model = %model, "上游:该号因拒答过多被暂时限制使用此模型,按模型不可用处理(换号,不记违规)");
                 let _ = tx
                     .send(Err(UpstreamError::new(
                         UpstreamErrorKind::ModelNotAvailable,
-                        format!("kiro 模型访问被暂时限制(拒答过多): {} {}", r.category, explanation),
+                        format!("kiro 模型访问被暂时限制(拒答过多): {} {}", r.category, shown),
                     )
-                    .with_status(400)))
+                    .with_status(400)
+                    .as_model_restriction()))
                     .await;
                 return;
             }
-            if !answered {
-                let _ = tx
-                    .send(Err(UpstreamError::content_filtered(&r.category, &r.explanation)))
-                    .await;
-                return;
-            }
-            stop_reason = Some("refusal".to_string());
+            let _ = tx
+                .send(Err(UpstreamError::content_filtered(&r.category, &explanation)))
+                .await;
+            return;
         }
+
+        // --- 收尾:关掉任何开着的块(thinking/text)+ thinking-only 兜底 ---
+        let finish_events = tracker.finish();
 
         // ⑤ 空响应检测(v60 契约):到达此处 = 流无失败;零实质产出且无显式 stop_reason
         // (max_tokens/context 超限的零产出是合法退化,不算空)→ 终态 Err(EmptyResponse),
@@ -1679,53 +1676,19 @@ mod tests {
     }
 
     #[test]
-    fn strip_reasoning_from_history_clears_all_and_reports() {
-        use crate::kiro_types::conversation::{
-            AssistantMessage, ConversationState, HistoryAssistantMessage, HistoryUserMessage,
-            Message, ReasoningContent, ReasoningText,
-        };
-        let mut req = KiroRequest {
-            conversation_state: ConversationState::new("conv-strip"),
-            profile_arn: None,
-            additional_model_request_fields: None,
-            agent_mode: None,
-        };
-        // 无 reasoning 时不剥、报 false
-        assert!(!strip_reasoning_from_history(&mut req));
-
-        let with_reasoning =
-            AssistantMessage::new("答").with_reasoning_content(ReasoningContent::ReasoningText {
-                reasoning_text: ReasoningText {
-                    text: "推".into(),
-                    signature: "sig".into(),
-                },
-            });
-        req.conversation_state
-            .history
-            .push(Message::User(HistoryUserMessage::new("问", "claude-opus-4.8")));
-        req.conversation_state
-            .history
-            .push(Message::Assistant(HistoryAssistantMessage {
-                assistant_response_message: with_reasoning,
-            }));
-        req.conversation_state
-            .history
-            .push(Message::Assistant(HistoryAssistantMessage::new("纯文本")));
-
-        assert!(strip_reasoning_from_history(&mut req), "有 reasoning 应报 true");
-        for m in &req.conversation_state.history {
-            if let Message::Assistant(a) = m {
-                assert!(
-                    a.assistant_response_message.reasoning_content.is_none(),
-                    "剥离后不得残留 reasoningContent"
-                );
-            }
+    fn signature_invalid_becomes_non_switching_error() {
+        let legacy = r#"{"message":"Invalid signature","reason":"THINKING_SIGNATURE_INVALID"}"#;
+        let responses = r#"{"error":{"code":"thinking_signature_invalid","message":"bad"}}"#;
+        for body in [legacy, responses] {
+            let e = signature_rejection(400, body, true).expect("应判为伪造签名");
+            assert_eq!(e.kind, UpstreamErrorKind::SignatureInvalid, "{body}");
+            assert!(!e.kind.worth_switching_account(), "不换号");
+            assert!(e.kind.spares_account_health(), "不惩罚账号");
+            assert!(e.client_message().contains("签名"), "{}", e.client_message());
         }
-        // 再剥一次:无操作,报 false
-        assert!(!strip_reasoning_from_history(&mut req));
-        // 剥离后的序列化不得再含 reasoningContent 键
-        let s = serde_json::to_string(&req).unwrap();
-        assert!(!s.contains("reasoningContent"), "实际: {s}");
+        assert!(signature_rejection(400, legacy, false).is_none(), "历史没带思考:走普通分类");
+        assert!(signature_rejection(500, legacy, true).is_none(), "非 400 不算");
+        assert!(signature_rejection(400, "Improperly formed request.", true).is_none());
     }
 
     #[test]
@@ -2470,21 +2433,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refusal_after_answer_finishes_with_stop_reason_refusal() {
-        let f1 = es_frame(
+    async fn refusal_after_answer_is_an_error_not_a_normal_finish() {
+        let answer = es_frame(
             &[(":message-type", "event"), (":event-type", "assistantResponseEvent")],
-            r#"{"content":"半截回答"}"#.as_bytes(),
+            br#"{"content":"partial answer"}"#,
         );
-        let f2 = es_frame(
+        let refused = es_frame(
             &[(":message-type", "event"), (":event-type", "metadataEvent")],
             REFUSAL_META.as_bytes(),
         );
-        let items = run_stream(vec![f1, f2], false).await;
-        assert!(items.iter().all(|i| i.is_ok()), "已有正文不应报错");
+        let items = run_stream(vec![answer, refused], false).await;
+        let err = items.iter().find_map(|i| i.as_ref().err()).expect("已有正文也要报错");
+        assert_eq!(err.kind, UpstreamErrorKind::ContentFiltered);
+        assert!(err.client_message().contains("REASONING_EXTRACTION"), "{}", err.client_message());
         let evs = sse_events(&items);
-        let delta = evs.iter().find(|e| e.event == "message_delta").expect("正常收尾");
-        assert_eq!(delta.data["delta"]["stop_reason"], "refusal");
-        assert!(evs.iter().any(|e| e.event == "message_stop"));
+        assert!(!evs.iter().any(|e| e.event == "message_delta" || e.event == "message_stop"), "不能正常收尾: {evs:?}");
+        assert!(!items.iter().any(|i| matches!(i, Ok(StreamItem::Usage(_)))), "不能计费");
     }
 
     #[tokio::test]

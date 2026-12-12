@@ -268,6 +268,18 @@ pub(super) fn refusal_guard_record(
     error_kind: Option<&str>,
     client_message: Option<&str>,
 ) {
+    // 已知局限(审查 12-06 第 4 轮):若验签失败出现在**已开流之后**,这里要等流收尾才记账,
+    // 客户端抢在收尾前重发同会话会漏拦一次。Kiro 的验签失败是 HTTP 400、发生在开流之前
+    // (gw-kiro chat.rs `signature_rejection`),实际走的是首包前路径,不受影响。
+    // 伪造签名(2026-12-06 用户定「假签名直接报错、拦截会话」):只拦会话 + 留证据,
+    // 不算号的拒答(号没问题)、不进拒答风暴/拒答记忆(那两样是按拒答设计的)。
+    if error_kind == Some(super::request_log::SIGNATURE_INVALID_KIND) {
+        let account_id = account.map(|a| a.account_id.as_str()).unwrap_or("");
+        let strikes = conv_refusal::on_forged(client_key, &req.end_user, &req.model, &req.body, std::time::Instant::now());
+        tracing::warn!(model = %req.model, account = %account_id, end_user = %req.end_user, strikes = ?strikes, "伪造思考签名:拦截该会话(一次即拦)");
+        save_refusal_evidence(req, client_key, account_id, client_message, true);
+        return;
+    }
     let refused = error_kind == Some(CONTENT_FILTERED_KIND);
     if refused {
         record_refusal_storm(req, client_key);
@@ -306,6 +318,17 @@ fn record_refusal_conv(req: &ChatRequest, client_key: &str, account: Option<&Acc
             "会话级拒答拦截:该会话又被上游拒答一次"
         );
     }
+    save_refusal_evidence(req, client_key, account_id, client_message, false);
+}
+
+/// 拒答 / 伪造签名的报文留证(进「拦截审核」面板)。
+fn save_refusal_evidence(
+    req: &ChatRequest,
+    client_key: &str,
+    account_id: &str,
+    client_message: Option<&str>,
+    forged_signature: bool,
+) {
     refusal_evidence::save(
         refusal_evidence::Meta {
             model: &req.model,
@@ -313,6 +336,7 @@ fn record_refusal_conv(req: &ChatRequest, client_key: &str, account: Option<&Acc
             end_user: &req.end_user,
             client_key,
             client_message,
+            forged_signature,
         },
         &req.body,
     );

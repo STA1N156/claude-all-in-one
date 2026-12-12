@@ -73,6 +73,8 @@ pub(super) enum ResponseLog {
 /// 请求日志里分类器拒答的 error_kind 取值 —— 与 `format!("{:?}", UpstreamErrorKind::ContentFiltered)`
 /// 同串(测试锁住),面板据此标红。
 pub(super) const CONTENT_FILTERED_KIND: &str = "ContentFiltered";
+/// 伪造/篡改思考签名(上游验签失败)的 error_kind 取值,与 `format!("{:?}", UpstreamErrorKind::SignatureInvalid)` 一致。
+pub(super) const SIGNATURE_INVALID_KIND: &str = "SignatureInvalid";
 
 /// 该 SSE 事件是否为 `stop_reason=refusal` 的 message_delta(上游分类器中途拦截)。
 pub(super) fn is_refusal_delta(ev: &SseEvent) -> bool {

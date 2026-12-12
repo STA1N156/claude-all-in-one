@@ -75,7 +75,7 @@ export interface AccountRow {
   /**
    * Kiro 上游端点（`extra.kiro_endpoint`，后端顶层回显，已规范成小写）。
    * - `'q'` = 老端点（q 域名 + RPC 形态；降级 FREE 号靠它跑 opus）
-   * - `'responses'` = Kiro IDE 1.4.121 的 /v1/responses 新协议
+   * - `'responses'` = Kiro IDE 1.6.42 的 /v1/responses 协议
    * - `'runtime'` / `'q-rest'` = 排查用的显式取值
    * - null / 缺失 = 默认（跟随全局，现状是新端点）
    *

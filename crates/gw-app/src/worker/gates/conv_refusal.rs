@@ -103,6 +103,8 @@ impl Config {
 #[derive(Debug, Clone)]
 struct Entry {
     strikes: u32,
+    /// 伪造/篡改思考签名记下的会话(见 [`on_forged`]):不看阈值,一次即拦。
+    forced: bool,
     /// 最近一次被拒的模型(只给面板看)。
     last_model: String,
     expires_at: Instant,
@@ -182,6 +184,25 @@ pub fn conv_key(client_key: &str, end_user: &str, body: &Value) -> Option<[u8; 3
     Some(h.finalize().into())
 }
 
+/// 伪造签名用的会话键:客户 key ‖ 终端用户 ‖ **Kiro 认定的会话身份**,不看助手消息、不设开头长度下限。
+///
+/// 会话身份直接复用 gw-kiro 的 [`gw_kiro::converter::affinity_key_from_body`](不加账号盐的
+/// conversationId 派生):有 `metadata.user_id` 会话 UUID 就用它;否则 = 剥掉滚动指纹的
+/// system 前 8192 字节 + 前两条 user 消息。上游认同一会话,本地就认同一会话 —— 换思考、
+/// 改 system 的滚动段或 8192 字节后的内容、带着同一个会话 UUID 换开头,都绕不过去
+/// (审查 12-06 第 2、3 轮)。请求解析不出会话身份(非 Anthropic 形态等)时不建键。
+/// 代价:同 key、同会话身份的别人也会被拦(会话 UUID 不会撞;无 UUID 时需 system 前缀与
+/// 前两条 user 消息逐字相同)。键带独立前缀,与普通键不会互相命中。
+pub fn forged_key(client_key: &str, end_user: &str, body: &Value) -> Option<[u8; 32]> {
+    let session = gw_kiro::converter::affinity_key_from_body(body)?;
+    let mut h = Sha256::new();
+    h.update(b"forged-v2");
+    super::refusal_guard::feed_str(&mut h, client_key);
+    super::refusal_guard::feed_str(&mut h, end_user);
+    super::refusal_guard::feed_str(&mut h, &session);
+    Some(h.finalize().into())
+}
+
 /// JSON 里所有字符串的字节总长,数到 `cap` 就停(只用来判断「够不够长」,不必数完大请求)。
 fn text_len(v: &Value, cap: usize) -> usize {
     match v {
@@ -218,18 +239,31 @@ pub fn check(client_key: &str, end_user: &str, body: &Value, now: Instant) -> Ve
     }
     // 只有「已到阈值且未过期」的记录才可能拦:没有就不做哈希(绝大多数请求走这里)。
     // 表上限 4096、实际只有最近一小时被拒过的会话,线性扫一遍比哈希一次大请求便宜得多。
-    {
+    let has_forced = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if !st.entries.values().any(|e| e.strikes >= cfg.threshold && e.expires_at > now) {
+        if !st.entries.values().any(|e| e.blocks(cfg.threshold) && e.expires_at > now) {
             return Verdict::Pass;
         }
-    }
-    // 哈希放在锁外(system 可能几十 KB)。
-    let Some(key) = conv_key(client_key, end_user, body) else {
-        return Verdict::Pass;
+        st.entries.values().any(|e| e.forced && e.expires_at > now)
     };
+    // 哈希放在锁外(system 可能几十 KB)。普通键(到阈值才拦)+ 伪造签名键(forced,一次即拦)。
+    // 伪造签名键要把整个请求体反序列化一遍(多 MB 图片时不便宜):只有表里确有未过期的
+    // forced 记录时才算(审查 12-06 第 4 轮)。
+    let forged = if has_forced { forged_key(client_key, end_user, body) } else { None };
+    let keys = [conv_key(client_key, end_user, body), forged];
     let enforce = cfg.mode == RefusalGuardMode::Enforce;
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(key) = keys.into_iter().flatten().find(|k| {
+        st.entries.get(k).is_some_and(|e| e.expires_at > now && e.blocks(cfg.threshold))
+    }) else {
+        // 顺手删掉命中的过期记录(免得过期的 forced 标记被后来的普通拒答续活)。
+        for k in keys.into_iter().flatten() {
+            if st.entries.get(&k).is_some_and(|e| e.expires_at <= now) {
+                st.entries.remove(&k);
+            }
+        }
+        return Verdict::Pass;
+    };
     let Some(e) = st.entries.get(&key) else {
         return Verdict::Pass;
     };
@@ -237,7 +271,7 @@ pub fn check(client_key: &str, end_user: &str, body: &Value, now: Instant) -> Ve
         st.entries.remove(&key);
         return Verdict::Pass;
     }
-    if e.strikes < cfg.threshold {
+    if !e.blocks(cfg.threshold) {
         return Verdict::Pass;
     }
     let (strikes, remaining_secs) = (e.strikes, e.expires_at.saturating_duration_since(now).as_secs());
@@ -259,15 +293,52 @@ pub fn on_refused(client_key: &str, end_user: &str, model: &str, body: &Value, n
     // 顺手清过期(拒答很少,这里扫一遍不心疼),免得表里堆满早该放行的旧账。
     st.entries.retain(|k, e| e.expires_at > now || *k == key);
     if let Some(e) = st.entries.get_mut(&key) {
-        // 过期的记录从零数起(到期就该放行,不能把一小时前的旧账算进来)。
-        e.strikes = if e.expires_at <= now { 1 } else { e.strikes + 1 };
+        // 过期的记录从零数起(到期就该放行,不能把一小时前的旧账算进来);
+        // 过期的伪造签名标记也一并清掉,不能被一次普通拒答续活(审查 12-06 第 2 轮)。
+        if e.expires_at <= now {
+            e.strikes = 1;
+            e.forced = false;
+        } else {
+            e.strikes += 1;
+        }
         e.last_model = model.to_string();
         e.expires_at = now + cfg.ttl;
         return Some(e.strikes);
     }
     st.make_room(now);
-    st.entries.insert(key, Entry { strikes: 1, last_model: model.to_string(), expires_at: now + cfg.ttl });
+    st.entries.insert(key, Entry { strikes: 1, forced: false, last_model: model.to_string(), expires_at: now + cfg.ttl });
     Some(1)
+}
+
+/// 伪造/篡改的思考签名(上游验签失败)一次:该会话记为 forced —— **不看阈值,一次即拦**,
+/// 键见 [`forged_key`](复用 Kiro 的会话身份,换思考绕不过去)。2026-12-06 用户定「假签名直接报错、拦截会话」。
+/// 返回累计次数(`off` / 无会话 → `None`)。
+pub fn on_forged(client_key: &str, end_user: &str, model: &str, body: &Value, now: Instant) -> Option<u32> {
+    let cfg = current();
+    if cfg.mode == RefusalGuardMode::Off || !enabled() {
+        return None;
+    }
+    let key = forged_key(client_key, end_user, body)?;
+    let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.recorded_total += 1;
+    st.entries.retain(|k, e| e.expires_at > now || *k == key);
+    if let Some(e) = st.entries.get_mut(&key) {
+        e.strikes = if e.expires_at <= now { 1 } else { e.strikes + 1 };
+        e.forced = true;
+        e.last_model = model.to_string();
+        e.expires_at = now + cfg.ttl;
+        return Some(e.strikes);
+    }
+    st.make_room(now);
+    st.entries.insert(key, Entry { strikes: 1, forced: true, last_model: model.to_string(), expires_at: now + cfg.ttl });
+    Some(1)
+}
+
+impl Entry {
+    /// 这条记录现在是否拦:伪造签名记下的一律拦,其余按阈值。
+    fn blocks(&self, threshold: u32) -> bool {
+        self.forced || self.strikes >= threshold
+    }
 }
 
 /// 客户收到的本地拦截文案。不能含下游 new-api 的渠道禁用关键词
@@ -275,8 +346,8 @@ pub fn on_refused(client_key: &str, end_user: &str, model: &str, body: &Value, n
 pub fn reject_message(strikes: u32, remaining_secs: u64) -> String {
     let mins = remaining_secs.div_ceil(60).max(1);
     format!(
-        "本会话的内容已被模型的内容安全分类器拒绝 {strikes} 次,为保护服务,网关暂停该会话约 {mins} 分钟\
-         (换模型同样会被拦截)。请开启新会话并调整内容后再试。"
+        "本会话已被上游拒绝 {strikes} 次(内容安全分类器拒答,或历史里的思考签名无效),\
+         为保护服务,网关暂停该会话约 {mins} 分钟(换模型同样会被拦截)。请开启新会话并调整内容后再试。"
     )
 }
 
@@ -292,7 +363,8 @@ pub fn snapshot(now: Instant) -> Value {
         .map(|e| {
             serde_json::json!({
                 "strikes": e.strikes,
-                "blocking": e.strikes >= cfg.threshold,
+                "blocking": e.blocks(cfg.threshold),
+                "forged_signature": e.forced,
                 "last_model": e.last_model,
                 "expires_in_secs": e.expires_at.saturating_duration_since(now).as_secs(),
             })
@@ -303,7 +375,7 @@ pub fn snapshot(now: Instant) -> Value {
         "threshold": cfg.threshold,
         "ttl_secs": cfg.ttl.as_secs(),
         "entries": live.len(),
-        "blocking": live.iter().filter(|e| e.strikes >= cfg.threshold).count(),
+        "blocking": live.iter().filter(|e| e.blocks(cfg.threshold)).count(),
         "recorded_total": st.recorded_total,
         "blocked_total": st.blocked_total,
         "top": top,
@@ -440,5 +512,69 @@ mod tests {
         assert_eq!(check("k2", "", &body("m", 0), now), Verdict::Pass, "别的客户不受影响");
         set_provider("kiro");
         assert_eq!(check("k", "", &body("m", 0), now), Verdict::Pass, "kiro 仍按阈值 2");
+    }
+
+    /// 伪造签名的会话:只拿 system + 前两条 user 消息作键 —— 换一段篡改过的思考、助手回复
+    /// 变了都还是同一会话(审查 12-06 第 2 轮);阈值 3 也一次即拦;开头很短也拦。
+    #[test]
+    fn forged_signature_blocks_once_regardless_of_assistant_thinking() {
+        let _g = setup(RefusalGuardMode::Enforce, 3);
+        let now = Instant::now();
+        let probe = |thinking: &str| {
+            json!({"model": "m", "max_tokens": 100, "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": thinking, "signature": format!("sig-{thinking}")},
+                    {"type": "text", "text": "a"}]},
+                {"role": "user", "content": "what did you think?"}]})
+        };
+        assert!(conv_key("k", "", &probe("x")).is_none(), "开头太短,普通键建不出来");
+        assert_eq!(forged_key("k", "", &probe("x")), forged_key("k", "", &probe("totally different")));
+        assert_eq!(on_forged("k", "", "m", &probe("x"), now), Some(1));
+        assert!(
+            matches!(check("k", "", &probe("another tampered thinking"), now), Verdict::Block { enforce: true, .. }),
+            "换思考也要拦"
+        );
+        assert_eq!(check("k2", "", &probe("x"), now), Verdict::Pass, "别的客户不受影响");
+        let other_user = json!({"model": "m", "max_tokens": 100, "messages": [{"role": "user", "content": "another question"}]});
+        assert_eq!(check("k", "", &other_user, now), Verdict::Pass, "别的会话不受影响");
+    }
+
+    /// 带会话 UUID(metadata.user_id)时按会话 UUID 认:换第一条 user、换 system 也还是同一会话
+    /// (Kiro 上游同样按它认);换了会话 UUID 才是新会话(审查 12-06 第 3 轮)。
+    #[test]
+    fn forged_signature_key_follows_kiro_session_uuid() {
+        let _g = setup(RefusalGuardMode::Enforce, 2);
+        let now = Instant::now();
+        let sid = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+        let req = |session: &str, system: &str, first: &str| {
+            json!({"model": "m", "max_tokens": 100, "system": system,
+                "metadata": {"user_id": format!("user_abc_account__session_{session}")},
+                "messages": [{"role": "user", "content": first}]})
+        };
+        assert_eq!(on_forged("k", "", "m", &req(sid, "sys A", "hello"), now), Some(1));
+        assert!(
+            matches!(check("k", "", &req(sid, "sys B", "totally new opener"), now), Verdict::Block { .. }),
+            "同一会话 UUID:换开头、换 system 也拦"
+        );
+        let other = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d";
+        assert_eq!(check("k", "", &req(other, "sys A", "hello"), now), Verdict::Pass, "换了会话 UUID 是新会话");
+    }
+
+    /// 过期的伪造签名记录不能被一次普通拒答续活成「一次即拦」(审查 12-06 第 2 轮)。
+    #[test]
+    fn expired_forced_mark_is_not_revived_by_an_ordinary_refusal() {
+        let _g = setup(RefusalGuardMode::Enforce, 2);
+        let t0 = Instant::now();
+        let b = body("m", 0);
+        // 构造同一条记录既是普通键又带 forced:直接在普通键上写一条过期的 forced 记录。
+        let key = conv_key("k", "", &b).expect("够长");
+        STATE.lock().unwrap().entries.insert(
+            key,
+            Entry { strikes: 1, forced: true, last_model: "m".into(), expires_at: t0 },
+        );
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!(on_refused("k", "", "m", &b, later), Some(1), "过期从 1 数起");
+        assert_eq!(check("k", "", &b, later), Verdict::Pass, "阈值 2 下一次普通拒答不拦");
     }
 }

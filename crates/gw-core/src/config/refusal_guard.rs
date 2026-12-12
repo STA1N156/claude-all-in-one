@@ -49,6 +49,10 @@ pub struct RefusalGuardConfig {
     pub account_threshold: u32,
     pub account_window_secs: u64,
     pub account_cooldown_secs: u64,
+    /// 拒答证据(被拒请求的报文副本,供拦截审核面板 / 分类器取样)保留多久(小时)与
+    /// 总量上限(MB)。逻辑在 gw-app `gates/refusal_evidence.rs`。
+    pub evidence_retention_hours: u64,
+    pub evidence_max_mb: u64,
 }
 
 pub const DEFAULT_RETRIES: u32 = 1;
@@ -72,6 +76,10 @@ pub const DEFAULT_ACCOUNT_WINDOW_SECS: u64 = 1800;
 pub const DEFAULT_ACCOUNT_COOLDOWN_SECS: u64 = 7200;
 const ACCOUNT_THRESHOLD_MAX: u64 = 100;
 const ACCOUNT_COOLDOWN_MAX: u64 = 7 * 86_400;
+pub const DEFAULT_EVIDENCE_RETENTION_HOURS: u64 = 48;
+pub const DEFAULT_EVIDENCE_MAX_MB: u64 = 300;
+const EVIDENCE_HOURS_RANGE: (u64, u64) = (1, 720);
+const EVIDENCE_MB_RANGE: (u64, u64) = (10, 10_240);
 const CONV_THRESHOLD_MIN: u64 = 1;
 const CONV_THRESHOLD_MAX: u64 = 20;
 
@@ -98,6 +106,8 @@ impl Default for RefusalGuardConfig {
             account_threshold: DEFAULT_ACCOUNT_THRESHOLD,
             account_window_secs: DEFAULT_ACCOUNT_WINDOW_SECS,
             account_cooldown_secs: DEFAULT_ACCOUNT_COOLDOWN_SECS,
+            evidence_retention_hours: DEFAULT_EVIDENCE_RETENTION_HOURS,
+            evidence_max_mb: DEFAULT_EVIDENCE_MAX_MB,
         }
     }
 }
@@ -124,6 +134,10 @@ pub fn validate(cfg: &RefusalGuardConfig) -> Result<(), String> {
     check_range("refusal_guard_account_threshold", u64::from(cfg.account_threshold), 1, ACCOUNT_THRESHOLD_MAX)?;
     check_range("refusal_guard_account_window_secs", cfg.account_window_secs, STORM_SECS_MIN, STORM_SECS_MAX)?;
     check_range("refusal_guard_account_cooldown_secs", cfg.account_cooldown_secs, TTL_MIN, ACCOUNT_COOLDOWN_MAX)?;
+    let (lo, hi) = EVIDENCE_HOURS_RANGE;
+    check_range("refusal_guard_evidence_retention_hours", cfg.evidence_retention_hours, lo, hi)?;
+    let (lo, hi) = EVIDENCE_MB_RANGE;
+    check_range("refusal_guard_evidence_max_mb", cfg.evidence_max_mb, lo, hi)?;
     Ok(())
 }
 
@@ -148,6 +162,8 @@ pub fn validate_setting(key: &str, v: &serde_json::Value) -> Option<Result<serde
         "refusal_guard_account_threshold" => num(1, ACCOUNT_THRESHOLD_MAX),
         "refusal_guard_account_window_secs" => num(STORM_SECS_MIN, STORM_SECS_MAX),
         "refusal_guard_account_cooldown_secs" => num(TTL_MIN, ACCOUNT_COOLDOWN_MAX),
+        "refusal_guard_evidence_retention_hours" => num(EVIDENCE_HOURS_RANGE.0, EVIDENCE_HOURS_RANGE.1),
+        "refusal_guard_evidence_max_mb" => num(EVIDENCE_MB_RANGE.0, EVIDENCE_MB_RANGE.1),
         "refusal_guard_conv_threshold" => num(CONV_THRESHOLD_MIN, CONV_THRESHOLD_MAX),
         "refusal_guard_conv_ttl_secs" => num(TTL_MIN, TTL_MAX),
         "refusal_guard_retries" => num(0, RETRIES_MAX),
@@ -162,6 +178,15 @@ pub fn validate_setting(key: &str, v: &serde_json::Value) -> Option<Result<serde
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 证据保留键() {
+        assert_eq!(validate_setting("refusal_guard_evidence_retention_hours", &json!(168)).unwrap().unwrap(), json!(168));
+        assert!(validate_setting("refusal_guard_evidence_retention_hours", &json!(0)).unwrap().is_err());
+        assert!(validate_setting("refusal_guard_evidence_max_mb", &json!(5)).unwrap().is_err());
+        assert_eq!(validate_setting("refusal_guard_evidence_max_mb", &json!(1024)).unwrap().unwrap(), json!(1024));
+        assert!(validate(&RefusalGuardConfig::default()).is_ok());
+    }
 
     #[test]
     fn validate_setting_normalizes_and_rejects() {

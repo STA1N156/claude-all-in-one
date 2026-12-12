@@ -30,6 +30,7 @@ export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
   ],
   codex: [
     { key: 'codex_prices', name: '模型价格表', type: 'json', description: '按模型配置每百万 token 的 input / cached_input / output 美元价格；空表表示成本记 0。' },
+    integer('codex_overload_steer_secs', '过载避让窗口(秒)', '号报过上游过载后，这段时间内新会话优先挑没报过过载的号；0 关闭，默认 300。', 0, 86400),
   ],
   cursor: [
     { key: 'cursor_extra_models', name: '追加模型目录', type: 'json', description: 'Cursor 模型对象数组，同名条目整体覆盖内置项；menu=false 仅作探测位。' },
@@ -65,6 +66,25 @@ export const GUARD_SETTING_FIELDS: SettingField[] = [
   integer('refusal_guard_storm_threshold', '拒答风暴阈值', '窗口内拒答达到该次数即暂停，1–1000。', 1, 1000),
   integer('refusal_guard_storm_window_secs', '拒答统计窗口', '拒答风暴统计窗口，60–86400 秒。', 60, 86400),
   integer('refusal_guard_pause_secs', '拒答暂停秒数', '拒答风暴后的用户暂停时长，60–86400 秒。', 60, 86400),
+  mode('refusal_guard_conv_mode', '会话拦截模式', '同一会话（客户 key + 终端用户 + system + 首条消息）被拒达到次数后，换任何模型都本地回拒答。'),
+  integer('refusal_guard_conv_threshold', '会话拦截次数', '同一会话被上游拒答达到该次数即拦，1–20，默认 2。', 1, 20),
+  integer('refusal_guard_conv_ttl_secs', '会话拦截秒数', '从最后一次被拒起拦多久，300–86400 秒。', 300, 86400),
+  mode('refusal_guard_account_mode', '号级拒答冷却模式', '同一个号在窗口内被拒太多次就让它冷却（到期自动恢复）；observe 只记日志。'),
+  integer('refusal_guard_account_threshold', '号级拒答次数', '窗口内同一个号被拒达到该次数即冷却，1–100，默认 3。', 1, 100),
+  integer('refusal_guard_account_window_secs', '号级拒答统计窗口', '统计窗口，60–86400 秒，默认 1800（30 分钟）。', 60, 86400),
+  integer('refusal_guard_account_cooldown_secs', '号级冷却秒数', '到阈值后号冷却多久，300–604800 秒，默认 7200（2 小时）。', 300, 604800),
+  integer('refusal_guard_evidence_retention_hours', '拒答证据保留小时', '被拒请求的报文副本（审核面板 / 分类器取样用）保留多久，1–720 小时，默认 48。', 1, 720),
+  integer('refusal_guard_evidence_max_mb', '拒答证据总量上限 MB', '超过即从最旧的删起，10–10240 MB，默认 300。', 10, 10240),
+  integer('batch_guard_screen_probe_max_tokens', '探针 max_tokens 上限', '单轮、无工具、无系统提示且 max_tokens ≤ 该值判为测试探针（跟随批量拦截模式），1–1024，默认 64。', 1, 1024),
+  integer('batch_guard_screen_oversize_tokens', '超大输入 token 上限', '估算输入超过该值即拒，100000–10000000，默认 1500000。', 100000, 10000000),
+  integer('batch_guard_screen_repeat_min', '自动续写重复次数', '最后一条回复之后同一段文字重复达到该次数判为自动续写循环，2–50，默认 3。', 2, 50),
+]
+
+/** 常规设置页「调度」里，旧表单没覆盖的调度参数。 */
+export const SCHEDULER_EXTRA_FIELDS: SettingField[] = [
+  integer('suspend_retire_strikes', '连续封禁自动退役次数', '同一个号连续封禁复活失败达到该次数就自动停用落库；0 表示不自动退役。', 0, 100),
+  integer('suspended_backoff_cap_secs', '封禁冷却退避上限(秒)', '连续封禁时冷却按倍数递增，最长不超过该值，默认 86400。', 60, 2592000),
+  integer('model_unavailable_ttl_secs', '号+模型不可用标记(秒)', '上游说某号不能用某模型（含号被限制）后，多久内不再把该模型派给这个号，下限 60，默认 21600（6 小时）。', 60, 604800),
 ]
 
 export function hasOwn(settings: SystemSettings, key: string): boolean {

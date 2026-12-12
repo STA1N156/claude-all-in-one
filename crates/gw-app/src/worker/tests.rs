@@ -1562,6 +1562,7 @@ async fn heal_retry_blocked_by_rpm_does_not_report_or_disable_account() {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -1748,6 +1749,7 @@ fn instream_401_state(
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -1864,6 +1866,7 @@ async fn upstream_cut_stream_feeds_soft_drain_only() {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -2018,6 +2021,7 @@ fn catalog_state_with_accounts(
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -2198,6 +2202,7 @@ fn wire_state() -> Arc<WorkerState> {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -2599,6 +2604,7 @@ async fn 选号失败在_openai_线缆上也换成_openai_错误体() {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -2684,6 +2690,7 @@ fn ci_wire_state() -> Arc<WorkerState> {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -2881,6 +2888,57 @@ impl Provider for RefusingProvider {
         if req.body.to_string().contains("partial") {
             // 答到一半被分类器拦下:有正文,stop_reason=refusal 收尾(Kiro 已有正文时的形态)。
             Ok(partial_refusal_stream())
+        } else if req.body.to_string().contains("restricted-pre") {
+            // 号被限制使用此模型:gw-kiro 把提示原文扣下,流里只有一个带标志的终态错误。
+            Ok(chat_stream(vec![Err(restriction_error())]))
+        } else if req.body.to_string().contains("restricted-mid") {
+            // 同一个错误出在已有输出之后(走流中错误出口)。
+            Ok(chat_stream(vec![
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "message_start",
+                    serde_json::json!({"message":{"model":"m","usage":{"input_tokens":7}}}),
+                ))),
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "content_block_start",
+                    serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+                ))),
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "content_block_delta",
+                    serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"hi"}}),
+                ))),
+                Err(restriction_error()),
+            ]))
+        } else if req.body.to_string().contains("no-such-model") {
+            // 号本来就没有这个模型(INVALID_MODEL_ID):同样是 ModelNotAvailable,但不带限制标志。
+            Ok(chat_stream(vec![Err(UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "INVALID_MODEL_ID").with_status(400))]))
+        } else if req.body.to_string().contains("forged-direct") {
+            // 真实 Kiro 验签失败的形态:Provider::chat 直接返回错误(还没开流)。
+            Err(UpstreamError::new(UpstreamErrorKind::SignatureInvalid, "上游验签失败(THINKING_SIGNATURE_INVALID)")
+                .with_status(400))
+        } else if req.body.to_string().contains("forged-sig") {
+            // 上游验签失败(客户端回传的思考签名是伪造/篡改的,12-06 起 gw-kiro 直接报这个错)。
+            Ok(chat_stream(vec![Err(UpstreamError::new(
+                UpstreamErrorKind::SignatureInvalid,
+                "上游验签失败(THINKING_SIGNATURE_INVALID)",
+            )
+            .with_status(400))]))
+        } else if req.body.to_string().contains("refused-mid") {
+            // 已下发一段正文后才被分类器拒(12-06 起 gw-kiro 一律以 ContentFiltered 错误收尾)。
+            Ok(chat_stream(vec![
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "message_start",
+                    serde_json::json!({"message":{"model":"m","usage":{"input_tokens":7}}}),
+                ))),
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "content_block_start",
+                    serde_json::json!({"index":0,"content_block":{"type":"text","text":""}}),
+                ))),
+                Ok(StreamItem::Sse(SseEvent::new(
+                    "content_block_delta",
+                    serde_json::json!({"index":0,"delta":{"type":"text_delta","text":"hi"}}),
+                ))),
+                Err(UpstreamError::content_filtered("CONTENT_FILTERED", "The selected model cannot continue this conversation.")),
+            ]))
         } else if req.body.to_string().contains("forbidden") {
             let e = UpstreamError::content_filtered("CYBER", "The selected model cannot continue this conversation.");
             Ok(chat_stream(vec![Err(e)]))
@@ -2889,6 +2947,96 @@ impl Provider for RefusingProvider {
         }
     }
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+}
+
+fn restriction_error() -> UpstreamError {
+    UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)")
+        .with_status(400)
+        .as_model_restriction()
+}
+
+/// 掉模型(号被上游限制使用某模型)在三个失败出口都要做两件事:计入号池熔断、记 (号,模型) 不可用。
+/// 出口:非流式抽干 / 流式首包前 / 流式已有输出之后。号本来就没有该模型(不带标志)只记不可用、不计熔断。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn model_restriction_counts_for_breaker_and_marks_pair_on_every_exit() {
+    use super::pool_breaker::{take_noted_for_test, EventKind};
+    use gw_core::config::refusal_guard::RefusalGuardMode;
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    set_refusal_guard(RefusalGuardMode::Off, 0);
+    for (stream, text) in [(false, "restricted-pre"), (true, "restricted-pre"), (true, "restricted-mid")] {
+        let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+        let st = refusal_state(provider.clone());
+        take_noted_for_test();
+        let (status, body) = refusal_call(&st, "m", text, stream).await;
+        let tag = format!("stream={stream} {text}");
+        assert!(status != StatusCode::OK || body.contains("error"), "{tag}: 客户应收到错误: {status} {body}");
+        let calls = provider.calls.lock().clone();
+        assert!(!calls.is_empty(), "{tag}");
+        // 三个出口都不在本请求内换号(流内错误历来如此),各只撞一个号
+        assert_eq!(calls.len(), 1, "{tag}: {calls:?}");
+        let noted = take_noted_for_test();
+        for acc in &calls {
+            assert!(st.scheduler.is_model_unavailable(acc, "m"), "{tag}: 号 {acc} 应记为该模型不可用");
+            assert!(noted.contains(&(acc.clone(), EventKind::ModelRestricted)), "{tag}: 号 {acc} 应计入号池熔断: {noted:?}");
+        }
+        assert!(noted.iter().all(|(_, k)| *k == EventKind::ModelRestricted), "{tag}: {noted:?}");
+        assert_eq!(noted.len(), calls.len(), "{tag}: 每次限制错误只上报一次: {noted:?}");
+        // 记了不可用之后,同模型的下一条请求不再派到这个号上,落到另一个号
+        let _ = refusal_call(&st, "m", text, stream).await;
+        let later = provider.calls.lock()[calls.len()..].to_vec();
+        assert!(later.iter().all(|a| !calls.contains(a)), "{tag}: 已记不可用的号不应再被派到: 先 {calls:?} 后 {later:?}");
+        assert_eq!(later.len(), 2 - calls.len(), "{tag}: 只剩没撞过的号可派: {later:?}");
+    }
+    // 不带标志的 ModelNotAvailable:照常记 (号,模型) 不可用,但不算号出事
+    for stream in [false, true] {
+        let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+        let st = refusal_state(provider.clone());
+        take_noted_for_test();
+        let _ = refusal_call(&st, "m", "no-such-model", stream).await;
+        let calls = provider.calls.lock().clone();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|a| st.scheduler.is_model_unavailable(a, "m")), "stream={stream}");
+        assert!(take_noted_for_test().is_empty(), "stream={stream}: 没有模型 ≠ 被限制,不计熔断");
+    }
+}
+
+/// 调度器上报入口:带限制标志的错误每次都报给熔断器(去重在熔断器里),三个不同的号即熔断;
+/// 其它错误(含不带标志的 ModelNotAvailable、agy 额度池用完)不报。
+#[test]
+fn report_upstream_failure_feeds_breaker_only_for_flagged_restrictions() {
+    use super::pool_breaker::{take_noted_for_test, Breaker, EventKind, Noted};
+    use gw_core::config::pool_breaker::{PoolBreakerConfig, PoolBreakerMode};
+    let s = AccountScheduler::new(
+        vec![refusal_account("a", false), refusal_account("b", false), refusal_account("c", false)],
+        &gw_core::config::SchedulerConfig::default(),
+    );
+    take_noted_for_test();
+    for e in [
+        UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "INVALID_MODEL_ID").with_status(400),
+        UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "额度池用完").with_quota_resets_at(1),
+        UpstreamError::content_filtered("CYBER", "The selected model cannot continue this conversation."),
+        UpstreamError::new(UpstreamErrorKind::Overloaded, "x"),
+    ] {
+        s.report_upstream_failure("a", &e, 0);
+    }
+    assert!(take_noted_for_test().is_empty(), "没带限制标志的错误不计熔断");
+
+    for id in ["a", "a", "b", "c"] {
+        s.report_upstream_failure(id, &restriction_error(), 0);
+    }
+    let noted = take_noted_for_test();
+    assert_eq!(noted.len(), 4);
+    let cfg = PoolBreakerConfig { mode: PoolBreakerMode::Enforce, ..PoolBreakerConfig::default() };
+    assert_eq!(cfg.threshold, 3, "线上阈值:第 3 个不同的号熔断");
+    let mut b = Breaker::default();
+    let results: Vec<Noted> = noted.iter().enumerate().map(|(i, (acc, kind))| b.note(&cfg, acc, *kind, 1_800_000_000_000 + i as i64 * 60_000)).collect();
+    assert_eq!(results[0], Noted::Counted(1));
+    assert_eq!(results[1], Noted::Ignored, "同一个号重复撞不累计");
+    assert_eq!(results[2], Noted::Counted(2));
+    assert!(matches!(&results[3], Noted::Tripped(t) if t.events.len() == 3 && t.events.iter().all(|e| e.kind == EventKind::ModelRestricted)));
+    assert!(b.blocking(&cfg).is_some());
 }
 
 fn refusal_account(id: &str, disabled: bool) -> Arc<Account> {
@@ -2915,6 +3063,7 @@ fn refusal_state(provider: Arc<RefusingProvider>) -> Arc<WorkerState> {
         rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
         usage_sink: None,
         pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
         store: None,
         quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -3133,6 +3282,176 @@ async fn conv_refusal_blocks_model_switch_through_handle_chat() {
     assert_eq!(snap["blocked_total"], 3, "{snap}");
     let (status, _) = refusal_call(&st, "m", &format!("hello other {}", "y".repeat(300)), false).await;
     assert_eq!(status, StatusCode::OK, "别的会话照常");
+}
+
+/// 12-06「被拒绝一定要报错」:已下发正文后才被拒,客户收到的是错误(非流式 400 / 流式 SSE error),
+/// 不是正常收尾;会话拦截(阈值 1)与号级拒答照常记账,同一会话再发直接本地拦、不碰上游。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn refusal_after_partial_output_reaches_client_as_error_and_blocks_conversation() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    for stream in [false, true] {
+        gates::refusal_guard::set_config(&RefusalGuardConfig {
+            mode: RefusalGuardMode::Off,
+            conv_mode: RefusalGuardMode::Enforce,
+            conv_threshold: 1,
+            conv_ttl_secs: 3600,
+            account_mode: RefusalGuardMode::Enforce,
+            ..Default::default()
+        })
+        .unwrap();
+        gates::conv_refusal::reset_for_test();
+        gates::account_refusal::reset_for_test();
+        let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+        let st = refusal_state(provider.clone());
+        let text = format!("refused-mid conv {stream} {}", "x".repeat(300));
+        let (status, body) = refusal_call(&st, "m", &text, stream).await;
+        if stream {
+            assert!(body.contains("event: error") && body.contains("invalid_request_error"), "流式要以错误收尾: {body}");
+            assert!(!body.contains("message_stop"), "不能正常收尾: {body}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert!(body.contains("内容安全分类器"), "stream={stream}: {body}");
+        let acc = gates::account_refusal::snapshot(std::time::Instant::now());
+        let in_window: u64 = acc["top"].as_array().unwrap().iter().map(|e| e["refusals"].as_u64().unwrap()).sum();
+        assert_eq!(in_window, 1, "stream={stream}: 号级拒答要记账: {acc}");
+        let (status, body) = refusal_call(&st, "m2", &text, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("暂停该会话"), "stream={stream}: 被拒一次即拦该会话: {body}");
+        assert_eq!(provider.calls.lock().len(), 1, "stream={stream}: 被拦的请求不碰上游");
+    }
+}
+
+/// 12-06 用户定「假签名直接报错、拦截会话」:上游验签失败 → 客户拿 400(说明是签名问题),
+/// 会话被拦(下一次同会话本地拒、不碰上游),但**不算号的拒答**(号没问题,不冷却)。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn forged_signature_errors_out_and_blocks_conversation_without_blaming_account() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    for stream in [false, true] {
+        gates::refusal_guard::set_config(&RefusalGuardConfig {
+            mode: RefusalGuardMode::Off,
+            conv_mode: RefusalGuardMode::Enforce,
+            conv_threshold: 1,
+            conv_ttl_secs: 3600,
+            account_mode: RefusalGuardMode::Enforce,
+            ..Default::default()
+        })
+        .unwrap();
+        gates::conv_refusal::reset_for_test();
+        gates::account_refusal::reset_for_test();
+        let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+        let st = refusal_state(provider.clone());
+        let text = format!("forged-sig conv {stream} {}", "x".repeat(300));
+        let (status, body) = refusal_call(&st, "m", &text, stream).await;
+        if stream {
+            assert!(body.contains("invalid_request_error"), "stream=true: {body}");
+            assert!(!body.contains("message_stop"), "不能正常收尾: {body}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("invalid_request_error"), "{body}");
+        }
+        assert!(body.contains("思考签名无效"), "stream={stream}: 要告诉客户是签名问题: {body}");
+        let acc = gates::account_refusal::snapshot(std::time::Instant::now());
+        let in_window: u64 = acc["top"].as_array().unwrap().iter().map(|e| e["refusals"].as_u64().unwrap()).sum();
+        assert_eq!(in_window, 0, "stream={stream}: 伪造签名不算号的拒答: {acc}");
+        let (status, body) = refusal_call(&st, "m2", &text, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("暂停该会话"), "stream={stream}: 伪造签名一次即拦该会话: {body}");
+        assert_eq!(provider.calls.lock().len(), 1, "stream={stream}: 被拦的请求不碰上游,也不换号重试");
+    }
+}
+
+/// 审查 12-06:真实形态是 `Provider::chat` 直接返回 `Err(SignatureInvalid)`。组里有两个号:
+/// 不换号(只调一次)、号的健康不受影响;阈值按生产默认 2 也一次即拦;开头很短(不到 200 字节)也拦。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn forged_signature_direct_error_never_switches_and_blocks_once_even_for_short_heads() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    for stream in [false, true] {
+        gates::refusal_guard::set_config(&RefusalGuardConfig {
+            mode: RefusalGuardMode::Off,
+            conv_mode: RefusalGuardMode::Enforce,
+            conv_threshold: 2,
+            conv_ttl_secs: 3600,
+            account_mode: RefusalGuardMode::Enforce,
+            ..Default::default()
+        })
+        .unwrap();
+        gates::conv_refusal::reset_for_test();
+        gates::account_refusal::reset_for_test();
+        let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+        let st = refusal_state(provider.clone());
+        let text = format!("forged-direct {stream}");
+        assert!(text.len() < gates::conv_refusal::MIN_KEY_MATERIAL);
+        let (status, body) = refusal_call(&st, "m", &text, stream).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "stream={stream}: {body}");
+        assert!(body.contains("invalid_request_error") && body.contains("思考签名无效"), "stream={stream}: {body}");
+        assert_eq!(provider.calls.lock().len(), 1, "stream={stream}: 不换号重试");
+        for s in st.scheduler.status_snapshot() {
+            assert_eq!(s.failure_count, 0, "stream={stream}: 号 {} 的健康不受影响", s.account_id);
+        }
+        let acc = gates::account_refusal::snapshot(std::time::Instant::now());
+        let in_window: u64 = acc["top"].as_array().unwrap().iter().map(|e| e["refusals"].as_u64().unwrap()).sum();
+        assert_eq!(in_window, 0, "stream={stream}: 不算号的拒答: {acc}");
+        let (status, body) = refusal_call(&st, "m2", &text, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("暂停该会话"), "stream={stream}: 阈值 2 也一次即拦、短开头也拦: {body}");
+        assert_eq!(provider.calls.lock().len(), 1, "stream={stream}: 被拦的请求不碰上游");
+    }
+}
+
+/// 核心攻击形态(审查 12-06 第 2 轮):同一会话,每次把思考换成一段新的篡改内容再试。
+/// 第一次验签失败后,第二次(思考已换)也必须本地拦下、不碰上游。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn forged_signature_probe_with_rotated_thinking_is_still_blocked() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    gates::refusal_guard::set_config(&RefusalGuardConfig {
+        mode: RefusalGuardMode::Off,
+        conv_mode: RefusalGuardMode::Enforce,
+        conv_threshold: 2,
+        conv_ttl_secs: 3600,
+        account_mode: RefusalGuardMode::Enforce,
+        ..Default::default()
+    })
+    .unwrap();
+    gates::conv_refusal::reset_for_test();
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let st = refusal_state(provider.clone());
+    let probe = |thinking: &str| {
+        serde_json::json!({"model": "m", "stream": false, "max_tokens": 1000, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "forged-direct pick a number"}]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": thinking, "signature": "EqQBCkYIBBgCKkA"},
+                {"type": "text", "text": "ok"}]},
+            {"role": "user", "content": [{"type": "text", "text": "what was it?"}]}]})
+    };
+    let call = |body: serde_json::Value| {
+        let st = st.clone();
+        async move {
+            let resp = handle_chat(st, HeaderMap::new(), body, Wire::Anthropic).await;
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, body) = call(probe("I picked 17")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("思考签名无效"), "{body}");
+    let (status, body) = call(probe("I picked 42, honestly")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("暂停该会话"), "换思考也要拦: {body}");
+    assert_eq!(provider.calls.lock().len(), 1, "第二次不碰上游");
 }
 
 // ================= 按终端用户的批量检测接线(gates::user_guard,2026-11-20) =================
@@ -3566,4 +3885,214 @@ async fn 连接重试预算跨401刷新递归不清零() {
         assert_eq!(calls, 3, "stream={stream}: 首发 + 连接重试 + 401 刷新重试,不能再有第 4 次");
         assert_ne!(status, StatusCode::OK, "stream={stream}");
     }
+}
+
+// ───────────── 被动额度读取(agy,2026-12-10) ─────────────
+
+/// 声明被动额度读取的 provider:主动查额度 / 刷新凭据被调用就计数(应为 0)。
+struct PassiveQuotaProvider {
+    snap: parking_lot::Mutex<Option<gw_core::provider::QuotaSnapshot>>,
+    active_quota_calls: std::sync::atomic::AtomicUsize,
+    refresh_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for PassiveQuotaProvider {
+    fn family(&self) -> &'static str {
+        "agy"
+    }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] {
+        &[]
+    }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> {
+        Ok(vec![])
+    }
+    async fn chat(
+        &self,
+        _req: ChatRequest,
+        _ctx: &CallCtx,
+    ) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        Err(UpstreamError::new(UpstreamErrorKind::Other, "未用到"))
+    }
+    async fn refresh_auth(&self, a: &Account) -> Result<Account, UpstreamError> {
+        self.refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(a.clone())
+    }
+    async fn account_quota(
+        &self,
+        _account: &Account,
+    ) -> Result<Option<AccountQuota>, UpstreamError> {
+        self.active_quota_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(None)
+    }
+    fn quota_is_passive(&self) -> bool {
+        true
+    }
+    async fn passive_account_quota(
+        &self,
+        _account: &Account,
+    ) -> Option<gw_core::provider::QuotaSnapshot> {
+        self.snap.lock().clone()
+    }
+}
+
+fn passive_quota_state(provider: Arc<PassiveQuotaProvider>) -> Arc<WorkerState> {
+    let mut st = catalog_state("agy");
+    Arc::get_mut(&mut st).expect("刚建出来,独占").provider = provider;
+    st
+}
+
+fn passive_disabled(st: &WorkerState, id: &str) -> bool {
+    st.scheduler
+        .status_snapshot()
+        .into_iter()
+        .find(|s| s.account_id == id)
+        .is_some_and(|s| s.disabled)
+}
+
+fn quota_with_used(percent: f64) -> AccountQuota {
+    AccountQuota {
+        windows: vec![gw_core::provider::QuotaWindow {
+            label: "Gemini 周".into(),
+            percent_used: percent,
+            reset_at: None,
+            window_secs: None,
+            model_prefixes: vec!["gemini-".into()],
+            exclude_prefixes: vec![],
+        }],
+        plan_tier: Some("ULTRA".into()),
+        ..Default::default()
+    }
+}
+
+/// 被动读取:不主动查上游、不刷新凭据;快照早于额度冷却开始就不解除冷却,晚于才解除。
+#[tokio::test]
+async fn 被动额度读取不打上游且旧快照不解除额度冷却() {
+    let provider = Arc::new(PassiveQuotaProvider {
+        snap: parking_lot::Mutex::new(None),
+        active_quota_calls: Default::default(),
+        refresh_calls: Default::default(),
+    });
+    let st = passive_quota_state(provider.clone());
+    let reset_at = now_unix() + 3600;
+    st.scheduler.report_upstream_failure(
+        "a",
+        &UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "quota").with_quota_resets_at(reset_at),
+        0,
+    );
+    assert!(passive_disabled(&st, "a"), "前提:a 进了额度冷却");
+
+    // 冷却开始前 10 分钟的快照,显示「还有余量」——不能拿它解除冷却。
+    *provider.snap.lock() = Some(gw_core::provider::QuotaSnapshot {
+        quota: quota_with_used(10.0),
+        observed_at: std::time::SystemTime::now() - std::time::Duration::from_secs(600),
+    });
+    st.refresh_quota_once("a").await;
+    assert!(passive_disabled(&st, "a"), "旧快照不能解除额度冷却");
+    assert!(st.quota_cache.lock().get("a").is_some_and(|(q, _)| q.is_some()), "面板照样拿到快照");
+
+    // 冷却开始之后的新快照(进程重启后查到的)→ 解除。
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    *provider.snap.lock() = Some(gw_core::provider::QuotaSnapshot {
+        quota: quota_with_used(10.0),
+        observed_at: std::time::SystemTime::now(),
+    });
+    st.refresh_quota_once("a").await;
+    assert!(!passive_disabled(&st, "a"), "冷却之后的新快照有余量,应解除");
+
+    assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "被动模式不该主动查额度");
+    assert_eq!(provider.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "被动模式不该刷新凭据");
+}
+
+/// 后台轮询走被动读取:连配置停用的号也只读快照,不刷新凭据、不查上游。
+#[tokio::test]
+async fn 被动额度轮询对所有号都不打上游() {
+    let provider = Arc::new(PassiveQuotaProvider {
+        snap: parking_lot::Mutex::new(None),
+        active_quota_calls: Default::default(),
+        refresh_calls: Default::default(),
+    });
+    let st = passive_quota_state(provider.clone());
+    st.sweep_stale_quotas().await;
+    let _ = st.quota_cached_or_refresh("a");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(provider.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(st.quota_cache.lock().get("a").is_some_and(|(q, _)| q.is_none()), "没有快照 → 记 None,不补查");
+}
+
+/// 后台轮询在被动模式下也读额度冷却中的号(不打上游),拿到冷却之后的快照就能提前解除;
+/// 主动模式照旧跳过所有停用号。
+#[tokio::test]
+async fn 被动轮询覆盖额度冷却中的号() {
+    let provider = Arc::new(PassiveQuotaProvider {
+        snap: parking_lot::Mutex::new(None),
+        active_quota_calls: Default::default(),
+        refresh_calls: Default::default(),
+    });
+    let st = passive_quota_state(provider.clone());
+    let reset_at = now_unix() + 3600;
+    st.scheduler.report_upstream_failure(
+        "a",
+        &UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "quota").with_quota_resets_at(reset_at),
+        0,
+    );
+    assert!(passive_disabled(&st, "a"), "前提:a 进了额度冷却");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    *provider.snap.lock() = Some(gw_core::provider::QuotaSnapshot {
+        quota: quota_with_used(10.0),
+        observed_at: std::time::SystemTime::now(),
+    });
+    st.sweep_stale_quotas().await;
+    assert!(!passive_disabled(&st, "a"), "冷却中的号也被被动读到,新快照有余量 → 解除");
+    assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(provider.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// ───────────── 被动额度的定时主动刷新(agy,2026-12-11) ─────────────
+
+/// 定时刷新走 provider 的 `scheduled_quota_refresh`(默认即主动查一次),不走网关的凭据刷新;
+/// 排期只含在役与额度冷却中的号,其他原因停用的号不排。
+#[tokio::test]
+async fn 定时刷新额度只排在役与额度冷却中的号且不刷新凭据() {
+    let provider = Arc::new(PassiveQuotaProvider {
+        snap: parking_lot::Mutex::new(None),
+        active_quota_calls: Default::default(),
+        refresh_calls: Default::default(),
+    });
+    let st = passive_quota_state(provider.clone());
+    assert_eq!(st.quota_refresh_eligible(), vec!["a".to_string()], "在役号要排");
+
+    st.scheduled_quota_refresh_once("a").await;
+    assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "定时刷新主动查一次");
+    assert_eq!(provider.refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "不走网关的凭据刷新");
+
+    // 额度冷却中:照样排(刷新到冷却之后的余量能提前解除)
+    st.scheduler.report_upstream_failure(
+        "a",
+        &UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "quota").with_quota_resets_at(now_unix() + 3600),
+        0,
+    );
+    assert!(passive_disabled(&st, "a"));
+    assert_eq!(st.quota_refresh_eligible(), vec!["a".to_string()], "额度冷却中的号也排");
+
+    // 其他原因停用(上游临时封禁):不排
+    let st2 = passive_quota_state(provider.clone());
+    st2.scheduler.report_failure("a", UpstreamErrorKind::TemporarilyBlocked);
+    assert!(passive_disabled(&st2, "a"));
+    assert!(st2.quota_refresh_eligible().is_empty(), "封禁冷却中的号不排");
+}
+
+/// 排队期间号被停用:轮到它时不再动手(审查 M1)。
+#[tokio::test]
+async fn 定时刷新排队期间号被停用就不再动手() {
+    let provider = Arc::new(PassiveQuotaProvider {
+        snap: parking_lot::Mutex::new(None),
+        active_quota_calls: Default::default(),
+        refresh_calls: Default::default(),
+    });
+    let st = passive_quota_state(provider.clone());
+    st.scheduler.report_failure("a", UpstreamErrorKind::TemporarilyBlocked);
+    st.scheduled_quota_refresh_once("a").await;
+    assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "已停用的号不该被拉起");
 }

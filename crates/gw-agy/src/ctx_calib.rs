@@ -67,6 +67,9 @@ fn family(model: &str) -> &'static str {
         "carbon"
     } else if m.contains("hydrogen") {
         "hydrogen"
+    } else if m.starts_with("claude-") {
+        // Claude 分词口径与 Gemini 不同,单列一族免得和 neon 等共用平均比例(初值同 other)
+        "claude"
     } else {
         "other"
     }
@@ -154,6 +157,18 @@ mod tests {
         assert_eq!(p.ratio, 1.46);
         assert_eq!(p.predicted, 438_000);
         assert_eq!(predict("c-none", "gemini-4-argon", 100_000).ratio, 1.8);
+    }
+
+    #[test]
+    fn claude_单列一族_不与_neon_共用族平均() {
+        let _g = SERIAL.lock().unwrap();
+        reset_for_test();
+        assert_eq!(family("claude-opus-5-5-high"), "claude");
+        assert_eq!(family("gemini-4-neon-high"), "other");
+        observe("c-neon", "gemini-4-neon-high", 200_000, 400_000);
+        let p = predict("c-claude-new", "claude-opus-5-5-high", 100_000);
+        assert!(!p.from_conv);
+        assert_eq!(p.ratio, 1.4, "neon 的观测不应带偏 Claude 的初值");
     }
 
     #[test]

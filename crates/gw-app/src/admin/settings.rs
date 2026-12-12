@@ -610,9 +610,9 @@ async fn put_settings(
             }
             continue;
         }
-        // 最优控制调度器参数:范围与调度器内部钳位一致;越界直接 400 给一句人话,
+        // 数值参数(最优控制调度器 + 12-03 起的调度参数):范围与调度器内部钳位 / 前端一致;越界直接 400 给一句人话,
         // 而不是写进去再被静默钳位(面板显示与实际生效分叉)。
-        if let Some((lo, hi, int_only, hint)) = cost_index_param_range(&k) {
+        if let Some((lo, hi, int_only, hint)) = numeric_param_range(&k) {
             let n = v.as_f64().filter(|n| n.is_finite());
             let valid = n.is_some_and(|n| {
                 n >= lo && n <= hi && (!int_only || (n.fract() == 0.0 && v.is_u64()))
@@ -685,8 +685,14 @@ fn parse_kiro_extra_models(v: &serde_json::Value) -> Result<Vec<gw_core::config:
 
 /// 最优控制调度器数值参数的允许范围:`(下限, 上限, 是否必须整数, 说明)`。
 /// 与 `worker::cost_index::CiParams::from_config` 的钳位保持一致。
-fn cost_index_param_range(key: &str) -> Option<(f64, f64, bool, &'static str)> {
+/// 写侧数值范围表(最优控制调度器参数 + 12-03 起进后台的调度参数)。范围须与前端
+/// `settingSchema.ts` 一致,越界 400,不靠 worker 静默钳位。
+fn numeric_param_range(key: &str) -> Option<(f64, f64, bool, &'static str)> {
     Some(match key {
+        "model_unavailable_ttl_secs" => (60.0, 604_800.0, true, "秒,号+模型不可用标记时长"),
+        "codex_overload_steer_secs" => (0.0, 86_400.0, true, "秒,0 = 关"),
+        "suspend_retire_strikes" => (0.0, 100.0, true, "次,0 = 不自动退役"),
+        "suspended_backoff_cap_secs" => (60.0, 2_592_000.0, true, "秒"),
         "cost_index_kappa" => (0.0, 100.0, false, "积分/秒,多等 1 秒愿意付的积分"),
         "cost_index_eta" => (0.0, 1000.0, false, "积分/次,每次 429 的风险成本"),
         "cost_index_enterprise_price" => (0.01, 100.0, false, "企业号每积分相对个人号的倍数"),
@@ -695,6 +701,7 @@ fn cost_index_param_range(key: &str) -> Option<(f64, f64, bool, &'static str)> {
         "cost_index_pace_max_strikes" => (0.0, 100.0, true, "次,0 = 永不退回冷却"),
         "cost_index_max_wait_ms" => (0.0, 120_000.0, true, "毫秒,须远小于 180 秒的请求重试时限"),
         "cost_index_cache_ttl_secs" => (1.0, 3600.0, true, "秒"),
+        "agy_max_active_threads" => (0.0, 1000.0, true, "个,agy 每号同时会话上限,0 = 不限"),
         _ => return None,
     })
 }
@@ -1276,6 +1283,43 @@ mod tests {
         assert_eq!(v["cost_index_enterprise_price"], 2.5);
         assert_eq!(v["cost_index_max_wait_ms"], 120_000);
         assert_eq!(v["cost_index_cache_ttl_secs"], 3600);
+    }
+
+    #[tokio::test]
+    async fn scheduler_params_12_03_are_range_checked() {
+        // 12-03 进后台的调度参数与新热设置:写侧范围与前端一致,越界 400。
+        let (app, _store) = app();
+        for (k, bad) in [
+            ("model_unavailable_ttl_secs", "0"),
+            ("model_unavailable_ttl_secs", "604801"),
+            ("codex_overload_steer_secs", "86401"),
+            ("suspend_retire_strikes", "101"),
+            ("suspended_backoff_cap_secs", "0"),
+            ("refusal_guard_evidence_retention_hours", "0"),
+            ("batch_guard_screen_repeat_min", "1"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(req("PUT", "/settings", Some(format!(r#"{{"{k}": {bad}}}"#).as_str())))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{k}={bad} 应 400");
+        }
+        let v = body_json(
+            app.oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"model_unavailable_ttl_secs": 3600, "codex_overload_steer_secs": 0, "suspend_retire_strikes": 0, "refusal_guard_account_threshold": 5, "batch_guard_screen_repeat_min": 4, "refusal_guard_evidence_max_mb": 1024}"#),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(v["model_unavailable_ttl_secs"], 3600);
+        assert_eq!(v["codex_overload_steer_secs"], 0);
+        assert_eq!(v["refusal_guard_account_threshold"], 5);
+        assert_eq!(v["batch_guard_screen_repeat_min"], 4);
+        assert_eq!(v["refusal_guard_evidence_max_mb"], 1024);
     }
 
     #[tokio::test]

@@ -118,6 +118,17 @@ pub struct ChatUsage {
     pub metering_credit: f64,
 }
 
+/// 被动读取的额度快照:provider 手里已有的一份额度,连同它**当初从上游拿到的时刻**。
+///
+/// 见 [`Provider::quota_is_passive`]。`observed_at` 不是「读取时刻」而是「上游查询时刻」——
+/// worker 拿它判断能不能据此提前解除额度冷却(快照早于冷却开始就不能用,否则旧快照里的
+/// 「还有余量」会把刚用满的号放出来)。
+#[derive(Debug, Clone)]
+pub struct QuotaSnapshot {
+    pub quota: AccountQuota,
+    pub observed_at: std::time::SystemTime,
+}
+
 /// 账号配额(积分/额度)只读快照。`getUsageLimits` 这类接口产出,admin 账号页展示
 /// "已用 / 上限 / 剩余"。非 Kiro provider 可不实现(默认 `None`)。
 ///
@@ -361,6 +372,17 @@ pub struct CallCtx {
     pub cache_key: String,
 }
 
+/// 最优控制调度器的计价模型(按上游标定)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostModelKind {
+    /// Kiro:积分计费,缓存 TTL 约 5 分钟(2026-09-30 标定)。
+    #[default]
+    Kiro,
+    /// Antigravity(谷歌):隐式前缀缓存按号隔离、同号可保持十几分钟;换号还意味着
+    /// 「号收到别人生成的历史」的封号风险(2026-12-11 标定)。
+    Agy,
+}
+
 /// 上游 Provider 抽象。实现此 trait 即可接入一个新上游。
 ///
 /// 线程模型:同一 `Provider` 实例被多请求共享(`Arc<dyn Provider>`),
@@ -535,6 +557,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// 最优控制调度器用哪套计价模型(只在 [`Self::cost_index_capable`] 时有意义)。
+    /// 冷热价差、缓存热度曲线、换号代价、每号会话上限都随它走,见 gw-app `cost_index::CostModel`。
+    fn cost_model(&self) -> CostModelKind {
+        CostModelKind::Kiro
+    }
+
     /// 代价指数里该号是否按**企业号**计价(只在 [`Self::cost_index_capable`] 时有意义)。
     fn enterprise_priced(&self, _account: &Account) -> bool {
         false
@@ -674,6 +702,33 @@ pub trait Provider: Send + Sync {
     /// 从流量捕获到的快照挡住 ~60s(否则面板首次出数据要等一个 TTL,体感"不实时")。
     fn quota_is_local(&self) -> bool {
         false
+    }
+
+    /// 后台额度轮询与 `/health` 是否读取已保存的快照。
+    /// 手动查询仍调用 [`Self::account_quota`]。
+    fn quota_is_passive(&self) -> bool {
+        false
+    }
+
+    /// 被动读取账号额度:只返回 provider 手里已有的快照(带上游查询时刻),绝不发网络请求。
+    /// 没有快照 → `None`。只在 [`Self::quota_is_passive`] 为 `true` 时被调用。
+    async fn passive_account_quota(&self, _account: &Account) -> Option<QuotaSnapshot> {
+        None
+    }
+
+    /// 下次定时刷新额度的间隔。返回 `None` 时关闭定时刷新。
+    /// `first` 表示该账号在本进程中的第一次排期。
+    fn quota_refresh_delay(&self, _account_id: &str, _first: bool) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// 定时主动刷新一次额度,返回刷新后的快照(带上游查询时刻);拿不到 → `None`。
+    /// 只在 [`Self::quota_refresh_delay`] 返回 `Some` 时被调用。默认走 [`Self::account_quota`]。
+    async fn scheduled_quota_refresh(&self, account: &Account) -> Option<QuotaSnapshot> {
+        match self.account_quota(account).await {
+            Ok(Some(quota)) => Some(QuotaSnapshot { quota, observed_at: std::time::SystemTime::now() }),
+            _ => None,
+        }
     }
 
     /// 发现该账号缺失的 profileArn(如 Kiro 的 `ListAvailableProfiles`)。

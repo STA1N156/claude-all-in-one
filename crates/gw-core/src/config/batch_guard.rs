@@ -66,6 +66,13 @@ pub struct BatchGuardConfig {
     /// 按用户判定(单轮量 / 新会话速率 / 按用户的模板判定)后暂停多久(秒)。拒答暂停另用
     /// `refusal_guard_pause_secs`。
     pub user_block_secs: u64,
+    // ── 逐条筛查(gw-app `gates/request_screen.rs`,跟随 `mode`)的阈值,2026-12-03 起可热调 ──
+    /// 探针:`max_tokens` ≤ 它(且满足其余探针特征)判为探针。
+    pub screen_probe_max_tokens: u64,
+    /// 超大输入:估算输入 token 超过它即拦。
+    pub screen_oversize_tokens: u64,
+    /// 自动续写循环:最后一条 assistant 之后同一段文字重复 ≥ 它次即拦。
+    pub screen_repeat_min: u32,
 }
 
 pub const DEFAULT_WINDOW_SECS: u64 = 600;
@@ -75,6 +82,12 @@ pub const DEFAULT_PREFIX_CHARS: usize = 80;
 pub const DEFAULT_VOLUME_THRESHOLD: u32 = 60;
 pub const DEFAULT_SESSION_THRESHOLD: u32 = 40;
 pub const DEFAULT_USER_BLOCK_SECS: u64 = 1800;
+pub const DEFAULT_SCREEN_PROBE_MAX_TOKENS: u64 = 64;
+pub const DEFAULT_SCREEN_OVERSIZE_TOKENS: u64 = 1_500_000;
+pub const DEFAULT_SCREEN_REPEAT_MIN: u32 = 3;
+const SCREEN_PROBE_RANGE: (u64, u64) = (1, 1024);
+const SCREEN_OVERSIZE_RANGE: (u64, u64) = (100_000, 10_000_000);
+const SCREEN_REPEAT_RANGE: (u64, u64) = (2, 50);
 
 impl Default for BatchGuardConfig {
     fn default() -> Self {
@@ -92,6 +105,9 @@ impl Default for BatchGuardConfig {
             session_mode: BatchGuardMode::Observe,
             session_threshold: DEFAULT_SESSION_THRESHOLD,
             user_block_secs: DEFAULT_USER_BLOCK_SECS,
+            screen_probe_max_tokens: DEFAULT_SCREEN_PROBE_MAX_TOKENS,
+            screen_oversize_tokens: DEFAULT_SCREEN_OVERSIZE_TOKENS,
+            screen_repeat_min: DEFAULT_SCREEN_REPEAT_MIN,
         }
     }
 }
@@ -110,6 +126,12 @@ pub fn validate(cfg: &BatchGuardConfig) -> Result<(), String> {
     check_range("batch_guard_volume_threshold", u64::from(cfg.volume_threshold), 2, 100_000)?;
     check_range("batch_guard_session_threshold", u64::from(cfg.session_threshold), 2, 100_000)?;
     check_range("batch_guard_user_block_secs", cfg.user_block_secs, 60, 7 * 86_400)?;
+    let (lo, hi) = SCREEN_PROBE_RANGE;
+    check_range("batch_guard_screen_probe_max_tokens", cfg.screen_probe_max_tokens, lo, hi)?;
+    let (lo, hi) = SCREEN_OVERSIZE_RANGE;
+    check_range("batch_guard_screen_oversize_tokens", cfg.screen_oversize_tokens, lo, hi)?;
+    let (lo, hi) = SCREEN_REPEAT_RANGE;
+    check_range("batch_guard_screen_repeat_min", u64::from(cfg.screen_repeat_min), lo, hi)?;
     Ok(())
 }
 
@@ -169,6 +191,9 @@ pub fn validate_setting(key: &str, v: &serde_json::Value) -> Option<Result<serde
         "batch_guard_allow_prefixes" => list(),
         "batch_guard_volume_threshold" | "batch_guard_session_threshold" => num(2, 100_000),
         "batch_guard_user_block_secs" => num(60, 7 * 86_400),
+        "batch_guard_screen_probe_max_tokens" => num(SCREEN_PROBE_RANGE.0, SCREEN_PROBE_RANGE.1),
+        "batch_guard_screen_oversize_tokens" => num(SCREEN_OVERSIZE_RANGE.0, SCREEN_OVERSIZE_RANGE.1),
+        "batch_guard_screen_repeat_min" => num(SCREEN_REPEAT_RANGE.0, SCREEN_REPEAT_RANGE.1),
         _ => return None,
     })
 }
@@ -187,6 +212,17 @@ pub fn mode_setting(key: &str, v: &serde_json::Value) -> Result<serde_json::Valu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 逐条筛查阈值键() {
+        assert_eq!(validate_setting("batch_guard_screen_probe_max_tokens", &json!(128)).unwrap().unwrap(), json!(128));
+        assert!(validate_setting("batch_guard_screen_probe_max_tokens", &json!(0)).unwrap().is_err());
+        assert!(validate_setting("batch_guard_screen_oversize_tokens", &json!(50_000)).unwrap().is_err());
+        assert_eq!(validate_setting("batch_guard_screen_oversize_tokens", &json!(2_000_000)).unwrap().unwrap(), json!(2_000_000));
+        assert!(validate_setting("batch_guard_screen_repeat_min", &json!(1)).unwrap().is_err());
+        assert!(validate(&BatchGuardConfig::default()).is_ok());
+        assert!(validate(&BatchGuardConfig { screen_repeat_min: 1, ..Default::default() }).is_err());
+    }
 
     #[test]
     fn validate_setting_normalizes_and_rejects() {

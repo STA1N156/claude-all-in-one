@@ -57,6 +57,14 @@ pub enum UpstreamErrorKind {
     /// 动作:**不换号**(内容级确定性,换号一样拒)+ **不惩罚账号**(不是号的问题)+
     /// 对外 400,文案带上游给的类别与说明(见 [`UpstreamError::content_filtered`])。
     ContentFiltered,
+    /// 历史里客户端回传的**思考签名被上游判无效**(400 `THINKING_SIGNATURE_INVALID`):
+    /// 签名不是该上游签发、或配套内容被改过 —— 即伪造/篡改的签名。
+    ///
+    /// 2026-12-06 用户定「假签名直接报错、拦截会话」:以前的做法是剥掉全历史思考静默重试一次,
+    /// 客户无感;实测有终端用户拿真签名配改过的思考批量探测,重试后再被分类器拒答,拒答记在号上。
+    /// 动作:**不换号**(换号一样无效,只会把探测摊到更多号上)+ **不惩罚账号**(号没问题)+
+    /// 对外 400 + 会话级拦截(见 gw-app `gates::refusal_guard_record`)。
+    SignatureInvalid,
     /// 其他未分类。动作:保守切号一次。
     Other,
 }
@@ -83,6 +91,7 @@ impl UpstreamErrorKind {
             UpstreamErrorKind::BadRequest
                 | UpstreamErrorKind::EmptyResponse
                 | UpstreamErrorKind::ContentFiltered
+                | UpstreamErrorKind::SignatureInvalid
                 | UpstreamErrorKind::TemporarilyBlocked
                 | UpstreamErrorKind::Overloaded
         )
@@ -115,6 +124,7 @@ impl UpstreamErrorKind {
                 | UpstreamErrorKind::ModelNotAvailable
                 | UpstreamErrorKind::Overloaded
                 | UpstreamErrorKind::ContentFiltered
+                | UpstreamErrorKind::SignatureInvalid
         )
     }
 
@@ -156,6 +166,9 @@ impl UpstreamErrorKind {
             UpstreamErrorKind::ContentFiltered => {
                 "请求被模型的内容安全分类器拒绝。请调整内容、回退对话到更早的位置或更换模型后重试"
             }
+            UpstreamErrorKind::SignatureInvalid => {
+                "历史消息里的思考签名无效(不是本服务签发,或配套的思考内容被改动过),该会话已暂停。请开启新会话后重试"
+            }
             // 要人介入。
             UpstreamErrorKind::QuotaExhausted => "服务额度已用尽,请联系管理员",
             UpstreamErrorKind::TokenInvalid => "服务鉴权异常,请联系管理员",
@@ -178,6 +191,7 @@ impl fmt::Display for UpstreamErrorKind {
             UpstreamErrorKind::ModelNotAvailable => "model_not_available",
             UpstreamErrorKind::EmptyResponse => "empty_response",
             UpstreamErrorKind::ContentFiltered => "content_filtered",
+            UpstreamErrorKind::SignatureInvalid => "signature_invalid",
             UpstreamErrorKind::Other => "other",
         };
         f.write_str(s)
@@ -236,10 +250,21 @@ pub struct UpstreamError {
     /// 透明重试一次(provider 已丢弃坏连接,重试会走新连接),客户端无感。
     /// 只经 [`Self::as_fresh_conn_retry`] 置位;默认 false,不设置的 provider 行为不变。
     pub fresh_conn_retry: bool,
-    /// 上游给出的**额度重置时刻**(unix 秒)。只对 [`UpstreamErrorKind::QuotaExhausted`] 有意义:
-    /// 有值 = 5 小时 / 周这类**窗口额度**用完,调度器冷却到这个时刻后自动恢复;
-    /// 没有 = 按永久耗尽处理(Kiro 月度积分等)。只经 [`Self::with_quota_resets_at`] 置位。
+    /// 上游给出的**额度重置时刻**(unix 秒)。只经 [`Self::with_quota_resets_at`] 置位。
+    /// - [`UpstreamErrorKind::QuotaExhausted`]:有值 = 5 小时 / 周这类**窗口额度**用完,调度器把
+    ///   整个号冷却到这个时刻后自动恢复;没有 = 按永久耗尽处理(Kiro 月度积分等)。
+    /// - [`UpstreamErrorKind::ModelNotAvailable`]:有值 = 用完的是**独立额度池**(号还能服务别的
+    ///   模型),`(号,模型)` 不可用标记到这个时刻到期;没有 = 标记按固定存活期到期。
     pub quota_resets_at: Option<i64>,
+    /// [`UpstreamErrorKind::ModelNotAvailable`] 连带停掉的**模型名前缀**(小写)。空 = 只停请求的
+    /// 那个模型。独立额度池用完时用:同一个池里的模型一起停(如 Claude / GPT-OSS 共用一个池),
+    /// 不必每个模型名各撞一次上游。只经 [`Self::with_unavailable_scope`] 置位。
+    pub unavailable_scope: Vec<String>,
+    /// 上游明说**这个号被限制使用该模型**(Kiro:拒答过多 → 暂时/长期收回模型,见 gw-kiro
+    /// `restriction_text` / `is_model_restriction`)。区别于「该号本来就没有这个模型」
+    /// (INVALID_MODEL_ID):它是号受罚的信号,号池熔断要计数。只经
+    /// [`Self::as_model_restriction`] 置位;默认 false,不设置的 provider 行为不变。
+    pub model_restriction: bool,
 }
 
 impl UpstreamError {
@@ -254,7 +279,15 @@ impl UpstreamError {
             collateral_failure: false,
             fresh_conn_retry: false,
             quota_resets_at: None,
+            unavailable_scope: Vec::new(),
+            model_restriction: false,
         }
+    }
+
+    /// 标记为「号被上游限制使用该模型」(见 [`Self::model_restriction`])。
+    pub fn as_model_restriction(mut self) -> Self {
+        self.model_restriction = true;
+        self
     }
 
     /// 标记为「连接级故障,本请求尚未输出任何内容,可在新连接上透明重试」。
@@ -305,6 +338,17 @@ impl UpstreamError {
     /// 2026-11-19:agy 号 5 小时窗口用完被当成永久耗尽(谷歌其实给了 quotaResetTimeStamp)。
     pub fn with_quota_resets_at(mut self, resets_at_unix: i64) -> Self {
         self.quota_resets_at = Some(resets_at_unix);
+        self
+    }
+
+    /// 标注「模型不可用」连带的模型名前缀,见 [`Self::unavailable_scope`]。
+    /// 2026-12-06:agy 的 Claude 额度池用完时按请求的模型名逐个打标记,opus 撞一次、sonnet 再撞一次。
+    pub fn with_unavailable_scope<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.unavailable_scope = prefixes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -524,6 +568,15 @@ mod tests {
     fn display_includes_status() {
         let e = UpstreamError::new(UpstreamErrorKind::ServerError, "boom").with_status(503);
         assert_eq!(e.to_string(), "[server_error|503] boom");
+    }
+
+    #[test]
+    fn model_restriction_defaults_off_and_changes_nothing_else() {
+        let base = UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "x").with_status(400);
+        assert!(!base.model_restriction);
+        let flagged = base.clone().as_model_restriction();
+        assert!(flagged.model_restriction);
+        assert_eq!((flagged.kind, flagged.status_code, flagged.to_string()), (base.kind, base.status_code, base.to_string()));
     }
 
     /// 连带回声标记默认关;打上之后只多这一个标记,kind / 对外文案 / 状态码 / 投递状态都不变

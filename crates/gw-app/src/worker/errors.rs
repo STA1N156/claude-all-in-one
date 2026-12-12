@@ -39,6 +39,8 @@ pub(super) fn upstream_status(kind: UpstreamErrorKind) -> StatusCode {
         UpstreamErrorKind::EmptyResponse => StatusCode::BAD_REQUEST,
         // 上游分类器对该内容确定性拒答:同上,400 止住重试,文案带类别与说明。
         UpstreamErrorKind::ContentFiltered => StatusCode::BAD_REQUEST,
+        // 伪造/篡改的思考签名:请求本身有问题,400 止住下游换渠道重试。
+        UpstreamErrorKind::SignatureInvalid => StatusCode::BAD_REQUEST,
         UpstreamErrorKind::Overloaded => overloaded_status(),
         _ => StatusCode::BAD_GATEWAY,
     }
@@ -93,9 +95,10 @@ pub(super) fn acquire_error_status(e: &scheduler::AcquireError) -> StatusCode {
         // 2026-08-24 用户报障:503 经网关转成 502,用户完全看不出是"忙",
         // 而 429 是所有客户端都认识的"稍后再来"。已验 new-api 侧:默认仅
         // 401 触发渠道禁用(status_code_ranges.go),429 与 503 一样走普通重试)。
-        scheduler::AcquireError::AllBusy | scheduler::AcquireError::AllRpmLimited => {
-            StatusCode::TOO_MANY_REQUESTS
-        }
+        scheduler::AcquireError::AllBusy
+        | scheduler::AcquireError::AllRpmLimited
+        // agy 每号会话上限:号都满了、排队超时 —— 同属「稍后再来」。
+        | scheduler::AcquireError::ThreadCapFull => StatusCode::TOO_MANY_REQUESTS,
         // 池子/分组的配置或运行时状态(没号/全禁),与"忙"语义不同 → 503。
         scheduler::AcquireError::AllDisabled
         | scheduler::AcquireError::GroupEmpty

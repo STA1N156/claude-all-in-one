@@ -68,6 +68,19 @@ describe('全渠道订阅档', () => {
     expect(deriveAccountTier({ ...row('k2', 'kiro'), extra: { subscription_title: 'Kiro Pro' } })).toBe('PRO')
   })
 
+  it.each([
+    ['KIRO PRO MAX', 'PRO MAX'],
+    ['KIRO PRO+', 'PRO+'],
+    ['KIRO PRO', 'PRO'],
+    ['KIRO POWER', 'POWER'],
+    ['KIRO STUDENT', 'STUDENT'],
+    ['KIRO FREE', 'FREE'],
+  ])('Kiro 档位 %s 单独成档 %s(PRO MAX / PRO+ 不并进 PRO)', (label, tier) => {
+    expect(deriveAccountTier(row('k', 'kiro'), runtime('k', {
+      quota: { used: 0, limit: 1, remaining: 1, percent_used: 0, label },
+    }))).toBe(tier)
+  })
+
   it('agy、Cursor 读取 plan_tier，规范成大写且保留完整套餐名', () => {
     expect(deriveAccountTier(row('a'), runtime('a', {
       quota: { used: 0, limit: 0, remaining: 0, percent_used: 0, plan_tier: 'ultra' },

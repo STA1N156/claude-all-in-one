@@ -351,17 +351,24 @@ export function matchesAccountStatus(
 export function deriveTier(
   row: AccountRow,
   runtime?: AccountRuntimeEntry,
-): 'PRO' | 'POWER' | 'FREE' | 'OTHER' | null {
+): KiroTier | null {
   const raw =
     (runtime?.status?.quota?.label ?? null) ||
     (typeof row.extra?.subscription_title === 'string' ? row.extra.subscription_title : null)
   if (!raw) return null
   const upper = raw.toUpperCase()
   if (upper.includes('POWER')) return 'POWER'
+  // PRO MAX / PRO+ 要先于 PRO 判断,否则都会被并进 PRO
+  if (upper.includes('PRO MAX') || upper.includes('PROMAX')) return 'PRO MAX'
+  if (upper.includes('PRO+') || upper.includes('PRO PLUS')) return 'PRO+'
+  if (upper.includes('STUDENT')) return 'STUDENT'
   if (upper.includes('PRO')) return 'PRO'
   if (upper.includes('FREE')) return 'FREE'
   return 'OTHER'
 }
+
+/** Kiro 订阅档(按 quota.label / subscription_title 归档)。 */
+export type KiroTier = 'PRO MAX' | 'PRO+' | 'PRO' | 'POWER' | 'STUDENT' | 'FREE' | 'OTHER'
 
 export const UNKNOWN_TIER_FILTER = 'unknown'
 
@@ -410,7 +417,7 @@ export function buildTierOptions(
     const tier = deriveAccountTier(row, runtimeByAccount.get(row.account_id))
     counts.set(tier, (counts.get(tier) ?? 0) + 1)
   }
-  const preferred = ['PRO', 'PRO LITE', 'ULTRA', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'FREE', 'OTHER']
+  const preferred = ['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'ULTRA', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'FREE', 'OTHER']
   return [...counts.entries()]
     .sort(([a], [b]) => {
       if (a === null) return 1
@@ -423,6 +430,12 @@ export function buildTierOptions(
       return a.localeCompare(b)
     })
     .map(([tier, count]) => ({ tier, count }))
+}
+
+/** 档位是 FREE 类(Kiro FREE、agy free-tier、codex free 等)。不认识档位的号不算 FREE。 */
+export function isFreeTier(row: AccountRow, runtime: AccountRuntimeEntry | undefined): boolean {
+  const tier = deriveAccountTier(row, runtime)
+  return tier !== null && tier.toUpperCase().includes('FREE')
 }
 
 export function matchesTierFilter(

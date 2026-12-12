@@ -277,6 +277,31 @@ fn build_session_setup_params(
 /// 进程实例序号发生器(见 [`AgyAccountDaemon::instance_id`])。
 static DAEMON_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// `_wire/quota` 的回包:loadCodeAssist 原文、额度汇总原文、额度汇总的上游查询时刻。
+#[derive(Debug, Clone)]
+pub(crate) struct WireQuota {
+    pub lca: Value,
+    pub summary: Value,
+    /// agy-wire 查额度汇总的时刻;旧版 agy-wire(没有这个字段)回 `None`,当作「刚查的」不安全,
+    /// 调用方按未知处理。
+    pub fetched_at: Option<SystemTime>,
+}
+
+impl WireQuota {
+    fn from_rpc(v: &Value) -> Self {
+        let fetched_at = v
+            .get("fetchedAtUnixMs")
+            .and_then(Value::as_i64)
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms as u64)));
+        Self {
+            lca: v.get("loadCodeAssist").cloned().unwrap_or(Value::Null),
+            summary: v.get("summary").cloned().unwrap_or(Value::Null),
+            fetched_at,
+        }
+    }
+}
+
 pub struct AgyAccountDaemon {
     /// 本进程实例的唯一序号。同一账号每次重新拉起 agy 都是新序号;温热会话记录记着自己加载在
     /// 哪个实例里,对不上就说明要先 `session/resume`。
@@ -747,16 +772,12 @@ impl AgyAccountDaemon {
         Some(exp_unix - now_unix_secs())
     }
 
-    /// `_wire/quota`:让 agy-wire 用它自己的 Go 传输(与 agy 同 TLS、UA、头顺序)查额度,
-    /// 返回 `(loadCodeAssist 原文, retrieveUserQuotaSummary 原文)`。只适用于 wire 驱动的号;
-    /// agy-wire 内部复用目录刷新缓存的 loadCodeAssist,额度汇总缓存 10 分钟。
-    pub(crate) async fn wire_quota(&self) -> Result<(Value, Value), UpstreamError> {
+    /// 查询 Wire 账号的额度。Sidecar 会复用近期快照，并返回实际查询时刻。
+    pub(crate) async fn wire_quota(&self) -> Result<WireQuota, UpstreamError> {
         let v = self
             .call_rpc("_wire/quota", json!({}), WIRE_QUOTA_RPC_TIMEOUT, RequestDelivery::NotSubmitted)
             .await?;
-        let lca = v.get("loadCodeAssist").cloned().unwrap_or(Value::Null);
-        let summary = v.get("summary").cloned().unwrap_or(Value::Null);
-        Ok((lca, summary))
+        Ok(WireQuota::from_rpc(&v))
     }
 
     async fn call_rpc(

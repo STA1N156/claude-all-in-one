@@ -26,6 +26,8 @@ use rusqlite::types::Value;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
+#[cfg(test)]
+mod credential_refresh_tests;
 mod refusal_reviews;
 pub use refusal_reviews::RefusalReviewRow;
 
@@ -219,7 +221,6 @@ CREATE TABLE IF NOT EXISTS account_lifecycle (
     epoch          INTEGER NOT NULL DEFAULT 0,
     revision       INTEGER NOT NULL DEFAULT 0
 );
-
 "#;
 
 /// 请求日志报文 gzip 压缩后入库(BLOB)——全文不截断,文本压 5-10 倍。压缩失败极罕见
@@ -1110,7 +1111,10 @@ impl SqliteStore {
         self.upsert_kv("system", json)
     }
 
-    /// 请求日志的列表列,顺序与 row_to_reqlog_row 一致。
+    // === 请求日志(调试用,环形保留最新 N 条)===
+
+    /// request_logs 列表列(不含大 payload)。`Self::REQLOG_ROW_COLS` 顺序与
+    /// [`Self::row_to_reqlog_row`] 一一对应。
     const REQLOG_ROW_COLS: &'static str = "id, created_at, client_key_id, account_id, model, \
          stream, success, status_code, error_kind, duration_ms, ttfb_ms, input_tokens, \
          output_tokens, cache_read_tokens, cache_creation_tokens, reported_tokens, \
