@@ -1,13 +1,15 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Users } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
 import { ResponsiveTable, type ResponsiveAction } from '@/components/ui/responsive-table'
 import type { WindowCost } from '@/features/usage/types'
+import { copyText } from '@/lib/clipboard'
 import { useI18n } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
 
+import { exportAccount, type AccountExportFormat } from '../api'
 import { isAgyLaneInactive, type QuotaKind } from '../lib'
 import { collectMobilePoolNames, mobilePoolGridStyle, shouldShowMobilePoolHeader } from '../mobile-quota'
 import type { AccountRow, AccountRuntimeEntry, UpdateAccountPayload } from '../types'
@@ -52,6 +54,7 @@ export function AccountsTable(props: AccountsTableProps) {
     onUpdateGooglePlan, onResetGooglePlan, onBindGooglePlan,
   } = props
   const { t } = useI18n()
+  const [copyState, setCopyState] = useState<'idle' | 'pending' | 'copied' | 'failed'>('idle')
   const desktop = useMediaQuery('(min-width: 768px)')
   const showResetCards = (data ?? []).some((r) => r.provider === 'claude-dario')
   const rows = data ?? []
@@ -75,6 +78,35 @@ export function AccountsTable(props: AccountsTableProps) {
     { id: 'actions', label: t('table.actions'), right: true },
   ].map((column) => ({ ...column, render: () => null }))
 
+  const copyAccount = async (id: string, format: AccountExportFormat) => {
+    setCopyState('pending')
+    try {
+      setCopyState(await copyText(await exportAccount(id, format)) ? 'copied' : 'failed')
+    } catch {
+      setCopyState('failed')
+    }
+  }
+
+  const copyActions = (row: AccountRow): ResponsiveAction[] => {
+    if (row.provider !== 'kiro') return []
+    const disabled = copyState === 'pending' || busyId === row.account_id
+    const actions: ResponsiveAction[] = [{
+      id: 'copy-json',
+      label: t('accounts.action.copyJson'),
+      onSelect: () => { void copyAccount(row.account_id, 'json') },
+      disabled,
+    }]
+    if (row.kiro_effective_profile === 'cli_api_key_39') {
+      actions.push({
+        id: 'copy-key',
+        label: t('accounts.action.copyKey'),
+        onSelect: () => { void copyAccount(row.account_id, 'key') },
+        disabled,
+      })
+    }
+    return actions
+  }
+
   const mobileActions = (row: AccountRow): ResponsiveAction[] => {
     const runtime = runtimeFor(row)
     const busy = busyId === row.account_id
@@ -95,6 +127,7 @@ export function AccountsTable(props: AccountsTableProps) {
     }
     actions.push(
       { id: 'toggle', label: row.disabled ? t('accounts.action.enable') : t('accounts.action.disable'), onSelect: () => onToggleDisabled(row), disabled: busy },
+      ...copyActions(row),
       { id: 'edit', label: t('accounts.action.edit'), onSelect: () => onEdit(row), disabled: busy },
       { id: 'delete', label: t('accounts.action.delete'), onSelect: () => onDelete(row.account_id), disabled: busy, destructive: true, confirmLabel: t('accounts.delete.hint') },
     )
@@ -102,6 +135,12 @@ export function AccountsTable(props: AccountsTableProps) {
     if (canReset) actions.splice(1, 0, { id: 'reset', label: t('accounts.action.reset'), onSelect: () => onReset(row.account_id), disabled: busy })
     return actions
   }
+
+  const copyNotice = (copyState === 'copied' || copyState === 'failed') && (
+    <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
+      {t(copyState === 'copied' ? 'keys.action.copied' : 'accounts.action.copyFailed')}
+    </p>
+  )
 
   const table = (
     <ResponsiveTable
@@ -132,7 +171,7 @@ export function AccountsTable(props: AccountsTableProps) {
           groupColors={groupColors} quotaKind={quotaKind} showOnDemand={showOnDemand} showResetCards={showResetCards}
           loggedCredits={loggedCreditsByAccount === undefined || row.provider !== 'kiro' ? undefined : (loggedCreditsByAccount.get(row.account_id) ?? 0)}
           windowCosts={windowCosts} busy={busyId === row.account_id} onToggleDisabled={onToggleDisabled}
-          onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh}
+          copyActions={copyActions(row)} onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh}
           onViewModels={onViewModels} onEditOnDemand={onEditOnDemand} onUseResetCard={onUseResetCard}
           onTestChat={onTestChat} onResetCredit={onResetCredit} onReauth={onReauth}
           colSpan={desktopColumns.length} onUpdateGooglePlan={onUpdateGooglePlan}
@@ -153,6 +192,7 @@ export function AccountsTable(props: AccountsTableProps) {
             {poolNames.map((name) => <span key={name} className="truncate" data-mobile-pool-heading={name}>{name}</span>)}
           </div>
         )}
+        {copyNotice}
         {table}
       </Card>
     )
@@ -164,6 +204,7 @@ export function AccountsTable(props: AccountsTableProps) {
         <div className="flex items-center gap-2"><Users className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">{t('accounts.listTitle')}</h2></div>
         {!loading && <Badge variant="muted">{rows.length}</Badge>}
       </div>
+      {copyNotice}
       <div data-account-list>{table}</div>
     </Card>
   )

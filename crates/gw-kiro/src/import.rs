@@ -236,7 +236,7 @@ fn map_account(acc: &Value) -> Option<ImportedAccount> {
 const API_KEY_PREFIX: &str = "ksk_";
 
 /// 是否为形态合法的官方 API Key(`ksk_` 前缀且前缀后非空)。
-pub(crate) fn is_valid_api_key(key: &str) -> bool {
+pub fn is_valid_api_key(key: &str) -> bool {
     key.starts_with(API_KEY_PREFIX) && key.len() > API_KEY_PREFIX.len()
 }
 

@@ -47,6 +47,14 @@ export async function deleteAccount(id: string): Promise<void> {
   await api.delete(`/accounts/${encodeURIComponent(id)}`)
 }
 
+export type AccountExportFormat = 'json' | 'key'
+
+export async function exportAccount(id: string, format: AccountExportFormat): Promise<string> {
+  const response = await api.post<{ data: string }>(`/accounts/${encodeURIComponent(id)}/export`, { format })
+  if (typeof response.data.data !== 'string' || response.data.data === '') throw new Error('Empty account export')
+  return response.data.data
+}
+
 export async function importAccounts(
   payload: ImportAccountsPayload,
 ): Promise<ImportAccountsResult> {

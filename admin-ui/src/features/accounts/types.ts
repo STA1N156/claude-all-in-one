@@ -84,6 +84,7 @@ export interface AccountRow {
    * **只对 kiro 号有意义**。旧缓存响应可能缺失 → 视为默认。
    */
   kiro_endpoint?: string | null
+  kiro_effective_profile?: string | null
   /**
    * 中档优先目标负载（`extra.preferred_load`，单位 = 同时在跑的请求数）。
    * 号的忙碌度低于它时，新会话越过组内优先级先派给它；忙了就退回原优先级。

@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { HeartPulse, KeyRound, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
+import { FileJson, HeartPulse, KeyRound, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import type { ResponsiveAction } from '@/components/ui/responsive-table'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TD, TR } from '@/components/ui/table'
 import { GroupChip } from '@/features/groups/components/GroupChip'
@@ -77,6 +78,7 @@ interface AccountTableRowProps {
   windowCosts?: Map<string, WindowCost>
   /** 本行是否有进行中的 mutation（按钮置灰防连点）。 */
   busy: boolean
+  copyActions?: ResponsiveAction[]
   onToggleDisabled: (row: AccountRow) => void
   onEdit: (row: AccountRow) => void
   onDelete: (id: string) => void
@@ -113,6 +115,7 @@ export function AccountTableRow({
   loggedCredits,
   windowCosts,
   busy,
+  copyActions = [],
   onToggleDisabled,
   onEdit,
   onDelete,
@@ -974,6 +977,19 @@ export function AccountTableRow({
             >
               {row.disabled ? t('accounts.action.enable') : t('accounts.action.disable')}
             </Button>
+            {copyActions.map((action) => (
+              <button
+                key={action.id}
+                type="button"
+                onClick={action.onSelect}
+                title={action.label}
+                aria-label={action.label}
+                disabled={action.disabled}
+                className={iconButtonClass}
+              >
+                {action.id === 'copy-key' ? <KeyRound className="h-3.5 w-3.5" /> : <FileJson className="h-3.5 w-3.5" />}
+              </button>
+            ))}
             <button
               type="button"
               onClick={() => onEdit(row)}

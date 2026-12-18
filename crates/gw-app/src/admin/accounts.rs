@@ -3,6 +3,7 @@
 //! - `GET    /accounts`          配置态列表(extra 中含 token 的字段已脱敏)
 //! - `GET    /accounts/runtime`  运行态聚合:逐 worker 拉 /health 的调度器快照
 //! - `POST   /accounts`          新增(凭据 JSON 进 extra;重复 409)
+//! - `POST   /accounts/{id}/export` 按需导出单个 Kiro 账号的 JSON 或 API Key
 //! - `PATCH  /accounts/{id}`     部分更新 group/并发/禁用/extra(404 = 不存在)
 //! - `DELETE /accounts/{id}`     删除(usage 历史归属保留)
 //!
@@ -10,7 +11,7 @@
 //! 运行态(冷却/封禁/在途并发)只存在于 worker 内存,经 /health 暴露。
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -726,6 +727,7 @@ pub fn router() -> Router<AdminState> {
         .route("/accounts/rebalance-egress", post(rebalance_egress))
         .route("/accounts/runtime", get(runtime))
         .route("/accounts/{id}", patch(update_account).delete(delete_account))
+        .route("/accounts/{id}/export", post(export_account))
         .route("/accounts/{id}/reset", post(reset_account))
         .route("/accounts/{id}/reset-google-plan", post(reset_google_plan_account))
         .route("/accounts/{id}/refresh", post(refresh_account))
@@ -891,6 +893,88 @@ fn redact_extra_value(val: serde_json::Value) -> serde_json::Value {
 ///
 /// `memberships` = 该账号的成员边 `[(组名, 组内优先级)]`,`None` 则不吐 `groups` 字段
 /// (单条增删改的响应不带,前端那边这些 mutation 只做 invalidate、不回写缓存)。
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AccountExportFormat {
+    Json,
+    Key,
+}
+
+#[derive(Deserialize)]
+struct ExportAccountBody {
+    format: AccountExportFormat,
+}
+
+async fn export_account(
+    State(st): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<ExportAccountBody>,
+) -> axum::response::Response {
+    let row = match st.store.get_account(&id) {
+        Ok(Some(row)) => row,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return internal_error(e),
+    };
+    if row.provider != "kiro" {
+        return api_error(StatusCode::BAD_REQUEST, "此账号类型暂不支持导出");
+    }
+    let extra: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&row.extra) {
+        Ok(extra) => extra,
+        Err(e) => return internal_error(e),
+    };
+    let key = extra
+        .get("kiro_api_key")
+        .and_then(|value| value.as_str())
+        .filter(|key| gw_kiro::import::is_valid_api_key(key));
+    let data = match body.format {
+        AccountExportFormat::Key => match key {
+            Some(key) => key.to_owned(),
+            None => return api_error(StatusCode::BAD_REQUEST, "该账号没有 API Key"),
+        },
+        AccountExportFormat::Json => {
+            let mut entry = serde_json::Map::new();
+            for field in [
+                "email", "user_id", "region", "auth_region", "api_region", "machine_id",
+                "subscription_title", "nickname",
+            ] {
+                if let Some(value) = extra.get(field) {
+                    entry.insert(field.into(), value.clone());
+                }
+            }
+            if let Some(key) = key {
+                entry.insert("kiro_api_key".into(), key.into());
+            } else {
+                if !extra
+                    .get("refresh_token")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|token| !token.trim().is_empty())
+                {
+                    return api_error(StatusCode::BAD_REQUEST, "该账号没有可导出的凭据");
+                }
+                entry.insert("id".into(), row.account_id.into());
+                for field in [
+                    "refresh_token", "access_token", "client_id", "client_secret", "auth_method",
+                    "profile_arn", "expires_at", "kiro_provider", "token_endpoint", "scope",
+                ] {
+                    if let Some(value) = extra.get(field) {
+                        entry.insert(field.into(), value.clone());
+                    }
+                }
+            }
+            match serde_json::to_string_pretty(&[entry]) {
+                Ok(json) => json,
+                Err(e) => return internal_error(e),
+            }
+        }
+    };
+    // 单号导出应由管理员主动发起，明文响应禁止缓存。
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "data": data })),
+    )
+        .into_response()
+}
+
 fn redacted_view(row: AccountRow, memberships: Option<&[(String, i64)]>) -> serde_json::Value {
     let raw_extra: serde_json::Value =
         serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
@@ -6887,6 +6971,44 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn export_kiro_account_requires_admin_and_returns_importable_credentials() {
+        let (app, store) = app();
+        store.create_account("test-key", "", "kiro", 2,
+            r#"{"kiro_api_key":"ksk_fixture","api_region":"us-east-1","refresh_token":"stale","proxy":"http://example.test:8080"}"#,
+        ).unwrap();
+        store.create_account("test-oauth", "", "kiro", 2,
+            r#"{"refresh_token":"fixture-refresh","client_id":"fixture-id","client_secret":"fixture-secret","auth_method":"idc"}"#,
+        ).unwrap();
+        let path = "/accounts/test-key/export";
+        let anonymous = Request::builder().method("POST").uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"format":"key"}"#)).unwrap();
+        assert_eq!(app.clone().oneshot(anonymous).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        let response = app.clone().oneshot(req("POST", path, Some(r#"{"format":"key"}"#))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(json_body(response).await["data"], "ksk_fixture");
+
+        let response = app.clone().oneshot(req("POST", path, Some(r#"{"format":"json"}"#))).await.unwrap();
+        let data = json_body(response).await;
+        let export = serde_json::from_str::<serde_json::Value>(data["data"].as_str().unwrap()).unwrap();
+        assert!(export[0].get("proxy").is_none());
+        assert!(export[0].get("refresh_token").is_none());
+        let imported = gw_kiro::import::parse_accounts_export(&export).unwrap();
+        assert_eq!(imported[0].extra["kiro_api_key"], "ksk_fixture");
+
+        let path = "/accounts/test-oauth/export";
+        let response = app.clone().oneshot(req("POST", path, Some(r#"{"format":"json"}"#))).await.unwrap();
+        let data = json_body(response).await;
+        let export = serde_json::from_str(data["data"].as_str().unwrap()).unwrap();
+        let imported = gw_kiro::import::parse_accounts_export(&export).unwrap();
+        assert_eq!(imported[0].account_id, "test-oauth");
+        assert_eq!(imported[0].extra["refresh_token"], "fixture-refresh");
+        assert_eq!(app.oneshot(req("POST", path, Some(r#"{"format":"key"}"#))).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 
     /// 账号列表必须带上**成员边** —— 前端账号页靠它显示"这个号在哪几个组、各排第几",
