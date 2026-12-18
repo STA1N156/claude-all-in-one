@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,9 +16,11 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use gw_core::account::Account;
 use gw_core::config::AccountsConfig;
+use gw_core::pricing::{anthropic_price_for, codex_price_for_tier, price_at, price_segments};
 use gw_core::store::{
     AccountPatch, AccountRow, ApiKeyPatch, ApiKeyRow, AuthenticatedKey, ControlStore,
-    GroupRow, LogBlob, RequestLog, RequestLogDetail, RequestLogFilter,
+    DpopNonceRow, GroupRow, LogBlob, LogBlobMeta, LogPayloadKind, LogPayloadSize, LogPayloadSizes,
+    RequestLog, RequestLogDetail, RequestLogFilter, RequestLogMeta,
     RequestLogRow, UsageByAccount,
     UsageByKey, UsageByModel, UsageFilter,
     UsageRecord, UsageSink, UsageSummary,
@@ -28,8 +31,22 @@ use rusqlite::{Connection, OptionalExtension};
 
 #[cfg(test)]
 mod credential_refresh_tests;
+#[cfg(test)]
+mod google_plan_tests;
+mod nodes;
+mod reset_cards;
+pub use nodes::{BindOutcome, NodeRow, KEY_NODE_HUB_IDENTITY};
+pub use reset_cards::{QuotaResetAdjustment, QuotaResetCutoff, ResetCardOperation, ResetCardSnapshot};
 mod refusal_reviews;
 pub use refusal_reviews::RefusalReviewRow;
+
+/// 用量按通道（`lane`）聚合时的过滤条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneFilter<'a> {
+    All,
+    Include(&'a str),
+    Exclude(&'a str),
+}
 
 /// [`SqliteStore::delete_group`] 的结果。删除会把引用该组的 key 打回"未分组",
 /// 而未分组会被 router 回落到主组,所以某些情况必须拒绝而不是照删(见该函数文档)。
@@ -55,6 +72,22 @@ pub enum MembershipOutcome {
     CrossOwner { existing: String, incoming: String },
 }
 
+/// 新增账号结果（带 Codex 代理与凭据唯一性守卫）。见 [`SqliteStore::create_account_atomic`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateAccountOutcome {
+    Created,
+    AlreadyExists,
+    /// 启用中的 Codex 账号代理 `host:port` 与另一启用中的 Codex 账号冲突。
+    CodexProxyConflict {
+        owner: String,
+        proxy_key: String,
+    },
+    /// 启用中的 Codex 账号 `refresh_token` 与另一启用中的 Codex 账号重复。
+    DuplicateRefreshToken {
+        owner: String,
+    },
+}
+
 /// 改账号配置的结果。见 [`SqliteStore::update_account`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAccountOutcome {
@@ -74,6 +107,402 @@ pub enum UpdateAccountOutcome {
         existing: String,
         incoming: String,
     },
+    /// 想改号所属的子机(`extra.dario_node`)。令牌只能有一个持有者,换子机等于让两台机器
+    /// 各握一份凭证,只能删号后在新子机重新登录。
+    NodeLocked,
+    /// 启用中的 Codex 账号代理 `host:port` 与另一启用中的 Codex 账号冲突。
+    CodexProxyConflict {
+        owner: String,
+        proxy_key: String,
+    },
+    /// 启用中的 Codex 账号 `refresh_token` 与另一启用中的 Codex 账号重复。
+    DuplicateRefreshToken {
+        owner: String,
+    },
+    /// 启用中的 Codex 账号缺少有效 HTTP(S) `proxy`（含非字符串、空值或非法协议）。
+    InvalidCodexProxy {
+        reason: String,
+    },
+    /// 代理与账号绑定约束冲突（如子机账号不可设出口代理）。
+    /// AGY 宿主账号在 AGY 主通道未关闭时，试图将 `google_plan_proxy` 与宿主 `proxy` 分裂为不同出口（H2）。
+    ProxyAlignmentConflict(String),
+    /// 乐观并发检查失败：账号在申请新代理租约期间已被并发修改或重建。
+    LeaseConflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolBreakerScope {
+    Default,
+    GooglePlan,
+}
+
+/// 号池熔断在 DB 中的快照版本（用于两阶段恢复的原子 CAS，防并发新熔断被覆盖）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolBreakerVersion {
+    pub reset_at: Option<i64>,
+    pub tripped_at: Option<i64>,
+    pub state_raw: Option<String>,
+}
+
+/// [`SqliteStore::reset_pool_breaker_if_version`] 的原子执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResetPoolBreakerOutcome {
+    /// 快照一致，已在同一写事务内完成重置并返回最新 `reset_at`。
+    Reset { reset_at: i64 },
+    /// 期间 DB 熔断状态或重置世代已变化（例如发生了新的熔断或并发重置），拒绝覆盖。
+    Stale { current: PoolBreakerVersion },
+}
+
+/// 启动/恢复时单次最多加载的 DPoP-Nonce 行数上限（与 `NonceCache` 容量对齐，防冷启动无界读表）。
+pub const MAX_LOADED_DPOP_NONCES: usize = 2048;
+
+impl PoolBreakerScope {
+    pub fn state_key(self) -> &'static str {
+        match self {
+            Self::Default => "pool_breaker_state",
+            Self::GooglePlan => "google_plan_pool_breaker_state",
+        }
+    }
+
+    pub fn reset_key(self) -> &'static str {
+        match self {
+            Self::Default => "pool_breaker_reset",
+            Self::GooglePlan => "google_plan_pool_breaker_reset",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GooglePlanBindOutcome {
+    Ok,
+    NotFound,
+    /// `google_plan_rev` / 绑定状态 / provider 发生并发变更。
+    Conflict,
+    /// 目标账号所属分组或有效 3P 出口代理在换码期间漂移。
+    Drifted,
+    /// 续签返回的 Google sub 与当前已绑定的 3P 身份不一致（须先解绑再换绑）。
+    SubMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GooglePlanImportMergeOutcome {
+    Merged { credentials_rotated: bool },
+    Duplicate,
+    NotFound,
+    Conflict(String),
+}
+
+fn extra_map_nonempty_str<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extra_map_is_agy_channel_disabled(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    map.get("agy_disabled").and_then(|v| v.as_bool()) == Some(true)
+        || extra_map_nonempty_str(map, "refresh_token").is_none()
+}
+
+/// 解析宿主 AGY 账号在 3P 通道上的有效出口代理（与 `gw_core::account::effective_google_plan_proxy` 同口径）：
+/// - AGY 主通道已关闭（`agy_disabled=true` 或无 AGY `refresh_token`）：允许独立 `google_plan_proxy` 优先，回落宿主 `proxy`；
+/// - AGY 主通道启用：强制对齐宿主 `proxy`。
+fn extra_map_effective_google_plan_proxy(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let host_proxy = extra_map_nonempty_str(map, "proxy");
+    if extra_map_is_agy_channel_disabled(map) {
+        extra_map_nonempty_str(map, "google_plan_proxy")
+            .or(host_proxy)
+            .map(str::to_string)
+    } else {
+        host_proxy.map(str::to_string)
+    }
+}
+
+fn next_google_plan_rev(current: Option<&serde_json::Value>) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = current
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let cand = format!("{now_ms}-{seq}");
+    if cand == prev {
+        let seq2 = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{now_ms}-{seq2}")
+    } else {
+        cand
+    }
+}
+
+fn extra_map_google_plan_rev(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    map.get(gw_core::account::GOOGLE_PLAN_REV_KEY)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+}
+
+fn extra_map_has_google_plan_binding(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let rt_ok = map
+        .get("google_plan_refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let dpop_ok = map
+        .get("google_plan_dpop_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    rt_ok && dpop_ok
+}
+
+fn read_pool_breaker_version_conn(
+    conn: &Connection,
+    scope: PoolBreakerScope,
+) -> anyhow::Result<PoolBreakerVersion> {
+    // 默认(Kiro)域同 main 容错:库里的熔断状态/恢复键 JSON 损坏按「无」处理,让管理员恢复照常
+    // 覆盖写入恢复键 —— Kiro 熔断只能手动恢复,这里报 500 就等于没有恢复手段(审查 S5)。
+    // GooglePlan 域保持 #3 的 fail-closed 严格解析。
+    let parse = |raw: &str| -> anyhow::Result<Option<serde_json::Value>> {
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if scope == PoolBreakerScope::Default => {
+                tracing::error!(scope = ?scope, "号池熔断:库内 JSON 损坏,按空处理: {e}");
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    };
+    let reset_raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [scope.reset_key()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let reset_at = match reset_raw.as_deref() {
+        Some(raw) => parse(raw)?.and_then(|v| v["reset_at"].as_i64()),
+        None => None,
+    };
+    let state_raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [scope.state_key()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let tripped_at = match state_raw.as_deref() {
+        Some(raw) => parse(raw)?.and_then(|v| v["tripped_at"].as_i64()),
+        None => None,
+    };
+    Ok(PoolBreakerVersion {
+        reset_at,
+        tripped_at,
+        state_raw,
+    })
+}
+
+fn trip_pool_on_event(
+    tx: &rusqlite::Transaction<'_>,
+    scope: PoolBreakerScope,
+    account: &str,
+    kind: &str,
+    reset: Option<i64>,
+    at: i64,
+) -> anyhow::Result<Option<String>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [scope.state_key()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut state = raw
+        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+        .transpose()?
+        .unwrap_or_else(|| serde_json::json!({}));
+    let active = state["tripped_at"]
+        .as_i64()
+        .is_some_and(|t| reset.is_none_or(|r| t > r));
+    let at = at.max(reset.unwrap_or(0) + 1);
+    let event = serde_json::json!({"account": account, "kind": kind, "at": at});
+    if !active {
+        let mut events = state["events"].as_array().cloned().unwrap_or_default();
+        events.retain(|e| e["at"].as_i64().is_some_and(|at| reset.is_none_or(|r| at > r)));
+        state = serde_json::json!({"tripped_at": at, "events": events});
+    }
+    if let Some(events) = state["events"].as_array_mut() {
+        if let Some(existing) = events.iter_mut().find(|e| e["account"].as_str() == Some(account)) {
+            *existing = event;
+        } else {
+            events.push(event);
+        }
+    }
+    let raw = serde_json::to_string(&state)?;
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%s','now')",
+        (scope.state_key(), &raw),
+    )?;
+    Ok((!active).then_some(raw))
+}
+
+/// 管理端原子更新时的外部代理租约 CAS 基线。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedAccountEgressState {
+    pub created_at: i64,
+    pub primary_lease_id: Option<String>,
+    pub gp_lease_id: Option<String>,
+}
+
+/// 管理端原子更新扩展选项：支持同事务解绑 3P、租约 CAS 与待释放租约持久化入队（transactional outbox）。
+#[derive(Debug, Clone, Default)]
+pub struct EgressAdminUpdateOptions {
+    pub unbind_google_plan: bool,
+    pub expected_state: Option<ExpectedAccountEgressState>,
+    pub enqueue_outbox: bool,
+}
+
+/// 管理端原子更新提交后产生的旧租约释放清单（基于事务内前后状态精确计算）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminUpdateLeaseDiff {
+    pub released_primary_lease_id: Option<String>,
+    pub released_gp_lease_id: Option<String>,
+}
+
+/// 持久化待释放租约条目（用于远端 `gw-egress` 临时离线或释放失败后的后台幂等补偿）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEgressRelease {
+    pub lease_id: String,
+    pub context: String,
+    pub created_at: i64,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+}
+
+/// 将代理 URL 归一化为 `host:port`（基于 `url::Url` 与 `gw-codex` / `reqwest` 完全同口径：
+/// 统一展开/压缩 IPv6、小写 host、补默认端口、忽略鉴权与路径）。
+pub fn normalize_codex_proxy_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let default_port = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => 80_u16,
+        "https" => 443_u16,
+        "socks5" | "socks5h" | "socks4" | "socks4a" => 1080_u16,
+        _ => return None,
+    };
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// 校验字符串是否为 Codex 可用的有效 `http://` / `https://` 代理地址。
+pub fn is_valid_codex_http_proxy(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let scheme_ok = matches!(parsed.scheme().to_ascii_lowercase().as_str(), "http" | "https");
+    let host_ok = parsed.host_str().is_some_and(|h| !h.is_empty());
+    let port_ok = parsed.port_or_known_default().is_some_and(|p| p > 0);
+    scheme_ok && host_ok && port_ok
+}
+
+fn validate_codex_proxy_in_extra_json(extra_json: &str) -> Result<String, String> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(extra_json)
+        .map_err(|e| format!("Codex 账号 extra JSON 无效：{e}"))?;
+    let Some(proxy_val) = map.get("proxy") else {
+        return Err("启用中的 Codex 账号必须配置有效的 http:// 或 https:// 代理".to_owned());
+    };
+    let Some(proxy_str) = proxy_val.as_str() else {
+        return Err("Codex 账号 extra.proxy 必须为字符串".to_owned());
+    };
+    let trimmed = proxy_str.trim();
+    if !is_valid_codex_http_proxy(trimmed) {
+        return Err("Codex 账号 extra.proxy 必须为有效的 http:// 或 https:// 地址".to_owned());
+    }
+    normalize_codex_proxy_key(trimmed)
+        .ok_or_else(|| "Codex 账号 extra.proxy 无法解析主机与端口".to_owned())
+}
+
+/// 归一化待落库 `extra` 中的敏感凭据字段（对 `refresh_token`/`access_token`/`id_token` 做 `trim()`），
+/// 防止前后空白绕过唯一性校验却在刷新时指向同一上游令牌。
+fn normalize_extra_credentials_json(provider: &str, extra_json: &str) -> anyhow::Result<String> {
+    if !provider.eq_ignore_ascii_case("codex") {
+        return Ok(extra_json.to_owned());
+    }
+    let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(extra_json)
+    else {
+        return Ok(extra_json.to_owned());
+    };
+    let mut changed = false;
+    for key in ["refresh_token", "access_token", "id_token"] {
+        if let Some(serde_json::Value::String(val)) = map.get_mut(key) {
+            let trimmed = val.trim();
+            if trimmed.len() != val.len() {
+                *val = trimmed.to_owned();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Ok(serde_json::to_string(&map)?)
+    } else {
+        Ok(extra_json.to_owned())
+    }
+}
+
+/// 从 `(provider, disabled, extra_json)` 提取启用中 Codex 账号的归一化 `codex_proxy_key`。
+/// 非 Codex 或已停用账号恒返回 `None`（不占代理唯一槽位）。
+pub fn codex_proxy_key_from_extra_json(
+    provider: &str,
+    disabled: bool,
+    extra_json: &str,
+) -> Option<String> {
+    if disabled || !provider.eq_ignore_ascii_case("codex") {
+        return None;
+    }
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(extra_json).ok()?;
+    let proxy = map.get("proxy").and_then(|v| v.as_str())?;
+    normalize_codex_proxy_key(proxy)
+}
+
+fn refresh_token_from_extra_json(extra_json: &str) -> Option<String> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(extra_json).ok()?;
+    map.get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// 管理端 extra 编辑意图；哨兵保留、合并及删除守卫均在写事务内解释。
@@ -107,7 +536,9 @@ CREATE TABLE IF NOT EXISTS usage_records (
     metering_credit        REAL    NOT NULL DEFAULT 0,
     success       INTEGER NOT NULL DEFAULT 1,
     created_at    INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-    end_user      TEXT    NOT NULL DEFAULT ''
+    end_user      TEXT    NOT NULL DEFAULT '',
+    lane          TEXT    NOT NULL DEFAULT '',
+    service_tier  TEXT    NOT NULL DEFAULT ''
 );
 -- 时间序(全局/按模型时间窗聚合的基础);account/client 维度各带 created_at 便于钉维度后排序。
 CREATE INDEX IF NOT EXISTS idx_usage_created  ON usage_records(created_at);
@@ -133,7 +564,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     max_concurrency INTEGER NOT NULL DEFAULT 2,
     disabled        INTEGER NOT NULL DEFAULT 0,
     extra           TEXT NOT NULL DEFAULT '{}',
-    created_at      INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+    created_at      INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    codex_proxy_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_group ON accounts(group_name);
 
@@ -185,7 +617,15 @@ CREATE TABLE IF NOT EXISTS request_logs (
     client_payload TEXT   NOT NULL DEFAULT '',
     kiro_payload   TEXT   NOT NULL DEFAULT '',
     response_payload TEXT NOT NULL DEFAULT '',
-    end_user       TEXT   NOT NULL DEFAULT ''
+    end_user       TEXT   NOT NULL DEFAULT '',
+    reasoning_output_tokens INTEGER,
+    safety_buffering INTEGER,
+    sb_engaged     INTEGER NOT NULL DEFAULT 0,
+    sb_reasons     TEXT   NOT NULL DEFAULT '',
+    service_tier   TEXT   NOT NULL DEFAULT '',
+    tps            REAL,
+    incomplete_details TEXT,
+    lane           TEXT   NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_reqlog_created ON request_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, created_at);
@@ -221,6 +661,29 @@ CREATE TABLE IF NOT EXISTS account_lifecycle (
     epoch          INTEGER NOT NULL DEFAULT 0,
     revision       INTEGER NOT NULL DEFAULT 0
 );
+-- 外部代理池 (gw-egress) 待释放永久租约持久化队列（transactional outbox）：
+-- 账号换代理、清除代理或删号时同事务登记旧 lease_id；
+-- 若远端释放失败或 router 崩溃重启，后台定时任务会幂等重试直到远端确认 204/404。
+CREATE TABLE IF NOT EXISTS egress_pending_releases (
+    lease_id        TEXT    PRIMARY KEY,
+    context         TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    last_attempt_at INTEGER
+);
+
+-- Google Plan (3P) DPoP-Nonce 持久化表：
+-- 重启后从本表水合进程内 NonceCache，避免全池同步撞 400 use_dpop_nonce。
+-- 主键为 (account_id, key_fp)：既支持按号索引，也兼容换码阶段仅知 key_fp（account_id=''）的预热写入。
+CREATE TABLE IF NOT EXISTS google_plan_dpop_nonces (
+    account_id TEXT    NOT NULL,
+    key_fp     TEXT    NOT NULL,
+    nonce      TEXT    NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    PRIMARY KEY (account_id, key_fp)
+);
+CREATE INDEX IF NOT EXISTS idx_gplan_dpop_nonces_updated ON google_plan_dpop_nonces(updated_at);
 "#;
 
 /// 请求日志报文 gzip 压缩后入库(BLOB)——全文不截断,文本压 5-10 倍。压缩失败极罕见
@@ -233,6 +696,60 @@ pub fn gzip_text(s: &str) -> Vec<u8> {
         }
     }
     s.as_bytes().to_vec()
+}
+
+/// 已压缩的请求日志报文,写法与 [`SqliteStore::insert_request_log`] 内部一致。
+///
+/// 落库任务在拿连接锁之前逐份压缩并丢掉明文:慢盘或锁竞争时,排队任务只持有压缩字节,
+/// 不再同时攥着三份完整明文等锁。
+pub struct GzippedLogPayloads {
+    pub client: Vec<u8>,
+    pub upstream: Vec<u8>,
+    pub response: Vec<u8>,
+}
+
+/// 压缩一份报文并释放明文。压缩缓冲按倍增扩容,收缩后等锁时只占实际长度。
+pub fn gzip_log_payload(text: String) -> Vec<u8> {
+    let mut buf = gzip_text(&text);
+    drop(text);
+    buf.shrink_to_fit();
+    buf
+}
+
+/// 把 JSON 直接序列化进 gzip,不先攒一整份明文 `String`。解压结果与
+/// `gzip_log_payload(serde_json::to_string(v))` 逐字节相同。
+///
+/// 序列化超过 `max_bytes`(或编码出错)返回 `None`,调用方回退到原先的截断/占位路径。
+pub fn gzip_log_json(v: &serde_json::Value, max_bytes: usize) -> Option<Vec<u8>> {
+    struct Capped<W> {
+        inner: W,
+        written: usize,
+        max: usize,
+    }
+    impl<W: Write> Write for Capped<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written += buf.len();
+            if self.written > self.max {
+                return Err(std::io::Error::other("log payload over cap"));
+            }
+            self.inner.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    // serde_json 逐 token 小块写;先攒 64KiB 再喂压缩器,避免每个 token 一次 deflate 调用。
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut w = Capped {
+        inner: std::io::BufWriter::with_capacity(64 * 1024, enc),
+        written: 0,
+        max: max_bytes,
+    };
+    serde_json::to_writer(&mut w, v).ok()?;
+    let mut buf = w.inner.into_inner().ok()?.finish().ok()?;
+    buf.shrink_to_fit();
+    Some(buf)
 }
 
 /// 读侧还原报文:gzip(magic `1f 8b`)→ 解压;否则按**旧明文行**(本特性前存的 TEXT)
@@ -259,6 +776,132 @@ fn value_to_payload(v: Value) -> String {
     }
 }
 
+/// 库内一份报文的存储字节(未解压)。可整段还原([`Self::into_text`]),也可分块
+/// 边解压边交出([`Self::into_chunks`]),后者不在内存里放整份明文。
+#[derive(Debug)]
+pub enum StoredLogPayload {
+    /// gzip BLOB(magic `1f 8b`)。
+    Gzip(Vec<u8>),
+    /// 旧明文 TEXT 行,或压缩失败时退回的原文字节。
+    Plain(Vec<u8>),
+}
+
+impl StoredLogPayload {
+    fn from_value(v: Value) -> Self {
+        match v {
+            Value::Blob(b) if b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b => Self::Gzip(b),
+            Value::Blob(b) => Self::Plain(b),
+            Value::Text(s) => Self::Plain(s.into_bytes()),
+            _ => Self::Plain(Vec::new()),
+        }
+    }
+
+    /// 整段还原,与 [`value_to_payload`] 同口径。
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Gzip(b) => ungzip_text(b),
+            Self::Plain(b) => utf8_or_lossy(b),
+        }
+    }
+
+    /// 分块交出明文:gzip 行每次解压至多 `chunk` 字节,明文行整段交一次。
+    /// 确认是 gzip(magic `1f 8b`)但解压失败(含首块)直接产出 `Err` 后结束,不把损坏的二进制
+    /// 伪装成 200 成功明文(旧全文接口 [`Self::into_text`] / [`ungzip_text`] 仍保留历史兜底)。
+    pub fn into_chunks(self, chunk: usize) -> LogPayloadChunks {
+        let state = match self {
+            Self::Plain(b) => ChunkState::Plain(b),
+            Self::Gzip(raw) => ChunkState::Gzip(GzDecoder::new(std::io::Cursor::new(raw))),
+        };
+        LogPayloadChunks { state, chunk: chunk.max(1) }
+    }
+}
+
+/// [`StoredLogPayload::into_chunks`] 的迭代器。
+pub struct LogPayloadChunks {
+    state: ChunkState,
+    chunk: usize,
+}
+
+enum ChunkState {
+    Plain(Vec<u8>),
+    Gzip(GzDecoder<std::io::Cursor<Vec<u8>>>),
+    Done,
+}
+
+impl Iterator for LogPayloadChunks {
+    type Item = std::io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match &mut self.state {
+            ChunkState::Done => return None,
+            ChunkState::Plain(b) => {
+                let b = std::mem::take(b);
+                (!b.is_empty()).then(|| Ok(utf8_or_lossy(b).into_bytes()))
+            }
+            ChunkState::Gzip(dec) => {
+                let mut buf = vec![0u8; self.chunk];
+                match read_full(dec, &mut buf) {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        return Some(Ok(buf));
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+        };
+        self.state = ChunkState::Done;
+        item
+    }
+}
+
+fn utf8_or_lossy(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// 读满 `buf`(或到 EOF),返回实际字节数。
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// 报文列的体积表达式(两列):存储字节数,以及 gzip 行尾部 4 字节 ISIZE(非 gzip 或长度不足 20 字节的截断 gzip 为 NULL)。
+/// `octet_length` 直接取 BLOB/UTF-8 TEXT 字节长,避免 `CAST(... AS BLOB)` 触发整列拷贝。
+fn payload_size_cols(col: &str) -> String {
+    format!(
+        "octet_length({col}), \
+         CASE WHEN typeof({col}) = 'blob' AND length({col}) >= 20 \
+         AND substr({col}, 1, 2) = x'1f8b' THEN substr({col}, -4, 4) END"
+    )
+}
+
+fn payload_size(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<LogPayloadSize> {
+    let stored_bytes = r.get::<_, Option<i64>>(idx)?.unwrap_or(0);
+    let bytes = match r.get::<_, Option<Vec<u8>>>(idx + 1)?.as_deref() {
+        Some(&[a, b, c, d]) => {
+            let raw_size = i64::from(u32::from_le_bytes([a, b, c, d]));
+            // 合法空串的 gzip 恒为 20 字节(10 头 + 2 空 deflate + 8 尾);
+            // 若 ISIZE==0 但压缩字节 > 20(损坏/截断 gzip 或 4 GiB 倍数),不得报 0 伪装为空报文,
+            // 退回非零 stored_bytes 让前端保留报文入口并暴露解压错误。
+            if raw_size == 0 && stored_bytes > 20 {
+                stored_bytes
+            } else {
+                raw_size
+            }
+        }
+        _ => stored_bytes,
+    };
+    Ok(LogPayloadSize { bytes, stored_bytes })
+}
+
 /// SQLite 控制面存储。
 ///
 /// 连接用 Mutex 包裹:Phase 0 控制面访问量极低,单连接足够;
@@ -271,19 +914,25 @@ fn value_to_payload(v: Value) -> String {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     stats_conn: Arc<Mutex<Connection>>,
+    /// 本进程内请求日志的裁剪次数;按 [`LOG_BLOB_FULL_GC_EVERY`] 节拍做兜底全量 blob GC。
+    log_trims: AtomicU64,
 }
+
+/// 请求日志每裁剪这么多次做一次全量孤儿 blob 清理(本进程首次裁剪也做一次)。
+/// 日常 GC 只看被裁日志引用过的 hash;全量扫描只兜底收拾不经裁剪路径产生的孤儿。
+const LOG_BLOB_FULL_GC_EVERY: u64 = 1024;
 
 impl SqliteStore {
     /// 打开(或创建)数据库,启用 WAL,建表。
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let conn = Connection::open(path.as_ref())?;
+        let mut conn = Connection::open(path.as_ref())?;
         // busy_timeout 必须最先设:router/worker 同时启动会并发执行 WAL 切换与建表,
         // 没有它任何抢锁直接 "database is locked" 即死(而非等待重试)。
         conn.pragma_update(None, "busy_timeout", 5000)?;
         // WAL:多进程并发读友好;NORMAL 同步在 WAL 下安全且快。
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        Self::setup_schema(&conn)?;
+        Self::setup_schema(&mut conn)?;
         // 统计读连接(主连接建完表后再开);query_only 双保险防误写。
         let stats = Connection::open(path.as_ref())?;
         stats.pragma_update(None, "busy_timeout", 5000)?;
@@ -291,23 +940,27 @@ impl SqliteStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             stats_conn: Arc::new(Mutex::new(stats)),
+            log_trims: AtomicU64::new(0),
         })
     }
 
     /// 内存库(测试用)。独立内存连接是另一个库,统计连接直接共享主连接。
     pub fn open_in_memory() -> anyhow::Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        Self::setup_schema(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        Self::setup_schema(&mut conn)?;
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             stats_conn: conn.clone(),
             conn,
+            log_trims: AtomicU64::new(0),
         })
     }
 
     /// 建表 + 增量列迁移(新旧库统一走这里)。
-    fn setup_schema(conn: &Connection) -> anyhow::Result<()> {
+    fn setup_schema(conn: &mut Connection) -> anyhow::Result<()> {
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(nodes::NODES_SCHEMA)?;
+        conn.execute_batch(reset_cards::RESET_CARD_SCHEMA)?;
         conn.execute_batch(refusal_reviews::REFUSAL_REVIEWS_SCHEMA)?;
         // api_keys 增量列(SQLite 不支持 ALTER COLUMN,只能 ADD COLUMN;
         // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列,故逐列探测)。
@@ -352,6 +1005,57 @@ impl SqliteStore {
         // 或先按 created_at 缩范围(已有索引)。
         Self::ensure_column(conn, "usage_records", "end_user", "end_user TEXT NOT NULL DEFAULT ''")?;
         Self::ensure_column(conn, "request_logs", "end_user", "end_user TEXT NOT NULL DEFAULT ''")?;
+        // Codex 静默降智与安全缓冲观测列（additive 热升级，reasoning_output_tokens 允许 NULL 区分缺失与显式 0）。
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "reasoning_output_tokens",
+            "reasoning_output_tokens INTEGER",
+        )?;
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "safety_buffering",
+            "safety_buffering INTEGER",
+        )?;
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "sb_engaged",
+            "sb_engaged INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "sb_reasons",
+            "sb_reasons TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "service_tier",
+            "service_tier TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(conn, "request_logs", "tps", "tps REAL")?;
+        Self::ensure_column(
+            conn,
+            "request_logs",
+            "incomplete_details",
+            "incomplete_details TEXT",
+        )?;
+        // 兼容从早期 NOT NULL 版本（4ffe268）升级的库：若 reasoning_output_tokens 仍带 NOT NULL，
+        // 重建 request_logs 表放宽为可空 INTEGER，保留所有行、自增 id 与索引。
+        Self::migrate_request_logs_nullable_reasoning(conn)?;
+        // 执行通道(provider.family(),如 "agy" / "google-plan";用于区分双通道 AGY 同号两路流量)。
+        // 存量库热升级:历史行回填空串,不建索引(同 end_user,避免启动长时间持写锁)。
+        Self::ensure_column(conn, "usage_records", "lane", "lane TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(
+            conn,
+            "usage_records",
+            "service_tier",
+            "service_tier TEXT NOT NULL DEFAULT ''",
+        )?;
+        Self::ensure_column(conn, "request_logs", "lane", "lane TEXT NOT NULL DEFAULT ''")?;
         // 账号累计成功/失败请求计数(监控用,非计费)。additive:老库升级即补 0,现有号从 0 起算。
         Self::ensure_column(
             conn,
@@ -365,7 +1069,198 @@ impl SqliteStore {
             "failure_count",
             "failure_count INTEGER NOT NULL DEFAULT 0",
         )?;
+        Self::ensure_column(
+            conn,
+            "accounts",
+            "codex_proxy_key",
+            "codex_proxy_key TEXT",
+        )?;
+        Self::backfill_codex_proxy_keys(conn)?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_codex_proxy_key \
+             ON accounts(codex_proxy_key) \
+             WHERE provider = 'codex' AND disabled = 0 AND codex_proxy_key IS NOT NULL;",
+        )?;
         Self::backfill_account_groups(conn)?;
+        Self::ensure_column(
+            conn,
+            "egress_pending_releases",
+            "last_attempt_at",
+            "last_attempt_at INTEGER",
+        )?;
+        Ok(())
+    }
+
+    /// 若旧库 `request_logs.reasoning_output_tokens` 带 `NOT NULL` 约束，在单事务内无损迁移为可空列。
+    fn migrate_request_logs_nullable_reasoning(conn: &mut Connection) -> anyhow::Result<()> {
+        let is_not_null: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(request_logs)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                let notnull: i64 = row.get(3)?;
+                if name == "reasoning_output_tokens" && notnull != 0 {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !is_not_null {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            r#"
+CREATE TABLE request_logs_nullable_mig (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    client_key_id TEXT    NOT NULL DEFAULT '',
+    account_id    TEXT    NOT NULL DEFAULT '',
+    model         TEXT    NOT NULL DEFAULT '',
+    stream        INTEGER NOT NULL DEFAULT 0,
+    success       INTEGER NOT NULL DEFAULT 1,
+    status_code   INTEGER,
+    error_kind    TEXT,
+    duration_ms   INTEGER,
+    ttfb_ms       INTEGER,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    reported_tokens       INTEGER NOT NULL DEFAULT 0,
+    real_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    metering_credit       REAL    NOT NULL DEFAULT 0,
+    client_payload TEXT   NOT NULL DEFAULT '',
+    kiro_payload   TEXT   NOT NULL DEFAULT '',
+    response_payload TEXT NOT NULL DEFAULT '',
+    end_user       TEXT   NOT NULL DEFAULT '',
+    reasoning_output_tokens INTEGER,
+    safety_buffering INTEGER,
+    sb_engaged     INTEGER NOT NULL DEFAULT 0,
+    sb_reasons     TEXT   NOT NULL DEFAULT '',
+    service_tier   TEXT   NOT NULL DEFAULT '',
+    tps            REAL,
+    incomplete_details TEXT,
+    lane           TEXT   NOT NULL DEFAULT ''
+);
+INSERT INTO request_logs_nullable_mig (
+    id, created_at, client_key_id, account_id, model, stream, success, status_code, error_kind,
+    duration_ms, ttfb_ms, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    reported_tokens, real_cache_read_tokens, metering_credit, client_payload, kiro_payload,
+    response_payload, end_user, reasoning_output_tokens, safety_buffering, sb_engaged,
+    sb_reasons, service_tier, tps, incomplete_details
+)
+SELECT
+    id, created_at, client_key_id, account_id, model, stream, success, status_code, error_kind,
+    duration_ms, ttfb_ms, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+    reported_tokens, real_cache_read_tokens, metering_credit, client_payload, kiro_payload,
+    response_payload, end_user, reasoning_output_tokens, safety_buffering, sb_engaged,
+    sb_reasons, service_tier, tps, incomplete_details
+FROM request_logs;
+DROP TABLE request_logs;
+ALTER TABLE request_logs_nullable_mig RENAME TO request_logs;
+CREATE INDEX IF NOT EXISTS idx_reqlog_created ON request_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, created_at);
+"#,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 存量库迁移（单 `IMMEDIATE` 事务）：
+    /// 1. 先清空旧/互换残留的 `codex_proxy_key`，避免顺序 `UPDATE` 在已有索引下触发假冲突；
+    /// 2. 对所有 Codex 账号按 Rust `str::trim()` 归一化 `refresh_token`/`access_token`/`id_token`
+    ///    （覆盖 `\t`/`\r`/`\n`/Unicode 空白，消除与 SQLite `TRIM()` 的语义分歧）；
+    /// 3. 按 `account_id ASC` 校验启用中 Codex 账号的代理键与归一化 `refresh_token` 唯一性：
+    ///    首行占键，后续任一维度撞车行持久化隔离（`disabled = 1, codex_proxy_key = NULL`）并打 warn 日志。
+    fn backfill_codex_proxy_keys(conn: &mut Connection) -> anyhow::Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE accounts SET codex_proxy_key = NULL WHERE codex_proxy_key IS NOT NULL",
+            [],
+        )?;
+        let rows: Vec<(String, String, bool, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT account_id, provider, disabled, extra \
+                 FROM accounts ORDER BY account_id ASC",
+            )?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let mut seen_proxies: HashMap<String, String> = HashMap::new();
+        let mut seen_rts: HashMap<String, String> = HashMap::new();
+        for (account_id, provider, disabled, extra) in rows {
+            if !provider.eq_ignore_ascii_case("codex") {
+                continue;
+            }
+            let normalized_extra = normalize_extra_credentials_json(&provider, &extra)?;
+            let extra_changed = normalized_extra != extra;
+            if disabled {
+                if extra_changed {
+                    tx.execute(
+                        "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+                        rusqlite::params![normalized_extra, account_id],
+                    )?;
+                }
+                continue;
+            }
+            let proxy_key = codex_proxy_key_from_extra_json(&provider, false, &normalized_extra);
+            let rt = refresh_token_from_extra_json(&normalized_extra);
+            let proxy_conflict = proxy_key
+                .as_ref()
+                .and_then(|k| seen_proxies.get(k).map(|owner| (k.clone(), owner.clone())));
+            let rt_conflict = rt.as_ref().and_then(|t| seen_rts.get(t).cloned());
+            if let Some((key, owner)) = proxy_conflict {
+                tracing::warn!(
+                    account_id = %account_id,
+                    owner = %owner,
+                    proxy_key = %key,
+                    "存量库检测到启用中 Codex 账号代理撞车，已持久化隔离（disabled=1），请重新分配代理后恢复"
+                );
+                tx.execute(
+                    "UPDATE accounts SET disabled = 1, codex_proxy_key = NULL, extra = ?1 WHERE account_id = ?2",
+                    rusqlite::params![normalized_extra, account_id],
+                )?;
+                continue;
+            }
+            if let Some(owner) = rt_conflict {
+                tracing::warn!(
+                    account_id = %account_id,
+                    owner = %owner,
+                    "存量库检测到启用中 Codex 账号归一化 refresh_token 撞车，已持久化隔离（disabled=1）"
+                );
+                tx.execute(
+                    "UPDATE accounts SET disabled = 1, codex_proxy_key = NULL, extra = ?1 WHERE account_id = ?2",
+                    rusqlite::params![normalized_extra, account_id],
+                )?;
+                continue;
+            }
+            if let Some(ref k) = proxy_key {
+                seen_proxies.insert(k.clone(), account_id.clone());
+            }
+            if let Some(ref t) = rt {
+                seen_rts.insert(t.clone(), account_id.clone());
+            }
+            if extra_changed || proxy_key.is_some() {
+                tx.execute(
+                    "UPDATE accounts SET extra = ?1, codex_proxy_key = ?2 WHERE account_id = ?3",
+                    rusqlite::params![normalized_extra, proxy_key, account_id],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -705,6 +1600,167 @@ impl SqliteStore {
         }
     }
 
+    fn find_codex_proxy_conflict_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        proxy_key: &str,
+        exclude_account_id: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let owner = tx
+            .query_row(
+                "SELECT account_id FROM accounts \
+                 WHERE provider = 'codex' AND disabled = 0 AND codex_proxy_key = ?1 \
+                   AND (?2 IS NULL OR account_id <> ?2) \
+                 ORDER BY account_id ASC LIMIT 1",
+                rusqlite::params![proxy_key, exclude_account_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(owner)
+    }
+
+    fn find_active_refresh_token_owner_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        provider: &str,
+        refresh_token: &str,
+        exclude_account_id: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let trimmed = refresh_token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        // 使用 Rust `str::trim()` 比较（覆盖 \t/\r/\n/Unicode 空白，与 OAuth 刷新口径 100% 一致，
+        // 避免 SQLite 默认 TRIM() 仅剥离 ASCII 空格导致的绕过）。
+        let mut stmt = tx.prepare(
+            "SELECT account_id, json_extract(extra, '$.refresh_token') FROM accounts \
+             WHERE provider = ?1 AND disabled = 0 \
+               AND (?2 IS NULL OR account_id <> ?2) \
+             ORDER BY account_id ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![provider, exclude_account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (aid, rt) = row?;
+            if rt.as_deref().map(str::trim) == Some(trimmed) {
+                return Ok(Some(aid));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 查询归一化代理 `host:port` 是否已被某个启用中的 Codex 账号占用（排除 `exclude_account_id`）。
+    pub fn find_codex_proxy_conflict(
+        &self,
+        proxy_key: &str,
+        exclude_account_id: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock();
+        let owner = conn
+            .query_row(
+                "SELECT account_id FROM accounts \
+                 WHERE provider = 'codex' AND disabled = 0 AND codex_proxy_key = ?1 \
+                   AND (?2 IS NULL OR account_id <> ?2) \
+                 ORDER BY account_id ASC LIMIT 1",
+                rusqlite::params![proxy_key, exclude_account_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(owner)
+    }
+
+    /// 查询同一 `provider` 下是否已有其他启用中账号持有相同的 `refresh_token`（按 Rust `str::trim()` 归一化比较）。
+    pub fn find_active_refresh_token_owner(
+        &self,
+        provider: &str,
+        refresh_token: &str,
+        exclude_account_id: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let trimmed = refresh_token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT account_id, json_extract(extra, '$.refresh_token') FROM accounts \
+             WHERE provider = ?1 AND disabled = 0 \
+               AND (?2 IS NULL OR account_id <> ?2) \
+             ORDER BY account_id ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![provider, exclude_account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (aid, rt) = row?;
+            if rt.as_deref().map(str::trim) == Some(trimmed) {
+                return Ok(Some(aid));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 原子新增账号（单事务内校验 `account_id` 唯一、启用中 Codex 代理 `host:port` 唯一与
+    /// 启用中 Codex `refresh_token` 唯一，彻底消除并发 check-then-write 竞态）。
+    pub fn create_account_atomic(
+        &self,
+        account_id: &str,
+        group_name: &str,
+        provider: &str,
+        max_concurrency: i64,
+        disabled: bool,
+        extra_json: &str,
+    ) -> anyhow::Result<CreateAccountOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx
+            .prepare_cached("SELECT 1 FROM accounts WHERE account_id = ?1")?
+            .exists([account_id])?;
+        if exists {
+            return Ok(CreateAccountOutcome::AlreadyExists);
+        }
+        let extra_json = normalize_extra_credentials_json(provider, extra_json)?;
+        let proxy_key = codex_proxy_key_from_extra_json(provider, disabled, &extra_json);
+        if provider.eq_ignore_ascii_case("codex") && !disabled {
+            if let Some(ref key) = proxy_key {
+                if let Some(owner) = Self::find_codex_proxy_conflict_in_tx(&tx, key, None)? {
+                    return Ok(CreateAccountOutcome::CodexProxyConflict {
+                        owner,
+                        proxy_key: key.clone(),
+                    });
+                }
+            }
+            if let Some(rt) = refresh_token_from_extra_json(&extra_json) {
+                if let Some(owner) =
+                    Self::find_active_refresh_token_owner_in_tx(&tx, "codex", &rt, None)?
+                {
+                    return Ok(CreateAccountOutcome::DuplicateRefreshToken { owner });
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO accounts \
+             (account_id, group_name, provider, max_concurrency, disabled, extra, codex_proxy_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                account_id,
+                group_name,
+                provider,
+                max_concurrency.max(1),
+                disabled as i64,
+                extra_json,
+                proxy_key,
+            ],
+        )?;
+        if !group_name.is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO account_groups (account_id, group_name, priority) \
+                 VALUES (?1, ?2, COALESCE(CAST(json_extract(?3, '$.priority') AS INTEGER), 100))",
+                (account_id, group_name, &extra_json),
+            )?;
+        }
+        tx.commit()?;
+        Ok(CreateAccountOutcome::Created)
+    }
+
     /// 严格新增账号;已存在返回 `false`。`extra_json` 须是合法 JSON 对象文本
     /// (调用方校验;此处只管落库)。
     ///
@@ -719,21 +1775,27 @@ impl SqliteStore {
         max_concurrency: i64,
         extra_json: &str,
     ) -> anyhow::Result<bool> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO accounts \
-             (account_id, group_name, provider, max_concurrency, extra) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (account_id, group_name, provider, max_concurrency.max(1), extra_json),
-        )?;
-        if changed == 1 && !group_name.is_empty() {
-            conn.execute(
-                "INSERT OR IGNORE INTO account_groups (account_id, group_name, priority) \
-                 VALUES (?1, ?2, COALESCE(CAST(json_extract(?3, '$.priority') AS INTEGER), 100))",
-                (account_id, group_name, extra_json),
-            )?;
+        match self.create_account_atomic(
+            account_id,
+            group_name,
+            provider,
+            max_concurrency,
+            false,
+            extra_json,
+        )? {
+            CreateAccountOutcome::Created => Ok(true),
+            CreateAccountOutcome::AlreadyExists => Ok(false),
+            CreateAccountOutcome::CodexProxyConflict { owner, proxy_key } => {
+                anyhow::bail!(
+                    "Codex 账号 {account_id} 代理 {proxy_key} 已被启用中的账号 {owner} 占用"
+                )
+            }
+            CreateAccountOutcome::DuplicateRefreshToken { owner } => {
+                anyhow::bail!(
+                    "Codex 账号 {account_id} 的 refresh_token 与启用中的账号 {owner} 重复"
+                )
+            }
         }
-        Ok(changed == 1)
     }
 
     /// 部分更新(见 [`AccountPatch`]);`false` = 账号不存在。
@@ -742,7 +1804,15 @@ impl SqliteStore {
         account_id: &str,
         patch: &AccountPatch,
     ) -> anyhow::Result<UpdateAccountOutcome> {
-        self.update_account_inner(account_id, patch, None)
+        Ok(self
+            .update_account_inner(
+                account_id,
+                patch,
+                None,
+                false,
+                &EgressAdminUpdateOptions::default(),
+            )?
+            .0)
     }
 
     /// 管理编辑使用原始字段，不接受 handler 提前合成的旧账号快照。
@@ -752,7 +1822,362 @@ impl SqliteStore {
         patch: &AccountPatch,
         edit: AccountExtraEdit,
     ) -> anyhow::Result<UpdateAccountOutcome> {
-        self.update_account_inner(account_id, patch, Some(edit))
+        Ok(self
+            .update_account_inner(
+                account_id,
+                patch,
+                Some(edit),
+                false,
+                &EgressAdminUpdateOptions::default(),
+            )?
+            .0)
+    }
+
+    /// 管理端原子 PATCH（可选同事务 `restore` 清 suspend 生命周期并置 `disabled=0`）：
+    /// 代理修改与恢复启用在同一 `IMMEDIATE` 事务内校验 Codex 代理与 refresh_token 唯一性后落库。
+    pub fn update_and_restore_account_from_admin(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        edit: Option<AccountExtraEdit>,
+        restore: bool,
+    ) -> anyhow::Result<UpdateAccountOutcome> {
+        Ok(self
+            .update_account_inner(
+                account_id,
+                patch,
+                edit,
+                restore,
+                &EgressAdminUpdateOptions::default(),
+            )?
+            .0)
+    }
+
+    /// 管理端原子 PATCH + 租约 CAS + 旧租约 outbox 持久化登记。
+    pub fn update_account_admin_atomic(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        edit: Option<AccountExtraEdit>,
+        restore: bool,
+        opts: &EgressAdminUpdateOptions,
+    ) -> anyhow::Result<(UpdateAccountOutcome, AdminUpdateLeaseDiff)> {
+        self.update_account_inner(account_id, patch, edit, restore, opts)
+    }
+
+    /// 原子提交批量出口重均衡结果（仅传 `(account_id, new_proxy_url)`，绝不整块覆盖 `extra`）：
+    /// 在单次 `IMMEDIATE` 事务内读取每个账号的最新 `extra` 并仅更新 `proxy` 键（保留并发 OAuth
+    /// 刷新的 `refresh_token` 或无关 PATCH 字段），校验全量启用中 Codex 账号（含未改动/被跳过行）
+    /// 代理合法且无撞车，支持 `A <-> B` 互换并全成全败。
+    pub fn apply_egress_rebalance_atomic(
+        &self,
+        assignments: &[(String, String)],
+    ) -> anyhow::Result<()> {
+        if assignments.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let assign_map: HashMap<&str, &str> = assignments
+            .iter()
+            .map(|(id, proxy)| (id.as_str(), proxy.as_str()))
+            .collect();
+
+        let mut stmt = tx.prepare(
+            "SELECT account_id, provider, disabled, extra FROM accounts ORDER BY account_id ASC",
+        )?;
+        let existing_rows: Vec<(String, String, bool, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut final_codex_keys: HashMap<String, String> = HashMap::new();
+        let mut resolved_updates: Vec<(String, String, Option<String>)> = Vec::new();
+        for (account_id, provider, disabled, current_extra) in existing_rows {
+            let final_extra = match assign_map.get(account_id.as_str()) {
+                Some(new_proxy) => {
+                    let trimmed = new_proxy.trim();
+                    let mut map: std::collections::BTreeMap<String, serde_json::Value> =
+                        serde_json::from_str(&current_extra).unwrap_or_default();
+                    let on_node = map
+                        .get(gw_core::node::NODE_EXTRA_KEY)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if on_node && !trimmed.is_empty() {
+                        anyhow::bail!("号 {account_id} 在子机上，不能设出口代理");
+                    }
+                    let has_managed_egress_lease = map
+                        .get("egress_lease_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || map
+                            .get("google_plan_egress_lease_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                    if has_managed_egress_lease {
+                        anyhow::bail!(
+                            "出口重均衡冲突：账号 {account_id} 已绑定外部 gw-egress 永久租约，禁止旧版重均衡覆盖"
+                        );
+                    }
+                    if trimmed.is_empty() {
+                        map.remove("proxy");
+                    } else {
+                        map.insert(
+                            "proxy".to_owned(),
+                            serde_json::Value::String(trimmed.to_owned()),
+                        );
+                    }
+                    serde_json::to_string(&map)?
+                }
+                None => current_extra,
+            };
+            let key = if provider.eq_ignore_ascii_case("codex") && !disabled {
+                if assign_map.contains_key(account_id.as_str()) {
+                    let k = validate_codex_proxy_in_extra_json(&final_extra)
+                        .map_err(|reason| anyhow::anyhow!("Codex 账号 {account_id} {reason}"))?;
+                    Some(k)
+                } else {
+                    codex_proxy_key_from_extra_json(&provider, disabled, &final_extra)
+                }
+            } else {
+                None
+            };
+            if provider.eq_ignore_ascii_case("codex") && !disabled {
+                if let Some(ref k) = key {
+                    if let Some(owner) = final_codex_keys.get(k) {
+                        anyhow::bail!(
+                            "出口重均衡冲突：Codex 账号 {account_id} 与 {owner} 均落到同一代理 {k}"
+                        );
+                    }
+                    final_codex_keys.insert(k.clone(), account_id.clone());
+                }
+            }
+            if assign_map.contains_key(account_id.as_str()) {
+                resolved_updates.push((account_id, final_extra, key));
+            }
+        }
+
+        // 先清掉本次待改行的 codex_proxy_key，确保 A <-> B 互换不触发部分唯一索引中间态冲突。
+        for (account_id, _, _) in &resolved_updates {
+            tx.execute(
+                "UPDATE accounts SET codex_proxy_key = NULL WHERE account_id = ?1",
+                [account_id],
+            )?;
+        }
+        for (account_id, final_extra, key) in &resolved_updates {
+            tx.execute(
+                "UPDATE accounts SET extra = ?1, codex_proxy_key = ?2 WHERE account_id = ?3",
+                rusqlite::params![final_extra, key, account_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn enqueue_pending_release_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        lease_id: &str,
+        context: &str,
+        last_error: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO egress_pending_releases (lease_id, context, last_error) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(lease_id) DO UPDATE SET \
+             context = excluded.context, \
+             last_error = COALESCE(excluded.last_error, egress_pending_releases.last_error)",
+            rusqlite::params![lid, context, last_error],
+        )?;
+        Ok(())
+    }
+
+    /// 向持久化待释放队列登记一条外部代理池租约（幂等 upsert）。
+    pub fn enqueue_egress_pending_release(
+        &self,
+        lease_id: &str,
+        context: &str,
+        last_error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::enqueue_pending_release_in_tx(&tx, lid, context, last_error)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 原子登记一次远端释放失败：首次插入即写 `attempts = 1`，冲突时原子递增并刷新 `last_error` / `last_attempt_at`（M2）。
+    pub fn enqueue_egress_pending_release_failed(
+        &self,
+        lease_id: &str,
+        context: &str,
+        last_error: &str,
+    ) -> anyhow::Result<()> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO egress_pending_releases (lease_id, context, attempts, last_error, last_attempt_at) \
+             VALUES (?1, ?2, 1, ?3, CAST(strftime('%s','now') AS INTEGER)) \
+             ON CONFLICT(lease_id) DO UPDATE SET \
+             context = excluded.context, \
+             attempts = egress_pending_releases.attempts + 1, \
+             last_error = excluded.last_error, \
+             last_attempt_at = excluded.last_attempt_at",
+            rusqlite::params![lid, context, last_error],
+        )?;
+        Ok(())
+    }
+
+    /// 返回持久化待释放队列中全部租约 ID 集合（用于 `sync-existing` 过滤待释放租约，H2）。
+    pub fn list_egress_pending_release_ids(&self) -> anyhow::Result<HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT lease_id FROM egress_pending_releases")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// 列出待补偿释放的外部代理池租约：按重试次数与最近尝试时间升序轮转，防止反复失败的旧条目饿死新任务（M3）。
+    pub fn list_egress_pending_releases(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<PendingEgressRelease>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT lease_id, context, created_at, attempts, last_error \
+             FROM egress_pending_releases \
+             ORDER BY attempts ASC, COALESCE(last_attempt_at, 0) ASC, created_at ASC \
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit.max(1) as i64], |r| {
+                Ok(PendingEgressRelease {
+                    lease_id: r.get(0)?,
+                    context: r.get(1)?,
+                    created_at: r.get(2)?,
+                    attempts: r.get(3)?,
+                    last_error: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 远端确认释放后从持久化队列移除该租约。
+    pub fn remove_egress_pending_release(&self, lease_id: &str) -> anyhow::Result<()> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM egress_pending_releases WHERE lease_id = ?1",
+            [lid],
+        )?;
+        Ok(())
+    }
+
+    /// 记录一次补偿释放失败（递增重试次数、记录最近尝试时间并保留脱敏错误摘要）。
+    pub fn record_egress_pending_release_failure(
+        &self,
+        lease_id: &str,
+        last_error: &str,
+    ) -> anyhow::Result<()> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE egress_pending_releases \
+             SET attempts = attempts + 1, last_error = ?2, last_attempt_at = CAST(strftime('%s','now') AS INTEGER) \
+             WHERE lease_id = ?1",
+            rusqlite::params![lid, last_error],
+        )?;
+        Ok(())
+    }
+
+    /// `sync-existing` 专用原子条件元数据回填：
+    /// 在 SQLite `IMMEDIATE` 事务内核对目标租约不在 `egress_pending_releases` 待释放队列中、
+    /// 账号实例 (`created_at`)、启用态 (`disabled == 0`)、原代理 URL 未漂移且原租约 ID 未被并发改写后，
+    /// 仅合并服务端 `egress_*` / 缺省 `timezone` 键，绝不改写代理 URL 或凭据，也不触发 `normalize_extra_credentials_json`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_account_egress_metadata_cas(
+        &self,
+        account_id: &str,
+        expected_created_at: i64,
+        proxy_key: &str,
+        expected_proxy: &str,
+        lease_id_key: &str,
+        expected_lease_id: Option<&str>,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(target_lease_id) = extra_map_nonempty_str(patch, lease_id_key) {
+            let in_outbox: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM egress_pending_releases WHERE lease_id = ?1)",
+                [target_lease_id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )?;
+            if in_outbox {
+                return Ok(false);
+            }
+        }
+        let current: Option<(i64, bool, String)> = tx
+            .query_row(
+                "SELECT created_at, disabled, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((created_at, disabled, current_extra)) = current else {
+            return Ok(false);
+        };
+        if created_at != expected_created_at || disabled {
+            return Ok(false);
+        }
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_extra)?;
+        if extra_map_nonempty_str(&map, proxy_key) != Some(expected_proxy.trim()) {
+            return Ok(false);
+        }
+        if extra_map_nonempty_str(&map, lease_id_key)
+            != expected_lease_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Ok(false);
+        }
+        // 只允许写服务端独占的租约元数据;`timezone` 等会上线的字段一律不经此通道写入(PR #4 F1)。
+        for (k, v) in patch {
+            if !gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            map.insert(k.clone(), v.clone());
+        }
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            rusqlite::params![serde_json::to_string(&map)?, account_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn update_account_inner(
@@ -760,7 +2185,49 @@ impl SqliteStore {
         account_id: &str,
         patch: &AccountPatch,
         edit: Option<AccountExtraEdit>,
-    ) -> anyhow::Result<UpdateAccountOutcome> {
+        restore: bool,
+        opts: &EgressAdminUpdateOptions,
+    ) -> anyhow::Result<(UpdateAccountOutcome, AdminUpdateLeaseDiff)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_row: Option<(i64, String, bool, String)> = tx
+            .query_row(
+                "SELECT created_at, provider, disabled, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((current_created_at, provider, current_disabled, current_extra)) = current_row
+        else {
+            return Ok((UpdateAccountOutcome::NotFound, AdminUpdateLeaseDiff::default()));
+        };
+
+        let current_map_for_cas: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_extra).unwrap_or_default();
+        let before_primary_lease_id =
+            extra_map_nonempty_str(&current_map_for_cas, "egress_lease_id").map(str::to_string);
+        let before_gp_lease_id =
+            extra_map_nonempty_str(&current_map_for_cas, "google_plan_egress_lease_id")
+                .map(str::to_string);
+        if let Some(expected) = &opts.expected_state {
+            if current_created_at != expected.created_at
+                || before_primary_lease_id != expected.primary_lease_id
+                || before_gp_lease_id != expected.gp_lease_id
+            {
+                return Ok((
+                    UpdateAccountOutcome::LeaseConflict,
+                    AdminUpdateLeaseDiff::default(),
+                ));
+            }
+        }
+
         let mut sets: Vec<&str> = Vec::new();
         let mut params: Vec<Value> = Vec::new();
         if let Some(g) = &patch.group_name {
@@ -771,77 +2238,363 @@ impl SqliteStore {
             sets.push("max_concurrency = ?");
             params.push(Value::Integer(m.max(1)));
         }
-        if let Some(d) = patch.disabled {
+        let final_disabled = if restore {
+            false
+        } else {
+            patch.disabled.unwrap_or(current_disabled)
+        };
+        if restore || patch.disabled.is_some() {
             sets.push("disabled = ?");
-            params.push(Value::Integer(d as i64));
+            params.push(Value::Integer(final_disabled as i64));
         }
-        if let Some(e) = &patch.extra {
-            sets.push("extra = ?");
-            params.push(Value::Text(e.clone()));
-        }
-        let mut conn = self.conn.lock();
-        if sets.is_empty() {
-            let exists: bool = conn
-                .prepare_cached("SELECT 1 FROM accounts WHERE account_id = ?1")?
-                .exists([account_id])?;
-            return Ok(if exists {
-                UpdateAccountOutcome::Ok
+
+        let mut lease_diff = AdminUpdateLeaseDiff::default();
+        let final_extra = if patch.extra.is_some() || opts.unbind_google_plan {
+            if let Some(edit) =
+                edit.or_else(|| opts.unbind_google_plan.then_some(AccountExtraEdit::Merge))
+            {
+                let input_map: serde_json::Map<String, serde_json::Value> = match &patch.extra {
+                    Some(input) => serde_json::from_str(input)?,
+                    None => serde_json::Map::new(),
+                };
+                let is_masked_sentinel = |key: &str, value: &serde_json::Value| {
+                    value.as_str().is_some_and(|s| {
+                        s.starts_with("***")
+                            || ((key == "proxy" || key == "google_plan_proxy")
+                                && s.contains(":***@"))
+                    })
+                };
+                let current_map: serde_json::Map<String, serde_json::Value> =
+                    match serde_json::from_str(&current_extra) {
+                        Ok(current) => current,
+                        Err(_)
+                            if matches!(
+                                edit,
+                                AccountExtraEdit::Replace {
+                                    allow_credential_drop: true
+                                }
+                            ) && !input_map
+                                .iter()
+                                .any(|(k, v)| is_masked_sentinel(k, v)) =>
+                        {
+                            // 显式授权替换损坏数据；没有哨兵需要恢复旧值。
+                            serde_json::Map::new()
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                let mut resolved = match edit {
+                    AccountExtraEdit::Merge => current_map.clone(),
+                    AccountExtraEdit::Replace { .. } => serde_json::Map::new(),
+                };
+                let input_touched_primary_lease = input_map.contains_key("egress_lease_id");
+                let input_touched_gp_lease = input_map.contains_key("google_plan_egress_lease_id");
+                // 记录原始入参是否显式提供了新的明文非空访问令牌（排除打码哨兵 `***...`）。
+                let explicit_access_token = input_map
+                    .get("access_token")
+                    .is_some_and(|v| !v.is_null() && !is_masked_sentinel("access_token", v));
+                let explicit_gp_access_token = input_map
+                    .get("google_plan_access_token")
+                    .is_some_and(|v| {
+                        !v.is_null() && !is_masked_sentinel("google_plan_access_token", v)
+                    });
+                for (key, value) in input_map {
+                    // `google_plan_rev` 由 Store 独占维护，忽略调用方任意传入值。
+                    if key == gw_core::account::GOOGLE_PLAN_REV_KEY {
+                        continue;
+                    }
+                    if is_masked_sentinel(&key, &value) {
+                        if let Some(value) = current_map.get(&key) {
+                            resolved.insert(key, value.clone());
+                        }
+                    } else {
+                        resolved.insert(key, value);
+                    }
+                }
+                // Replace 模式下若解析掩码后代理未实际变化，自动保留服务端独占的租约元数据，
+                // 避免旧客户端 Replace + 掩码代理把 egress_lease_id 静默洗掉。
+                if matches!(edit, AccountExtraEdit::Replace { .. }) {
+                    if !input_touched_primary_lease
+                        && extra_map_nonempty_str(&resolved, "proxy")
+                            == extra_map_nonempty_str(&current_map, "proxy")
+                    {
+                        for k in ["egress_lease_id", "egress_proxy_id", "egress_geo"] {
+                            if let Some(v) = current_map.get(k) {
+                                resolved.insert(k.to_string(), v.clone());
+                            }
+                        }
+                    }
+                    if !opts.unbind_google_plan
+                        && !input_touched_gp_lease
+                        && extra_map_nonempty_str(&resolved, "google_plan_proxy")
+                            == extra_map_nonempty_str(&current_map, "google_plan_proxy")
+                    {
+                        for k in [
+                            "google_plan_egress_lease_id",
+                            "google_plan_egress_proxy_id",
+                            "google_plan_egress_geo",
+                        ] {
+                            if let Some(v) = current_map.get(k) {
+                                resolved.insert(k.to_string(), v.clone());
+                            }
+                        }
+                    }
+                }
+                // 若代理已发生实际变化且未写入新租约，自动清掉过期的租约元数据。
+                if !input_touched_primary_lease
+                    && extra_map_nonempty_str(&resolved, "proxy")
+                        != extra_map_nonempty_str(&current_map, "proxy")
+                {
+                    for k in ["egress_lease_id", "egress_proxy_id", "egress_geo"] {
+                        resolved.remove(k);
+                    }
+                }
+                if !opts.unbind_google_plan
+                    && !input_touched_gp_lease
+                    && extra_map_nonempty_str(&resolved, "google_plan_proxy")
+                        != extra_map_nonempty_str(&current_map, "google_plan_proxy")
+                {
+                    for k in [
+                        "google_plan_egress_lease_id",
+                        "google_plan_egress_proxy_id",
+                        "google_plan_egress_geo",
+                    ] {
+                        resolved.remove(k);
+                    }
+                }
+                // Replace 模式下也先继承原有 google_plan_rev（若 3P 凭据/绑定有变化下方由 Store 统一推进）。
+                match current_map.get(gw_core::account::GOOGLE_PLAN_REV_KEY) {
+                    Some(prev_rev) => {
+                        resolved.insert(
+                            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                            prev_rev.clone(),
+                        );
+                    }
+                    None => {
+                        resolved.remove(gw_core::account::GOOGLE_PLAN_REV_KEY);
+                    }
+                }
+                // 同事务原子解绑 AGY 内置 3P：移除全部 google_plan_* 键、推进 rev、清理 nonce。
+                if opts.unbind_google_plan {
+                    for key in gw_core::account::GOOGLE_PLAN_ALL_EXTRA_KEYS {
+                        resolved.remove(*key);
+                    }
+                    let next_rev = next_google_plan_rev(
+                        current_map.get(gw_core::account::GOOGLE_PLAN_REV_KEY),
+                    );
+                    resolved.insert(
+                        gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                        serde_json::Value::String(next_rev),
+                    );
+                }
+                let rotated_refresh_token = {
+                    let new_rt = extra_map_nonempty_str(&resolved, "refresh_token");
+                    let old_rt = extra_map_nonempty_str(&current_map, "refresh_token");
+                    new_rt.is_some() && new_rt != old_rt
+                };
+                let rotated_standalone_dpop = provider == "google-plan"
+                    && extra_map_nonempty_str(&resolved, "dpop_key")
+                        != extra_map_nonempty_str(&current_map, "dpop_key");
+                // 根凭据轮换时清空旧 AT 只对独立 google-plan 号生效(DPoP 绑定的 AT 换根即作废);
+                // 其余 provider 同 main:改 RT 保留现有 access_token / expires_at(审查 S4)。
+                let rotated_primary_credential =
+                    provider == "google-plan" && (rotated_refresh_token || rotated_standalone_dpop);
+                let rotated_gp_credential = ["google_plan_refresh_token", "google_plan_dpop_key"]
+                    .iter()
+                    .any(|k| {
+                        extra_map_nonempty_str(&resolved, k)
+                            != extra_map_nonempty_str(&current_map, k)
+                    });
+                if rotated_primary_credential && !explicit_access_token {
+                    resolved.remove("access_token");
+                    resolved.remove("expires_at");
+                }
+                if rotated_gp_credential && !explicit_gp_access_token {
+                    resolved.remove("google_plan_access_token");
+                    resolved.remove("google_plan_expires_at");
+                }
+                let standalone_gp_changed = provider == "google-plan"
+                    && (rotated_primary_credential
+                        || [
+                            "refresh_token",
+                            "dpop_key",
+                            "access_token",
+                            "expires_at",
+                            "auth_issued_at",
+                            "sub",
+                            "email",
+                        ]
+                        .iter()
+                        .any(|k| resolved.get(*k) != current_map.get(*k)));
+                let gp_credential_or_binding_changed = !opts.unbind_google_plan
+                    && (standalone_gp_changed
+                        || rotated_gp_credential
+                        || extra_map_has_google_plan_binding(&resolved)
+                            != extra_map_has_google_plan_binding(&current_map)
+                        || gw_core::account::GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS
+                            .iter()
+                            .any(|k| resolved.get(*k) != current_map.get(*k))
+                        || ["google_plan_sub", "google_plan_email"]
+                            .iter()
+                            .any(|k| resolved.get(*k) != current_map.get(*k)));
+                if gp_credential_or_binding_changed {
+                    let next_rev = next_google_plan_rev(
+                        current_map.get(gw_core::account::GOOGLE_PLAN_REV_KEY),
+                    );
+                    resolved.insert(
+                        gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                        serde_json::Value::String(next_rev),
+                    );
+                }
+                // 号所属子机只在上号时写一次:Replace 编辑没带这个键时保留原值,
+                // 想改成别的值(含从无到有、从有到无)一律拒绝；且禁止子机号与代理共存。
+                {
+                    let node_of = |m: &serde_json::Map<String, serde_json::Value>| {
+                        m.get(gw_core::node::NODE_EXTRA_KEY)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    let before = node_of(&current_map);
+                    if before.is_some() && !resolved.contains_key(gw_core::node::NODE_EXTRA_KEY) {
+                        if let Some(v) = current_map.get(gw_core::node::NODE_EXTRA_KEY) {
+                            resolved.insert(gw_core::node::NODE_EXTRA_KEY.to_string(), v.clone());
+                        }
+                    }
+                    let after_node = node_of(&resolved);
+                    if after_node != before {
+                        return Ok((
+                            UpdateAccountOutcome::NodeLocked,
+                            AdminUpdateLeaseDiff::default(),
+                        ));
+                    }
+                    if after_node.is_some() && extra_map_nonempty_str(&resolved, "proxy").is_some()
+                    {
+                        return Ok((
+                            UpdateAccountOutcome::ProxyAlignmentConflict(
+                                "子机上的号用子机本机 IP 直连，不能设出口代理".to_string(),
+                            ),
+                            AdminUpdateLeaseDiff::default(),
+                        ));
+                    }
+                }
+                if let AccountExtraEdit::Replace {
+                    allow_credential_drop: false,
+                } = edit
+                {
+                    for key in [
+                        "access_token",
+                        "refresh_token",
+                        "dpop_key",
+                        "google_plan_access_token",
+                        "google_plan_refresh_token",
+                        "google_plan_dpop_key",
+                    ] {
+                        if (key == "access_token" && rotated_primary_credential)
+                            || (key == "google_plan_access_token" && rotated_gp_credential)
+                            || (opts.unbind_google_plan && key.starts_with("google_plan_"))
+                        {
+                            continue;
+                        }
+                        let nonempty = |v: Option<&serde_json::Value>| {
+                            v.and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+                        };
+                        if nonempty(current_map.get(key)) && !nonempty(resolved.get(key)) {
+                            return Ok((
+                                UpdateAccountOutcome::CredentialDrop { field: key.into() },
+                                AdminUpdateLeaseDiff::default(),
+                            ));
+                        }
+                    }
+                }
+                // H2 原子校验：AGY 主通道启用时，禁止 google_plan_proxy 偏离宿主 proxy（防并发 PATCH 写入双 IP 分裂）。
+                if provider == "agy" {
+                    if let Err(msg) = gw_core::account::validate_google_plan_proxy_alignment(
+                        extra_map_is_agy_channel_disabled(&resolved),
+                        extra_map_nonempty_str(&resolved, "proxy"),
+                        extra_map_nonempty_str(&resolved, "google_plan_proxy"),
+                    ) {
+                        return Ok((
+                            UpdateAccountOutcome::ProxyAlignmentConflict(msg.to_string()),
+                            AdminUpdateLeaseDiff::default(),
+                        ));
+                    }
+                }
+                let after_primary_lease_id =
+                    extra_map_nonempty_str(&resolved, "egress_lease_id").map(str::to_string);
+                let after_gp_lease_id =
+                    extra_map_nonempty_str(&resolved, "google_plan_egress_lease_id")
+                        .map(str::to_string);
+                if before_primary_lease_id != after_primary_lease_id {
+                    lease_diff.released_primary_lease_id = before_primary_lease_id.clone();
+                }
+                if before_gp_lease_id != after_gp_lease_id {
+                    lease_diff.released_gp_lease_id = before_gp_lease_id.clone();
+                }
+                let encoded =
+                    normalize_extra_credentials_json(&provider, &serde_json::to_string(&resolved)?)?;
+                sets.push("extra = ?");
+                params.push(Value::Text(encoded.clone()));
+                encoded
             } else {
-                UpdateAccountOutcome::NotFound
+                let input = patch.extra.as_deref().unwrap_or("{}");
+                let encoded = normalize_extra_credentials_json(&provider, input)?;
+                sets.push("extra = ?");
+                params.push(Value::Text(encoded.clone()));
+                encoded
+            }
+        } else {
+            current_extra
+        };
+
+        // Codex 账号启用态下：同事务校验最终合并后的 HTTP(S) proxy 合法性、代理唯一性与 active refresh_token 唯一性。
+        let final_proxy_key = if provider.eq_ignore_ascii_case("codex") && !final_disabled {
+            match validate_codex_proxy_in_extra_json(&final_extra) {
+                Ok(key) => {
+                    if let Some(owner) =
+                        Self::find_codex_proxy_conflict_in_tx(&tx, &key, Some(account_id))?
+                    {
+                        return Ok((
+                            UpdateAccountOutcome::CodexProxyConflict {
+                                owner,
+                                proxy_key: key,
+                            },
+                            AdminUpdateLeaseDiff::default(),
+                        ));
+                    }
+                    if let Some(rt) = refresh_token_from_extra_json(&final_extra) {
+                        if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                            &tx,
+                            "codex",
+                            &rt,
+                            Some(account_id),
+                        )? {
+                            return Ok((
+                                UpdateAccountOutcome::DuplicateRefreshToken { owner },
+                                AdminUpdateLeaseDiff::default(),
+                            ));
+                        }
+                    }
+                    Some(key)
+                }
+                Err(reason) => {
+                    return Ok((
+                        UpdateAccountOutcome::InvalidCodexProxy { reason },
+                        AdminUpdateLeaseDiff::default(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if restore || patch.disabled.is_some() || patch.extra.is_some() || opts.unbind_google_plan {
+            sets.push("codex_proxy_key = ?");
+            params.push(match final_proxy_key {
+                Some(k) => Value::Text(k),
+                None => Value::Null,
             });
         }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let (Some(input), Some(edit)) = (&patch.extra, edit) {
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT extra FROM accounts WHERE account_id = ?1",
-                    [account_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(current) = current else {
-                return Ok(UpdateAccountOutcome::NotFound);
-            };
-            let input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(input)?;
-            let current: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&current) {
-                Ok(current) => current,
-                Err(_) if matches!(edit, AccountExtraEdit::Replace { allow_credential_drop: true })
-                    && !input.values().any(|v| v.as_str().is_some_and(|s| s.starts_with("***"))) => {
-                    // 显式授权替换损坏数据；没有哨兵需要恢复旧值。
-                    serde_json::Map::new()
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let mut resolved = match edit {
-                AccountExtraEdit::Merge => current.clone(),
-                AccountExtraEdit::Replace { .. } => serde_json::Map::new(),
-            };
-            for (key, value) in input {
-                if value.as_str().is_some_and(|s| s.starts_with("***")) {
-                    if let Some(value) = current.get(&key) {
-                        resolved.insert(key, value.clone());
-                    }
-                } else {
-                    resolved.insert(key, value);
-                }
-            }
-            if let AccountExtraEdit::Replace {
-                allow_credential_drop: false,
-            } = edit
-            {
-                for key in ["access_token", "refresh_token"] {
-                    let nonempty = |v: Option<&serde_json::Value>| {
-                        v.and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
-                    };
-                    if nonempty(current.get(key)) && !nonempty(resolved.get(key)) {
-                        return Ok(UpdateAccountOutcome::CredentialDrop { field: key.into() });
-                    }
-                }
-            }
-            // extra 是以上最后追加的字段，替换其参数；其他账号字段与它同事务更新。
-            *params.last_mut().expect("extra 已追加参数") =
-                Value::Text(serde_json::to_string(&resolved)?);
-        }
+
         // 换归属前先看:这个号参与的每个组里,**别的**成员归属谁?有一个对不上就整单拒绝。
         // 校验与写入必须同一事务 —— 否则并发的建边请求会插在检查与 UPDATE 之间。
         if let Some(incoming) = &patch.group_name {
@@ -858,39 +2611,117 @@ impl SqliteStore {
                 })
                 .optional()?;
             if let Some((group, existing)) = conflict {
-                return Ok(UpdateAccountOutcome::CrossOwner {
-                    group,
-                    existing,
-                    incoming: incoming.clone(),
-                });
+                return Ok((
+                    UpdateAccountOutcome::CrossOwner {
+                        group,
+                        existing,
+                        incoming: incoming.clone(),
+                    },
+                    AdminUpdateLeaseDiff::default(),
+                ));
             }
         }
-        params.push(Value::Text(account_id.to_string()));
-        let sql = format!(
-            "UPDATE accounts SET {} WHERE account_id = ?",
-            sets.join(", ")
-        );
-        let changed = tx.execute(&sql, rusqlite::params_from_iter(params))?;
+
+        if sets.is_empty() && !restore {
+            return Ok((UpdateAccountOutcome::Ok, AdminUpdateLeaseDiff::default()));
+        }
+        if !sets.is_empty() {
+            params.push(Value::Text(account_id.to_string()));
+            let sql = format!(
+                "UPDATE accounts SET {} WHERE account_id = ?",
+                sets.join(", ")
+            );
+            let changed = tx.execute(&sql, rusqlite::params_from_iter(params))?;
+            if changed == 0 {
+                return Ok((UpdateAccountOutcome::NotFound, AdminUpdateLeaseDiff::default()));
+            }
+        }
+        if opts.unbind_google_plan {
+            tx.execute(
+                "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1",
+                [account_id],
+            )?;
+        }
+        if restore {
+            tx.execute(
+                "INSERT INTO account_lifecycle (account_id, suspend_streak, reason, retry_at, epoch, revision) \
+                 VALUES (?1, 0, NULL, NULL, 1, 0) \
+                 ON CONFLICT(account_id) DO UPDATE SET \
+                 suspend_streak=0, reason=NULL, retry_at=NULL, \
+                 epoch=account_lifecycle.epoch+1, revision=0",
+                [account_id],
+            )?;
+        }
+        if opts.enqueue_outbox {
+            if let Some(ref lid) = lease_diff.released_primary_lease_id {
+                Self::enqueue_pending_release_in_tx(
+                    &tx,
+                    lid,
+                    "update_account_primary_proxy_changed",
+                    None,
+                )?;
+            }
+            if let Some(ref lid) = lease_diff.released_gp_lease_id {
+                Self::enqueue_pending_release_in_tx(
+                    &tx,
+                    lid,
+                    "update_account_gp_proxy_changed",
+                    None,
+                )?;
+            }
+        }
         tx.commit()?;
-        Ok(if changed == 1 {
-            UpdateAccountOutcome::Ok
-        } else {
-            UpdateAccountOutcome::NotFound
-        })
+        Ok((UpdateAccountOutcome::Ok, lease_diff))
+    }
+
+    /// 原子读取并删除账号，返回实际被删除的完整 `AccountRow`（单事务防并发换代理后误释放旧租约），
+    /// 同时将账号持有的 `egress_lease_id` / `google_plan_egress_lease_id` 同事务登记进待释放队列。
+    pub fn delete_account_returning_row(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<Option<AccountRow>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<AccountRow> = tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM accounts WHERE account_id = ?1",
+                    Self::ACCOUNT_COLS
+                ),
+                [account_id],
+                Self::row_to_account,
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if let Ok(extra_map) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&row.extra)
+        {
+            if let Some(lid) = extra_map_nonempty_str(&extra_map, "egress_lease_id") {
+                Self::enqueue_pending_release_in_tx(&tx, lid, "delete_account_primary", None)?;
+            }
+            if let Some(lid) = extra_map_nonempty_str(&extra_map, "google_plan_egress_lease_id") {
+                Self::enqueue_pending_release_in_tx(&tx, lid, "delete_account_gp", None)?;
+            }
+        }
+        tx.execute("DELETE FROM accounts WHERE account_id = ?1", [account_id])?;
+        tx.execute(
+            "DELETE FROM account_lifecycle WHERE account_id = ?1",
+            [account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1",
+            [account_id],
+        )?;
+        tx.commit()?;
+        Ok(Some(row))
     }
 
     /// 删除账号;`false` = 不存在。usage_records 历史归属不动;
     /// suspend 生命周期行同事务删除(否则重导同 id 会继承旧号的退役/冷却状态)。
     pub fn delete_account(&self, account_id: &str) -> anyhow::Result<bool> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let changed = tx.execute("DELETE FROM accounts WHERE account_id = ?1", [account_id])?;
-        tx.execute(
-            "DELETE FROM account_lifecycle WHERE account_id = ?1",
-            [account_id],
-        )?;
-        tx.commit()?;
-        Ok(changed == 1)
+        Ok(self.delete_account_returning_row(account_id)?.is_some())
     }
 
     /// 读全部 suspend 生命周期行(worker 启动水合 + sync 周期对账用;
@@ -961,7 +2792,7 @@ impl SqliteStore {
         )? == 1;
         if applied && set_disabled {
             tx.execute(
-                "UPDATE accounts SET disabled = 1 WHERE account_id = ?1",
+                "UPDATE accounts SET disabled = 1, codex_proxy_key = NULL WHERE account_id = ?1",
                 [account_id],
             )?;
         }
@@ -975,17 +2806,48 @@ impl SqliteStore {
     /// (DB disabled 一直是 0,无配置翻转),恢复也能可靠送达 worker(对抗审查阻断#2)。
     pub fn restore_account(&self, account_id: &str) -> anyhow::Result<bool> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE accounts SET disabled = 0 WHERE account_id = ?1",
-            [account_id],
-        )?;
-        // 账号不存在:整单回滚——不得为不存在的号留下孤儿生命周期行
-        // (迟到的恢复/PATCH 打错 id 都不该重插行,对抗审查三轮中#2)。
-        if changed == 0 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(String, String)> = tx
+            .query_row(
+                "SELECT provider, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((provider, extra)) = current else {
             tx.rollback()?;
             return Ok(false);
-        }
+        };
+        let proxy_key = if provider.eq_ignore_ascii_case("codex") {
+            let key = validate_codex_proxy_in_extra_json(&extra)
+                .map_err(|reason| anyhow::anyhow!("无法恢复 Codex 账号 {account_id}：{reason}"))?;
+            if let Some(owner) =
+                Self::find_codex_proxy_conflict_in_tx(&tx, &key, Some(account_id))?
+            {
+                anyhow::bail!(
+                    "无法恢复 Codex 账号 {account_id}：代理 {key} 已被启用中的账号 {owner} 占用"
+                );
+            }
+            if let Some(rt) = refresh_token_from_extra_json(&extra) {
+                if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                    &tx,
+                    "codex",
+                    &rt,
+                    Some(account_id),
+                )? {
+                    anyhow::bail!(
+                        "无法恢复 Codex 账号 {account_id}：refresh_token 与启用中的账号 {owner} 重复"
+                    );
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
+        tx.execute(
+            "UPDATE accounts SET disabled = 0, codex_proxy_key = ?1 WHERE account_id = ?2",
+            rusqlite::params![proxy_key, account_id],
+        )?;
         tx.execute(
             "INSERT INTO account_lifecycle (account_id, suspend_streak, reason, retry_at, epoch, revision) \
              VALUES (?1, 0, NULL, NULL, 1, 0) \
@@ -1001,11 +2863,48 @@ impl SqliteStore {
     /// worker 刷新 token 后回写 extra(rolling refresh_token 持久化,
     /// 重启不丢);`false` = 账号不存在。
     pub fn update_account_extra(&self, account_id: &str, extra_json: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.lock();
-        let changed = conn.execute(
-            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
-            (extra_json, account_id),
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT provider, disabled FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let Some((provider, disabled)) = current else {
+            return Ok(false);
+        };
+        let normalized = normalize_extra_credentials_json(&provider, extra_json)?;
+        let proxy_key = codex_proxy_key_from_extra_json(&provider, disabled, &normalized);
+        if provider.eq_ignore_ascii_case("codex") && !disabled {
+            if let Some(ref key) = proxy_key {
+                if let Some(owner) =
+                    Self::find_codex_proxy_conflict_in_tx(&tx, key, Some(account_id))?
+                {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 代理 {key} 已被启用中的账号 {owner} 占用"
+                    );
+                }
+            }
+            if let Some(rt) = refresh_token_from_extra_json(&normalized) {
+                if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                    &tx,
+                    "codex",
+                    &rt,
+                    Some(account_id),
+                )? {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 的 refresh_token 与启用中的账号 {owner} 重复"
+                    );
+                }
+            }
+        }
+        let changed = tx.execute(
+            "UPDATE accounts SET extra = ?1, codex_proxy_key = ?2 WHERE account_id = ?3",
+            rusqlite::params![normalized, proxy_key, account_id],
         )?;
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -1018,64 +2917,1080 @@ impl SqliteStore {
             serde_json::from_str(patch_json)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: Option<String> = {
-            let mut stmt = tx.prepare("SELECT extra FROM accounts WHERE account_id = ?1")?;
-            match stmt.query_row([account_id], |r| r.get(0)) {
-                Ok(v) => Some(v),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let Some(current) = current else {
+        let current: Option<(String, bool, String)> = tx
+            .query_row(
+                "SELECT provider, disabled, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((provider, disabled, current)) = current else {
             return Ok(false);
         };
         let mut merged: std::collections::BTreeMap<String, serde_json::Value> =
             serde_json::from_str(&current).unwrap_or_default();
+        let node_before = merged.get(gw_core::node::NODE_EXTRA_KEY).cloned();
         merged.extend(patch);
+        // 定点合并同样不许改号所属子机,也不许给子机号配出口代理(子机号用子机本机 IP 直连;
+        // 随机分配(池内逐轮洗牌,不做负载均衡)、定点改代理、导入合并都走这里,统一挡住)。
+        let nonempty = |v: Option<&serde_json::Value>| {
+            v.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        if nonempty(node_before.as_ref()) != nonempty(merged.get(gw_core::node::NODE_EXTRA_KEY)) {
+            anyhow::bail!("号 {account_id} 所属子机不可修改");
+        }
+        if nonempty(merged.get(gw_core::node::NODE_EXTRA_KEY)).is_some() && nonempty(merged.get("proxy")).is_some() {
+            anyhow::bail!("号 {account_id} 在子机上,不能设出口代理");
+        }
+        let encoded = normalize_extra_credentials_json(&provider, &serde_json::to_string(&merged)?)?;
+        let proxy_key = codex_proxy_key_from_extra_json(&provider, disabled, &encoded);
+        if provider.eq_ignore_ascii_case("codex") && !disabled {
+            if let Some(ref key) = proxy_key {
+                if let Some(owner) =
+                    Self::find_codex_proxy_conflict_in_tx(&tx, key, Some(account_id))?
+                {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 代理 {key} 已被启用中的账号 {owner} 占用"
+                    );
+                }
+            }
+            if let Some(rt) = refresh_token_from_extra_json(&encoded) {
+                if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                    &tx,
+                    "codex",
+                    &rt,
+                    Some(account_id),
+                )? {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 的 refresh_token 与启用中的账号 {owner} 重复"
+                    );
+                }
+            }
+        }
         tx.execute(
-            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
-            (serde_json::to_string(&merged)?, account_id),
+            "UPDATE accounts SET extra = ?1, codex_proxy_key = ?2 WHERE account_id = ?3",
+            rusqlite::params![encoded, proxy_key, account_id],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// 条件合并 worker 待写字段。管理员已改变同字段时采用 DB 值；认证链整组比较，
-    /// 普通字段各自比较。返回事务内实际值供内存收敛；None 表示账号已删除。
+    /// 条件合并 worker 待写字段。管理员已改变同字段时采用 DB 值；主通道认证链与
+    /// Google Plan (3P) 认证链各自整组比较、互不干扰，普通字段各自比较。
+    /// 返回事务内实际归一化后的持久化值供内存收敛；None 表示账号已删除。
     pub fn apply_account_extra_changes(
         &self,
         account_id: &str,
         changes: &gw_core::account::ExtraChanges,
     ) -> anyhow::Result<Option<std::collections::BTreeMap<String, serde_json::Value>>> {
-        use gw_core::account::CREDENTIAL_EXTRA_KEYS;
+        use gw_core::account::{
+            GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS, GOOGLE_PLAN_EXTRA_PREFIX,
+            PRIMARY_CREDENTIAL_EXTRA_KEYS,
+        };
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx.query_row(
-            "SELECT extra FROM accounts WHERE account_id = ?1", [account_id], |r| r.get(0),
-        ).optional()?;
-        let Some(current) = current else { return Ok(None) };
+        let current_row: Option<(String, bool, String)> = tx
+            .query_row(
+                "SELECT provider, disabled, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((provider, disabled, current)) = current_row else {
+            return Ok(None);
+        };
+        let is_codex = provider.eq_ignore_ascii_case("codex");
         let mut current: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(&current)?;
-        let credential_matches = |target: bool| changes.iter()
-            .filter(|(key, _)| CREDENTIAL_EXTRA_KEYS.contains(&key.as_str()))
-            .all(|(key, change)| current.get(key) == if target { change.value.as_ref() } else { change.previous.as_ref() });
-        let credential_conflict = !credential_matches(false) && !credential_matches(true);
+        // 投影与 worker 侧剥离 JSON `null`（视作缺失），比较时须把 `Some(Value::Null)` 与 `None` 归一，
+        // 避免 DB 中残留 `"google_plan_access_token": null` 导致每轮刷新都误判 conflict 丢弃新凭据。
+        fn norm_opt(v: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+            v.filter(|val| !val.is_null())
+        }
+        // 对 Codex 凭据字段比较归一化（`str::trim()`）后的值，防止并发 admin 归一化与刷新旋转产生假冲突而丢弃新 refresh_token。
+        let values_match = |key: &str, a: Option<&serde_json::Value>, b: Option<&serde_json::Value>| -> bool {
+            let a = norm_opt(a);
+            let b = norm_opt(b);
+            if is_codex && matches!(key, "refresh_token" | "access_token" | "id_token") {
+                match (a.and_then(|v| v.as_str()), b.and_then(|v| v.as_str())) {
+                    (Some(sa), Some(sb)) => sa.trim() == sb.trim(),
+                    _ => a == b,
+                }
+            } else {
+                a == b
+            }
+        };
+        let chain_conflict = |keys: &[&str]| {
+            let matches = |target: bool| changes.iter()
+                .filter(|(key, _)| keys.contains(&key.as_str()))
+                .all(|(key, change)| values_match(key, current.get(key), if target { change.value.as_ref() } else { change.previous.as_ref() }));
+            !matches(false) && !matches(true)
+        };
+        let primary_conflict = chain_conflict(PRIMARY_CREDENTIAL_EXTRA_KEYS);
+        let google_plan_conflict = chain_conflict(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS);
         for (key, change) in changes {
-            if (CREDENTIAL_EXTRA_KEYS.contains(&key.as_str()) || change.requires_credentials) && credential_conflict { continue; }
-            if current.get(key) != change.previous.as_ref() && current.get(key) != change.value.as_ref() { continue; }
+            let is_primary = PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&key.as_str());
+            let is_google_plan = GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&key.as_str());
+            if is_primary && primary_conflict {
+                continue;
+            }
+            if is_google_plan && google_plan_conflict {
+                continue;
+            }
+            if change.requires_credentials {
+                let relevant_conflict = if key.starts_with(GOOGLE_PLAN_EXTRA_PREFIX) {
+                    google_plan_conflict
+                } else {
+                    primary_conflict
+                };
+                if relevant_conflict {
+                    continue;
+                }
+            }
+            if !values_match(key, current.get(key), change.previous.as_ref())
+                && !values_match(key, current.get(key), change.value.as_ref())
+            {
+                continue;
+            }
             match &change.value {
                 Some(value) => { current.insert(key.clone(), value.clone()); }
                 None => { current.remove(key); }
             }
         }
-        tx.execute("UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
-            (serde_json::to_string(&current)?, account_id))?;
+        let encoded = normalize_extra_credentials_json(&provider, &serde_json::to_string(&current)?)?;
+        let normalized_map: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&encoded)?;
+        let proxy_key = codex_proxy_key_from_extra_json(&provider, disabled, &encoded);
+        if is_codex && !disabled {
+            if let Some(ref key) = proxy_key {
+                if let Some(owner) =
+                    Self::find_codex_proxy_conflict_in_tx(&tx, key, Some(account_id))?
+                {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 代理 {key} 已被启用中的账号 {owner} 占用"
+                    );
+                }
+            }
+            if let Some(rt) = refresh_token_from_extra_json(&encoded) {
+                if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                    &tx,
+                    "codex",
+                    &rt,
+                    Some(account_id),
+                )? {
+                    anyhow::bail!(
+                        "Codex 账号 {account_id} 的 refresh_token 与启用中的账号 {owner} 重复"
+                    );
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE accounts SET extra = ?1, codex_proxy_key = ?2 WHERE account_id = ?3",
+            rusqlite::params![encoded, proxy_key, account_id],
+        )?;
         tx.commit()?;
-        Ok(Some(current))
+        Ok(Some(normalized_map))
+    }
+
+    // ───────── Google Plan (3P) 凭据绑定 / 续签 / 导入合并 ─────────
+
+    /// `owner` 下是否存在已启用且绑定了有效 Google Plan (3P) 凭据的账号：
+    /// 独立 `google-plan` 账号，或挂载了非空 `google_plan_refresh_token` + `google_plan_dpop_key`
+    /// 且未关闭 `google_plan_enabled` 的 `agy` 账号。
+    pub fn has_google_plan_bound_in_owner(&self, owner: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let exists: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM accounts \
+                 WHERE group_name = ?1 AND disabled = 0 AND ( \
+                     provider = 'google-plan' \
+                     OR ( \
+                         provider = 'agy' \
+                         AND json_valid(extra) \
+                         AND typeof(json_extract(extra, '$.google_plan_refresh_token')) = 'text' \
+                         AND TRIM(json_extract(extra, '$.google_plan_refresh_token')) <> '' \
+                         AND typeof(json_extract(extra, '$.google_plan_dpop_key')) = 'text' \
+                         AND TRIM(json_extract(extra, '$.google_plan_dpop_key')) <> '' \
+                         AND COALESCE(json_extract(extra, '$.google_plan_enabled'), 1) != 0 \
+                     ) \
+                 ) LIMIT 1",
+            )?
+            .exists([owner])?;
+        Ok(exists)
+    }
+
+    /// 原子移除指定账号 `accounts.extra` 中全部 Google Plan (3P) 相关键，并推进
+    /// `google_plan_rev` 修订号以阻断解绑前发起的并发 OAuth 会话回写；账号不存在返回 `false`。
+    pub fn unbind_google_plan(&self, account_id: &str) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        let mut map: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&current).map_err(|e| {
+                anyhow::anyhow!("账号 {account_id} 的 extra JSON 已损坏，拒绝解绑写入: {e}")
+            })?;
+        let next_rev = next_google_plan_rev(map.get(gw_core::account::GOOGLE_PLAN_REV_KEY));
+        for key in gw_core::account::GOOGLE_PLAN_ALL_EXTRA_KEYS {
+            map.remove(*key);
+        }
+        map.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::Value::String(next_rev),
+        );
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            (serde_json::to_string(&map)?, account_id),
+        )?;
+        tx.execute(
+            "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1",
+            [account_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 原子校验并写入 AGY 内置 3P (`google_plan_*`) 绑定凭据。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_google_plan_if_rev(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_proxy: Option<&str>,
+        expected_created_at: Option<i64>,
+        expected_gp_rev: Option<&str>,
+        expected_was_bound: bool,
+        gp_fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<GooglePlanBindOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64, String)> = tx
+            .query_row(
+                "SELECT provider, group_name, created_at, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((provider, group_name, created_at, current_raw)) = row else {
+            return Ok(GooglePlanBindOutcome::NotFound);
+        };
+        if provider != "agy" {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        if expected_created_at.is_some_and(|exp| exp != created_at) {
+            return Ok(GooglePlanBindOutcome::Drifted);
+        }
+        let mut current: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_raw).map_err(|e| {
+                anyhow::anyhow!("账号 {account_id} 的 extra JSON 已损坏，拒绝写入 3P 凭据: {e}")
+            })?;
+        let cur_rev = extra_map_google_plan_rev(&current);
+        let cur_bound = extra_map_has_google_plan_binding(&current);
+        if cur_rev.as_deref() != expected_gp_rev || cur_bound != expected_was_bound {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        let expected_proxy = expected_proxy.map(str::trim).filter(|s| !s.is_empty());
+        let cur_proxy = extra_map_effective_google_plan_proxy(&current);
+        if group_name != expected_group || cur_proxy.as_deref() != expected_proxy {
+            return Ok(GooglePlanBindOutcome::Drifted);
+        }
+        if expected_was_bound {
+            if let Some(cur_sub) = extra_map_nonempty_str(&current, "google_plan_sub") {
+                match extra_map_nonempty_str(gp_fields, "google_plan_sub") {
+                    Some(new_sub) if new_sub == cur_sub => {}
+                    _ => return Ok(GooglePlanBindOutcome::SubMismatch),
+                }
+            }
+        }
+        let has_existing_enabled = current
+            .get("google_plan_enabled")
+            .and_then(|v| v.as_bool())
+            .is_some();
+        let explicit_gp_at = extra_map_nonempty_str(gp_fields, "google_plan_access_token").is_some();
+        if !explicit_gp_at {
+            current.remove("google_plan_access_token");
+            current.remove("google_plan_expires_at");
+        }
+        for (k, v) in gp_fields {
+            if k == gw_core::account::GOOGLE_PLAN_REV_KEY {
+                continue;
+            }
+            if k == "google_plan_enabled" && has_existing_enabled {
+                continue;
+            }
+            current.insert(k.clone(), v.clone());
+        }
+        if !has_existing_enabled && !current.contains_key("google_plan_enabled") {
+            current.insert("google_plan_enabled".into(), serde_json::json!(true));
+        }
+        if gw_core::account::validate_google_plan_proxy_alignment(
+            extra_map_is_agy_channel_disabled(&current),
+            extra_map_nonempty_str(&current, "proxy"),
+            extra_map_nonempty_str(&current, "google_plan_proxy"),
+        )
+        .is_err()
+        {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        let next_rev = next_google_plan_rev(
+            current.get(gw_core::account::GOOGLE_PLAN_REV_KEY),
+        );
+        current.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::Value::String(next_rev),
+        );
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            (serde_json::to_string(&current)?, account_id),
+        )?;
+        tx.commit()?;
+        Ok(GooglePlanBindOutcome::Ok)
+    }
+
+    /// 原子校验并写入独立 `google-plan` 账号的原位续签凭据。
+    #[allow(clippy::too_many_arguments)]
+    pub fn reauth_google_plan_if_rev(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_proxy: Option<&str>,
+        expected_created_at: Option<i64>,
+        expected_gp_rev: Option<&str>,
+        gp_fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<GooglePlanBindOutcome> {
+        let rt_ok = extra_map_nonempty_str(gp_fields, "refresh_token").is_some();
+        let dpop_ok = extra_map_nonempty_str(gp_fields, "dpop_key").is_some();
+        if !rt_ok || !dpop_ok {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64, String)> = tx
+            .query_row(
+                "SELECT provider, group_name, created_at, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((provider, group_name, created_at, current_raw)) = row else {
+            return Ok(GooglePlanBindOutcome::NotFound);
+        };
+        if provider != "google-plan" {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        if expected_created_at.is_some_and(|exp| exp != created_at) {
+            return Ok(GooglePlanBindOutcome::Drifted);
+        }
+        let mut current: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_raw).map_err(|e| {
+                anyhow::anyhow!("账号 {account_id} 的 extra JSON 已损坏，拒绝续签写入: {e}")
+            })?;
+        let cur_rev = extra_map_google_plan_rev(&current);
+        if cur_rev.as_deref() != expected_gp_rev {
+            return Ok(GooglePlanBindOutcome::Conflict);
+        }
+        let expected_proxy = expected_proxy.map(str::trim).filter(|s| !s.is_empty());
+        let cur_proxy = extra_map_nonempty_str(&current, "proxy").map(str::to_string);
+        if group_name != expected_group || cur_proxy.as_deref() != expected_proxy {
+            return Ok(GooglePlanBindOutcome::Drifted);
+        }
+        if let Some(cur_sub) = extra_map_nonempty_str(&current, "sub") {
+            match extra_map_nonempty_str(gp_fields, "sub") {
+                Some(new_sub) if new_sub == cur_sub => {}
+                _ => return Ok(GooglePlanBindOutcome::SubMismatch),
+            }
+        }
+        let explicit_at = extra_map_nonempty_str(gp_fields, "access_token").is_some();
+        if !explicit_at {
+            current.remove("access_token");
+            current.remove("expires_at");
+        }
+        for (k, v) in gp_fields {
+            if k == gw_core::account::GOOGLE_PLAN_REV_KEY || k == "proxy" {
+                continue;
+            }
+            if !v.is_null() {
+                current.insert(k.clone(), v.clone());
+            }
+        }
+        let next_rev = next_google_plan_rev(
+            current.get(gw_core::account::GOOGLE_PLAN_REV_KEY),
+        );
+        current.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::Value::String(next_rev),
+        );
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            (serde_json::to_string(&current)?, account_id),
+        )?;
+        tx.commit()?;
+        Ok(GooglePlanBindOutcome::Ok)
+    }
+
+    /// 原子合并 Google Ultra 3P 导入凭据到已有 AGY 账号。
+    pub fn merge_google_plan_import_if_rev(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_gp_rev: Option<&str>,
+        incoming: &serde_json::Map<String, serde_json::Value>,
+        batch_proxy: Option<&str>,
+        auth_issued_at_explicit: bool,
+        overwrite_gp_proxy: bool,
+    ) -> anyhow::Result<GooglePlanImportMergeOutcome> {
+        self.merge_google_plan_import_inner(
+            account_id,
+            expected_group,
+            None,
+            None,
+            expected_gp_rev,
+            incoming,
+            batch_proxy,
+            auth_issued_at_explicit,
+            overwrite_gp_proxy,
+        )
+    }
+
+    /// 原子合并 Google Ultra 3P 导入凭据到已有 AGY 账号（额外校验代理漂移与创建时间戳 ABA）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_google_plan_import_if_rev_checked(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_proxy: Option<&str>,
+        expected_created_at: Option<i64>,
+        expected_gp_rev: Option<&str>,
+        incoming: &serde_json::Map<String, serde_json::Value>,
+        batch_proxy: Option<&str>,
+        auth_issued_at_explicit: bool,
+        overwrite_gp_proxy: bool,
+    ) -> anyhow::Result<GooglePlanImportMergeOutcome> {
+        self.merge_google_plan_import_inner(
+            account_id,
+            expected_group,
+            Some(expected_proxy),
+            expected_created_at,
+            expected_gp_rev,
+            incoming,
+            batch_proxy,
+            auth_issued_at_explicit,
+            overwrite_gp_proxy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_google_plan_import_inner(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_proxy: Option<Option<&str>>,
+        expected_created_at: Option<i64>,
+        expected_gp_rev: Option<&str>,
+        incoming: &serde_json::Map<String, serde_json::Value>,
+        batch_proxy: Option<&str>,
+        auth_issued_at_explicit: bool,
+        overwrite_gp_proxy: bool,
+    ) -> anyhow::Result<GooglePlanImportMergeOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64, String)> = tx
+            .query_row(
+                "SELECT provider, group_name, created_at, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((provider, group_name, created_at, current_raw)) = row else {
+            return Ok(GooglePlanImportMergeOutcome::NotFound);
+        };
+        if provider != "agy" {
+            return Ok(GooglePlanImportMergeOutcome::Conflict(
+                "目标账号不是 AGY 账号，拒绝写入 3P 凭据".to_string(),
+            ));
+        }
+        if expected_created_at.is_some_and(|exp| exp != created_at) {
+            return Ok(GooglePlanImportMergeOutcome::Conflict(
+                "目标账号在导入期间已被删除重建，拒绝写入 3P 凭据".to_string(),
+            ));
+        }
+        if group_name != expected_group {
+            return Ok(GooglePlanImportMergeOutcome::Conflict(
+                "目标账号所属分组已变更，拒绝写入 3P 凭据".to_string(),
+            ));
+        }
+        let mut current: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_raw).map_err(|e| {
+                anyhow::anyhow!("账号 {account_id} 的 extra JSON 已损坏，拒绝合并 3P 凭据: {e}")
+            })?;
+        if let Some(exp_proxy_raw) = expected_proxy {
+            let exp_proxy = exp_proxy_raw.map(str::trim).filter(|s| !s.is_empty());
+            let cur_proxy = extra_map_effective_google_plan_proxy(&current);
+            if cur_proxy.as_deref() != exp_proxy {
+                return Ok(GooglePlanImportMergeOutcome::Conflict(
+                    "目标账号出口代理在导入期间发生变更，拒绝写入 3P 凭据".to_string(),
+                ));
+            }
+        }
+        let cur_rev = extra_map_google_plan_rev(&current);
+        if cur_rev.as_deref() != expected_gp_rev {
+            return Ok(GooglePlanImportMergeOutcome::Conflict(
+                "目标账号 3P 绑定状态在导入期间发生并发变更，请重新导入".to_string(),
+            ));
+        }
+        if let (Some(a), Some(b)) = (
+            extra_map_nonempty_str(incoming, "google_plan_sub"),
+            extra_map_nonempty_str(&current, "google_plan_sub"),
+        ) {
+            if a != b {
+                return Ok(GooglePlanImportMergeOutcome::Conflict(
+                    "目标账号已绑定不同 Google sub，拒绝覆盖".to_string(),
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            extra_map_nonempty_str(incoming, "google_plan_email"),
+            extra_map_nonempty_str(&current, "google_plan_email")
+                .or_else(|| extra_map_nonempty_str(&current, "email")),
+        ) {
+            if !a.eq_ignore_ascii_case(b) {
+                return Ok(GooglePlanImportMergeOutcome::Conflict(
+                    "目标账号邮箱与导入 3P 邮箱不一致，拒绝覆盖".to_string(),
+                ));
+            }
+        }
+        let rt_changed = incoming
+            .get("google_plan_refresh_token")
+            .is_some_and(|v| current.get("google_plan_refresh_token") != Some(v));
+        let dpop_changed = incoming
+            .get("google_plan_dpop_key")
+            .is_some_and(|v| current.get("google_plan_dpop_key") != Some(v));
+        let credentials_rotated = rt_changed || dpop_changed;
+        let current_has_auth_issued_at = current
+            .get("google_plan_auth_issued_at")
+            .is_some_and(|v| {
+                v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.as_i64().is_some()
+            });
+        let has_existing_enabled = current
+            .get("google_plan_enabled")
+            .and_then(|ev| ev.as_bool())
+            .is_some();
+        let current_gp_proxy = extra_map_nonempty_str(&current, "google_plan_proxy");
+        let allow_gp_proxy_write = current_gp_proxy.is_none() || overwrite_gp_proxy;
+        let mut delta = serde_json::Map::new();
+        for (k, v) in incoming {
+            if !k.starts_with(gw_core::account::GOOGLE_PLAN_EXTRA_PREFIX) {
+                continue;
+            }
+            if k == gw_core::account::GOOGLE_PLAN_REV_KEY || k == "google_plan_proxy" {
+                continue;
+            }
+            if matches!(
+                k.as_str(),
+                "google_plan_egress_lease_id"
+                    | "google_plan_egress_proxy_id"
+                    | "google_plan_egress_geo"
+            ) && !allow_gp_proxy_write
+            {
+                continue;
+            }
+            if k == "google_plan_enabled" && has_existing_enabled {
+                continue;
+            }
+            if k == "google_plan_auth_issued_at"
+                && !auth_issued_at_explicit
+                && !credentials_rotated
+                && current_has_auth_issued_at
+            {
+                continue;
+            }
+            if current.get(k) != Some(v) {
+                delta.insert(k.clone(), v.clone());
+            }
+        }
+        let prev_gp_lease_id =
+            extra_map_nonempty_str(&current, "google_plan_egress_lease_id").map(str::to_string);
+        let incoming_gp_lease_id = if allow_gp_proxy_write {
+            extra_map_nonempty_str(incoming, "google_plan_egress_lease_id").map(str::to_string)
+        } else {
+            None
+        };
+        let effective_gp_proxy = batch_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| extra_map_nonempty_str(incoming, "google_plan_proxy"));
+        let mut gp_proxy_changed = false;
+        if let Some(ep) = effective_gp_proxy {
+            // 已绑定专属 3P 出口的号,重新导入默认不改写(换 google_plan_proxy = 换出口 IP,
+            // 须调用方显式要求 `overwrite_gp_proxy`,审查 S8);首次设置照常写入。
+            if current_gp_proxy != Some(ep) && allow_gp_proxy_write {
+                delta.insert("google_plan_proxy".into(), serde_json::json!(ep));
+                gp_proxy_changed = true;
+            }
+        }
+        if delta.is_empty() {
+            return Ok(GooglePlanImportMergeOutcome::Duplicate);
+        }
+        let explicit_gp_at =
+            extra_map_nonempty_str(incoming, "google_plan_access_token").is_some();
+        if credentials_rotated && !explicit_gp_at {
+            current.remove("google_plan_access_token");
+            current.remove("google_plan_expires_at");
+        }
+        for (k, v) in delta {
+            current.insert(k, v);
+        }
+        if gp_proxy_changed && incoming_gp_lease_id.is_none() {
+            current.remove("google_plan_egress_lease_id");
+            current.remove("google_plan_egress_proxy_id");
+            current.remove("google_plan_egress_geo");
+        }
+        let after_gp_lease_id =
+            extra_map_nonempty_str(&current, "google_plan_egress_lease_id").map(str::to_string);
+        if let Err(msg) = gw_core::account::validate_google_plan_proxy_alignment(
+            extra_map_is_agy_channel_disabled(&current),
+            extra_map_nonempty_str(&current, "proxy"),
+            extra_map_nonempty_str(&current, "google_plan_proxy"),
+        ) {
+            return Ok(GooglePlanImportMergeOutcome::Conflict(msg.to_string()));
+        }
+        let next_rev = next_google_plan_rev(
+            current.get(gw_core::account::GOOGLE_PLAN_REV_KEY),
+        );
+        current.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::Value::String(next_rev),
+        );
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            (serde_json::to_string(&current)?, account_id),
+        )?;
+        if let Some(old_lid) = prev_gp_lease_id {
+            if after_gp_lease_id.as_deref() != Some(old_lid.as_str()) {
+                Self::enqueue_pending_release_in_tx(
+                    &tx,
+                    &old_lid,
+                    "import_gp_merge_proxy_changed",
+                    None,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(GooglePlanImportMergeOutcome::Merged { credentials_rotated })
+    }
+
+    // ───────── Google Plan (3P) DPoP-Nonce 持久化 ─────────
+
+    /// 读取最近持久化的 Google Plan DPoP-Nonce 记录（最多 [`MAX_LOADED_DPOP_NONCES`] 条，
+    /// 选取最新记录后按 `updated_at ASC` 从旧到新返回），供 worker 启动时按 LRU 顺序回灌 `NonceCache`。
+    pub fn load_dpop_nonces(&self) -> anyhow::Result<Vec<DpopNonceRow>> {
+        self.load_dpop_nonces_recent(MAX_LOADED_DPOP_NONCES)
+    }
+
+    /// 读取最近至多 `limit` 条（封顶 [`MAX_LOADED_DPOP_NONCES`]）DPoP-Nonce 记录。
+    pub fn load_dpop_nonces_recent(&self, limit: usize) -> anyhow::Result<Vec<DpopNonceRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(MAX_LOADED_DPOP_NONCES) as i64;
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT account_id, key_fp, nonce, updated_at \
+             FROM ( \
+                 SELECT account_id, key_fp, nonce, updated_at \
+                 FROM google_plan_dpop_nonces \
+                 ORDER BY updated_at DESC, account_id DESC, key_fp DESC \
+                 LIMIT ?1 \
+             ) \
+             ORDER BY updated_at ASC, account_id ASC, key_fp ASC",
+        )?;
+        let rows = stmt
+            .query_map([capped], |r| {
+                Ok(DpopNonceRow {
+                    account_id: r.get(0)?,
+                    key_fp: r.get(1)?,
+                    nonce: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 读取 `updated_at >= min_updated_at` 的近期 DPoP-Nonce 记录。
+    pub fn load_dpop_nonces_since(&self, min_updated_at: i64) -> anyhow::Result<Vec<DpopNonceRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT account_id, key_fp, nonce, updated_at \
+             FROM ( \
+                 SELECT account_id, key_fp, nonce, updated_at \
+                 FROM google_plan_dpop_nonces \
+                 WHERE updated_at >= ?1 \
+                 ORDER BY updated_at DESC, account_id DESC, key_fp DESC \
+                 LIMIT ?2 \
+             ) \
+             ORDER BY updated_at ASC, account_id ASC, key_fp ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![min_updated_at, MAX_LOADED_DPOP_NONCES as i64],
+                |r| {
+                    Ok(DpopNonceRow {
+                        account_id: r.get(0)?,
+                        key_fp: r.get(1)?,
+                        nonce: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 原子写入或更新 `(account_id, key_fp)` 的 DPoP-Nonce。
+    pub fn upsert_dpop_nonce(
+        &self,
+        account_id: &str,
+        key_fp: &str,
+        nonce: &str,
+    ) -> anyhow::Result<()> {
+        let account_id = account_id.trim();
+        let key_fp = key_fp.trim();
+        let nonce = nonce.trim();
+        if nonce.is_empty() || (account_id.is_empty() && key_fp.is_empty()) {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !account_id.is_empty() {
+            tx.execute(
+                "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1 AND key_fp <> ?2",
+                (account_id, key_fp),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO google_plan_dpop_nonces (account_id, key_fp, nonce, updated_at) \
+             VALUES (?1, ?2, ?3, strftime('%s','now')) \
+             ON CONFLICT(account_id, key_fp) DO UPDATE SET \
+                 nonce = excluded.nonce, \
+                 updated_at = excluded.updated_at",
+            (account_id, key_fp, nonce),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删除 DPoP-Nonce：`key_fp = Some(fp)` 仅删精确 `(account_id, fp)`，`None` 删除该 `account_id` 下全部行。
+    pub fn delete_dpop_nonce(
+        &self,
+        account_id: &str,
+        key_fp: Option<&str>,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn.lock();
+        let changed = match key_fp {
+            Some(fp) => conn.execute(
+                "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1 AND key_fp = ?2",
+                (account_id.trim(), fp.trim()),
+            )?,
+            None => conn.execute(
+                "DELETE FROM google_plan_dpop_nonces WHERE account_id = ?1",
+                [account_id.trim()],
+            )?,
+        };
+        Ok(changed)
+    }
+
+    /// 清理 `updated_at < cutoff_unix` 的过期 DPoP-Nonce 行。
+    pub fn prune_dpop_nonces_before(&self, cutoff_unix: i64) -> anyhow::Result<usize> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "DELETE FROM google_plan_dpop_nonces WHERE updated_at < ?1",
+            [cutoff_unix],
+        )?;
+        Ok(changed)
     }
 
     /// `settings` 表里模型目录快照(`ListAvailableModels` 结果)的键名。
     /// 与 `'system'` 同表不同键 —— 复用现成的表意味着**零 schema 变更、零迁移**。
     pub const KEY_MODEL_CATALOG: &'static str = "model_catalog";
+
+    /// `settings` 表里 Google Plan (3P) 思考签名 AEAD 根密钥的内部键名。
+    /// 与 `'system'` 隔离，永不经 `/admin/api/settings` 暴露。
+    pub const KEY_GOOGLE_PLAN_SIG_SECRET: &'static str = "google_plan_sig_secret";
+
+    /// 读取或原子初始化持久化的 Google Plan (3P) 思考签名 AEAD 根密钥（32 字节 CSPRNG，base64url 无填充）。
+    pub fn get_or_init_google_plan_sig_secret(&self) -> anyhow::Result<String> {
+        use base64::Engine as _;
+        use ring::rand::SecureRandom as _;
+
+        fn validate_persisted_sig_secret(trimmed: &str) -> anyhow::Result<String> {
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(trimmed)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "持久化 google_plan_sig_secret 格式损坏（须为 32 字节无填充 base64url），已 fail-closed 拒绝加载"
+                    )
+                })?;
+            if decoded.len() != 32 {
+                anyhow::bail!(
+                    "持久化 google_plan_sig_secret 长度非法（解码后 {} 字节，要求 32 字节），已 fail-closed 拒绝加载",
+                    decoded.len()
+                );
+            }
+            Ok(trimmed.to_string())
+        }
+
+        let mut conn = self.conn.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [Self::KEY_GOOGLE_PLAN_SIG_SECRET],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(val) = existing {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return validate_persisted_sig_secret(trimmed);
+            }
+        }
+
+        let mut raw = [0u8; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut raw)
+            .map_err(|_| anyhow::anyhow!("CSPRNG 生成 google_plan_sig_secret 失败"))?;
+        let candidate = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            (Self::KEY_GOOGLE_PLAN_SIG_SECRET, &candidate),
+        )?;
+        let current: String = tx.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [Self::KEY_GOOGLE_PLAN_SIG_SECRET],
+            |r| r.get(0),
+        )?;
+        let secret = if current.trim().is_empty() {
+            tx.execute(
+                "UPDATE settings SET value = ?1, updated_at = strftime('%s','now') WHERE key = ?2",
+                (&candidate, Self::KEY_GOOGLE_PLAN_SIG_SECRET),
+            )?;
+            candidate
+        } else {
+            validate_persisted_sig_secret(current.trim())?
+        };
+        tx.commit()?;
+        Ok(secret)
+    }
+
+    /// 熔断状态只向更新的触发时间前进；迟到 worker 不能覆盖恢复后发生的新熔断。
+    pub fn persist_pool_breaker_state(
+        &self,
+        scope: PoolBreakerScope,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "INSERT INTO settings (key, value)
+             SELECT ?1, ?2 WHERE json_extract(?2, '$.tripped_at') >
+                 COALESCE((SELECT json_extract(value, '$.reset_at') FROM settings WHERE key=?3), -1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = strftime('%s','now')
+             WHERE json_extract(excluded.value, '$.tripped_at') >= COALESCE(json_extract(settings.value, '$.tripped_at'), -1)",
+            (scope.state_key(), value, scope.reset_key()),
+        )?;
+        Ok(changed != 0)
+    }
+
+    /// Router 按实际持号的 worker 组选择熔断闸门：纯 `google-plan` 组走 `GooglePlan`，其余走 `Default`。
+    pub fn pool_breaker_scope_for_owner(&self, owner: &str) -> anyhow::Result<PoolBreakerScope> {
+        let conn = self.conn.lock();
+        let load_providers = |sql: &str| -> rusqlite::Result<Vec<String>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([owner], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        };
+        let mut providers = load_providers(
+            "SELECT DISTINCT provider FROM accounts WHERE group_name=?1 AND disabled=0",
+        )?;
+        if providers.is_empty() {
+            providers = load_providers(
+                "SELECT DISTINCT provider FROM accounts WHERE group_name=?1",
+            )?;
+        }
+        if !providers.is_empty() && providers.iter().all(|p| p == "google-plan") {
+            return Ok(PoolBreakerScope::GooglePlan);
+        }
+        Ok(PoolBreakerScope::Default)
+    }
+
+    /// 一次性按账号归属组（`group_name`）批量计算全部组的熔断作用域，供 router 内存缓存刷新使用
+    /// （避免数据面每个请求持锁同步查询 SQLite）。
+    /// 口径与 [`Self::pool_breaker_scope_for_owner`] 完全一致：优先看启用号，无启用号再看全量号；
+    /// 仅当组内全部账号均为 `"google-plan"` 时归为 `PoolBreakerScope::GooglePlan`。
+    pub fn pool_breaker_scopes_by_owner(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, PoolBreakerScope>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT group_name, provider, disabled FROM accounts")?;
+        let mut enabled_by_owner: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut all_by_owner: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (owner, provider, disabled) = row?;
+            all_by_owner.entry(owner.clone()).or_default().push(provider.clone());
+            if disabled == 0 {
+                enabled_by_owner.entry(owner).or_default().push(provider);
+            }
+        }
+        let mut out = std::collections::HashMap::with_capacity(all_by_owner.len());
+        for (owner, all_providers) in all_by_owner {
+            let effective = enabled_by_owner
+                .get(&owner)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&all_providers);
+            let scope = if !effective.is_empty() && effective.iter().all(|p| p == "google-plan") {
+                PoolBreakerScope::GooglePlan
+            } else {
+                PoolBreakerScope::Default
+            };
+            out.insert(owner, scope);
+        }
+        Ok(out)
+    }
+
+    /// 真实上游调用发出前读取恢复世代；旧调用的结果不能进入恢复后的累计。
+    pub fn pool_breaker_generation(&self, scope: PoolBreakerScope) -> anyhow::Result<Option<i64>> {
+        self.get_kv(scope.reset_key())?
+            .map(|raw| -> anyhow::Result<_> {
+                Ok(serde_json::from_str::<serde_json::Value>(&raw)?["reset_at"].as_i64())
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// GooglePlan (3P) 客户端被停用时的原子世代校验熔断。
+    pub fn pause_google_plan_pool_breaker(
+        &self,
+        account: &str,
+        generation: Option<i64>,
+        at: i64,
+    ) -> anyhow::Result<Option<String>> {
+        let scope = PoolBreakerScope::GooglePlan;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [scope.reset_key()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let reset = raw
+            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+            .transpose()?
+            .and_then(|v| v["reset_at"].as_i64());
+        if reset != generation {
+            return Ok(None);
+        }
+        let trip = trip_pool_on_event(
+            &tx,
+            scope,
+            account,
+            "google_plan_client_disabled",
+            reset,
+            at,
+        )?;
+        tx.commit()?;
+        Ok(trip)
+    }
+
+    /// 读取指定熔断域当前在 DB 中的快照版本（供两阶段恢复在扇出前捕获）。
+    pub fn pool_breaker_version(
+        &self,
+        scope: PoolBreakerScope,
+    ) -> anyhow::Result<PoolBreakerVersion> {
+        let conn = self.conn.lock();
+        read_pool_breaker_version_conn(&conn, scope)
+    }
+
+    /// 条件化管理员恢复：在 `IMMEDIATE` 事务内核对当前 DB 熔断版本是否与 `expected` 完全一致；
+    /// 一致则推进 `reset_at`（返回 `Reset`），若期间发生了新的熔断或并发重置则原样返回 `Stale`。
+    pub fn reset_pool_breaker_if_version(
+        &self,
+        scope: PoolBreakerScope,
+        expected: &PoolBreakerVersion,
+        at: i64,
+    ) -> anyhow::Result<ResetPoolBreakerOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = read_pool_breaker_version_conn(&tx, scope)?;
+        if &current != expected {
+            return Ok(ResetPoolBreakerOutcome::Stale { current });
+        }
+        let reset_at = current
+            .reset_at
+            .map_or(at, |previous| at.max(previous + 1))
+            .max(current.tripped_at.unwrap_or(at));
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%s','now')",
+            (
+                scope.reset_key(),
+                serde_json::json!({"reset_at": reset_at}).to_string(),
+            ),
+        )?;
+        tx.commit()?;
+        Ok(ResetPoolBreakerOutcome::Reset { reset_at })
+    }
+
+    /// 管理员恢复：世代单调递增，连续点击也能隔离旧结果。
+    pub fn reset_pool_breaker(&self, scope: PoolBreakerScope, at: i64) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = read_pool_breaker_version_conn(&tx, scope)?;
+        let at = current
+            .reset_at
+            .map_or(at, |previous| at.max(previous + 1))
+            .max(current.tripped_at.unwrap_or(at));
+        tx.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%s','now')",
+            (
+                scope.reset_key(),
+                serde_json::json!({"reset_at": at}).to_string(),
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 
     /// 读 `settings` 表的任意键。无行 = `None`。
     pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -1101,6 +4016,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 删一个 KV(子机安装包票据等:吊销子机时顺手清掉)。
+    pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// 读系统设置 overlay(单行 key='system')。无行 = `None`(用 YAML 默认)。
     pub fn get_settings(&self) -> anyhow::Result<Option<String>> {
         self.get_kv("system")
@@ -1118,13 +4040,64 @@ impl SqliteStore {
     const REQLOG_ROW_COLS: &'static str = "id, created_at, client_key_id, account_id, model, \
          stream, success, status_code, error_kind, duration_ms, ttfb_ms, input_tokens, \
          output_tokens, cache_read_tokens, cache_creation_tokens, reported_tokens, \
-         real_cache_read_tokens, metering_credit, end_user";
+         real_cache_read_tokens, metering_credit, end_user, lane, service_tier";
     /// [`Self::REQLOG_ROW_COLS`] 的列数。详情查询在它后面接三列报文,按这个偏移取 ——
     /// 写死下标的话,行列表每加一列报文就整体错位(单测钉住两者一致)。
-    const REQLOG_ROW_NCOLS: usize = 19;
+    const REQLOG_ROW_NCOLS: usize = 21;
 
-    /// 追加请求日志,cap > 0 时只保留最新 cap 条。
+    /// 追加一条请求日志,并把表裁到**最新 `cap` 条**(cap=0 → 不裁,谨慎)。
+    /// id 单调自增(AUTOINCREMENT 不复用),故 `id <= max_id - cap` 即"除最新 cap 条外全删"。
     pub fn insert_request_log(&self, log: &RequestLog, cap: u64) -> anyhow::Result<()> {
+        self.insert_request_log_with_diag(log, None, cap).map(|_| ())
+    }
+
+    /// 同 [`Self::insert_request_log`],报文改用已压缩的 `payloads`;`log` 的三个报文字段不读取。
+    pub fn insert_request_log_gzipped(
+        &self,
+        log: &RequestLog,
+        payloads: &GzippedLogPayloads,
+        cap: u64,
+    ) -> anyhow::Result<()> {
+        self.insert_request_log_gzipped_with_diag(log, payloads, None, cap)
+            .map(|_| ())
+    }
+
+    /// 追加一条带可选原生诊断摘要（Codex 降智/安全缓冲指标）的请求日志，返回新行 `id`。
+    pub fn insert_request_log_with_diag(
+        &self,
+        log: &RequestLog,
+        diag: Option<&gw_core::provider::NativeDiagnostics>,
+        cap: u64,
+    ) -> anyhow::Result<i64> {
+        let payloads = GzippedLogPayloads {
+            client: gzip_text(&log.client_payload),
+            upstream: gzip_text(&log.kiro_payload),
+            response: gzip_text(&log.response_payload),
+        };
+        self.insert_request_log_gzipped_with_diag(log, &payloads, diag, cap)
+    }
+
+    /// 同 [`Self::insert_request_log_with_diag`],报文改用已压缩的 `payloads`;`log` 的三个报文字段不读取。
+    pub fn insert_request_log_gzipped_with_diag(
+        &self,
+        log: &RequestLog,
+        payloads: &GzippedLogPayloads,
+        diag: Option<&gw_core::provider::NativeDiagnostics>,
+        cap: u64,
+    ) -> anyhow::Result<i64> {
+        let reasoning_output_tokens = diag
+            .and_then(|d| d.reasoning_output_tokens)
+            .map(clamp_i64);
+        let safety_buffering = diag.and_then(|d| d.safety_buffering).map(|b| b as i64);
+        let sb_engaged = diag.map_or(0, |d| i64::from(d.sb_engaged));
+        let sb_reasons = diag
+            .and_then(|d| d.sb_reasons.as_deref())
+            .unwrap_or("");
+        let service_tier = diag
+            .and_then(|d| d.service_tier.as_deref())
+            .unwrap_or("");
+        let tps = diag.and_then(|d| d.tps);
+        let incomplete_details = diag.and_then(|d| d.incomplete_reason.as_deref());
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -1132,8 +4105,10 @@ impl SqliteStore {
              (client_key_id, account_id, model, stream, success, status_code, error_kind, \
               duration_ms, ttfb_ms, input_tokens, output_tokens, cache_read_tokens, \
               cache_creation_tokens, reported_tokens, real_cache_read_tokens, metering_credit, \
-              client_payload, kiro_payload, response_payload, end_user) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+              client_payload, kiro_payload, response_payload, end_user, \
+              reasoning_output_tokens, safety_buffering, sb_engaged, sb_reasons, service_tier, \
+              tps, incomplete_details, lane) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
             rusqlite::params![
                 log.client_key_id,
                 log.account_id,
@@ -1151,38 +4126,153 @@ impl SqliteStore {
                 clamp_i64(log.reported_tokens),
                 clamp_i64(log.real_cache_read_tokens),
                 log.metering_credit,
-                gzip_text(&log.client_payload),
-                gzip_text(&log.kiro_payload),
-                gzip_text(&log.response_payload),
+                payloads.client,
+                payloads.upstream,
+                payloads.response,
                 log.end_user,
+                reasoning_output_tokens,
+                safety_buffering,
+                sb_engaged,
+                sb_reasons,
+                service_tier,
+                tps,
+                incomplete_details,
+                log.lane,
             ],
         )?;
         let max_id = tx.last_insert_rowid();
-        // 媒体 blob 去重入库:INSERT OR IGNORE 按 hash 去重(同图复用一行),refs 记本条引用。
-        for b in &log.blobs {
-            tx.execute(
-                "INSERT OR IGNORE INTO log_blobs (hash, media_type, data, bytes) VALUES (?1,?2,?3,?4)",
-                rusqlite::params![b.hash, b.media_type, b.data, b.bytes],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO log_blob_refs (log_id, hash) VALUES (?1,?2)",
-                rusqlite::params![max_id, b.hash],
-            )?;
+        // 媒体 blob 去重入库(同图复用一行),refs 记本条引用。client/upstream 常带同一张图:
+        // 同一 hash 只处理首次出现,首个 media_type 生效(与 INSERT OR IGNORE 的先到先得一致)。
+        {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(log.blobs.len());
+            let mut add_ref =
+                tx.prepare_cached("INSERT OR IGNORE INTO log_blob_refs (log_id, hash) VALUES (?1,?2)")?;
+            for b in &log.blobs {
+                if !seen.insert(b.hash.as_str()) {
+                    continue;
+                }
+                Self::insert_log_blob(&tx, b)?;
+                add_ref.execute(rusqlite::params![max_id, b.hash])?;
+            }
         }
         if cap > 0 {
             let cutoff = max_id - cap as i64;
             if cutoff > 0 {
-                // 环形裁剪:删旧日志 + 其 blob 引用,再清掉已无任何引用的 blob(GC,防无限膨胀)。
+                // 环形裁剪:删旧日志 + 其 blob 引用,再只对被裁日志引用过的 hash 做 GC
+                // (走 idx_blobref_hash 点查),不再每条插入都全表扫 log_blobs。
+                let evicted: Vec<String> = tx
+                    .prepare_cached("SELECT DISTINCT hash FROM log_blob_refs WHERE log_id <= ?1")?
+                    .query_map([cutoff], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
                 tx.execute("DELETE FROM request_logs WHERE id <= ?1", [cutoff])?;
                 tx.execute("DELETE FROM log_blob_refs WHERE log_id <= ?1", [cutoff])?;
-                tx.execute(
-                    "DELETE FROM log_blobs WHERE hash NOT IN (SELECT hash FROM log_blob_refs)",
-                    [],
-                )?;
+                if !evicted.is_empty() {
+                    let mut gc = tx.prepare_cached(
+                        "DELETE FROM log_blobs WHERE hash = ?1 \
+                         AND NOT EXISTS (SELECT 1 FROM log_blob_refs WHERE hash = ?1)",
+                    )?;
+                    for h in &evicted {
+                        gc.execute([h])?;
+                    }
+                }
+                if self
+                    .log_trims
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(LOG_BLOB_FULL_GC_EVERY)
+                {
+                    tx.execute(
+                        "DELETE FROM log_blobs WHERE hash NOT IN (SELECT hash FROM log_blob_refs)",
+                        [],
+                    )?;
+                }
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(max_id)
+    }
+
+    /// 写入一个媒体 blob;hash 已在库则不绑定 `data`(大块 base64 不再拷进 SQLite 再被丢弃)。
+    /// 返回是否新增了一行。
+    fn insert_log_blob(conn: &Connection, b: &LogBlob) -> rusqlite::Result<bool> {
+        if conn
+            .prepare_cached("SELECT 1 FROM log_blobs WHERE hash = ?1")?
+            .exists([&b.hash])?
+        {
+            return Ok(false);
+        }
+        let n = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO log_blobs (hash, media_type, data, bytes) VALUES (?1,?2,?3,?4)",
+            )?
+            .execute(rusqlite::params![b.hash, b.media_type, b.data, b.bytes])?;
+        Ok(n > 0)
+    }
+
+    /// 按精确 `log_id` 回填单条请求日志的静默降智观测列（`WHERE id = ?1`），
+    /// 避免并发同号同模型请求回填写错行。
+    pub fn update_request_log_diag_by_id(
+        &self,
+        log_id: i64,
+        diag: &gw_core::provider::NativeDiagnostics,
+    ) -> anyhow::Result<bool> {
+        let safety_buffering = diag.safety_buffering.map(|b| b as i64);
+        let sb_reasons = diag.sb_reasons.as_deref().unwrap_or("");
+        let service_tier = diag.service_tier.as_deref().unwrap_or("");
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE request_logs \
+             SET reasoning_output_tokens = ?1, safety_buffering = ?2, sb_engaged = ?3, \
+                 sb_reasons = ?4, service_tier = ?5, tps = ?6, incomplete_details = ?7 \
+             WHERE id = ?8",
+            rusqlite::params![
+                diag.reasoning_output_tokens.map(clamp_i64),
+                safety_buffering,
+                i64::from(diag.sb_engaged),
+                sb_reasons,
+                service_tier,
+                diag.tps,
+                diag.incomplete_reason.as_deref(),
+                log_id,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// 读取单条请求日志的静默降智观测列（无此 `id` → `None`）。
+    pub fn get_request_log_diag(
+        &self,
+        log_id: i64,
+    ) -> anyhow::Result<Option<gw_core::provider::NativeDiagnostics>> {
+        let conn = self.stats_conn.lock();
+        match conn.query_row(
+            "SELECT reasoning_output_tokens, safety_buffering, sb_engaged, sb_reasons, service_tier, \
+                    tps, incomplete_details \
+             FROM request_logs WHERE id = ?1",
+            [log_id],
+            |r| {
+                let reasoning: Option<i64> = r.get(0)?;
+                let sb: Option<i64> = r.get(1)?;
+                let sb_engaged: i64 = r.get(2)?;
+                let sb_reasons: String = r.get(3)?;
+                let service_tier: String = r.get(4)?;
+                let tps: Option<f64> = r.get(5)?;
+                let incomplete_details: Option<String> = r.get(6)?;
+                Ok(gw_core::provider::NativeDiagnostics {
+                    reasoning_output_tokens: reasoning.map(|v| v.max(0) as u64),
+                    safety_buffering: sb.map(|v| v != 0),
+                    sb_engaged: sb_engaged.max(0) as u32,
+                    sb_reasons: (!sb_reasons.is_empty()).then_some(sb_reasons),
+                    service_tier: (!service_tier.is_empty()).then_some(service_tier),
+                    tps,
+                    incomplete_reason: incomplete_details.filter(|s| !s.is_empty()),
+                    ..Default::default()
+                })
+            },
+        ) {
+            Ok(diag) => Ok(Some(diag)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// 账号累计成功/失败计数 +1(监控用,非计费)。在 [`write_request_log`](../../gw_app) 的
@@ -1284,6 +4374,88 @@ impl SqliteStore {
         Ok(Some(detail))
     }
 
+    /// 详情的轻量形态:元数据 + 三份报文的体积 + 引用媒体的 hash/大小。
+    /// 不读、不解压报文和媒体正文。无此 id → `None`。
+    pub fn get_request_log_meta(&self, id: i64) -> anyhow::Result<Option<RequestLogMeta>> {
+        let sql = format!(
+            "SELECT {}, {}, {}, {} FROM request_logs WHERE id = ?1",
+            Self::REQLOG_ROW_COLS,
+            payload_size_cols("client_payload"),
+            payload_size_cols("kiro_payload"),
+            payload_size_cols("response_payload"),
+        );
+        let conn = self.stats_conn.lock();
+        let mut meta = match conn.query_row(&sql, [id], |r| {
+            Ok(RequestLogMeta {
+                row: Self::row_to_reqlog_row(r)?,
+                payloads: LogPayloadSizes {
+                    client: payload_size(r, Self::REQLOG_ROW_NCOLS)?,
+                    kiro: payload_size(r, Self::REQLOG_ROW_NCOLS + 2)?,
+                    response: payload_size(r, Self::REQLOG_ROW_NCOLS + 4)?,
+                },
+                blobs: Vec::new(),
+            })
+        }) {
+            Ok(m) => m,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT b.hash, b.media_type, b.bytes \
+             FROM log_blob_refs r JOIN log_blobs b ON b.hash = r.hash \
+             WHERE r.log_id = ?1",
+        )?;
+        meta.blobs = stmt
+            .query_map([id], |r| {
+                Ok(LogBlobMeta {
+                    hash: r.get(0)?,
+                    media_type: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(meta))
+    }
+
+    /// 取一份报文的存储字节(未解压)。无此 id → `None`。
+    pub fn get_request_log_payload(
+        &self,
+        id: i64,
+        kind: LogPayloadKind,
+    ) -> anyhow::Result<Option<StoredLogPayload>> {
+        let col = match kind {
+            LogPayloadKind::Client => "client_payload",
+            LogPayloadKind::Upstream => "kiro_payload",
+            LogPayloadKind::Response => "response_payload",
+        };
+        let sql = format!("SELECT {col} FROM request_logs WHERE id = ?1");
+        let conn = self.stats_conn.lock();
+        let v = conn.query_row(&sql, [id], |r| r.get::<_, Value>(0)).optional()?;
+        Ok(v.map(StoredLogPayload::from_value))
+    }
+
+    /// 取本条日志引用的一个媒体 blob。hash 不属于该日志(或日志已裁掉)→ `None`。
+    pub fn get_request_log_blob(&self, id: i64, hash: &str) -> anyhow::Result<Option<LogBlob>> {
+        let conn = self.stats_conn.lock();
+        let blob = conn
+            .query_row(
+                "SELECT b.hash, b.media_type, b.data, b.bytes \
+                 FROM log_blob_refs r JOIN log_blobs b ON b.hash = r.hash \
+                 WHERE r.log_id = ?1 AND r.hash = ?2",
+                rusqlite::params![id, hash],
+                |r| {
+                    Ok(LogBlob {
+                        hash: r.get(0)?,
+                        media_type: r.get(1)?,
+                        data: r.get(2)?,
+                        bytes: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(blob)
+    }
+
     /// 测试用:当前去重媒体 blob 行数(校验去重/GC)。
     #[cfg(test)]
     fn count_log_blobs(&self) -> i64 {
@@ -1315,6 +4487,8 @@ impl SqliteStore {
             real_cache_read_tokens: r.get(16)?,
             metering_credit: r.get(17)?,
             end_user: r.get(18)?,
+            lane: r.get(19)?,
+            service_tier: r.get(20)?,
         })
     }
 
@@ -1335,6 +4509,12 @@ impl SqliteStore {
         if let Some(s) = f.success {
             params.push(Value::Integer(s as i64));
             clause.push_str(&format!(" AND success = ?{}", params.len()));
+        }
+        if let Some(l) = &f.lane {
+            if !l.is_empty() {
+                params.push(Value::Text(l.clone()));
+                clause.push_str(&format!(" AND lane = ?{}", params.len()));
+            }
         }
         (clause, params)
     }
@@ -1382,7 +4562,7 @@ impl SqliteStore {
                 provider: row.provider,
                 max_concurrency: row.max_concurrency.clamp(1, u32::MAX as i64) as u32,
                 disabled: row.disabled,
-                // 暖机号龄的事实源(accounts.created_at,对新导入的账号≈上游激活时间)。
+                // 暖机号龄的事实源(accounts.created_at,对补货号≈上游激活时间)。
                 created_at: row.created_at,
                 extra,
             });
@@ -1609,14 +4789,19 @@ impl SqliteStore {
         Ok(Ok(n))
     }
 
-    /// 幂等导入 accounts.yaml(组 + 账号,INSERT OR IGNORE,已有行不覆盖——
-    /// DB 是事实源,yaml 只做首次播种,绝不回滚已 roll 的 token);
-    /// 返回本次新插入的账号数。worker 启动时调用,完成 yaml → SQLite 的迁移。
-    pub fn import_accounts(&self, cfg: &AccountsConfig) -> anyhow::Result<usize> {
+    /// 幂等导入 accounts.yaml（组 + 账号，已有行不覆盖），对 YAML 中省略 `max_concurrency`
+    /// 的 Codex 账号按调用方传入的有效默认并发补齐；同时强制启用中 Codex 代理与活跃 `refresh_token` 唯一性。
+    pub fn import_accounts_with_codex_default(
+        &self,
+        cfg: &AccountsConfig,
+        codex_default_max_concurrency: usize,
+    ) -> anyhow::Result<usize> {
+        let mut resolved_cfg = cfg.clone();
+        resolved_cfg.apply_codex_default_max_concurrency(codex_default_max_concurrency);
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut inserted = 0usize;
-        for (gname, group) in &cfg.groups {
+        for (gname, group) in &resolved_cfg.groups {
             tx.execute("INSERT OR IGNORE INTO groups (name) VALUES (?1)", [gname])?;
             for acc in &group.accounts {
                 let provider = if acc.provider.is_empty() {
@@ -1624,20 +4809,56 @@ impl SqliteStore {
                 } else {
                     acc.provider.as_str()
                 };
-                let extra_json = serde_json::to_string(&acc.extra)?;
-                inserted += tx.execute(
-                    "INSERT OR IGNORE INTO accounts \
-                     (account_id, group_name, provider, max_concurrency, disabled, extra) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![
-                        acc.account_id,
-                        gname,
-                        provider,
-                        acc.max_concurrency.max(1) as i64,
-                        acc.disabled as i64,
-                        extra_json,
-                    ],
+                let extra_json = normalize_extra_credentials_json(
+                    provider,
+                    &serde_json::to_string(&acc.extra)?,
                 )?;
+                let exists: bool = tx
+                    .prepare_cached("SELECT 1 FROM accounts WHERE account_id = ?1")?
+                    .exists([acc.account_id.as_str()])?;
+                if !exists {
+                    let proxy_key =
+                        codex_proxy_key_from_extra_json(provider, acc.disabled, &extra_json);
+                    if provider.eq_ignore_ascii_case("codex") && !acc.disabled {
+                        if let Some(ref key) = proxy_key {
+                            if let Some(owner) =
+                                Self::find_codex_proxy_conflict_in_tx(&tx, key, None)?
+                            {
+                                anyhow::bail!(
+                                    "accounts.yaml 导入失败：Codex 账号 {} 代理 {} 已被启用中的账号 {} 占用",
+                                    acc.account_id,
+                                    key,
+                                    owner
+                                );
+                            }
+                        }
+                        if let Some(rt) = refresh_token_from_extra_json(&extra_json) {
+                            if let Some(owner) = Self::find_active_refresh_token_owner_in_tx(
+                                &tx, "codex", &rt, None,
+                            )? {
+                                anyhow::bail!(
+                                    "accounts.yaml 导入失败：Codex 账号 {} 的 refresh_token 与启用中的账号 {} 重复",
+                                    acc.account_id,
+                                    owner
+                                );
+                            }
+                        }
+                    }
+                    inserted += tx.execute(
+                        "INSERT INTO accounts \
+                         (account_id, group_name, provider, max_concurrency, disabled, extra, codex_proxy_key) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            acc.account_id,
+                            gname,
+                            provider,
+                            acc.max_concurrency.max(1) as i64,
+                            acc.disabled as i64,
+                            extra_json,
+                            proxy_key,
+                        ],
+                    )?;
+                }
                 // 与 create_account 同理:没有成员边的号对所有客户不可见。
                 tx.execute(
                     "INSERT OR IGNORE INTO account_groups (account_id, group_name, priority) \
@@ -1650,7 +4871,22 @@ impl SqliteStore {
         Ok(inserted)
     }
 
+    /// 幂等导入 accounts.yaml(组 + 账号,已有行不覆盖——
+    /// DB 是事实源,yaml 只做首次播种,绝不回滚已 roll 的 token);
+    /// 启用中 Codex 账号同样受 `codex_proxy_key` 与活跃 `refresh_token` 唯一性约束。
+    /// 返回本次新插入的账号数。worker 启动时调用,完成 yaml → SQLite 的迁移。
+    pub fn import_accounts(&self, cfg: &AccountsConfig) -> anyhow::Result<usize> {
+        self.import_accounts_with_codex_default(cfg, 1)
+    }
+
     // ───────── 用量统计查询(admin 看板;按 [`UsageFilter`] 时间窗 + key 筛选) ─────────
+
+    // 账号 provider 决定 usage 语义,不按模型名猜测。已删除账号可由仍在 DARIO 组的
+    // 客户 Key 识别;其余缺元信息的存量行保留原来的 Kiro 解释。
+    const USAGE_REPORT_SOURCE: &str = "(SELECT u.*, COALESCE(a.provider, CASE WHEN k.group_name = 'DARIO' COLLATE NOCASE \
+        THEN 'claude-dario' ELSE 'kiro' END) AS usage_provider FROM usage_records u \
+        LEFT JOIN accounts a ON a.account_id = u.account_id \
+        LEFT JOIN api_keys k ON k.key = u.client_key_id)";
 
     /// 把筛选条件编译成 SQL WHERE 子句 + 位置参数(?1=since, ?2=until, ?3=key 可选)。
     fn filter_where(f: &UsageFilter) -> (String, Vec<Value>) {
@@ -1671,8 +4907,10 @@ impl SqliteStore {
         let sql = format!(
             "SELECT COUNT(*), COALESCE(SUM(success),0), COALESCE(SUM(input_tokens),0), \
              COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), \
-             COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(real_cache_read_tokens),0), \
-             COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) FROM usage_records WHERE {where_}"
+             COALESCE(SUM(cache_creation_tokens),0), \
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) FROM {} WHERE {where_}",
+            Self::USAGE_REPORT_SOURCE
         );
         let conn = self.stats_conn.lock();
         let s = conn.query_row(&sql, rusqlite::params_from_iter(params), |r| {
@@ -1690,20 +4928,93 @@ impl SqliteStore {
         Ok(s)
     }
 
-    /// 按模型聚合(请求数降序,按筛选)。
+    /// 先按模型/provider/上下文价档折算,再合并同模型。混合渠道不会互减缓存,
+    /// Haiku 5.5 的档位按每笔完整上下文判断,不按累计 token 数判断。
     pub fn usage_by_model(&self, filter: &UsageFilter) -> anyhow::Result<Vec<UsageByModel>> {
-        let (where_, params) = Self::filter_where(filter);
+        self.usage_by_model_with_prices(filter, None, &Default::default())
+    }
+
+    pub fn usage_by_model_with_prices(
+        &self,
+        filter: &UsageFilter,
+        account: Option<&str>,
+        codex_prices: &std::collections::BTreeMap<String, gw_core::config::CodexPriceSpec>,
+    ) -> anyhow::Result<Vec<UsageByModel>> {
+        self.usage_by_model_with_prices_inner(filter, account, LaneFilter::All, codex_prices)
+    }
+
+    pub(crate) fn usage_by_model_with_prices_inner(
+        &self,
+        filter: &UsageFilter,
+        account: Option<&str>,
+        lane_filter: LaneFilter<'_>,
+        codex_prices: &std::collections::BTreeMap<String, gw_core::config::CodexPriceSpec>,
+    ) -> anyhow::Result<Vec<UsageByModel>> {
+        let mut models: HashMap<String, UsageByModel> = HashMap::new();
+        for (since, until) in price_segments(
+            filter.since_unix.unwrap_or(0),
+            filter.until_unix.unwrap_or(i64::MAX),
+        ) {
+            let segment = UsageFilter { since_unix: Some(since), until_unix: Some(until), ..filter.clone() };
+            let (mut where_, mut params) = Self::filter_where(&segment);
+            if let Some(id) = account {
+                params.push(Value::Text(id.to_owned()));
+                where_.push_str(&format!(" AND account_id = ?{}", params.len()));
+            }
+            match lane_filter {
+                LaneFilter::All => {}
+                LaneFilter::Include(lane) => {
+                    params.push(Value::Text(lane.to_owned()));
+                    where_.push_str(&format!(" AND lane = ?{}", params.len()));
+                }
+                LaneFilter::Exclude(lane) => {
+                    params.push(Value::Text(lane.to_owned()));
+                    where_.push_str(&format!(" AND lane != ?{}", params.len()));
+                }
+            }
+            for row in self.priced_usage_rows(&where_, params, since, codex_prices)? {
+                match models.get_mut(&row.model) {
+                    Some(total) => total.add_priced(&row),
+                    None => {
+                        models.insert(row.model.clone(), row);
+                    }
+                }
+            }
+        }
+        let mut models: Vec<_> = models.into_values().collect();
+        models.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.model.cmp(&b.model)));
+        Ok(models)
+    }
+
+    fn priced_usage_rows(
+        &self,
+        where_: &str,
+        params: Vec<Value>,
+        at: i64,
+        codex_prices: &std::collections::BTreeMap<String, gw_core::config::CodexPriceSpec>,
+    ) -> anyhow::Result<Vec<UsageByModel>> {
         let sql = format!(
             "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
-             COALESCE(SUM(real_cache_read_tokens),0), COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
-             FROM usage_records WHERE {where_} GROUP BY model ORDER BY COUNT(*) DESC"
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0), usage_provider, \
+             CASE WHEN usage_provider = 'claude-dario' AND model LIKE 'claude-haiku-5-5%' \
+                 AND input_tokens + cache_read_tokens + cache_creation_tokens > 100000 THEN 1 \
+                 WHEN usage_provider = 'codex' AND input_tokens > 272000 THEN 1 ELSE 0 END AS long_context, \
+             CASE WHEN usage_provider = 'codex' AND lower(service_tier) IN ('priority', 'fast') THEN 'priority' \
+                 WHEN usage_provider = 'codex' AND lower(service_tier) = 'flex' THEN 'flex' \
+                 ELSE '' END AS pricing_tier \
+             FROM {} WHERE {where_} GROUP BY model, usage_provider, long_context, pricing_tier",
+            Self::USAGE_REPORT_SOURCE
         );
         let conn = self.stats_conn.lock();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
-                Ok(UsageByModel {
+                let provider: String = r.get(8)?;
+                let long_context: bool = r.get(9)?;
+                let pricing_tier: String = r.get(10)?;
+                let mut row = UsageByModel {
                     model: r.get(0)?,
                     requests: r.get::<_, i64>(1)? as u64,
                     input_tokens: r.get::<_, i64>(2)? as u64,
@@ -1712,7 +5023,42 @@ impl SqliteStore {
                     cache_creation_tokens: r.get::<_, i64>(5)? as u64,
                     real_cache_read_tokens: r.get::<_, i64>(6)? as u64,
                     metering_credit: r.get::<_, f64>(7)?,
-                })
+                    ..Default::default()
+                };
+                let price = if provider == "claude-dario" {
+                    row.billed_input_tokens = row.input_tokens;
+                    row.real_input_tokens = row.input_tokens;
+                    row.anthropic_requests = row.requests;
+                    anthropic_price_for(&row.model, long_context)
+                } else {
+                    row.billed_input_tokens = row.input_tokens.saturating_sub(row.cache_read_tokens);
+                    row.real_input_tokens = row.input_tokens.saturating_sub(row.real_cache_read_tokens);
+                    if provider == "codex" {
+                        codex_prices
+                            .get(&row.model)
+                            .map(|p| codex_price_for_tier(p, long_context, &pricing_tier))
+                    } else {
+                        price_at(&row.model, at)
+                    }
+                };
+                if let Some(price) = price {
+                    row.priced = true;
+                    row.cost_billed_usd = price.cost_usd(
+                        row.billed_input_tokens,
+                        row.output_tokens,
+                        row.cache_read_tokens,
+                        row.cache_creation_tokens,
+                    );
+                    row.cost_real_usd = price.cost_usd(
+                        row.real_input_tokens,
+                        row.output_tokens,
+                        row.real_cache_read_tokens,
+                        row.cache_creation_tokens,
+                    );
+                } else {
+                    row.unpriced_requests = row.requests;
+                }
+                Ok(row)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -1731,17 +5077,53 @@ impl SqliteStore {
         until: i64,
         long_input_above: u64,
     ) -> anyhow::Result<Vec<(bool, UsageByModel)>> {
+        self.usage_by_model_for_account_with_lane(
+            account_id,
+            since,
+            until,
+            long_input_above,
+            LaneFilter::All,
+        )
+    }
+
+    /// 按账号和可选通道（`lane`）聚合时间窗内的模型用量（区分长/短上下文桶）。
+    pub fn usage_by_model_for_account_with_lane(
+        &self,
+        account_id: &str,
+        since: i64,
+        until: i64,
+        long_input_above: u64,
+        lane_filter: LaneFilter<'_>,
+    ) -> anyhow::Result<Vec<(bool, UsageByModel)>> {
         let conn = self.stats_conn.lock();
-        let mut stmt = conn.prepare_cached(
+        let threshold = i64::try_from(long_input_above).unwrap_or(i64::MAX);
+        let mut params: Vec<Value> = vec![
+            Value::Text(account_id.to_owned()),
+            Value::Integer(since),
+            Value::Integer(until),
+            Value::Integer(threshold),
+        ];
+        let lane_clause = match lane_filter {
+            LaneFilter::All => "",
+            LaneFilter::Include(lane) => {
+                params.push(Value::Text(lane.to_owned()));
+                " AND lane = ?5"
+            }
+            LaneFilter::Exclude(lane) => {
+                params.push(Value::Text(lane.to_owned()));
+                " AND lane != ?5"
+            }
+        };
+        let sql = format!(
             "SELECT model, input_tokens > ?4, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
              COALESCE(SUM(real_cache_read_tokens),0), COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
-             FROM usage_records WHERE account_id = ?1 AND created_at >= ?2 AND created_at < ?3 \
-             GROUP BY model, input_tokens > ?4",
-        )?;
-        let threshold = i64::try_from(long_input_above).unwrap_or(i64::MAX);
+             FROM usage_records WHERE account_id = ?1 AND created_at >= ?2 AND created_at < ?3{lane_clause} \
+             GROUP BY model, input_tokens > ?4"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params![account_id, since, until, threshold], |r| {
+            .query_map(rusqlite::params_from_iter(params), |r| {
                 Ok((
                     r.get::<_, i64>(1)? != 0,
                     UsageByModel {
@@ -1753,6 +5135,7 @@ impl SqliteStore {
                         cache_creation_tokens: r.get::<_, i64>(6)? as u64,
                         real_cache_read_tokens: r.get::<_, i64>(7)? as u64,
                         metering_credit: r.get::<_, f64>(8)?,
+                        ..Default::default()
                     },
                 ))
             })?
@@ -1767,8 +5150,10 @@ impl SqliteStore {
             "SELECT client_key_id, COUNT(*), COALESCE(SUM(success),0), \
              COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
-             COALESCE(SUM(real_cache_read_tokens),0), COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
-             FROM usage_records WHERE {where_} GROUP BY client_key_id ORDER BY COUNT(*) DESC"
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
+             FROM {} WHERE {where_} GROUP BY client_key_id ORDER BY COUNT(*) DESC",
+            Self::USAGE_REPORT_SOURCE
         );
         let conn = self.stats_conn.lock();
         let mut stmt = conn.prepare(&sql)?;
@@ -1788,21 +5173,6 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }
-
-    /// `since`(unix 秒)以来**成功**服务过请求的账号集合。出口均衡用它判断「正在干活的号」:
-    /// 库里没禁用的号大量是降级 FREE / 额度跑干的僵尸号,只看 `disabled` 会把它们当成
-    /// 出口占位(2026-11-17:老出口每个挂 ~150 个僵尸号,新号全挤到最新加入的出口)。
-    /// 走 `idx_usage_created` 只扫窗口内的行。
-    pub fn accounts_served_since(&self, since: i64) -> anyhow::Result<HashSet<String>> {
-        let conn = self.stats_conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT account_id FROM usage_records WHERE created_at >= ?1 AND success = 1",
-        )?;
-        let ids = stmt
-            .query_map([since], |r| r.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        Ok(ids)
     }
 
     /// 按上游账号聚合(积分降序,按筛选)—— 每个号消耗了多少积分。
@@ -1909,8 +5279,8 @@ impl UsageSink for SqliteStore {
             "INSERT INTO usage_records \
              (client_key_id, account_id, model, input_tokens, output_tokens, \
               cache_read_tokens, cache_creation_tokens, real_cache_read_tokens, \
-              metering_credit, success, end_user) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              metering_credit, success, end_user, lane, service_tier) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 usage.client_key_id,
                 usage.account_id,
@@ -1924,6 +5294,8 @@ impl UsageSink for SqliteStore {
                 usage.metering_credit.max(0.0),
                 usage.success as i64,
                 usage.end_user,
+                usage.lane,
+                usage.service_tier,
             ],
         )?;
         // 限额计量:把本次消耗累加到 key 的 used_tokens(v1 口径 = input+output;
@@ -2035,6 +5407,59 @@ mod tests {
             assert_eq!(extra["round"], 100);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 审查 S4 回归:管理端只换 refresh_token(Merge,不带 access_token)时,非 3P 号保留现有
+    /// access_token / expires_at(同 main);只有独立 google-plan 号(DPoP 绑定 AT 换根即作废)清空。
+    /// 审查 S5 回归:默认(Kiro)域的熔断状态/恢复键 JSON 损坏时,管理员恢复照常覆盖写入(同 main);
+    /// GooglePlan 域保持 fail-closed。
+    #[test]
+    fn kiro_pool_breaker_reset_overwrites_corrupt_settings() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let d = PoolBreakerScope::Default;
+        store.upsert_kv(d.state_key(), "{corrupt").unwrap();
+        store.upsert_kv(d.reset_key(), "not json").unwrap();
+        store.reset_pool_breaker(d, 1_000).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&store.get_kv(d.reset_key()).unwrap().unwrap()).unwrap();
+        assert_eq!(v["reset_at"], 1_000);
+        assert!(store.pool_breaker_version(d).is_ok());
+
+        let g = PoolBreakerScope::GooglePlan;
+        store.upsert_kv(g.state_key(), "{corrupt").unwrap();
+        assert!(store.reset_pool_breaker(g, 1_000).is_err(), "3P 域仍 fail-closed");
+    }
+
+    #[test]
+    fn admin_rt_rotation_keeps_access_token_except_for_google_plan() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (id, provider) in [("k", "kiro"), ("g", "agy"), ("d", "claude-dario"), ("gp", "google-plan")] {
+            let extra = if provider == "google-plan" {
+                r#"{"access_token":"at-old","expires_at":"2099-01-01T00:00:00Z","refresh_token":"rt-old","dpop_key":"dk-1"}"#
+            } else {
+                r#"{"access_token":"at-old","expires_at":"2099-01-01T00:00:00Z","refresh_token":"rt-old"}"#
+            };
+            store.create_account(id, "G0", provider, 1, extra).unwrap();
+            let patch = AccountPatch {
+                extra: Some(r#"{"refresh_token":"rt-new"}"#.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                store.update_account_from_admin(id, &patch, AccountExtraEdit::Merge).unwrap(),
+                UpdateAccountOutcome::Ok,
+                "{provider}"
+            );
+            let row = store.get_account(id).unwrap().unwrap();
+            let after: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+            assert_eq!(after["refresh_token"], "rt-new", "{provider}");
+            if provider == "google-plan" {
+                assert!(after.get("access_token").is_none(), "google-plan 换根凭据清旧 AT");
+                assert!(after.get("expires_at").is_none());
+            } else {
+                assert_eq!(after["access_token"], "at-old", "{provider}: 改 RT 保留 AT");
+                assert_eq!(after["expires_at"], "2099-01-01T00:00:00Z", "{provider}");
+            }
+        }
     }
 
     #[test]
@@ -2207,8 +5632,10 @@ mod tests {
             .record(UsageRecord {
                 client_key_id: "sk-cust".into(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: "acct-7".into(),
                 model: "claude-sonnet-4-5".into(),
+                service_tier: String::new(),
                 input_tokens: 1200,
                 output_tokens: 345,
                 cache_read_tokens: 900,
@@ -2265,8 +5692,10 @@ mod tests {
                 .record(UsageRecord {
                     client_key_id: "sk-cust".into(),
                     end_user: String::new(),
+                    lane: String::new(),
                     account_id: "a".into(),
                     model: "claude-opus-4-8".into(),
+                    service_tier: String::new(),
                     input_tokens: 10,
                     output_tokens: 5,
                     cache_read_tokens: cr,
@@ -2301,8 +5730,10 @@ mod tests {
             .record(UsageRecord {
                 client_key_id: String::new(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: "a".into(),
                 model: "m".into(),
+                service_tier: String::new(),
                 input_tokens: 1,
                 output_tokens: 1,
                 cache_read_tokens: 0,
@@ -2324,8 +5755,10 @@ mod tests {
             .record(UsageRecord {
                 client_key_id: String::new(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: "acct-fail".into(),
                 model: "m".into(),
+                service_tier: String::new(),
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_read_tokens: 0,
@@ -2353,8 +5786,10 @@ mod tests {
             .record(UsageRecord {
                 client_key_id: key.into(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: "a".into(),
                 model: model.into(),
+                service_tier: String::new(),
                 input_tokens: inp,
                 output_tokens: out,
                 cache_read_tokens: 0,
@@ -2421,8 +5856,10 @@ mod tests {
                 .record(UsageRecord {
                     client_key_id: "k".into(),
                     end_user: String::new(),
+                    lane: String::new(),
                     account_id: acct.into(),
                     model: model.into(),
+                    service_tier: String::new(),
                     input_tokens: input,
                     output_tokens: 1,
                     cache_read_tokens: 0,
@@ -2449,6 +5886,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_prices_dario_and_kiro_separately_before_merging_models() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_api_key("dario-key", None, Some("DARIO")).unwrap();
+        store.conn.lock().execute_batch(
+            "INSERT INTO accounts (account_id,group_name,provider) VALUES
+             ('dario','custom-claude-group','claude-dario'),('kiro','G0','kiro');"
+        ).unwrap();
+        for (account, input, cache_read, cache_write, credit) in [
+            ("dario", 2, 100_000, 10_000, 0.0),
+            ("kiro", 1000, 800, 0, 1.0),
+            ("deleted-dario", 2, 100_000, 10_000, 0.0),
+        ] {
+            store.record(UsageRecord {
+                client_key_id: "dario-key".into(),
+                end_user: String::new(),
+                lane: String::new(),
+                account_id: account.into(),
+                model: "claude-opus-5-5".into(),
+                service_tier: String::new(),
+                input_tokens: input,
+                output_tokens: 100,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_write,
+                real_cache_read_tokens: 0,
+                metering_credit: credit,
+                success: true,
+            }).await.unwrap();
+        }
+        let filter = UsageFilter { client_key_id: Some("dario-key".into()), ..Default::default() };
+        let rows = store.usage_by_model(&filter).unwrap();
+        assert_eq!(rows.len(), 1, "同模型在混合 provider 下仍合并为一行");
+        let row = &rows[0];
+        assert_eq!(row.requests, 3);
+        assert_eq!(row.anthropic_requests, 2);
+        assert_eq!(row.billed_input_tokens, 204);
+        assert_eq!(row.real_input_tokens, 1004);
+        assert_eq!(row.real_cache_read_tokens, 200_000);
+        assert!((row.cost_billed_usd - (0.072008 * 2.0 + 0.0039)).abs() < 1e-9);
+        assert!((row.cost_real_usd - (0.072008 * 2.0 + 0.0075)).abs() < 1e-9);
+        assert!(row.priced);
+        assert_eq!(store.usage_summary(&filter).unwrap().real_cache_read_tokens, 200_000);
+        assert_eq!(store.usage_by_key(&filter).unwrap()[0].real_cache_read_tokens, 200_000);
+        let raw: (i64, i64) = store.conn.lock().query_row(
+            "SELECT input_tokens,real_cache_read_tokens FROM usage_records WHERE account_id='dario'", [],
+            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(raw, (2, 0), "历史原始用量不回写");
+        let empty = UsageFilter { until_unix: Some(1), ..Default::default() };
+        assert!(store.usage_by_model(&empty).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_anthropic_haiku_tier_uses_each_requests_full_context() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.conn.lock().execute_batch("INSERT INTO accounts (account_id,provider) VALUES ('dario','claude-dario');").unwrap();
+        for cache_read in [99_999, 100_000] {
+            store.record(UsageRecord {
+                client_key_id: "key".into(),
+                end_user: String::new(),
+                lane: String::new(),
+                account_id: "dario".into(),
+                model: "claude-haiku-5-5-thinking".into(),
+                service_tier: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: 1,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            }).await.unwrap();
+        }
+        let row = store.usage_by_model(&UsageFilter::default()).unwrap().remove(0);
+        assert_eq!(row.requests, 2);
+        assert!((row.cost_billed_usd - (0.001000115 + 0.005000625)).abs() < 1e-12);
+        assert_eq!(row.cost_billed_usd, row.cost_real_usd);
+        assert_eq!(row.real_cache_read_tokens, 199_999);
+    }
+
+    #[tokio::test]
+    async fn usage_unknown_prices_and_kiro_saturating_cache_remain_visible() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for model in ["claude-sonnet-4-6", "gpt-unknown"] {
+            store.record(UsageRecord {
+                client_key_id: "key".into(),
+                end_user: String::new(),
+                lane: String::new(),
+                account_id: "kiro".into(),
+                model: model.into(),
+                service_tier: String::new(),
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_read_tokens: 999,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            }).await.unwrap();
+        }
+        let rows = store.usage_by_model(&UsageFilter::default()).unwrap();
+        let sonnet = rows.iter().find(|r| r.model == "claude-sonnet-4-6").unwrap();
+        assert_eq!(sonnet.billed_input_tokens, 0);
+        assert!((sonnet.cost_billed_usd - 0.0002997).abs() < 1e-12);
+        let unknown = rows.iter().find(|r| r.model == "gpt-unknown").unwrap();
+        assert!(!unknown.priced);
+        assert_eq!(unknown.cost_billed_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn usage_prices_gemini_by_record_time_and_codex_only_on_its_own_provider() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.conn.lock().execute_batch(
+            "INSERT INTO accounts (account_id, provider) VALUES
+             ('agy','agy'), ('codex','codex'), ('cursor','cursor');"
+        ).unwrap();
+        let promo_end = gw_core::pricing::GEMINI_4_PROMO_END;
+        for (account, model, input, cached, at) in [
+            ("agy", "gemini-4-argon", 1_000_000, 0, promo_end - 1),
+            ("agy", "gemini-4-argon", 1_000_000, 0, promo_end),
+            ("codex", "gpt-test", 272_000, 0, promo_end),
+            ("codex", "gpt-test", 300_000, 100_000, promo_end),
+            ("cursor", "gpt-test", 300_000, 100_000, promo_end),
+        ] {
+            store.conn.lock().execute(
+                "INSERT INTO usage_records (account_id, model, input_tokens, cache_read_tokens, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![account, model, input, cached, at],
+            ).unwrap();
+        }
+        let prices = [("gpt-test".to_owned(), gw_core::config::CodexPriceSpec {
+            input: 2.0, cached_input: 0.1, output: 10.0,
+            long_context: Some(gw_core::config::CodexPriceTier { input: 4.0, cached_input: 0.2, output: 15.0 }),
+            ..Default::default()
+        })].into();
+        let filter = UsageFilter { since_unix: Some(promo_end - 1), until_unix: Some(promo_end + 1), ..Default::default() };
+        let rows = store.usage_by_model_with_prices(&filter, None, &prices).unwrap();
+        let gemini = rows.iter().find(|r| r.model == "gemini-4-argon").unwrap();
+        assert_eq!(gemini.requests, 2);
+        assert_eq!(gemini.cost_real_usd, 6.0);
+        let mixed = rows.iter().find(|r| r.model == "gpt-test").unwrap();
+        assert_eq!(mixed.requests, 3);
+        assert_eq!(mixed.unpriced_requests, 1);
+        assert!(!mixed.priced);
+        let codex = store.usage_by_model_with_prices(&filter, Some("codex"), &prices).unwrap().remove(0);
+        assert_eq!(codex.requests, 2);
+        assert_eq!(codex.real_cache_read_tokens, 100_000);
+        assert_eq!(codex.real_input_tokens, 472_000);
+        assert!((codex.cost_real_usd - 1.364).abs() < 1e-9);
+        assert_eq!(codex.cost_real_usd, mixed.cost_real_usd);
+    }
+
+    #[tokio::test]
     async fn usage_by_key_groups() {
         let store = SqliteStore::open_in_memory().unwrap();
         rec(&store, "k1", "m1", 100, 10, true).await;
@@ -2468,8 +6056,10 @@ mod tests {
             .record(UsageRecord {
                 client_key_id: key.into(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: acct.into(),
                 model: "claude-opus-5-5".into(),
+                service_tier: String::new(),
                 input_tokens: 1000,
                 output_tokens: 10,
                 cache_read_tokens: 800,
@@ -3051,8 +6641,10 @@ groups:
             .record(UsageRecord {
                 client_key_id: String::new(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: "big".into(),
                 model: "m".into(),
+                service_tier: String::new(),
                 input_tokens: u64::MAX,
                 output_tokens: 0,
                 cache_read_tokens: 0,
@@ -3078,6 +6670,7 @@ groups:
         RequestLog {
             client_key_id: "k1".into(),
             end_user: "yapi:u123".into(),
+            lane: String::new(),
             account_id: account.into(),
             model: model.into(),
             stream: true,
@@ -3193,6 +6786,208 @@ groups:
         assert_eq!(d.blobs[0].hash, "only-in-2");
     }
 
+    fn count_blob_refs(store: &SqliteStore) -> i64 {
+        store
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM log_blob_refs", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn blob_hashes(store: &SqliteStore) -> Vec<String> {
+        let conn = store.conn.lock();
+        let mut stmt = conn.prepare("SELECT hash FROM log_blobs ORDER BY hash").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn request_log_dedupes_blobs_within_one_log() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // client 与 upstream 各带同一张图:首个(client,有 media_type)生效,同 hash 只入库一次。
+        let mut upstream_copy = mk_blob("hashX");
+        upstream_copy.media_type = String::new();
+        let mut log = mk_log("a", "opus", true);
+        log.blobs = vec![mk_blob("hashX"), upstream_copy, mk_blob("hashY"), mk_blob("hashX")];
+        store.insert_request_log(&log, 2000).unwrap();
+
+        assert_eq!(store.count_log_blobs(), 2);
+        assert_eq!(count_blob_refs(&store), 2);
+        let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+        let mut d = store.get_request_log(rows[0].id).unwrap().unwrap();
+        d.blobs.sort_by(|a, b| a.hash.cmp(&b.hash));
+        assert_eq!(d.blobs.len(), 2);
+        assert_eq!(d.blobs[0].hash, "hashX");
+        assert_eq!(d.blobs[0].media_type, "image/png", "首次出现的 media_type 生效");
+        assert_eq!(d.blobs[0].data, "data-of-hashX");
+        assert_eq!(d.blobs[1].hash, "hashY");
+    }
+
+    #[test]
+    fn insert_log_blob_skips_existing_hash() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let conn = store.conn.lock();
+        assert!(SqliteStore::insert_log_blob(&conn, &mk_blob("h")).unwrap(), "新 hash 写入");
+        let mut again = mk_blob("h");
+        again.data = "different-data-must-not-be-written".into();
+        again.media_type = "image/jpeg".into();
+        assert!(!SqliteStore::insert_log_blob(&conn, &again).unwrap(), "已存在的 hash 不再写");
+        let (data, mt): (String, String) = conn
+            .query_row("SELECT data, media_type FROM log_blobs WHERE hash='h'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(data, "data-of-h");
+        assert_eq!(mt, "image/png");
+    }
+
+    #[test]
+    fn request_log_trim_gc_removes_only_unreferenced_blobs() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut l1 = mk_log("a", "opus", true);
+        l1.blobs = vec![mk_blob("shared"), mk_blob("only1")];
+        store.insert_request_log(&l1, 2).unwrap();
+        let mut l2 = mk_log("b", "opus", true);
+        l2.blobs = vec![mk_blob("shared")];
+        store.insert_request_log(&l2, 2).unwrap();
+        let mut l3 = mk_log("c", "opus", true);
+        l3.blobs = vec![mk_blob("only3")];
+        store.insert_request_log(&l3, 2).unwrap(); // 裁掉 l1:only1 孤儿,shared 仍被 l2 引用
+        assert_eq!(blob_hashes(&store), vec!["only3", "shared"]);
+
+        store.insert_request_log(&mk_log("d", "opus", true), 2).unwrap(); // 裁掉 l2
+        assert_eq!(blob_hashes(&store), vec!["only3"]);
+        assert_eq!(count_blob_refs(&store), 1);
+        let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let d3 = store.get_request_log(rows[1].id).unwrap().unwrap();
+        assert_eq!(d3.blobs.len(), 1);
+        assert_eq!(d3.blobs[0].data, "data-of-only3");
+    }
+
+    #[test]
+    fn request_log_full_blob_sweep_runs_periodically_not_every_trim() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for i in 0..3 {
+            store.insert_request_log(&mk_log(&format!("a{i}"), "m", true), 1).unwrap();
+        }
+        // 不经裁剪路径的孤儿(如旧版本遗留):日常裁剪只看被裁日志的 hash,不碰它。
+        store
+            .conn
+            .lock()
+            .execute("INSERT INTO log_blobs (hash, data) VALUES ('stray', 'x')", [])
+            .unwrap();
+        store.insert_request_log(&mk_log("b", "m", true), 1).unwrap();
+        assert_eq!(blob_hashes(&store), vec!["stray"]);
+        // 到节拍则全量扫一遍。
+        store.log_trims.store(LOG_BLOB_FULL_GC_EVERY, Ordering::Relaxed);
+        store.insert_request_log(&mk_log("c", "m", true), 1).unwrap();
+        assert!(blob_hashes(&store).is_empty());
+    }
+
+    #[test]
+    fn gzip_log_json_matches_serialized_text() {
+        let v = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "中文 😀 \"quoted\" \\ \n\t\u{1}"}],
+            "n": [1, -2, 3.5, 1e300, 0.1],
+            "big": "x".repeat(300_000),
+            "nested": {"null": null, "t": true, "empty": {}, "arr": []},
+        });
+        let text = serde_json::to_string(&v).unwrap();
+        let gz = gzip_log_json(&v, usize::MAX).unwrap();
+        assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        assert_eq!(ungzip_text(gz), text);
+        // 恰好等于上限仍流式;超一字节交还调用方走截断路径。
+        assert_eq!(ungzip_text(gzip_log_json(&v, text.len()).unwrap()), text);
+        assert!(gzip_log_json(&v, text.len() - 1).is_none());
+        assert_eq!(
+            ungzip_text(gzip_log_json(&serde_json::Value::Null, 16).unwrap()),
+            "null"
+        );
+    }
+
+    #[test]
+    fn old_schema_request_log_db_upgrades_and_gcs() {
+        let path = std::env::temp_dir().join(format!(
+            "gw-store-oldlog-test-{}.db",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+        {
+            // 旧版库:无 response_payload/真命中列、无 idx_blobref_hash、报文是明文 TEXT,
+            // 并带一个遗留孤儿 blob。
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE request_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                    client_key_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '', stream INTEGER NOT NULL DEFAULT 0,
+                    success INTEGER NOT NULL DEFAULT 1, status_code INTEGER, error_kind TEXT,
+                    duration_ms INTEGER, ttfb_ms INTEGER,
+                    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    reported_tokens INTEGER NOT NULL DEFAULT 0,
+                    client_payload TEXT NOT NULL DEFAULT '', kiro_payload TEXT NOT NULL DEFAULT '');
+                 CREATE TABLE log_blobs (hash TEXT PRIMARY KEY, media_type TEXT NOT NULL DEFAULT '',
+                    data TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
+                 CREATE TABLE log_blob_refs (log_id INTEGER NOT NULL, hash TEXT NOT NULL,
+                    PRIMARY KEY (log_id, hash));
+                 INSERT INTO request_logs (account_id, model, client_payload, kiro_payload)
+                    VALUES ('old1', 'm', '{\"legacy\":1}', 'k1'), ('old2', 'm', '{\"legacy\":2}', 'k2');
+                 INSERT INTO log_blobs (hash, media_type, data, bytes) VALUES
+                    ('legacy-shared', 'image/png', 'LS', 2), ('legacy-only1', '', 'L1', 2),
+                    ('legacy-orphan', '', 'LO', 2);
+                 INSERT INTO log_blob_refs (log_id, hash) VALUES
+                    (1, 'legacy-shared'), (1, 'legacy-only1'), (2, 'legacy-shared');",
+            )
+            .unwrap();
+        }
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let has_idx: i64 = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_blobref_hash'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_idx, 1, "旧库打开即补 refs(hash) 索引");
+            let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+            assert_eq!(rows.len(), 2);
+            let old2 = store.get_request_log(rows[0].id).unwrap().unwrap();
+            assert_eq!(old2.client_payload, "{\"legacy\":2}");
+            assert_eq!(old2.response_payload, "");
+            assert_eq!(old2.blobs.len(), 1);
+
+            // cap=2 裁掉 old1:legacy-only1 由定向 GC 清掉,遗留孤儿由本进程首次裁剪的全量扫描清掉,
+            // legacy-shared 仍被 old2 引用。
+            let mut l = mk_log("new", "m", true);
+            l.blobs = vec![mk_blob("legacy-shared"), mk_blob("fresh")];
+            store.insert_request_log(&l, 2).unwrap();
+            assert_eq!(blob_hashes(&store), vec!["fresh", "legacy-shared"]);
+            let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+            assert_eq!(rows.len(), 2);
+            let newest = store.get_request_log(rows[0].id).unwrap().unwrap();
+            assert_eq!(newest.client_payload, l.client_payload);
+            assert_eq!(newest.response_payload, l.response_payload);
+            let shared = newest.blobs.iter().find(|b| b.hash == "legacy-shared").unwrap();
+            assert_eq!(shared.data, "LS", "已有 hash 保留旧数据");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
     #[test]
     fn request_log_payload_gzip_roundtrip_full_text() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -3208,12 +7003,184 @@ groups:
     }
 
     #[test]
+    fn request_log_gzipped_entry_matches_plain_entry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let big_text = "中文长正文 abc 😀 ".repeat(40_000);
+        let mut log = mk_log("a", "opus", true);
+        log.client_payload = format!(r#"{{"messages":[{{"role":"user","content":"{big_text}"}}]}}"#);
+        log.blobs = vec![mk_blob("hashP")];
+        store.insert_request_log(&log, 2000).unwrap();
+
+        let payloads = GzippedLogPayloads {
+            client: gzip_log_payload(log.client_payload.clone()),
+            upstream: gzip_log_payload(log.kiro_payload.clone()),
+            response: gzip_log_payload(log.response_payload.clone()),
+        };
+        let mut meta = log.clone();
+        meta.client_payload = String::new();
+        meta.kiro_payload = String::new();
+        meta.response_payload = String::new();
+        store.insert_request_log_gzipped(&meta, &payloads, 2000).unwrap();
+
+        let rows = store.list_request_logs(&RequestLogFilter::default(), 50).unwrap();
+        assert_eq!(rows.len(), 2);
+        let gz = store.get_request_log(rows[0].id).unwrap().unwrap();
+        let plain = store.get_request_log(rows[1].id).unwrap().unwrap();
+        assert_eq!(gz.client_payload, plain.client_payload);
+        assert_eq!(gz.kiro_payload, plain.kiro_payload);
+        assert_eq!(gz.response_payload, plain.response_payload);
+        assert_eq!(gz.client_payload, log.client_payload);
+        assert_eq!(gz.blobs.len(), 1);
+        assert_eq!(gz.blobs[0].hash, "hashP");
+        assert_eq!(gz.row.model, "opus");
+        assert_eq!(gz.row.reported_tokens, plain.row.reported_tokens);
+        assert_eq!(gz.row.metering_credit, plain.row.metering_credit);
+    }
+
+    #[test]
     fn ungzip_handles_legacy_plaintext_and_gzip() {
         // 旧明文(无 gzip magic)原样返回;gzip 字节正确解压。
         assert_eq!(ungzip_text(b"{\"plain\":true}".to_vec()), "{\"plain\":true}");
         let gz = gzip_text("hello gzip");
         assert!(gz.len() >= 2 && gz[0] == 0x1f && gz[1] == 0x8b, "应是 gzip 字节");
         assert_eq!(ungzip_text(gz), "hello gzip");
+    }
+
+    /// 分块拼回的全文 + 最大块长。
+    fn chunked(p: StoredLogPayload, chunk: usize) -> (String, usize) {
+        let (mut out, mut max) = (Vec::new(), 0);
+        for c in p.into_chunks(chunk) {
+            let c = c.unwrap();
+            max = max.max(c.len());
+            out.extend_from_slice(&c);
+        }
+        (String::from_utf8(out).unwrap(), max)
+    }
+
+    fn chunked_text(p: StoredLogPayload, chunk: usize) -> String {
+        chunked(p, chunk).0
+    }
+
+    #[test]
+    fn request_log_meta_matches_full_detail_without_bodies() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut log = mk_log("a", "opus", true);
+        log.client_payload = format!(r#"{{"messages":"{}"}}"#, "中文 😀 abc ".repeat(30_000));
+        log.response_payload = String::new();
+        log.blobs = vec![mk_blob("hashM")];
+        store.insert_request_log(&log, 2000).unwrap();
+        let id = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap()[0].id;
+
+        let full = store.get_request_log(id).unwrap().unwrap();
+        let meta = store.get_request_log_meta(id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&meta.row).unwrap(), serde_json::to_value(&full.row).unwrap());
+        assert_eq!(meta.payloads.client.bytes, full.client_payload.len() as i64);
+        assert_eq!(meta.payloads.kiro.bytes, full.kiro_payload.len() as i64);
+        assert_eq!(meta.payloads.response.bytes, 0, "空回复的体积为 0");
+        assert!(meta.payloads.client.stored_bytes > 0);
+        assert!(meta.payloads.client.stored_bytes < meta.payloads.client.bytes, "存储的是压缩字节");
+        assert_eq!(
+            meta.blobs,
+            vec![LogBlobMeta { hash: "hashM".into(), media_type: "image/png".into(), bytes: 10 }]
+        );
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(!json.contains("data-of-hashM"), "轻量详情不含媒体正文");
+        assert!(!json.contains("中文"), "轻量详情不含报文正文");
+        assert!(store.get_request_log_meta(999_999).unwrap().is_none());
+    }
+
+    #[test]
+    fn request_log_payload_by_kind_matches_full_detail() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut log = mk_log("a", "opus", true);
+        log.client_payload = "中文长正文 abc 😀 ".repeat(20_000);
+        store.insert_request_log(&log, 2000).unwrap();
+        let id = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap()[0].id;
+        let full = store.get_request_log(id).unwrap().unwrap();
+        for (kind, want) in [
+            (LogPayloadKind::Client, &full.client_payload),
+            (LogPayloadKind::Upstream, &full.kiro_payload),
+            (LogPayloadKind::Response, &full.response_payload),
+        ] {
+            let p = store.get_request_log_payload(id, kind).unwrap().unwrap();
+            assert!(matches!(p, StoredLogPayload::Gzip(_)));
+            assert_eq!(&p.into_text(), want);
+            for chunk in [7, 4096, 64 * 1024, 16 << 20] {
+                let p = store.get_request_log_payload(id, kind).unwrap().unwrap();
+                let (text, max) = chunked(p, chunk);
+                assert_eq!(&text, want, "chunk={chunk}");
+                assert!(max <= chunk, "每块不超过 chunk={chunk}");
+            }
+        }
+        assert!(store.get_request_log_payload(999_999, LogPayloadKind::Client).unwrap().is_none());
+
+        // 一块即一次有界解压:取第一块只产出 chunk 字节。
+        let p = store.get_request_log_payload(id, LogPayloadKind::Client).unwrap().unwrap();
+        let first = p.into_chunks(1024).next().unwrap().unwrap();
+        assert_eq!(first.as_slice(), &full.client_payload.as_bytes()[..1024]);
+        // 空报文不产出任何块。
+        let mut empty = mk_log("a", "opus", true);
+        empty.response_payload = String::new();
+        store.insert_request_log(&empty, 2000).unwrap();
+        let id2 = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap()[0].id;
+        let p = store.get_request_log_payload(id2, LogPayloadKind::Response).unwrap().unwrap();
+        assert_eq!(p.into_chunks(1024).count(), 0);
+    }
+
+    #[test]
+    fn request_log_payload_legacy_plain_and_corrupt_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.insert_request_log(&mk_log("a", "opus", true), 2000).unwrap();
+        let id = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap()[0].id;
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE request_logs SET client_payload = '旧明文行 abc', \
+                 kiro_payload = x'1f8b0800deadbeef00000000000000000000ffff', \
+                 response_payload = x'1f8b0800deadbeef00000000000000000000000000' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let full = store.get_request_log(id).unwrap().unwrap();
+        let meta = store.get_request_log_meta(id).unwrap().unwrap();
+        assert_eq!(full.client_payload, "旧明文行 abc");
+        assert_eq!(meta.payloads.client.bytes, full.client_payload.len() as i64, "明文行按 UTF-8 字节计");
+        assert_eq!(meta.payloads.client.stored_bytes, meta.payloads.client.bytes);
+        // ISIZE==0 但压缩字节 > 20 的损坏 gzip:不得伪装成 0 字节空报文,退回非零存储体积。
+        assert_eq!(meta.payloads.response.stored_bytes, 21);
+        assert_eq!(meta.payloads.response.bytes, 21, "损坏 gzip(ISIZE==0, len>20)不得报 0");
+
+        let p = store.get_request_log_payload(id, LogPayloadKind::Client).unwrap().unwrap();
+        assert!(matches!(p, StoredLogPayload::Plain(_)));
+        assert_eq!(chunked_text(p, 4), full.client_payload);
+        // 损坏的 gzip:旧全文还原(`into_text`)保留 lossy 兼容兜底,新分块接口(`into_chunks`)显式报 Err。
+        let p = store.get_request_log_payload(id, LogPayloadKind::Upstream).unwrap().unwrap();
+        assert_eq!(p.into_text(), full.kiro_payload);
+        let p = store.get_request_log_payload(id, LogPayloadKind::Upstream).unwrap().unwrap();
+        assert!(p.into_chunks(4).next().unwrap().is_err(), "损坏 gzip 首块应显式返回 Err");
+        let p = store.get_request_log_payload(id, LogPayloadKind::Response).unwrap().unwrap();
+        assert!(p.into_chunks(64).next().unwrap().is_err(), "ISIZE==0 的损坏 gzip 首块应显式返回 Err");
+    }
+
+    #[test]
+    fn request_log_blob_only_served_for_owning_log() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut l1 = mk_log("a", "opus", true);
+        l1.blobs = vec![mk_blob("hashX"), mk_blob("hashY")];
+        store.insert_request_log(&l1, 2000).unwrap();
+        let mut l2 = mk_log("b", "opus", true);
+        l2.blobs = vec![mk_blob("hashX")];
+        store.insert_request_log(&l2, 2000).unwrap();
+        let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+        let (id_l2, id_l1) = (rows[0].id, rows[1].id);
+
+        let y = store.get_request_log_blob(id_l1, "hashY").unwrap().expect("l1 引用了 hashY");
+        assert_eq!((y.data.as_str(), y.media_type.as_str(), y.bytes), ("data-of-hashY", "image/png", 10));
+        assert!(store.get_request_log_blob(id_l2, "hashX").unwrap().is_some());
+        assert!(store.get_request_log_blob(id_l2, "hashY").unwrap().is_none(), "别的日志的 blob 不给");
+        assert!(store.get_request_log_blob(999_999, "hashX").unwrap().is_none());
+        assert!(store.get_request_log_blob(id_l1, "nope").unwrap().is_none());
     }
 
     #[test]
@@ -3307,7 +7274,7 @@ groups:
     /// 且 groups 元数据原样保留。生产库是老库,这条挂了就等于上线即炸。
     #[test]
     fn schema_upgrade_creates_membership_table_on_legacy_db() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE groups (name TEXT PRIMARY KEY, color TEXT NOT NULL DEFAULT '', \
              note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
@@ -3320,7 +7287,7 @@ groups:
              VALUES ('power', 'G0', '{\"priority\":0}'), ('promax', 'G0', '{\"priority\":100}');",
         )
         .unwrap();
-        SqliteStore::setup_schema(&conn).unwrap();
+        SqliteStore::setup_schema(&mut conn).unwrap();
         let color: String = conn
             .query_row("SELECT color FROM groups WHERE name='G0'", [], |r| r.get(0))
             .unwrap();
@@ -3345,7 +7312,7 @@ groups:
     /// 新写入带上终端用户。生产库是老库,这条挂了就等于上线即炸。
     #[tokio::test]
     async fn schema_upgrade_adds_end_user_columns_on_legacy_db() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE usage_records (id INTEGER PRIMARY KEY, client_key_id TEXT NOT NULL DEFAULT '', \
              account_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', \
@@ -3364,8 +7331,8 @@ groups:
              INSERT INTO request_logs (client_key_id) VALUES ('sk-old');",
         )
         .unwrap();
-        SqliteStore::setup_schema(&conn).unwrap();
-        SqliteStore::setup_schema(&conn).unwrap();
+        SqliteStore::setup_schema(&mut conn).unwrap();
+        SqliteStore::setup_schema(&mut conn).unwrap();
         for table in ["usage_records", "request_logs"] {
             let v: String = conn
                 .query_row(&format!("SELECT end_user FROM {table} WHERE client_key_id='sk-old'"), [], |r| r.get(0))
@@ -3379,8 +7346,10 @@ groups:
             .record(UsageRecord {
                 client_key_id: "sk-shared".into(),
                 end_user: "yapi:u123".into(),
+                lane: String::new(),
                 account_id: "a".into(),
                 model: "m".into(),
+                service_tier: String::new(),
                 input_tokens: 1,
                 output_tokens: 1,
                 cache_read_tokens: 0,
@@ -3397,6 +7366,547 @@ groups:
             .query_row("SELECT end_user FROM usage_records WHERE client_key_id='sk-shared'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, "yapi:u123");
+
+        // 校验旧表热升级也补齐了 Codex 诊断 5 列（reasoning_output_tokens 允许 NULL 区分缺失与 0）
+        let (reasoning, sb, engaged, reasons, tier): (Option<i64>, Option<i64>, i64, String, String) = conn
+            .query_row(
+                "SELECT reasoning_output_tokens, safety_buffering, sb_engaged, sb_reasons, service_tier \
+                 FROM request_logs WHERE client_key_id='sk-old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!((reasoning, sb, engaged, reasons.as_str(), tier.as_str()), (None, None, 0, "", ""));
+
+        // 新库写入与回填诊断往返（区分 None / Some(0) / Some(420)）
+        let diag_none = gw_core::provider::NativeDiagnostics {
+            reasoning_output_tokens: None,
+            safety_buffering: None,
+            ..Default::default()
+        };
+        let log_none_id = store
+            .insert_request_log_with_diag(&mk_log("codex-0", "gpt-6.3-astra", true), Some(&diag_none), 100)
+            .unwrap();
+        assert_eq!(store.get_request_log_diag(log_none_id).unwrap().unwrap().reasoning_output_tokens, None);
+
+        let diag_zero = gw_core::provider::NativeDiagnostics {
+            reasoning_output_tokens: Some(0),
+            ..Default::default()
+        };
+        let log_zero_id = store
+            .insert_request_log_with_diag(&mk_log("codex-z", "gpt-6.3-astra", true), Some(&diag_zero), 100)
+            .unwrap();
+        assert_eq!(store.get_request_log_diag(log_zero_id).unwrap().unwrap().reasoning_output_tokens, Some(0));
+
+        let diag = gw_core::provider::NativeDiagnostics {
+            reasoning_output_tokens: Some(420),
+            safety_buffering: Some(false),
+            sb_engaged: 2,
+            sb_reasons: Some("user_risk".into()),
+            service_tier: Some("priority".into()),
+            tps: Some(48.5),
+            incomplete_reason: Some("max_output_tokens".into()),
+            ..Default::default()
+        };
+        let log_id = store
+            .insert_request_log_with_diag(&mk_log("codex-1", "gpt-6.3-astra", true), Some(&diag), 100)
+            .unwrap();
+        let read_back = store.get_request_log_diag(log_id).unwrap().unwrap();
+        assert_eq!(read_back.reasoning_output_tokens, Some(420));
+        assert_eq!(read_back.safety_buffering, Some(false));
+        assert_eq!(read_back.sb_engaged, 2);
+        assert_eq!(read_back.sb_reasons.as_deref(), Some("user_risk"));
+        assert_eq!(read_back.service_tier.as_deref(), Some("priority"));
+        assert_eq!(read_back.tps, Some(48.5));
+        assert_eq!(read_back.incomplete_reason.as_deref(), Some("max_output_tokens"));
+
+        // None 路径应保持 tps / incomplete_details 为 NULL -> None
+        let read_none = store.get_request_log_diag(log_none_id).unwrap().unwrap();
+        assert_eq!(read_none.tps, None);
+        assert_eq!(read_none.incomplete_reason, None);
+
+        // 回归(R4 P2 #13): update_request_log_diag_by_id 按精确 log_id 回填，
+        // 并发同号同模型两条日志互不覆盖。
+        let first_id = store
+            .insert_request_log_with_diag(&mk_log("codex-2", "gpt-6.3-astra", true), None, 100)
+            .unwrap();
+        let second_id = store
+            .insert_request_log_with_diag(&mk_log("codex-2", "gpt-6.3-astra", true), None, 100)
+            .unwrap();
+        assert_ne!(first_id, second_id);
+        assert!(store.update_request_log_diag_by_id(first_id, &diag).unwrap());
+        let first_diag = store.get_request_log_diag(first_id).unwrap().unwrap();
+        let second_diag = store.get_request_log_diag(second_id).unwrap().unwrap();
+        assert_eq!(first_diag.reasoning_output_tokens, Some(420));
+        assert_eq!(first_diag.tps, Some(48.5));
+        assert_eq!(second_diag.reasoning_output_tokens, None);
+        assert_eq!(second_diag.tps, None);
+        assert!(!store.update_request_log_diag_by_id(999_999, &diag).unwrap());
+    }
+
+    #[test]
+    fn normalize_codex_proxy_key_handles_schemes_auth_ports_and_ipv6() {
+        assert_eq!(
+            normalize_codex_proxy_key("http://u1:p1@Proxy.Example.com:8080/path"),
+            Some("proxy.example.com:8080".to_owned())
+        );
+        assert_eq!(
+            normalize_codex_proxy_key("https://1.2.3.4"),
+            Some("1.2.3.4:443".to_owned())
+        );
+        assert_eq!(
+            normalize_codex_proxy_key("http://1.2.3.4/"),
+            Some("1.2.3.4:80".to_owned())
+        );
+        assert_eq!(
+            normalize_codex_proxy_key("http://[2001:DB8::1]:3128"),
+            Some("[2001:db8::1]:3128".to_owned())
+        );
+        assert_eq!(
+            normalize_codex_proxy_key("http://[2001:0db8:0000:0000:0000:0000:0000:0001]:3128"),
+            Some("[2001:db8::1]:3128".to_owned()),
+            "展开与压缩 IPv6 必须归一化为相同键"
+        );
+        assert_eq!(
+            normalize_codex_proxy_key("https://[2001:DB8::1]"),
+            Some("[2001:db8::1]:443".to_owned())
+        );
+        assert_eq!(normalize_codex_proxy_key(""), None);
+        assert_eq!(normalize_codex_proxy_key("ftp://1.2.3.4:21"), None);
+    }
+
+    #[test]
+    fn codex_proxy_uniqueness_atomic_restore_and_rebalance_swap() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("codex", "", "").unwrap();
+
+        let e1 = r#"{"proxy":"http://u1:p1@10.0.0.1:8080","refresh_token":"  rt-a  "}"#;
+        let e2_same_proxy = r#"{"proxy":"http://u2:p2@10.0.0.1:8080/","refresh_token":"rt-b"}"#;
+        let e2_dup_rt = r#"{"proxy":"http://10.0.0.2:8080","refresh_token":"rt-a"}"#;
+
+        assert_eq!(
+            store.create_account_atomic("cx-1", "codex", "codex", 1, false, e1).unwrap(),
+            CreateAccountOutcome::Created
+        );
+        // 写入时应自动 trim 掉 refresh_token 空白
+        let stored_e1: serde_json::Value =
+            serde_json::from_str(&store.get_account("cx-1").unwrap().unwrap().extra).unwrap();
+        assert_eq!(stored_e1["refresh_token"].as_str(), Some("rt-a"));
+
+        assert_eq!(
+            store.create_account_atomic("cx-2", "codex", "codex", 1, false, e2_same_proxy).unwrap(),
+            CreateAccountOutcome::CodexProxyConflict {
+                owner: "cx-1".into(),
+                proxy_key: "10.0.0.1:8080".into(),
+            }
+        );
+        assert_eq!(
+            store.create_account_atomic("cx-2", "codex", "codex", 1, false, e2_dup_rt).unwrap(),
+            CreateAccountOutcome::DuplicateRefreshToken { owner: "cx-1".into() }
+        );
+        // 停用态允许先落库同代理，再通过原子 PATCH（改代理 + restore）一步恢复。
+        assert_eq!(
+            store.create_account_atomic("cx-2", "codex", "codex", 1, true, e2_same_proxy).unwrap(),
+            CreateAccountOutcome::Created
+        );
+        // 直接 restore 不改代理必须被拦
+        assert!(store.restore_account("cx-2").is_err());
+        // extra_merge=true 传入非字符串 extra.proxy（如数字或 null）+ restore 必须在事务内拒绝
+        let bad_proxy_patch = AccountPatch {
+            extra: Some(r#"{"proxy":123}"#.into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store
+                .update_and_restore_account_from_admin(
+                    "cx-2",
+                    &bad_proxy_patch,
+                    Some(AccountExtraEdit::Merge),
+                    true
+                )
+                .unwrap(),
+            UpdateAccountOutcome::InvalidCodexProxy { .. }
+        ));
+        assert!(store.get_account("cx-2").unwrap().unwrap().disabled);
+
+        // 原子 PATCH 同步改代理并 restore 必须一步成功
+        let patch = AccountPatch {
+            extra: Some(r#"{"proxy":"http://10.0.0.2:8080"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .update_and_restore_account_from_admin("cx-2", &patch, Some(AccountExtraEdit::Merge), true)
+                .unwrap(),
+            UpdateAccountOutcome::Ok
+        );
+        assert!(!store.get_account("cx-2").unwrap().unwrap().disabled);
+
+        // 模拟并发 OAuth 刷新已把 cx-1 的 refresh_token 滚动为 rt-a-rotated，再执行代理重均衡：
+        // apply_egress_rebalance_atomic 仅合并 proxy 键，绝不覆盖并发刷新后的 refresh_token！
+        store
+            .merge_account_extra("cx-1", r#"{"refresh_token":"rt-a-rotated"}"#)
+            .unwrap();
+        store
+            .apply_egress_rebalance_atomic(&[
+                ("cx-1".into(), "http://10.0.0.2:8080".into()),
+                ("cx-2".into(), "http://u1:p1@10.0.0.1:8080".into()),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.find_codex_proxy_conflict("10.0.0.2:8080", None).unwrap().as_deref(),
+            Some("cx-1")
+        );
+        assert_eq!(
+            store.find_codex_proxy_conflict("10.0.0.1:8080", None).unwrap().as_deref(),
+            Some("cx-2")
+        );
+        let after_e1: serde_json::Value =
+            serde_json::from_str(&store.get_account("cx-1").unwrap().unwrap().extra).unwrap();
+        assert_eq!(
+            after_e1["refresh_token"].as_str(),
+            Some("rt-a-rotated"),
+            "仅更新 proxy 的原子重均衡绝不能覆盖并发刷新的 refresh_token"
+        );
+
+        // 重均衡若让 cx-1 抢占未改动的 cx-2 代理，必须整批回滚拒绝
+        let err = store.apply_egress_rebalance_atomic(&[(
+            "cx-1".into(),
+            "http://10.0.0.1:8080".into(),
+        )]);
+        assert!(err.is_err());
+        assert_eq!(
+            store.find_codex_proxy_conflict("10.0.0.2:8080", None).unwrap().as_deref(),
+            Some("cx-1")
+        );
+    }
+
+    #[test]
+    fn migration_quarantines_duplicate_codex_proxies_and_handles_swapped_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // 模拟已有唯一索引且存在历史互换旧键 + 两个启用中 Codex 账号（含展开/压缩 IPv6）撞车
+        conn.execute_batch(
+            r#"
+            CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'kiro',
+                max_concurrency INTEGER NOT NULL DEFAULT 2,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                extra TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL DEFAULT 0,
+                codex_proxy_key TEXT
+            );
+            CREATE UNIQUE INDEX idx_accounts_codex_proxy_key
+                ON accounts(codex_proxy_key)
+                WHERE provider = 'codex' AND disabled = 0 AND codex_proxy_key IS NOT NULL;
+            INSERT INTO accounts (account_id, group_name, provider, max_concurrency, disabled, extra, codex_proxy_key)
+            VALUES
+                ('cx-1', 'G0', 'codex', 1, 0, '{"proxy":"http://[2001:db8::1]:8080"}', '[2001:db8::2]:8080'),
+                ('cx-2', 'G0', 'codex', 1, 0, '{"proxy":"http://[2001:0db8:0000:0000::1]:8080"}', NULL),
+                ('cx-3', 'G0', 'codex', 1, 0, '{"proxy":"http://[2001:db8::2]:8080"}', '[2001:db8::1]:8080');
+            "#,
+        )
+        .unwrap();
+
+        // 迁移必须成功：互换旧键不报错，cx-1 占 [2001:db8::1]:8080，cx-2 被持久化隔离（disabled=1），cx-3 占 [2001:db8::2]:8080
+        SqliteStore::setup_schema(&mut conn).unwrap();
+        let rows: Vec<(String, i64, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT account_id, disabled, codex_proxy_key FROM accounts ORDER BY account_id ASC")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("cx-1".into(), 0, Some("[2001:db8::1]:8080".into())),
+                ("cx-2".into(), 1, None),
+                ("cx-3".into(), 0, Some("[2001:db8::2]:8080".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_relaxes_legacy_not_null_reasoning_output_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "gw-store-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            // 模拟 4ffe268 版本建出的带 NOT NULL 约束的 request_logs 表
+            conn.execute_batch(
+                r#"
+                CREATE TABLE request_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    client_key_id TEXT NOT NULL DEFAULT '',
+                    account_id TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    success INTEGER NOT NULL DEFAULT 1,
+                    status_code INTEGER,
+                    error_kind TEXT,
+                    duration_ms INTEGER,
+                    ttfb_ms INTEGER,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    reported_tokens INTEGER NOT NULL DEFAULT 0,
+                    real_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    metering_credit REAL NOT NULL DEFAULT 0,
+                    client_payload TEXT NOT NULL DEFAULT '',
+                    kiro_payload TEXT NOT NULL DEFAULT '',
+                    response_payload TEXT NOT NULL DEFAULT '',
+                    end_user TEXT NOT NULL DEFAULT '',
+                    reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+                    safety_buffering INTEGER,
+                    sb_engaged INTEGER NOT NULL DEFAULT 0,
+                    sb_reasons TEXT NOT NULL DEFAULT '',
+                    service_tier TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO request_logs (id, client_key_id, account_id, model, reasoning_output_tokens)
+                VALUES (42, 'sk-legacy', 'codex-1', 'gpt-6.3-astra', 128);
+                "#,
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&db_path).unwrap();
+        // 历史行与 id 必须完整保留
+        assert_eq!(
+            store.get_request_log_diag(42).unwrap().unwrap().reasoning_output_tokens,
+            Some(128)
+        );
+        // 新写入带 None（SQL NULL）的普通日志与诊断日志必须成功
+        let id = store
+            .insert_request_log_with_diag(&mk_log("codex-2", "gpt-6.3-astra", true), None, 100)
+            .unwrap();
+        assert_eq!(
+            store.get_request_log_diag(id).unwrap().unwrap().reasoning_output_tokens,
+            None
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_newline_padded_refresh_tokens_are_normalized_and_enforced_everywhere() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // 存量库含 \t / \n 填充的 refresh_token（SQLite 默认 TRIM() 剥不掉），且有两个启用号共享同一真实令牌
+        conn.execute_batch(
+            r#"
+            CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'kiro',
+                max_concurrency INTEGER NOT NULL DEFAULT 2,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                extra TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO accounts (account_id, group_name, provider, max_concurrency, disabled, extra)
+            VALUES
+                ('cx-1', 'G0', 'codex', 1, 0, '{"proxy":"http://10.0.0.1:8080","refresh_token":"\trt-same\n"}'),
+                ('cx-2', 'G0', 'codex', 1, 0, '{"proxy":"http://10.0.0.2:8080","refresh_token":"rt-same"}');
+            "#,
+        )
+        .unwrap();
+        SqliteStore::setup_schema(&mut conn).unwrap();
+        // cx-1 的 refresh_token 已用 Rust str::trim() 归一化；cx-2 被持久化隔离（disabled=1）
+        let (e1, d1): (String, i64) = conn
+            .query_row("SELECT extra, disabled FROM accounts WHERE account_id='cx-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let d2: i64 = conn
+            .query_row("SELECT disabled FROM accounts WHERE account_id='cx-2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d1, 0);
+        assert_eq!(d2, 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&e1).unwrap()["refresh_token"].as_str(),
+            Some("rt-same")
+        );
+
+        // 并发凭据写入路径（merge_account_extra / update_account_extra / apply_account_extra_changes）同样阻止撞车
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("codex", "", "").unwrap();
+        store
+            .create_account_atomic(
+                "cx-a",
+                "codex",
+                "codex",
+                1,
+                false,
+                r#"{"proxy":"http://10.0.0.1:8080","refresh_token":"rt-1"}"#,
+            )
+            .unwrap();
+        store
+            .create_account_atomic(
+                "cx-b",
+                "codex",
+                "codex",
+                1,
+                false,
+                r#"{"proxy":"http://10.0.0.2:8080","refresh_token":"rt-2"}"#,
+            )
+            .unwrap();
+        assert!(store
+            .merge_account_extra("cx-b", r#"{"refresh_token":"\trt-1\n"}"#)
+            .is_err());
+        assert!(store
+            .update_account_extra(
+                "cx-b",
+                r#"{"proxy":"http://10.0.0.2:8080","refresh_token":"\trt-1\n"}"#,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn concurrent_normalization_does_not_discard_rotated_refresh_token_in_apply_extra_changes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("codex", "", "").unwrap();
+        // 模拟库内已被 admin 归一化后的 "rt-old"，而内存刷新任务基于旧快照（带填充 "  rt-old\t"）完成了旋转
+        store
+            .create_account_atomic(
+                "cx-1",
+                "codex",
+                "codex",
+                1,
+                false,
+                r#"{"proxy":"http://10.0.0.1:8080","refresh_token":"rt-old","access_token":"at-old"}"#,
+            )
+            .unwrap();
+        let mut changes = gw_core::account::ExtraChanges::new();
+        changes.insert(
+            "refresh_token".into(),
+            gw_core::account::ExtraChange {
+                previous: Some(serde_json::Value::String("  rt-old\t".into())),
+                value: Some(serde_json::Value::String("  rt-new  ".into())),
+                requires_credentials: false,
+                revision: 1,
+            },
+        );
+        changes.insert(
+            "access_token".into(),
+            gw_core::account::ExtraChange {
+                previous: Some(serde_json::Value::String("at-old\n".into())),
+                value: Some(serde_json::Value::String("at-new".into())),
+                requires_credentials: false,
+                revision: 1,
+            },
+        );
+        let persisted = store
+            .apply_account_extra_changes("cx-1", &changes)
+            .unwrap()
+            .expect("账号应存在");
+        // 不得因填充差异判为冲突而丢弃新令牌，且返回值与库内值均为归一化后的新令牌
+        assert_eq!(
+            persisted.get("refresh_token").and_then(|v| v.as_str()),
+            Some("rt-new")
+        );
+        assert_eq!(
+            persisted.get("access_token").and_then(|v| v.as_str()),
+            Some("at-new")
+        );
+        let stored: serde_json::Value =
+            serde_json::from_str(&store.get_account("cx-1").unwrap().unwrap().extra).unwrap();
+        assert_eq!(stored["refresh_token"].as_str(), Some("rt-new"));
+    }
+
+    #[tokio::test]
+    async fn usage_records_service_tier_hot_migration_and_reqlog_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "caio-service-tier-mig-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("control.db");
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE usage_records (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL DEFAULT 0, \
+                 client_key_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', \
+                 input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, \
+                 cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0, \
+                 real_cache_read_tokens INTEGER NOT NULL DEFAULT 0, metering_credit REAL NOT NULL DEFAULT 0, \
+                 success INTEGER NOT NULL DEFAULT 1, end_user TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT '');
+                 INSERT INTO usage_records (client_key_id, account_id, model, input_tokens, output_tokens) \
+                 VALUES ('sk-old', 'codex-1', 'gpt-6.3-astra', 1000, 100);",
+            )
+            .unwrap();
+        }
+        let migrated = SqliteStore::open(&db_path).unwrap();
+        let old_tier: String = migrated
+            .conn
+            .lock()
+            .query_row(
+                "SELECT service_tier FROM usage_records WHERE client_key_id = 'sk-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_tier, "", "旧库热升级回填 service_tier=''");
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .record(UsageRecord {
+                client_key_id: "k".into(),
+                end_user: String::new(),
+                lane: "codex".into(),
+                account_id: "codex-tier".into(),
+                model: "gpt-6.3-astra".into(),
+                service_tier: "priority".into(),
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        let saved: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT service_tier FROM usage_records WHERE account_id = 'codex-tier'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "priority");
+
+        let mut log = mk_log("codex-tier", "gpt-6.3-astra", true);
+        log.lane = "codex".into();
+        let diag = gw_core::provider::NativeDiagnostics {
+            service_tier: Some("priority".into()),
+            ..Default::default()
+        };
+        store
+            .insert_request_log_with_diag(&log, Some(&diag), 100)
+            .unwrap();
+        let listed = store
+            .list_request_logs(&RequestLogFilter::default(), 10)
+            .unwrap();
+        assert_eq!(listed[0].service_tier, "priority");
     }
 
     /// suspend 生命周期往返:条件写(含退役置 disabled)→ 读回 → 人工恢复
@@ -3804,6 +8314,258 @@ groups:
             Some(&("promax".to_string(), 0)),
             "回填只补不覆盖:重启不得冲掉手工调整"
         );
+    }
+
+    #[test]
+    fn egress_atomic_replace_cas_delete_and_outbox() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_account(
+                "agy-e1",
+                "G0",
+                "agy",
+                2,
+                &serde_json::json!({
+                    "refresh_token": "1//agy-rt",
+                    "proxy": "socks5h://u:p@198.51.100.10:1080",
+                    "egress_lease_id": "lease-1",
+                    "egress_proxy_id": "p-jp",
+                    "egress_geo": {"country_code": "JP", "ip_type": "isp", "stability": "static"},
+                    "agy_disabled": true,
+                    "google_plan_refresh_token": "1//gp-rt",
+                    "google_plan_dpop_key": "dpop-k",
+                    "google_plan_proxy": "socks5h://u:p@198.51.100.10:1080",
+                    "google_plan_egress_lease_id": "gp-lease-1",
+                    "google_plan_egress_proxy_id": "p-jp"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let row = store.get_account("agy-e1").unwrap().unwrap();
+
+        // 1. Replace + 掩码代理：必须自动保留服务端 egress_* 与 google_plan_egress_* 租约元数据，不入 outbox
+        let replace_patch = AccountPatch {
+            group_name: None,
+            max_concurrency: None,
+            disabled: None,
+            extra: Some(
+                serde_json::json!({
+                    "refresh_token": "***rt",
+                    "proxy": "socks5h://u:***@198.51.100.10:1080",
+                    "agy_disabled": true,
+                    "google_plan_refresh_token": "***gp",
+                    "google_plan_dpop_key": "***dpop",
+                    "google_plan_proxy": "socks5h://u:***@198.51.100.10:1080"
+                })
+                .to_string(),
+            ),
+        };
+        let (out, diff) = store
+            .update_account_admin_atomic(
+                "agy-e1",
+                &replace_patch,
+                Some(AccountExtraEdit::Replace {
+                    allow_credential_drop: false,
+                }),
+                false,
+                &EgressAdminUpdateOptions {
+                    unbind_google_plan: false,
+                    expected_state: Some(ExpectedAccountEgressState {
+                        created_at: row.created_at,
+                        primary_lease_id: Some("lease-1".into()),
+                        gp_lease_id: Some("gp-lease-1".into()),
+                    }),
+                    enqueue_outbox: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(out, UpdateAccountOutcome::Ok);
+        assert_eq!(diff, AdminUpdateLeaseDiff::default());
+        assert!(store.list_egress_pending_releases(10).unwrap().is_empty());
+        let after_replace: serde_json::Value =
+            serde_json::from_str(&store.get_account("agy-e1").unwrap().unwrap().extra).unwrap();
+        assert_eq!(after_replace["egress_lease_id"], serde_json::json!("lease-1"));
+        assert_eq!(
+            after_replace["google_plan_egress_lease_id"],
+            serde_json::json!("gp-lease-1")
+        );
+
+        // 2. CAS 并发冲突：旧基线不匹配返回 LeaseConflict，不写库也不入 outbox
+        let (out_cas, _) = store
+            .update_account_admin_atomic(
+                "agy-e1",
+                &AccountPatch {
+                    group_name: None,
+                    max_concurrency: None,
+                    disabled: None,
+                    extra: Some(serde_json::json!({"proxy": null}).to_string()),
+                },
+                Some(AccountExtraEdit::Merge),
+                false,
+                &EgressAdminUpdateOptions {
+                    unbind_google_plan: false,
+                    expected_state: Some(ExpectedAccountEgressState {
+                        created_at: row.created_at,
+                        primary_lease_id: Some("stale-lease".into()),
+                        gp_lease_id: Some("gp-lease-1".into()),
+                    }),
+                    enqueue_outbox: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(out_cas, UpdateAccountOutcome::LeaseConflict);
+
+        // 3. 单事务同时切换主代理 + unbind_google_plan=true：旧主租约与旧 3P 租约一并原子入 outbox
+        let (out_swap, diff_swap) = store
+            .update_account_admin_atomic(
+                "agy-e1",
+                &AccountPatch {
+                    group_name: None,
+                    max_concurrency: None,
+                    disabled: None,
+                    extra: Some(
+                        serde_json::json!({
+                            "proxy": "socks5h://u:p@203.0.113.20:1080",
+                            "egress_lease_id": "lease-2",
+                            "egress_proxy_id": "p-us"
+                        })
+                        .to_string(),
+                    ),
+                },
+                Some(AccountExtraEdit::Merge),
+                false,
+                &EgressAdminUpdateOptions {
+                    unbind_google_plan: true,
+                    expected_state: Some(ExpectedAccountEgressState {
+                        created_at: row.created_at,
+                        primary_lease_id: Some("lease-1".into()),
+                        gp_lease_id: Some("gp-lease-1".into()),
+                    }),
+                    enqueue_outbox: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(out_swap, UpdateAccountOutcome::Ok);
+        assert_eq!(diff_swap.released_primary_lease_id.as_deref(), Some("lease-1"));
+        assert_eq!(diff_swap.released_gp_lease_id.as_deref(), Some("gp-lease-1"));
+        let pending = store.list_egress_pending_releases(10).unwrap();
+        assert_eq!(pending.len(), 2);
+        store.remove_egress_pending_release("lease-1").unwrap();
+        store.remove_egress_pending_release("gp-lease-1").unwrap();
+
+        // 4. 旧版重均衡必须拒绝覆盖已绑定外部租约的账号
+        let rebal_err = store
+            .apply_egress_rebalance_atomic(&[("agy-e1".into(), "http://10.0.0.9:8080".into())])
+            .expect_err("已绑定 gw-egress 永久租约的账号必须被旧版重均衡拒绝");
+        assert!(rebal_err.to_string().contains("gw-egress"));
+
+        // 5. sync-existing CAS 元数据回填：代理漂移返回 false
+        let mut sync_patch = serde_json::Map::new();
+        sync_patch.insert("egress_lease_id".into(), serde_json::json!("lease-sync"));
+        assert!(!store
+            .merge_account_egress_metadata_cas(
+                "agy-e1",
+                row.created_at,
+                "proxy",
+                "socks5h://u:p@198.51.100.10:1080",
+                "egress_lease_id",
+                Some("lease-2"),
+                &sync_patch,
+            )
+            .unwrap());
+
+        // 6. 原子删号返回精确删除行并将最新租约 lease-2 入 outbox
+        let deleted = store.delete_account_returning_row("agy-e1").unwrap().unwrap();
+        assert_eq!(deleted.account_id, "agy-e1");
+        let after_del = store.list_egress_pending_releases(10).unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].lease_id, "lease-2");
+    }
+
+    #[test]
+    fn egress_outbox_blocks_cas_reclaim_is_atomic_on_failure_and_avoids_starvation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("AGY", "", "").unwrap();
+        store
+            .create_account(
+                "agy-race",
+                "AGY",
+                "agy",
+                2,
+                &serde_json::json!({
+                    "refresh_token": "1//rt-race",
+                    "proxy": "socks5h://u:p@198.51.100.10:1080"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let row = store.get_account("agy-race").unwrap().unwrap();
+
+        // M2: 原子首次失败入队 attempts == 1，二次冲突递增为 2
+        store
+            .enqueue_egress_pending_release_failed("lease-poison-0", "ctx-1", "500 err1")
+            .unwrap();
+        let list1 = store.list_egress_pending_releases(10).unwrap();
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].attempts, 1);
+        assert_eq!(list1[0].last_error.as_deref(), Some("500 err1"));
+
+        store
+            .enqueue_egress_pending_release_failed("lease-poison-0", "ctx-2", "500 err2")
+            .unwrap();
+        let list2 = store.list_egress_pending_releases(10).unwrap();
+        assert_eq!(list2[0].attempts, 2);
+        assert_eq!(list2[0].context, "ctx-2");
+        assert_eq!(list2[0].last_error.as_deref(), Some("500 err2"));
+
+        // H2: list_egress_pending_release_ids 包含待释放 ID，且 CAS 事务原子拒绝认领 outbox 中的租约
+        let ids = store.list_egress_pending_release_ids().unwrap();
+        assert!(ids.contains("lease-poison-0"));
+
+        let mut claim_patch = serde_json::Map::new();
+        claim_patch.insert("egress_lease_id".into(), serde_json::json!("lease-poison-0"));
+        claim_patch.insert("egress_proxy_id".into(), serde_json::json!("p-jp"));
+        assert!(
+            !store
+                .merge_account_egress_metadata_cas(
+                    "agy-race",
+                    row.created_at,
+                    "proxy",
+                    "socks5h://u:p@198.51.100.10:1080",
+                    "egress_lease_id",
+                    None,
+                    &claim_patch,
+                )
+                .unwrap(),
+            "已进入 outbox 待释放队列的租约必须被 CAS 原子拒绝认领"
+        );
+        let after_refused: serde_json::Value =
+            serde_json::from_str(&store.get_account("agy-race").unwrap().unwrap().extra).unwrap();
+        assert!(after_refused.get("egress_lease_id").is_none());
+
+        // M3: 64 条反复失败（attempts=2）的旧条目之后的新条目（attempts=0 与 attempts=1）必须排在最前面
+        for i in 1..64 {
+            let lid = format!("lease-poison-{i}");
+            store
+                .enqueue_egress_pending_release_failed(&lid, "poison", "403 permanent")
+                .unwrap();
+            store
+                .record_egress_pending_release_failure(&lid, "403 permanent")
+                .unwrap();
+        }
+        store
+            .enqueue_egress_pending_release("lease-fresh-0", "fresh-tx", None)
+            .unwrap();
+        store
+            .enqueue_egress_pending_release_failed("lease-fresh-1", "fresh-fail", "502 transient")
+            .unwrap();
+
+        let batch = store.list_egress_pending_releases(64).unwrap();
+        assert_eq!(batch.len(), 64);
+        assert_eq!(batch[0].lease_id, "lease-fresh-0");
+        assert_eq!(batch[0].attempts, 0);
+        assert_eq!(batch[1].lease_id, "lease-fresh-1");
+        assert_eq!(batch[1].attempts, 1);
     }
 
 }

@@ -83,6 +83,7 @@ export function AppShell() {
         </header>
 
         <PoolBreakerBanner />
+        <PoolBreakerBanner scope="google-plan" />
 
         <main className="flex-1 overflow-y-auto">
           <AnimatePresence mode="wait" initial={false}>

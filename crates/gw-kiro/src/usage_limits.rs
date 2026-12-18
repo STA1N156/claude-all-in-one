@@ -28,6 +28,12 @@ pub async fn get_account_quota(
     client: &reqwest::Client,
     account: &Account,
 ) -> Result<AccountQuota, UpstreamError> {
+    if machine_id::is_api_key_credential(account) {
+        return get_account_quota_cli39(client, account).await;
+    }
+    if crate::endpoint::account_uses_1_6_42(account) {
+        return get_account_quota_desktop_1642(client, account).await;
+    }
     let access_token = headers::bearer_token(account).ok_or_else(|| {
         UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
@@ -39,13 +45,7 @@ pub async fn get_account_quota(
         .extra_str("region")
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_REGION);
-    // 走 /v1/responses 的号整号按 1.4.121 自报,查额度也用 1.4.121 的形态(见 [`ide_1_4_121_quota_endpoint`])。
-    let responses = crate::endpoint::account_uses_responses(account);
-    let ep = if responses {
-        ide_1_4_121_quota_endpoint(region)
-    } else {
-        quota_endpoint(region)
-    };
+    let ep = quota_endpoint(region);
     let host = ep.host.clone();
     let machine = machine_id::generate_from_account(account);
     let version = headers::kiro_version(account);
@@ -55,7 +55,7 @@ pub async fn get_account_quota(
         control_plane_user_agents(&version, &machine)
     };
 
-    let url = quota_url(&ep, responses, headers::resolve_profile_arn(account).as_deref())?;
+    let url = quota_url(&ep, false, headers::resolve_profile_arn(account).as_deref())?;
 
     let rb = client
         .get(url)
@@ -63,10 +63,7 @@ pub async fn get_account_quota(
         .header("user-agent", ua)
         .header("host", &host)
         .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header(
-            "amz-sdk-request",
-            if responses { "attempt=1; max=3" } else { "attempt=1; max=1" },
-        )
+        .header("amz-sdk-request", "attempt=1; max=1")
         .header("authorization", format!("Bearer {access_token}"))
         .header("connection", "close");
     // external_idp(Azure AD)号必须带 TokenType 头,否则 getUsageLimits 吃 403。
@@ -83,14 +80,144 @@ pub async fn get_account_quota(
         .await
         .map_err(|e| UpstreamError::network(format!("配额查询请求失败: {e}")))?;
 
+    parse_quota_response(resp).await
+}
+
+async fn get_account_quota_cli39(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<AccountQuota, UpstreamError> {
+    let api_key = account.extra_str("kiro_api_key").ok_or_else(|| {
+        UpstreamError::new(UpstreamErrorKind::TokenInvalid, "CLI39 配额查询缺少 API Key")
+    })?;
+    let region = crate::cli_api_key::region::runtime_region(account);
+    crate::cli_api_key::region::spawn_discovery(client, account);
+    let base_url = crate::headers::env_base_override()
+        .unwrap_or_else(|| format!("https://management.{region}.kiro.dev"));
+    let body = serde_json::to_string(&serde_json::json!({"origin": crate::cli_api_key::ORIGIN}))
+        .map_err(|error| UpstreamError::network(format!("CLI39 配额请求体序列化失败: {error}")))?;
+    let response = crate::cli_api_key::wire::apply_aws_json_headers(
+        client.post(format!("{base_url}/")),
+        &base_url,
+        api_key,
+        body.len(),
+        crate::cli_api_key::wire::AwsJsonOperation::UsageLimits,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .body(body)
+    .send()
+    .await
+    .map_err(|error| UpstreamError::network(format!("CLI39 配额查询请求失败: {error}")))?;
+    parse_quota_response_cli39(response).await
+}
+
+async fn parse_quota_response_cli39(
+    resp: reqwest::Response,
+) -> Result<AccountQuota, UpstreamError> {
+    let status = resp.status();
+    if !status.is_success() {
+        // 只读控制面:401/403 不判 TokenInvalid(ksk_ 无 refresh_token,永久禁用理由不成立)。
+        let _ = resp.text().await.unwrap_or_default();
+        let kind = crate::cli_api_key::control_plane_error_kind(status.as_u16());
+        return Err(UpstreamError::new(
+            kind,
+            format!("CLI39 配额查询失败: HTTP {}", status.as_u16()),
+        )
+        .with_status(status.as_u16()));
+    }
+    let data: UsageLimitsResponse = resp
+        .json()
+        .await
+        .map_err(|error| UpstreamError::network(format!("CLI39 配额响应解析失败: {error}")))?;
+    Ok(data.into_account_quota_cli39())
+}
+
+async fn get_account_quota_desktop_1642(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<AccountQuota, UpstreamError> {
+    let access_token = headers::bearer_token(account).ok_or_else(|| {
+        UpstreamError::new(UpstreamErrorKind::TokenInvalid, "桌面额度查询缺少凭据")
+    })?;
+    let region = account
+        .extra_str("region")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REGION);
+    let ep = ide_1_6_42_quota_endpoint(region);
+    let url = quota_url(&ep, true, headers::resolve_profile_arn(account).as_deref())?;
+    let machine = machine_id::generate_from_account(account);
+    let response = crate::wire_1642::apply_desktop_usage_headers(
+        client.get(url),
+        account,
+        &ep.host,
+        access_token,
+        &machine,
+    )
+    .send()
+    .await
+    .map_err(|e| UpstreamError::network(format!("桌面额度查询请求失败: {e}")))?;
+    parse_quota_response(response).await
+}
+
+/// 可选额度线，当前无调用方，见 report14 §6。
+#[allow(dead_code)]
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KasUsageRequestBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_arn: Option<&'a str>,
+    origin: &'static str,
+}
+
+/// 可选额度线，当前无调用方，见 report14 §6。
+#[allow(dead_code)]
+fn kas_usage_request_body(profile_arn: Option<&str>) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&KasUsageRequestBody {
+        profile_arn,
+        origin: "AI_EDITOR",
+    })
+}
+
+/// 可选额度线，当前无调用方，见 report14 §6；现有轮询仍调用桌面 REST。
+#[allow(dead_code)]
+pub(crate) async fn get_account_quota_kas(
+    client: &reqwest::Client,
+    account: &Account,
+    feature: &crate::feature_config::FeatureConfig,
+) -> Result<AccountQuota, UpstreamError> {
+    let access_token = headers::bearer_token(account).ok_or_else(|| {
+        UpstreamError::new(UpstreamErrorKind::TokenInvalid, "KAS 额度查询缺少凭据")
+    })?;
+    let region = account
+        .extra_str("region")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REGION);
+    let base_url = format!("https://management.{region}.kiro.dev");
+    let body = kas_usage_request_body(headers::resolve_profile_arn(account).as_deref())
+        .map_err(|e| UpstreamError::network(format!("KAS 额度请求体序列化失败: {e}")))?;
+    let machine = machine_id::generate_from_account(account);
+    let response = crate::wire_1642::apply_aws_json_headers(
+        client.post(format!("{base_url}/")),
+        account,
+        &base_url,
+        access_token,
+        &machine,
+        body.len(),
+        crate::wire_1642::AwsJsonOperation::KasUsageLimits,
+        feature.ua_group(),
+    )
+    .body(body)
+    .send()
+    .await
+    .map_err(|e| UpstreamError::network(format!("KAS 额度查询请求失败: {e}")))?;
+    parse_quota_response(response).await
+}
+
+async fn parse_quota_response(resp: reqwest::Response) -> Result<AccountQuota, UpstreamError> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         let kind = match status.as_u16() {
-            // 封禁 403(TEMPORARILY_SUSPENDED 等)→ TemporarilyBlocked:冷却自愈、不永久禁号,
-            // 且不命中 try_fetch_quota 的 TokenInvalid 兜底(避免对封号又多打刷新/ListProfiles
-            // 制造异常指纹)。对齐 error_map.rs/token.rs 已有的 suspend 检测——此前 usage_limits
-            // 缺这道:封号做配额查询被误判 TokenInvalid → report_failure 永久禁用本可 1h 自愈的号。
             403 if crate::error_map::is_account_suspended(&body) => {
                 UpstreamErrorKind::TemporarilyBlocked
             }
@@ -105,12 +232,10 @@ pub async fn get_account_quota(
         )
         .with_status(status.as_u16()));
     }
-
     let data: UsageLimitsResponse = resp
         .json()
         .await
         .map_err(|e| UpstreamError::network(format!("配额响应解析失败: {e}")))?;
-
     Ok(data.into_account_quota())
 }
 
@@ -161,7 +286,7 @@ pub(crate) fn quota_endpoint(region: &str) -> QuotaEndpoint {
 /// - 1.0.212(默认):`origin, profileArn` —— `resourceType` 只在旧端点发,1.0.212 的
 ///   control-plane 调用只传 `{origin, profileArn}`(`extension.js:337368-337371`);
 /// - 0.12.155(legacy):`origin, resourceType, profileArn`(沿用改动前);
-/// - 1.4.121(`responses` 号):`origin, profileArn, resourceType`(抓包原样)。
+/// - 1.6.42(`auto/generate/responses` 号):`origin, profileArn, resourceType`(真机原样)。
 fn quota_url(
     ep: &QuotaEndpoint,
     responses: bool,
@@ -189,12 +314,12 @@ fn quota_url(
     Ok(url)
 }
 
-/// Kiro IDE 1.4.121 的查额度形态(抓包 `wire-capture-pro-claude-1.4.121.jsonl`):
-/// `GET https://management.{region}.kiro.dev/getUsageLimits?origin=AI_EDITOR&profileArn=…&resourceType=AGENTIC_REQUEST`,
-/// UA 是 `api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.4.121-{machineId}`、`amz-sdk-request: attempt=1; max=3`。
+/// Kiro IDE 1.6.42 的桌面查额度形态（report12b §8.7 真机）：
+/// `GET https://management.{region}.kiro.dev/getUsageLimits?origin=AI_EDITOR&profileArn=…&resourceType=AGENTIC_REQUEST`，
+/// UA 使用 `codewhispererruntime#1.0.0` 且无 KAS 段，`amz-sdk-request: attempt=1; max=3`。
 /// 即「新域名 + 老路径/老 UA/带 resourceType」—— 与 1.0.212 的 `/Get-Usage-Limits` 和 0.12.155 的
 /// q 域名都不同,所以单独列出;`legacy: true` 复用老路径的 UA 与 resourceType 分支。
-fn ide_1_4_121_quota_endpoint(region: &str) -> QuotaEndpoint {
+fn ide_1_6_42_quota_endpoint(region: &str) -> QuotaEndpoint {
     QuotaEndpoint {
         host: format!("management.{region}.kiro.dev"),
         path: "/getUsageLimits",
@@ -264,6 +389,15 @@ struct UsageLimitsResponse {
     subscription_info: Option<SubscriptionInfo>,
     #[serde(default)]
     usage_breakdown_list: Vec<UsageBreakdown>,
+    #[serde(default)]
+    overage_configuration: Option<OverageConfiguration>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverageConfiguration {
+    #[serde(default)]
+    overage_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +418,10 @@ struct UsageBreakdown {
     free_trial_info: Option<FreeTrialInfo>,
     #[serde(default)]
     usage_limit_with_precision: f64,
+    #[serde(default)]
+    overage_cap_with_precision: Option<f64>,
+    #[serde(default)]
+    current_overages_with_precision: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -354,6 +492,34 @@ impl UsageLimitsResponse {
             .and_then(|s| s.subscription_title);
         q
     }
+
+    fn into_account_quota_cli39(self) -> AccountQuota {
+        let enabled = self
+            .overage_configuration
+            .as_ref()
+            .and_then(|configuration| configuration.overage_status.as_deref())
+            == Some("ENABLED");
+        let configured = self.overage_configuration.is_some();
+        let cap = self
+            .usage_breakdown_list
+            .first()
+            .and_then(|breakdown| breakdown.overage_cap_with_precision);
+        let used = self
+            .usage_breakdown_list
+            .first()
+            .and_then(|breakdown| breakdown.current_overages_with_precision)
+            .unwrap_or(0.0);
+        let mut quota = self.into_account_quota();
+        if configured {
+            quota.on_demand = Some(gw_core::provider::OnDemandQuota {
+                enabled,
+                limit: enabled.then_some(cap).flatten(),
+                used,
+                unlimited: false,
+            });
+        }
+        quota
+    }
 }
 
 #[cfg(test)]
@@ -377,10 +543,10 @@ mod tests {
         assert!(old.legacy, "legacy 标志决定是否发 resourceType 与用哪套 UA");
     }
 
-    /// 1.4.121 抓包:management 域名 + 老路径 /getUsageLimits + 带 resourceType + runtime UA。
+    /// 1.6.42 真机：management 域名 + 桌面 /getUsageLimits + resourceType + runtime UA。
     #[test]
-    fn ide_1_4_121_quota_endpoint_matches_capture() {
-        let ep = ide_1_4_121_quota_endpoint("us-east-1");
+    fn ide_1_6_42_quota_endpoint_matches_capture() {
+        let ep = ide_1_6_42_quota_endpoint("us-east-1");
         assert_eq!(ep.host, "management.us-east-1.kiro.dev");
         assert_eq!(ep.path, "/getUsageLimits");
         assert!(ep.legacy, "legacy 分支 = runtime UA + resourceType=AGENTIC_REQUEST");
@@ -395,16 +561,25 @@ mod tests {
         assert_eq!(old.query(), Some("origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&profileArn=a"));
         let cur = quota_url(&quota_endpoint_from("us-east-1", false), false, Some("a")).unwrap();
         assert_eq!(cur.query(), Some("origin=AI_EDITOR&profileArn=a"));
-        let (x_amz, ua) = runtime_user_agents("1.4.121", &"b".repeat(64));
-        assert_eq!(x_amz, format!("aws-sdk-js/1.0.0 KiroIDE-1.4.121-{}", "b".repeat(64)));
+        let (x_amz, ua) = runtime_user_agents("1.6.42", &"b".repeat(64));
+        assert_eq!(x_amz, format!("aws-sdk-js/1.0.0 KiroIDE-1.6.42-{}", "b".repeat(64)));
         assert_eq!(
             ua,
             format!(
-                "aws-sdk-js/1.0.0 ua/2.1 os/darwin#24.6.0 lang/js md/nodejs#24.22.1 \
-                 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.4.121-{}",
+                "aws-sdk-js/1.0.0 ua/2.1 os/darwin#24.6.0 lang/js md/nodejs#24.22.3 \
+                 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.6.42-{}",
                 "b".repeat(64)
             )
         );
+    }
+
+    #[test]
+    fn 真机_kas_usage_body成员序() {
+        assert_eq!(
+            kas_usage_request_body(Some("arn:placeholder")).unwrap(),
+            r#"{"profileArn":"arn:placeholder","origin":"AI_EDITOR"}"#
+        );
+        assert_eq!(kas_usage_request_body(None).unwrap(), r#"{"origin":"AI_EDITOR"}"#);
     }
 
     #[test]
@@ -469,6 +644,28 @@ mod tests {
         assert_eq!(q.limit, 1500.0, "base 1000 + 激活 bonus 500");
         assert_eq!(q.used, 150.0, "base 100 + 激活 bonus 50");
         assert_eq!(q.remaining, 1350.0);
+    }
+
+    #[test]
+    fn cli39保留overage状态且旧解析不收该字段() {
+        let json = serde_json::json!({
+            "overageConfiguration": {"overageStatus": "ENABLED"},
+            "usageBreakdownList": [{
+                "currentUsageWithPrecision": 100.0,
+                "usageLimitWithPrecision": 1000.0,
+                "currentOveragesWithPrecision": 12.5,
+                "overageCapWithPrecision": 10000.0,
+                "bonuses": []
+            }]
+        });
+        let response: UsageLimitsResponse = serde_json::from_value(json).unwrap();
+        assert!(response.clone().into_account_quota().on_demand.is_none());
+        let quota = response.into_account_quota_cli39();
+        let overage = quota.on_demand.unwrap();
+        assert!(overage.enabled);
+        assert_eq!(overage.limit, Some(10000.0));
+        assert_eq!(overage.used, 12.5);
+        assert!(!overage.unlimited);
     }
 
     #[test]

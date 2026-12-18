@@ -1,4 +1,4 @@
-import { PROVIDERS, providerDisplayName } from '@/lib/providers'
+import { STANDALONE_PROVIDERS, providerDisplayName } from '@/lib/providers'
 
 import type {
   AccountDisplayStatus,
@@ -7,6 +7,7 @@ import type {
   AccountRow,
   AccountRuntimeEntry,
   AccountRuntimeInstance,
+  GooglePlanLaneStatus,
   OnDemandQuota,
 } from './types'
 
@@ -28,9 +29,123 @@ export function mergeRuntimeByAccount(
   return map
 }
 
+const SEVEN_DAYS_SECS = 7 * 86_400
+
+/** 解析 `google_plan_auth_issued_at`（RFC3339 或 Unix 秒/毫秒数字字符串）为 Unix 秒。 */
+export function parseGooglePlanIssuedAtSecs(raw: string | null | undefined): number | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed)
+    if (!Number.isFinite(num) || num <= 0) return null
+    return num > 1e12 ? num / 1000 : num
+  }
+  const ms = Date.parse(trimmed)
+  return Number.isFinite(ms) ? ms / 1000 : null
+}
+
+/** 推导 3P 授权 7 天过期时刻（Unix 秒）：优先运行时窗口 reset_at，回落 auth_issued_at + 7d。 */
+function deriveGooglePlanAuthExpiresAtSec(
+  row: AccountRow,
+  gp: GooglePlanLaneStatus | null,
+): number | null {
+  const windows = gp?.quota?.windows ?? []
+  const lifetimeWindow = windows.find((w) => w.reset_at != null && Number.isFinite(w.reset_at))
+  if (lifetimeWindow?.reset_at != null && Number.isFinite(lifetimeWindow.reset_at)) {
+    return lifetimeWindow.reset_at
+  }
+  const issuedAtSec = parseGooglePlanIssuedAtSecs(row.google_plan_auth_issued_at)
+  return issuedAtSec !== null ? issuedAtSec + SEVEN_DAYS_SECS : null
+}
+
+/** 当 AGY 原生通道关闭或无凭证时，按 3P（google_plan）通道推导账号主状态。 */
+function deriveInactiveAgyGooglePlanStatus(
+  row: AccountRow,
+  gp: GooglePlanLaneStatus | null,
+): AccountDisplayStatus {
+  const bound = row.google_plan_bound ?? gp?.bound ?? false
+  const enabled = row.google_plan_enabled ?? gp?.enabled ?? false
+  if (!bound || !enabled || gp?.enabled === false) {
+    return { kind: 'disabled' }
+  }
+  const expiresAtSec = deriveGooglePlanAuthExpiresAtSec(row, gp)
+  if (expiresAtSec !== null && expiresAtSec <= Math.floor(Date.now() / 1000)) {
+    return { kind: 'invalid_refresh_token' }
+  }
+  if (!gp) {
+    return { kind: 'offline' }
+  }
+  const blockedReason =
+    typeof gp.blocked_reason === 'string' && gp.blocked_reason.trim() !== ''
+      ? gp.blocked_reason.trim()
+      : null
+  if (!gp.disabled) {
+    if (blockedReason === 'global_disabled') return { kind: 'disabled' }
+    if (blockedReason === 'pool_breaker' || blockedReason === 'protocol_guard') {
+      return { kind: 'lane_blocked', reason: blockedReason }
+    }
+    if (blockedReason !== null || gp.effective_routable === false) {
+      return { kind: 'lane_blocked', reason: blockedReason ?? 'not_routable' }
+    }
+    if (gp.reason === 'config') return { kind: 'disabled' }
+    return { kind: 'ok' }
+  }
+
+  switch (gp.reason) {
+    case 'rate_limited':
+    case 'cooldown':
+      return { kind: 'rate_limited', secs: gp.cooldown_remaining_secs }
+    case 'empty_response':
+      return { kind: 'empty_response', secs: gp.cooldown_remaining_secs }
+    case 'temporarily_suspended':
+      return { kind: 'suspended', secs: gp.cooldown_remaining_secs }
+    case 'suspended_retired':
+      return { kind: 'retired' }
+    case 'quota_exhausted':
+      return { kind: 'quota_exhausted' }
+    case 'quota_window':
+      return { kind: 'quota_window', secs: gp.cooldown_remaining_secs }
+    case 'invalid_refresh_token':
+    case 'reauth_required':
+      return { kind: 'invalid_refresh_token' }
+    case 'too_many_failures':
+    case 'invalid_config':
+      return { kind: 'too_many_failures' }
+    case 'config':
+      if (blockedReason === 'pool_breaker' || blockedReason === 'protocol_guard') {
+        return { kind: 'lane_blocked', reason: blockedReason }
+      }
+      return { kind: 'disabled' }
+    default:
+      if (gp.cooldown_remaining_secs > 0) {
+        return { kind: 'rate_limited', secs: gp.cooldown_remaining_secs }
+      }
+      if (blockedReason === 'global_disabled') return { kind: 'disabled' }
+      if (blockedReason !== null || gp.effective_routable === false) {
+        return { kind: 'lane_blocked', reason: blockedReason ?? 'not_routable' }
+      }
+      return gp.reason ? { kind: 'too_many_failures' } : { kind: 'disabled' }
+  }
+}
+
+/**
+ * AGY 账号的原生 AGY 通道是否处于停用/无凭证状态（纯 3P AGY 账号或已关闭 AGY 通道的混合账号）。
+ * 此类账号调用 AGY 原生 `/refresh` 与 `/test-chat` 会被 worker 固定拒收 400，UI 应隐藏这两个入口。
+ */
+export function isAgyLaneInactive(
+  row: Pick<AccountRow, 'provider' | 'agy_has_credentials' | 'agy_disabled'>,
+  runtime?: AccountRuntimeEntry,
+): boolean {
+  if (row.provider !== 'agy') return false
+  const runtimeAgyDisabled = runtime?.online ? runtime.status.google_plan?.agy_disabled : undefined
+  return row.agy_has_credentials === false || (row.agy_disabled ?? runtimeAgyDisabled ?? false)
+}
+
 /**
  * 配置行 + 运行态 merge 出展示状态：
  * - 配置 disabled        => 已停用
+ * - AGY 原生通道关闭/无凭证 => 按 3P（google_plan）通道状态推导，避免双通道皆停仍误报正常
  * - runtime 缺失/实例离线 => 离线/未服务
  * - runtime 启用         => 正常
  * - 其余按 reason 细分（冷却类带剩余秒数）
@@ -48,9 +163,23 @@ export function deriveAccountStatus(
     }
     return { kind: 'disabled' }
   }
+  if (row.provider === 'agy' && (row.agy_disabled === true || row.agy_has_credentials === false)) {
+    if (row.google_plan_bound === false || row.google_plan_enabled === false) {
+      return { kind: 'disabled' }
+    }
+  }
   if (!runtime || !runtime.online) return { kind: 'offline' }
 
   const status = runtime.status
+  if (row.provider === 'agy') {
+    const gp = status.google_plan ?? null
+    const agyLaneInactive =
+      row.agy_has_credentials === false || (row.agy_disabled ?? gp?.agy_disabled ?? false)
+    if (agyLaneInactive) {
+      return deriveInactiveAgyGooglePlanStatus(row, gp)
+    }
+  }
+
   if (!status.disabled) {
     // 复活观察期:冷却刚过、单飞探测中 —— 与"正常"区分开,免得排查时
     // 把单飞限流误判成并发闸坏了。
@@ -81,21 +210,6 @@ export function deriveAccountStatus(
       // 'config' 或后端新增的未知原因：归并为「已停用」灰
       return { kind: 'disabled' }
   }
-}
-
-/**
- * 凭据轮换时构造整体替换的 extra：
- * 非敏感字段原样保留；脱敏字段（`***` 开头）也**原样回传**——后端把 `***` 前缀
- * 视为「保留 DB 原值」哨兵，这样带多个敏感字段（如 client_secret）的账号在只换
- * refresh_token 时不会丢其余凭据；最后写入用户新输入的 refresh_token。
- */
-export function buildRotatedExtra(
-  original: Record<string, unknown>,
-  refreshToken: string,
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...original }
-  next.refresh_token = refreshToken
-  return next
 }
 
 /** 取脱敏后的 refresh_token（尾号核对用）；没有则返回 null。 */
@@ -205,18 +319,19 @@ export function formatMarkTtl(secs: number): string {
   return `${Number.isInteger(h) ? h : h.toFixed(1)}h`
 }
 
-/** 模型可用三态(「查看模型」弹窗的展示口径)。 */
-export type ModelAvailability = 'available' | 'marked' | 'unsupported'
+/** 模型可用四态(「查看模型」弹窗的展示口径)。 */
+export type ModelAvailability = 'available' | 'marked' | 'blocked' | 'unsupported'
 
 /**
- * 模型可用三态推导:档位不支持 > 被标记 > 可用。
- * 与后端 `available` 字段(supported && 无标记)同源,前端重算是为了把「不可用」
- * 细分出两种成因 —— 被标记(临时,附剩余重探时间)与档位不支持(静态,换档才变)。
- * `mark_remaining_secs` 为 0(即将到期)仍算标记中,与后端 `is_none()` 判定对齐。
+ * 模型可用四态推导:档位不支持 > 被标记 > 通道被拦截(available=false) > 可用。
+ * `mark_remaining_secs` 为 0(即将到期)仍算标记中,与后端 `is_none()` 判定对齐；
+ * 当 3P 池熔断或协议守卫触发时，后端返回 `supported=true, mark_remaining_secs=null, available=false`，
+ * 必须归为 `blocked` 而不能误报绿色「可用」。
  */
 export function deriveModelAvailability(m: AccountModelEntry): ModelAvailability {
   if (!m.supported) return 'unsupported'
   if (m.mark_remaining_secs != null) return 'marked'
+  if (!m.available) return 'blocked'
   return 'available'
 }
 
@@ -303,8 +418,8 @@ export type QuotaKind = 'credits' | 'windows' | 'none'
 export function quotaKindForProvider(provider: string): QuotaKind {
   // codex:ChatGPT 的 5h / 周用量窗口(wham/usage 与 rate_limits 事件)。
   if (provider === 'claude-dario' || provider === 'codex') return 'windows'
-  // agy:agy 自己的额度汇总(retrieveUserQuotaSummary)按「组 × 5h/周」窗口展示已用% + 真实订阅档位。
-  if (provider === 'agy') return 'windows'
+  // agy / google-plan: 展示窗口（agy 为 5h/周用量窗口；google-plan 为 7d OAuth 授权寿命窗口）。
+  if (provider === 'agy' || provider === 'google-plan') return 'windows'
   // cursor 曾标 'none'(后端未采集);现已接 DashboardService,与积分列同形展示美元。
   if (provider === 'cursor') return 'credits'
   return 'credits'
@@ -318,7 +433,7 @@ const COOLING_STATUSES = new Set<AccountDisplayStatus['kind']>([
   'rate_limited', 'empty_response', 'suspended', 'quota_window', 'probation',
 ])
 const ABNORMAL_STATUSES = new Set<AccountDisplayStatus['kind']>([
-  'offline', 'invalid_refresh_token', 'too_many_failures',
+  'offline', 'invalid_refresh_token', 'too_many_failures', 'lane_blocked',
 ])
 
 /** 状态下拉与健康标签共用的五态归并。 */
@@ -389,7 +504,7 @@ export function deriveAccountTier(
   runtime?: AccountRuntimeEntry,
 ): string | null {
   if (row.provider === 'kiro') return deriveTier(row, runtime)
-  if (!['agy', 'cursor', 'codex'].includes(row.provider)) return null
+  if (!['agy', 'cursor', 'codex', 'google-plan'].includes(row.provider)) return null
   const quota = runtime?.status.quota
   if (row.provider === 'codex') {
     const candidates = [quota?.plan_tier, quota?.label, row.extra?.plan_type, row.extra?.subscription_title]
@@ -417,7 +532,7 @@ export function buildTierOptions(
     const tier = deriveAccountTier(row, runtimeByAccount.get(row.account_id))
     counts.set(tier, (counts.get(tier) ?? 0) + 1)
   }
-  const preferred = ['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'ULTRA', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'FREE', 'OTHER']
+  const preferred = ['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'ULTRA', 'ULTRA 3P', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'FREE', 'OTHER']
   return [...counts.entries()]
     .sort(([a], [b]) => {
       if (a === null) return 1
@@ -470,8 +585,22 @@ export function deriveConcurrency(
   const known = runtimeState === 'ready'
   const online = known && runtime?.online === true
   const max = runtime?.status.max_concurrency ?? row.max_concurrency
-  const availablePermits = known ? (runtime?.status.available_permits ?? null) : null
-  const inFlight = availablePermits === null ? null : max - availablePermits
+  const gp = runtime?.status.google_plan ?? null
+  const useGooglePlanInFlight =
+    known &&
+    row.provider === 'agy' &&
+    gp !== null &&
+    (row.agy_has_credentials === false || (row.agy_disabled ?? gp.agy_disabled ?? false))
+  const availablePermits = useGooglePlanInFlight
+    ? (typeof gp.in_flight === 'number' && Number.isFinite(gp.in_flight) ? max - gp.in_flight : null)
+    : known
+      ? (runtime?.status.available_permits ?? null)
+      : null
+  const inFlight = useGooglePlanInFlight
+    ? (typeof gp.in_flight === 'number' && Number.isFinite(gp.in_flight) ? gp.in_flight : null)
+    : availablePermits === null
+      ? null
+      : max - availablePermits
   const status = displayStatus ?? deriveAccountStatus(row, runtime)
   const anomalyReasons: ConcurrencyAnomalyReason[] = []
   if (online && inFlight !== null && inFlight > max) anomalyReasons.push('over_limit')
@@ -713,7 +842,7 @@ export function providerTabLabel(provider: string): string {
  * `KNOWN_PROVIDERS` 按注册表顺序排列（含 Codex）；库里出现的未知 provider（后端新增
  * 但前端还没跟上）追加在后面并按名字排序，不会因为不在名单里就被吞掉。
  */
-export const KNOWN_PROVIDERS = PROVIDERS.map((provider) => provider.accountFilter)
+export const KNOWN_PROVIDERS = STANDALONE_PROVIDERS.map((provider) => provider.accountFilter)
 
 export interface ProviderTab {
   provider: string

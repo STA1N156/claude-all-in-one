@@ -1,3 +1,5 @@
+import type { AccountEgressGeo } from '@/features/egress-pool/types'
+
 /**
  * 该账号在某个分组里的成员边：**决定谁能用它 + 在那个组里排第几**。
  * 一个号可以同时是多个组的成员，每组一个独立优先级。
@@ -90,6 +92,56 @@ export interface AccountRow {
   preferred_load?: number | null
   /** FREE 号也派付费模型（`extra.allow_paid_models`）。旧缓存响应可能缺失 → 视为关。 */
   allow_paid_models?: boolean
+  /** 外部代理池 (`gw-egress`) 主出口永久租约 ID。 */
+  egress_lease_id?: string | null
+  /** 外部代理池 (`gw-egress`) 主出口代理节点 ID。 */
+  egress_proxy_id?: string | null
+  /** 外部代理池主出口客观地理/属性快照（无凭据）。 */
+  egress_geo?: AccountEgressGeo | null
+  /** 外部代理池 AGY 3P 独立出口永久租约 ID。 */
+  google_plan_egress_lease_id?: string | null
+  /** 外部代理池 AGY 3P 独立出口代理节点 ID。 */
+  google_plan_egress_proxy_id?: string | null
+  /** 外部代理池 AGY 3P 独立出口客观地理/属性快照（无凭据）。 */
+  google_plan_egress_geo?: AccountEgressGeo | null
+  /** 是否已在该 AGY 账号上绑定第三方 Agent（Google Plan 3P）授权。 */
+  google_plan_bound?: boolean
+  /** 该 AGY 账号的第三方通道是否开启。 */
+  google_plan_enabled?: boolean
+  /** 该 AGY 账号的第三方通道优先级：inherit / third_party_first / agy_first。 */
+  google_plan_priority?: GooglePlanPriority
+  /** 已绑定的 Google Plan 3P 邮箱。 */
+  google_plan_email?: string | null
+  /** 已绑定的 Google Plan 3P 授权签发时间（RFC3339 或 Unix 秒字符串）。 */
+  google_plan_auth_issued_at?: string | null
+  /** 是否关闭该 AGY 账号的原 AGY 通道（true = 仅停 AGY，保留 3P 服务）。 */
+  agy_disabled?: boolean
+  /** 该 AGY 账号是否拥有可用的原生 AGY 凭证（false = 仅绑定 3P，无法开启 AGY 通道；旧后端缺失视为 true）。 */
+  agy_has_credentials?: boolean
+}
+
+export type GooglePlanPriority = 'inherit' | 'third_party_first' | 'agy_first'
+
+export type GooglePlanBlockedReason =
+  | 'global_disabled'
+  | 'pool_breaker'
+  | 'protocol_guard'
+
+/** AGY 账号内嵌第三方 Agent（Google Plan 3P）通道运行态。 */
+export interface GooglePlanLaneStatus {
+  bound: boolean
+  enabled: boolean
+  priority: GooglePlanPriority
+  agy_disabled: boolean
+  disabled: boolean
+  reason: AccountUnavailableReason | string
+  cooldown_remaining_secs: number
+  in_flight: number
+  quota: AccountQuota | null
+  /** 综合单账号开关、全局开关、池熔断与协议守卫后的最终可路由状态；旧 worker 可能缺失。 */
+  effective_routable?: boolean
+  /** 全局/池级拦截原因（global_disabled / pool_breaker / protocol_guard）；null/缺失表示未被池级拦截。 */
+  blocked_reason?: GooglePlanBlockedReason | string | null
 }
 
 /** POST /accounts 请求体（注意：这里的分组字段叫 `group`，PATCH 才是 `group_name`）。 */
@@ -101,13 +153,18 @@ export interface CreateAccountPayload {
   /** 调度优先级：数值越小越优先，缺省 100（不传则由后端按 100 处理）。 */
   priority?: number
   extra?: Record<string, unknown>
-  /** 出口网关选择：''/'direct'=直连；'auto'=自动均衡；数字字符串=egress_pool 索引。 */
+  /** 出口网关选择：''/'direct'=直连；'auto'=自动随机分配；数字字符串=egress_pool 索引。 */
   egress?: string
   /**
    * claude-dario 专用：粘贴 CC .credentials.json 全文。
    * 后端解析 claudeAiOauth 块并并入 extra（access_token / refresh_token / expires_at）。
    */
   credentials_json?: string
+  /**
+   * claude-dario 专用:把号放到哪台子机(`extra.dario_node`)。
+   * 只能建号时指定,之后不可改;子机号不设出口代理(用子机本机 IP 直连)。
+   */
+  node?: string
 }
 
 /**
@@ -173,6 +230,20 @@ export interface UpdateAccountPayload {
   preferred_load?: number
   /** FREE 号也派付费模型。不传 = 不动。 */
   allow_paid_models?: boolean
+  /** 从外部 `gw-egress` 手动选定/更换主出口代理节点（传 `proxy_id`；与 `proxy_url` 互斥）。 */
+  egress_proxy_id?: string
+  /** 开启/关闭 AGY 账号内嵌的第三方 Agent（3P）通道。 */
+  google_plan_enabled?: boolean
+  /** 设置 AGY 账号的第三方通道优先级。 */
+  google_plan_priority?: GooglePlanPriority
+  /** 开启/关闭 AGY 账号的原 AGY 通道（true = 关闭 AGY）。 */
+  agy_disabled?: boolean
+  /** 定点更新 AGY 账号内置 3P 通道独立代理：空字符串清除，掩码哨兵保留，非空合法 URL 设置。 */
+  google_plan_proxy_url?: string
+  /** 解绑该 AGY 账号的第三方 3P 授权。 */
+  unbind_google_plan?: boolean
+  /** 从外部 `gw-egress` 手动选定/更换 AGY 内置 3P 独立出口代理节点（传 `proxy_id`；与 `google_plan_proxy_url` 互斥）。 */
+  google_plan_egress_proxy_id?: string
 }
 
 /** worker 侧账号不可用原因枚举（'' = 无）。 */
@@ -202,6 +273,8 @@ export interface QuotaWindow {
   model_prefixes?: string[]
   /** 在 model_prefixes 里再排除的前缀(Pro 号 Gemini 池不含独立额度的 argon)。 */
   exclude_prefixes?: string[]
+  /** 上游配额的实际观测时间；读取 Worker 缓存不会刷新这个时间。 */
+  observed_at?: number | null
 }
 
 /** 账号配额只读快照;尚未查到时为 null。Kiro=积分(used/limit);Cursor=官方账期美元;dario=利用率窗口(windows)。 */
@@ -218,6 +291,8 @@ export interface AccountQuota {
   label?: string | null
   /** 多窗口利用率(dario 的 5h/7d);空/缺省 = 基于积分的 provider(Kiro),走 remaining/limit 显示。 */
   windows?: QuotaWindow[]
+  /** Claude 重置卡；null/缺省表示未知，不等于没有。 */
+  reset_cards?: ResetCards | null
   /** 超额(on-demand)额度;null/缺省 = 该 provider 无此概念或未查到。 */
   on_demand?: OnDemandQuota | null
   /**
@@ -228,8 +303,29 @@ export interface AccountQuota {
    * 有这一栏才能一眼分清"降级"和"查不到"。
    */
   plan_tier?: string | null
+  /** 等效 Pro 额度份数(仅 AGY 精确档位:PRO=1, ULTRA 5X=5, ULTRA 20X=20;未知/裸 ULTRA 为 null)。 */
+  quota_share?: number | null
   /** 可用重置卡张数(Codex);null/缺省 = 该 provider 无此概念或上游没给。 */
   reset_credits?: number | null
+}
+
+export interface ResetCards {
+  eligible: boolean
+  ineligible_reason: string | null
+  checked_at: number
+  next_grant_id: string | null
+  grants: ResetGrant[]
+}
+
+export interface ResetGrant {
+  id: string
+  clears: string[]
+  label: string | null
+  resets_left: number
+  starts_at: number | null
+  expires_at: number | null
+  paused: boolean
+  usable_now: boolean
 }
 
 /**
@@ -292,6 +388,8 @@ export interface AccountRuntimeStatus {
   max_concurrency: number
   /** 配额(积分);null = 后台查询中/未取到。 */
   quota?: AccountQuota | null
+  /** 等效 Pro 额度份数(仅 AGY 精确档位)。 */
+  quota_share?: number | null
   /** 该号是否开了排队（worker 侧实时值；旧 worker 可能缺失 → 视为 false）。 */
   queue_enabled?: boolean
   /** 连续 suspend 退避档位；旧 worker 缺失 → undefined。 */
@@ -304,6 +402,12 @@ export interface AccountRuntimeStatus {
   rpm_used?: number
   /** 当前生效的每分钟上限（账号 rpm_limit 与暖机上限取小）；null = 不限。 */
   rpm_limit?: number | null
+  /** 活跃会话数（AGY 按缓存 TTL、Codex 按 30 分钟亲和窗口统计）；旧 worker 缺失 → undefined。 */
+  active_threads?: number
+  /** 该号生效的同时活跃会话上限（账号 extra.max_active_threads 优先，否则全局默认）；0 = 不限。 */
+  thread_cap?: number
+  /** AGY 账号内嵌第三方 Agent（Google Plan 3P）通道运行态。 */
+  google_plan?: GooglePlanLaneStatus | null
 }
 
 /** 批量任务拦截里一条已判定的提示词模板（与后端 `gw_core::batch_guard::FlaggedView` 一致）。 */
@@ -364,8 +468,12 @@ export interface ImportAccountsPayload {
   json: string
   /** 批量出口代理：非空时应用到本次导入的所有账号(API 直连用;UI 走 egress)。 */
   batch_proxy?: string
-  /** 出口网关选择：''/'direct'=直连；'auto'=自动均衡；数字字符串=egress_pool 索引。 */
+  /** 出口网关选择：''/'direct'=直连；'auto'=自动随机分配；数字字符串=egress_pool 索引。 */
   egress?: string
+  /** Google Ultra 3P 导入解析不出任何出口代理时，显式确认直连风险才放行（缺省跳过）。 */
+  allow_direct?: boolean
+  /** 重新导入已绑定 3P 出口的号时，是否覆盖已有 google_plan_proxy（缺省不覆盖）。 */
+  overwrite_google_plan_proxy?: boolean
 }
 
 /** POST /accounts/import-apikeys 请求体：粘贴的官方 API Key（ksk_）列表。 */
@@ -373,8 +481,21 @@ export interface ImportApiKeysPayload {
   group_name?: string
   /** 粘贴文本，每行一个 ksk_...（空白/逗号分隔均可）。 */
   keys: string
-  /** 出口网关选择：''/'direct'=直连；'auto'=自动均衡；数字字符串=egress_pool 索引。 */
+  /** 出口网关选择：''/'direct'=直连；'auto'=自动随机分配；数字字符串=egress_pool 索引。 */
   egress?: string
+}
+
+/** POST /accounts/import 单条结果。 */
+export interface ImportAccountsItem {
+  account_id: string
+  action: 'created' | 'merged' | 'duplicate' | 'skipped'
+  has_machine_id?: boolean
+  machine_id_conflict?: boolean
+  reason?: string
+  /** 同邮箱撞 ID 而改了名的号:原本要用的 ID。 */
+  derived_from?: string | null
+  /** 导入通道标记；3P（Google Plan）导入的账号为 `'google-plan'`，跳过 AGY `/quota` 验活。 */
+  import_lane?: string
 }
 
 /** POST /accounts/import 响应。 */
@@ -385,15 +506,7 @@ export interface ImportAccountsResult {
   duplicate?: number
   /** 真的没收下:非法 account_id / 并发已存在 / 同邮箱派生 ID 耗尽。 */
   skipped: number
-  items: Array<{
-    account_id: string
-    action: 'created' | 'merged' | 'duplicate' | 'skipped'
-    has_machine_id?: boolean
-    machine_id_conflict?: boolean
-    reason?: string
-    /** 同邮箱撞 ID 而改了名的号:原本要用的 ID。 */
-    derived_from?: string | null
-  }>
+  items: ImportAccountsItem[]
 }
 
 /** GET /accounts/runtime 单条：一个 worker 实例（按 group 服务）。 */
@@ -420,6 +533,7 @@ export type AccountDisplayStatus =
   | { kind: 'offline' }
   | { kind: 'ok' }
   | { kind: 'probation' }
+  | { kind: 'lane_blocked'; reason: string }
   | { kind: 'rate_limited'; secs: number }
   | { kind: 'empty_response'; secs: number }
   | { kind: 'suspended'; secs: number }

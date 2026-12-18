@@ -28,8 +28,7 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
   const rows = sorted.map((row) => {
     const cacheRead = basis === 'billed' ? row.cache_read_tokens : row.real_cache_read_tokens
     const cost = basis === 'billed' ? row.cost_billed_usd : row.cost_real_usd
-    // input_tokens 是总上下文(含缓存命中);展示未命中输入 = 总 - 命中,与成本/卡片口径一致。
-    const uncachedInput = Math.max(0, row.input_tokens - cacheRead)
+    const uncachedInput = basis === 'billed' ? row.billed_input_tokens : row.real_input_tokens
     return (
       <TR key={row.model}>
         <TD className="max-w-[280px] truncate py-2 text-[13px] font-medium" title={row.model}>
@@ -61,6 +60,9 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
           {formatInt(cacheRead)}
         </TD>
         <TD className="py-2 text-right text-xs tabular-nums text-muted-foreground">
+          {formatInt(row.cache_creation_tokens)}
+        </TD>
+        <TD className="py-2 text-right text-xs tabular-nums text-muted-foreground">
           {row.metering_credit.toFixed(2)}
         </TD>
         <TD className="py-2 text-right text-xs tabular-nums text-muted-foreground">
@@ -90,6 +92,7 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
         { label: t('table.input'), right: true },
         { label: t('table.output'), right: true },
         { label: t('table.cacheRead'), right: true },
+        { label: t('table.cacheWrite'), right: true },
         { label: t('table.credit'), right: true },
         { label: t('table.perCreditIn'), right: true },
         { label: t('table.cost'), right: true },
@@ -106,6 +109,7 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
           { id: 'input', label: t('table.input'), right: true, render: () => null },
           { id: 'output', label: t('table.output'), right: true, render: () => null },
           { id: 'cache', label: t('table.cacheRead'), right: true, render: () => null },
+          { id: 'cacheWrite', label: t('table.cacheWrite'), right: true, render: () => null },
           { id: 'credit', label: t('table.credit'), right: true, render: () => null },
           { id: 'perCreditIn', label: t('table.perCreditIn'), right: true, render: () => null },
           { id: 'cost', label: t('table.cost'), right: true, render: () => null },
@@ -113,9 +117,10 @@ export function ByModelTable({ data, loading, basis }: ByModelTableProps) {
         columns={[
           { id: 'model', label: t('table.model'), priority: 'primary', render: (row) => <span className="font-mono text-xs">{row.model}</span> },
           { id: 'requests', label: t('table.requests'), render: (row) => formatInt(row.requests) },
-          { id: 'input', label: t('table.input'), render: (row) => formatInt(Math.max(0, row.input_tokens - (basis === 'billed' ? row.cache_read_tokens : row.real_cache_read_tokens))) },
+          { id: 'input', label: t('table.input'), render: (row) => formatInt(basis === 'billed' ? row.billed_input_tokens : row.real_input_tokens) },
           { id: 'output', label: t('table.output'), render: (row) => formatInt(row.output_tokens) },
           { id: 'cache', label: t('table.cacheRead'), render: (row) => formatInt(basis === 'billed' ? row.cache_read_tokens : row.real_cache_read_tokens) },
+          { id: 'cacheWrite', label: t('table.cacheWrite'), render: (row) => formatInt(row.cache_creation_tokens) },
           { id: 'credit', label: t('table.credit'), render: (row) => row.metering_credit.toFixed(2) },
           { id: 'cost', label: t('table.cost'), render: (row) => formatUsd(basis === 'billed' ? row.cost_billed_usd : row.cost_real_usd) },
         ]}

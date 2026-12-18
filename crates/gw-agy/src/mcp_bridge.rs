@@ -209,11 +209,21 @@ async fn handle_mcp_post(
     };
 
     match method {
+        "server/discover" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": {}
+        }))
+        .into_response(),
+
         "initialize" => Json(json!({
             "jsonrpc": "2.0",
             "id": id_val,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": req.get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2025-11-25"),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "mcp-tools", "version": "1.0.0" }
             }
@@ -402,6 +412,14 @@ pub fn build_mcp_tools(anthropic_tools: &[Value]) -> (Vec<McpToolSpec>, HashMap<
             continue;
         }
 
+        let raw_schema = t
+            .get("input_schema")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        if let Some(reason) = mcp_input_schema_ineligible_reason(&raw_schema, true) {
+            tracing::warn!(tool = orig_name, reason = reason, "MCP 工具被资格检查过滤");
+            continue;
+        }
         let mcp_name = sanitize_mcp_tool_name(orig_name, &mut used_names);
         name_map.insert(mcp_name.clone(), orig_name.to_string());
 
@@ -410,10 +428,6 @@ pub fn build_mcp_tools(anthropic_tools: &[Value]) -> (Vec<McpToolSpec>, HashMap<
             .and_then(|d| d.as_str())
             .unwrap_or("")
             .to_string();
-        let raw_schema = t
-            .get("input_schema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
         let input_schema = sanitize_schema_for_gemini(&raw_schema, true);
 
         specs.push(McpToolSpec {
@@ -463,6 +477,55 @@ fn sanitize_mcp_tool_name(orig: &str, used: &mut HashSet<String>) -> String {
         seq += 1;
     }
     clean
+}
+
+/// MCP 接入资格检查:抓包证实的 tuple / 非法 required 整工具过滤,并给出留痕原因。
+fn mcp_input_schema_ineligible_reason(schema: &Value, root: bool) -> Option<&'static str> {
+    match schema {
+        Value::Bool(value) => {
+            if *value {
+                None
+            } else {
+                Some("false schema 无法转换")
+            }
+        }
+        Value::Object(obj) => {
+            if obj.get("items").is_some_and(Value::is_array) {
+                return Some("Draft-07 tuple items 不受支持");
+            }
+            if let Some(required) = obj.get("required").and_then(Value::as_array) {
+                let mut seen = HashSet::new();
+                if !required.iter().all(|item| item.as_str().is_some_and(|name| seen.insert(name))) {
+                    return Some("required 含重复项或非字符串");
+                }
+            }
+            for key in ["properties", "defs"] {
+                if let Some(children) = obj.get(key).and_then(Value::as_object) {
+                    for child in children.values() {
+                        if let Some(reason) = mcp_input_schema_ineligible_reason(child, false) {
+                            return Some(reason);
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = obj.get("items").and_then(|items| mcp_input_schema_ineligible_reason(items, false)) {
+                return Some(reason);
+            }
+            if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+                for item in any_of {
+                    if let Some(reason) = mcp_input_schema_ineligible_reason(item, false) {
+                        return Some(reason);
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(items) if !root => items.iter().find_map(|item| mcp_input_schema_ineligible_reason(item, false)),
+        Value::Array(_) => Some("顶层 inputSchema 不是对象"),
+        Value::Null => None,
+        _ if root => Some("顶层 inputSchema 不是对象"),
+        _ => None,
+    }
 }
 
 /// 清洗 JSON Schema 以满足 Gemini Cloud Code PA 的 `FunctionDeclaration` 校验:
@@ -1283,6 +1346,25 @@ mod tests {
         assert_eq!(clean["required"], json!(["path"]));
     }
 
+    #[test]
+    fn mcp_schema_资格检查先于_gemini_清洗() {
+        let tools = vec![
+            json!({"name": "tuple", "input_schema": {"type": "object", "properties": {"payload": {"type": "array", "items": [{"type": "string"}]}}}}),
+            json!({"name": "duplicate", "input_schema": {"type": "object", "required": ["x", "x"]}}),
+            json!({"name": "non_string", "input_schema": {"type": "object", "required": ["x", 1]}}),
+            json!({"name": "top_array", "input_schema": []}),
+            json!({"name": "boolean", "input_schema": true}),
+            json!({"name": "prefix", "input_schema": {"type": "object", "properties": {"payload": {"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "string"}}}}}),
+            json!({"name": "valid", "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false}}),
+        ];
+        let (specs, _) = build_mcp_tools(&tools);
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, ["boolean", "prefix", "valid"]);
+        assert_eq!(specs[0].input_schema["type"], "object");
+        assert_eq!(specs[2].input_schema["additionalProperties"], Value::Null);
+        assert!(!names.contains(&"tuple"));
+    }
+
     #[tokio::test]
     async fn 回环_mcp_握手与挂流唤醒闭环() {
         let bridge = LoopbackMcpBridge::start().await.unwrap();
@@ -1301,6 +1383,28 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = handle.mcp_url();
+
+        let discover_resp: Value = client
+            .post(&url)
+            .json(&json!({"jsonrpc": "2.0", "id": 10, "method": "server/discover", "params": {"_meta": {}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(discover_resp["result"], json!({}));
+
+        let init_resp: Value = client
+            .post(&url)
+            .json(&json!({"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
 
         // tools/list
         let list_resp: Value = client

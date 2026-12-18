@@ -3,6 +3,8 @@ import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { GOOGLE_PLAN_MONTHLY_WINDOW_SECS, type WindowCostPlan } from '@/features/accounts/window-cost'
+import type { WindowCostRequest } from '@/features/usage/types'
 import { I18nProvider } from '@/lib/i18n'
 import type { AccountRow, AccountRuntimeInstance } from '@/features/accounts/types'
 
@@ -25,13 +27,31 @@ const staleDataUpdatedAt = 1700000000000
 const queryState = vi.hoisted(() => ({
   runtime: 'ready' as 'ready' | 'loading' | 'error' | 'stale',
   noAccounts: false,
+  egressPoolStatus: null as {
+    configured: boolean
+    online: boolean
+    default_exclusivity: string
+    stats?: { total_proxies: number; active_leases: number; active_taints: number; needs_review_count: number }
+  } | null,
+  syncEgressMutate: vi.fn(),
+  accountsOverride: null as AccountRow[] | null,
+  lastWindowCostCall: null as {
+    keys: string[]
+    items: WindowCostRequest[]
+    buildPlan?: (nowSec: number) => WindowCostPlan
+  } | null,
 }))
 function mutation() {
   return { isPending: false, isError: false, error: null, variables: undefined, mutate: vi.fn() }
 }
 
 vi.mock('@/features/accounts/hooks', () => ({
-  useAccounts: () => ({ data: queryState.noAccounts ? [] : [account], isPending: false, isError: false, error: null }),
+  useAccounts: () => ({
+    data: queryState.noAccounts ? [] : (queryState.accountsOverride ?? [account]),
+    isPending: false,
+    isError: false,
+    error: null,
+  }),
   useAccountsRuntime: () => queryState.runtime === 'loading'
     ? { data: undefined, dataUpdatedAt: 0, isPending: true, isError: false, error: null }
     : queryState.runtime === 'error'
@@ -46,12 +66,29 @@ vi.mock('@/features/accounts/hooks', () => ({
   useDeleteAccount: mutation,
   useRefreshAccount: mutation,
   useResetAccount: mutation,
+  useResetAccountGooglePlan: mutation,
   useUpdateAccount: mutation,
 }))
 vi.mock('@/features/groups/hooks', () => ({ useGroups: () => ({ data: [] }) }))
+vi.mock('@/features/egress-pool/hooks', () => ({
+  useEgressPoolStatus: () => ({ data: queryState.egressPoolStatus }),
+  useSyncExistingEgressLeases: () => ({
+    isPending: false,
+    isError: false,
+    error: null,
+    mutate: queryState.syncEgressMutate,
+  }),
+}))
 vi.mock('@/features/usage/hooks', () => ({
   useAccountCreditTotals: () => ({ data: undefined }),
-  useWindowCosts: () => ({ data: undefined }),
+  useWindowCosts: (
+    keys: string[],
+    items: WindowCostRequest[],
+    buildPlan?: (nowSec: number) => WindowCostPlan,
+  ) => {
+    queryState.lastWindowCostCall = { keys, items, buildPlan }
+    return { data: undefined }
+  },
 }))
 vi.mock('@/features/accounts/components/AccountsTable', () => ({
   AccountsTable: ({ data, empty }: { data: AccountRow[]; empty?: ReactNode }) => <>
@@ -77,6 +114,10 @@ let container: HTMLDivElement | null = null
 beforeEach(() => {
   queryState.runtime = 'ready'
   queryState.noAccounts = false
+  queryState.egressPoolStatus = null
+  queryState.syncEgressMutate.mockReset()
+  queryState.accountsOverride = null
+  queryState.lastWindowCostCall = null
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     value: (query: string) => ({
@@ -203,5 +244,85 @@ describe('账号页巡检集成', () => {
     }
     act(() => container!.querySelector<HTMLButtonElement>('[data-health-filter="abnormal"]')!.click())
     expect(container!.querySelector('[data-testid="account-total"]')!.textContent).toBe('1')
+  })
+
+  it('配置 gw-egress 且在线时展示代理池状态条并支持一键同步存量租约', () => {
+    queryState.egressPoolStatus = {
+      configured: true,
+      online: true,
+      default_exclusivity: 'shared',
+      stats: { total_proxies: 3, active_leases: 5, active_taints: 0, needs_review_count: 0 },
+    }
+    queryState.syncEgressMutate.mockImplementation((_arg, opts) => {
+      opts?.onSuccess?.({
+        synced: 5,
+        adopted: 0,
+        already_synced: 0,
+        unmatched: 1,
+        ambiguous: 0,
+        failed: 1,
+        details: [
+          {
+            account_id: 'agy-miss',
+            provider: 'agy',
+            lane: 'primary',
+            outcome: 'unmatched',
+            reason: '代理池中未找到匹配 IP',
+          },
+          {
+            account_id: 'agy-fail',
+            provider: 'agy',
+            lane: 'primary',
+            outcome: 'failed',
+            reason: '租约容量已满',
+          },
+        ],
+      })
+    })
+    render()
+
+    const bar = container!.querySelector('[data-testid="egress-pool-bar"]')
+    expect(bar).not.toBeNull()
+    expect(bar!.textContent).toContain('代理池在线')
+    expect(bar!.textContent).toContain('3 节点 · 5 租约')
+
+    const syncBtn = container!.querySelector<HTMLButtonElement>('[data-testid="egress-pool-sync-btn"]')!
+    expect(syncBtn.disabled).toBe(false)
+    act(() => syncBtn.click())
+
+    expect(queryState.syncEgressMutate).toHaveBeenCalledTimes(1)
+    const resultEl = container!.querySelector('[data-testid="egress-pool-sync-result"]')
+    expect(resultEl).not.toBeNull()
+    expect(resultEl!.textContent).toContain('补登记 5')
+    const detailsEl = container!.querySelector('[data-testid="egress-pool-sync-details"]')
+    expect(detailsEl).not.toBeNull()
+    expect(detailsEl!.textContent).toContain('agy-miss')
+    expect(detailsEl!.textContent).toContain('租约容量已满')
+  })
+
+  it('没有独立 google-plan 账号时不渲染空的 Ultra 3P (0) 渠道 tab', () => {
+    render()
+    const providerSelect = container!.querySelectorAll('select')[1]
+    const options = [...providerSelect.options].map((o) => ({ value: o.value, text: o.textContent }))
+    expect(options.some((o) => o.value === 'google-plan')).toBe(false)
+    expect(container!.textContent).not.toContain('Ultra 3P (0)')
+  })
+
+  it('M6.8: 向 useWindowCosts 传递动态重算函数，长驻页面 >24h 重拉时产出新鲜 30d since', () => {
+    queryState.accountsOverride = [
+      { ...account, account_id: 'agy-bound-3p', google_plan_bound: true },
+    ]
+    render()
+    const call = queryState.lastWindowCostCall
+    expect(call).not.toBeNull()
+    expect(call!.buildPlan).toBeTypeOf('function')
+
+    const futureNow = Math.floor(Date.now() / 1000) + 30 * 3600
+    const freshPlan = call!.buildPlan!(futureNow)
+    expect(freshPlan.requests).toHaveLength(1)
+    expect(freshPlan.requests[0].lane).toBe('google-plan')
+    expect(freshPlan.requests[0].since).toBe(
+      Math.floor((futureNow - GOOGLE_PLAN_MONTHLY_WINDOW_SECS) / 60) * 60,
+    )
   })
 })

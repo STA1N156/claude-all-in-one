@@ -332,6 +332,37 @@ async fn put_settings(
             }
             continue;
         }
+        // AGY 内置第三方 Agent 通道总开关(布尔值)。
+        if k == "agy_third_party_enabled" {
+            match v.as_bool() {
+                Some(b) => {
+                    overlay_map.insert(k, serde_json::json!(b));
+                }
+                None => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "agy_third_party_enabled 须为布尔值(true/false)",
+                    )
+                }
+            }
+            continue;
+        }
+        // AGY 内置第三方 Agent 通道全局优先级("third_party_first" | "agy_first")。
+        if k == "agy_third_party_priority" {
+            let Some(raw) = v.as_str() else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "agy_third_party_priority 须为字符串(third_party_first 或 agy_first)",
+                );
+            };
+            match gw_core::account::GlobalThirdPartyPriority::parse(raw) {
+                Ok(p) => {
+                    overlay_map.insert(k, serde_json::json!(p.as_str()));
+                }
+                Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+            }
+            continue;
+        }
         // dario 线翻译成 Claude Code 报文的开关:写侧与 worker 读侧同一套规则(gw_core::config::dario_cc)。
         if let Some(r) = gw_core::config::dario_cc::validate_setting(&k, &v) {
             match r {
@@ -342,7 +373,35 @@ async fn put_settings(
             }
             continue;
         }
-
+        // kiro_system_suffix:Kiro 系统提示末尾的网关文字。空串=清除回内置默认,`off`=不加。
+        // 长度在写侧就拦(理由同 cursor_tool_guard),上限与 gw-kiro 侧同源。
+        if k == "kiro_system_suffix" {
+            match v.as_str() {
+                Some(s) if s.trim().is_empty() => {
+                    overlay_map.remove(&k);
+                }
+                Some(s) => {
+                    let max = gw_core::config::KIRO_SYSTEM_SUFFIX_MAX_CHARS;
+                    let n = s.trim().chars().count();
+                    if n > max {
+                        return api_error(
+                            StatusCode::BAD_REQUEST,
+                            &format!("kiro_system_suffix 过长({n} 字符,上限 {max})"),
+                        );
+                    }
+                    overlay_map.insert(k, serde_json::json!(s.trim()));
+                }
+                None => {
+                    return api_error(StatusCode::BAD_REQUEST, "kiro_system_suffix 须为字符串")
+                }
+            }
+            continue;
+        }
+        // cursor_tool_guard:内建工具护栏的策略句。空串=清除回内置默认。
+        //
+        // 长度在**写侧**就拦:worker 侧的 `set_tool_guard_policy` 也拦,但那是
+        // 「存进去了、每个 worker 各自拒绝并沿用上一份」——面板上看不出保存的值
+        // 从来没生效过。写侧拦掉才有即时反馈。上限与 gw-cursor 侧同源。
         if k == "cursor_tool_guard" {
             match v.as_str() {
                 Some(s) if s.trim().is_empty() => {
@@ -578,6 +637,31 @@ async fn put_settings(
         }
         // cache_credit_models:积分反推参数表。worker 热应用时遇到非法表会整张拒收并保留旧表,
         // 所以写侧必须先拦住,否则面板显示的表和实际生效的表分叉。
+        if k == "codex_prices" {
+            let parsed: Result<
+                std::collections::BTreeMap<String, gw_core::config::CodexPriceSpec>,
+                _,
+            > = serde_json::from_value(v.clone());
+            let checked = parsed
+                .map_err(|e| {
+                    format!(
+                        "格式应为 {{\"模型id\": {{\"input\": 数, \"cached_input\": 数, \"output\": 数, \"long_context\": {{...}}, \"priority_multiplier\": 2, \"flex_multiplier\": 0.5}}}}: {e}"
+                    )
+                })
+                .and_then(|m| gw_core::config::validate_codex_prices(&m).map(|()| m));
+            match checked {
+                Ok(m) => {
+                    overlay_map.insert(k, serde_json::json!(m));
+                }
+                Err(e) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("codex_prices 不合法: {e}"),
+                    )
+                }
+            }
+            continue;
+        }
         if k == "cache_credit_models" {
             let parsed: Result<
                 std::collections::BTreeMap<String, gw_core::config::CreditModelSpec>,
@@ -607,6 +691,17 @@ async fn put_settings(
                         "cache_credit_max_output 须为 0–100000 之间的整数(输出 token 超过它的请求退回模拟器)",
                     )
                 }
+            }
+            continue;
+        }
+        // google_plan_* (Phase 3 拟人化调度与节律参数):写侧逐字段校验类型/范围，
+        // 合并后再按有效配置调用 GooglePlanSchedulerConfig::validate() 做跨字段上下界校验。
+        if let Some(r) = validate_google_plan_setting(&k, &v) {
+            match r {
+                Ok(norm) => {
+                    overlay_map.insert(k, norm);
+                }
+                Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
             }
             continue;
         }
@@ -656,6 +751,14 @@ async fn put_settings(
         );
     }
 
+    // 校验叠加后的有效 GooglePlanSchedulerConfig 跨字段约束（如 min_ms <= max_ms、小时在 0..=23），
+    // 防止单侧修改导致有效区间倒挂而写坏库。
+    let mut eff_cfg = (*st.yaml_config).clone();
+    overlay.apply_to(&mut eff_cfg);
+    if let Err(e) = eff_cfg.google_plan.validate() {
+        return api_error(StatusCode::BAD_REQUEST, &e);
+    }
+
     let json = serde_json::to_string(&overlay_map).unwrap_or_else(|_| "{}".into());
     if let Err(e) = st.store.upsert_settings(&json) {
         return internal_error(e);
@@ -683,6 +786,43 @@ fn parse_kiro_extra_models(v: &serde_json::Value) -> Result<Vec<gw_core::config:
     Ok(specs)
 }
 
+/// Google Plan Phase 3 热调参数的逐键类型与范围校验。
+fn validate_google_plan_setting(
+    key: &str,
+    v: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    let check_u64 = |lo: u64, hi: u64, hint: &str| -> Result<serde_json::Value, String> {
+        match v.as_u64().filter(|n| *n >= lo && *n <= hi) {
+            Some(n) => Ok(serde_json::json!(n)),
+            None => Err(format!("{key} 须为 {lo}–{hi} 之间的整数({hint})")),
+        }
+    };
+    let check_bool = || -> Result<serde_json::Value, String> {
+        match v.as_bool() {
+            Some(b) => Ok(serde_json::json!(b)),
+            None => Err(format!("{key} 须为布尔值(true/false)")),
+        }
+    };
+    Some(match key {
+        "google_plan_affinity_ttl_secs" => check_u64(0, 604_800, "秒,0 = 关闭亲和"),
+        "google_plan_affinity_hold_ms" => check_u64(0, 120_000, "毫秒,0 = 不等待"),
+        "google_plan_start_spacing_min_ms" => check_u64(0, 60_000, "毫秒,0 = 关闭最小间隔"),
+        "google_plan_start_spacing_max_ms" => check_u64(0, 60_000, "毫秒"),
+        "google_plan_warmup_enabled" => check_bool(),
+        "google_plan_tenant_subset_size" => check_u64(0, 1_000, "槽位数,0 = 全池选号"),
+        "google_plan_replay_backoff_min_ms" => check_u64(0, 60_000, "毫秒,0 = 关闭切号退避"),
+        "google_plan_replay_backoff_max_ms" => check_u64(0, 60_000, "毫秒"),
+        "google_plan_hourly_request_cap" => check_u64(0, 100_000, "次/小时,0 = 不限"),
+        "google_plan_daily_request_cap" => check_u64(0, 1_000_000, "次/日,0 = 不限"),
+        "google_plan_quiet_hours_enabled" => check_bool(),
+        "google_plan_quiet_hours_start" => check_u64(0, 23, "本地小时 0–23"),
+        "google_plan_quiet_hours_end" => check_u64(0, 23, "本地小时 0–23"),
+        "google_plan_quiet_hours_rpm" => check_u64(0, 10_000, "次/分钟,0 = 休眠窗内暂停"),
+        "google_plan_agy_lazy_quota_probe" => check_bool(),
+        _ => return None,
+    })
+}
+
 /// 最优控制调度器数值参数的允许范围:`(下限, 上限, 是否必须整数, 说明)`。
 /// 与 `worker::cost_index::CiParams::from_config` 的钳位保持一致。
 /// 写侧数值范围表(最优控制调度器参数 + 12-03 起进后台的调度参数)。范围须与前端
@@ -691,6 +831,11 @@ fn numeric_param_range(key: &str) -> Option<(f64, f64, bool, &'static str)> {
     Some(match key {
         "model_unavailable_ttl_secs" => (60.0, 604_800.0, true, "秒,号+模型不可用标记时长"),
         "codex_overload_steer_secs" => (0.0, 86_400.0, true, "秒,0 = 关"),
+        "codex_max_active_threads" => (0.0, 1000.0, true, "个,codex 每号同时活跃会话上限,0 = 不限"),
+        "codex_max_ws_per_account" => (1.0, 100.0, true, "条,codex 单号最大活跃 WebSocket 连接数"),
+        "codex_start_spacing_ms" => (0.0, 60_000.0, true, "毫秒,codex 同号请求最小启动间隔,0 = 关"),
+        "codex_default_max_concurrency" => (1.0, 100.0, true, "个,codex 未显式配置并发时的默认上限"),
+        "codex_default_affinity_hold_ms" => (0.0, 120_000.0, true, "毫秒,codex 默认会话亲和粘性等待预算,0 = 不等"),
         "suspend_retire_strikes" => (0.0, 100.0, true, "次,0 = 不自动退役"),
         "suspended_backoff_cap_secs" => (60.0, 2_592_000.0, true, "秒"),
         "cost_index_kappa" => (0.0, 100.0, false, "积分/秒,多等 1 秒愿意付的积分"),
@@ -716,6 +861,22 @@ mod tests {
     async fn body_json(resp: axum::response::Response) -> serde_json::Value {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// 审查 S4 回归:重新保存含 main 时代写法(不带 scheme 的 `host:port`)的 egress_pool 不得失败。
+    #[tokio::test]
+    async fn put_egress_pool_accepts_schemeless_entries_like_main() {
+        let (app, _store) = app();
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"egress_pool":["1.2.3.4:8080","http://u:p@5.6.7.8:3128"]}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
     }
 
     #[tokio::test]
@@ -1205,6 +1366,38 @@ mod tests {
         assert_eq!(v3["kiro_extra_models"], serde_json::json!([]), "null 清掉 overlay → 回 yaml 基线(空)");
     }
 
+    /// kiro_system_suffix:字符串去空白落库、空串清回默认、超长与非字符串 400 且不改已存值。
+    #[tokio::test]
+    async fn kiro_system_suffix_roundtrip_and_validation() {
+        let (app, _store) = app();
+        let v = body_json(
+            app.clone()
+                .oneshot(req("PUT", "/settings", Some(r#"{"kiro_system_suffix": "  off  "}"#)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["kiro_system_suffix"], "off", "去首尾空白后落库");
+        let too_long = format!(
+            r#"{{"kiro_system_suffix": "{}"}}"#,
+            "x".repeat(gw_core::config::KIRO_SYSTEM_SUFFIX_MAX_CHARS + 1)
+        );
+        let resp = app.clone().oneshot(req("PUT", "/settings", Some(too_long.as_str()))).await.unwrap();
+        assert_eq!(resp.status(), 400, "超长应 400");
+        let resp = app
+            .clone()
+            .oneshot(req("PUT", "/settings", Some(r#"{"kiro_system_suffix": 1}"#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "非字符串应 400");
+        let v2 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v2["kiro_system_suffix"], "off", "非法写入不改动已存值");
+        let v3 = body_json(
+            app.oneshot(req("PUT", "/settings", Some(r#"{"kiro_system_suffix": ""}"#))).await.unwrap(),
+        )
+        .await;
+        assert_eq!(v3["kiro_system_suffix"], "", "空串清掉 overlay → 回默认");
+    }
 
     #[tokio::test]
     async fn env_normalize_settings_roundtrip_and_validation() {
@@ -1502,5 +1695,223 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(unauth).await.unwrap();
         assert_eq!(resp.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn agy_third_party_settings_roundtrip_and_validation() {
+        let (app, _store) = app();
+        // 默认值: enabled=false, priority="third_party_first"
+        let v0 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v0["agy_third_party_enabled"], false);
+        assert_eq!(v0["agy_third_party_priority"], "third_party_first");
+
+        // PUT 合法值: 开总开关 + 切 agy_first
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"agy_third_party_enabled": true, "agy_third_party_priority": "agy_first"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v1 = body_json(resp).await;
+        assert_eq!(v1["agy_third_party_enabled"], true);
+        assert_eq!(v1["agy_third_party_priority"], "agy_first");
+
+        // GET 回显持久化值
+        let v2 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v2["agy_third_party_enabled"], true);
+        assert_eq!(v2["agy_third_party_priority"], "agy_first");
+
+        // 非法值必须 400 拒绝
+        for bad in [
+            r#"{"agy_third_party_enabled": "true"}"#,
+            r#"{"agy_third_party_enabled": 1}"#,
+            r#"{"agy_third_party_priority": "inherit"}"#,
+            r#"{"agy_third_party_priority": "unknown"}"#,
+            r#"{"agy_third_party_priority": 123}"#,
+        ] {
+            let resp = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(resp.status(), 400, "非法设置应 400: {bad}");
+        }
+
+        // null 重置回默认
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"agy_third_party_enabled": null, "agy_third_party_priority": null}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v3 = body_json(resp).await;
+        assert_eq!(v3["agy_third_party_enabled"], false);
+        assert_eq!(v3["agy_third_party_priority"], "third_party_first");
+    }
+
+    #[tokio::test]
+    async fn google_plan_phase3_settings_roundtrip_and_cross_field_validation() {
+        let (app, _store) = app();
+        // 1) GET 暴露全部 15 项 Phase 3 google_plan_* 默认值
+        let v0 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v0["google_plan_affinity_ttl_secs"], 21_600);
+        assert_eq!(v0["google_plan_affinity_hold_ms"], 5_000);
+        assert_eq!(v0["google_plan_start_spacing_min_ms"], 100);
+        assert_eq!(v0["google_plan_start_spacing_max_ms"], 350);
+        assert_eq!(v0["google_plan_warmup_enabled"], false);
+        assert_eq!(v0["google_plan_tenant_subset_size"], 2);
+        assert_eq!(v0["google_plan_replay_backoff_min_ms"], 1_500);
+        assert_eq!(v0["google_plan_replay_backoff_max_ms"], 5_000);
+        assert_eq!(v0["google_plan_hourly_request_cap"], 0);
+        assert_eq!(v0["google_plan_daily_request_cap"], 0);
+        assert_eq!(v0["google_plan_quiet_hours_enabled"], false);
+        assert_eq!(v0["google_plan_quiet_hours_start"], 1);
+        assert_eq!(v0["google_plan_quiet_hours_end"], 7);
+        assert_eq!(v0["google_plan_quiet_hours_rpm"], 1);
+        assert_eq!(v0["google_plan_agy_lazy_quota_probe"], false);
+
+        // 2) PUT 合法更新全部 15 项
+        let patch = serde_json::json!({
+            "google_plan_affinity_ttl_secs": 28_800,
+            "google_plan_affinity_hold_ms": 8_000,
+            "google_plan_start_spacing_min_ms": 2_000,
+            "google_plan_start_spacing_max_ms": 6_000,
+            "google_plan_warmup_enabled": false,
+            "google_plan_tenant_subset_size": 3,
+            "google_plan_replay_backoff_min_ms": 1_000,
+            "google_plan_replay_backoff_max_ms": 3_500,
+            "google_plan_hourly_request_cap": 60,
+            "google_plan_daily_request_cap": 500,
+            "google_plan_quiet_hours_enabled": true,
+            "google_plan_quiet_hours_start": 23,
+            "google_plan_quiet_hours_end": 6,
+            "google_plan_quiet_hours_rpm": 2,
+            "google_plan_agy_lazy_quota_probe": true,
+        })
+        .to_string();
+        let resp = app.clone().oneshot(req("PUT", "/settings", Some(&patch))).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v1 = body_json(resp).await;
+        assert_eq!(v1["google_plan_affinity_ttl_secs"], 28_800);
+        assert_eq!(v1["google_plan_start_spacing_max_ms"], 6_000);
+        assert_eq!(v1["google_plan_quiet_hours_enabled"], true);
+        assert_eq!(v1["google_plan_quiet_hours_start"], 23);
+        assert_eq!(v1["google_plan_agy_lazy_quota_probe"], true);
+
+        // 3) 非法类型、越界与跨字段 min > max 均必须 400 且不写坏 DB
+        for bad in [
+            r#"{"google_plan_quiet_hours_start": 24}"#,
+            r#"{"google_plan_quiet_hours_end": 25}"#,
+            r#"{"google_plan_warmup_enabled": "yes"}"#,
+            r#"{"google_plan_start_spacing_min_ms": -1}"#,
+            r#"{"google_plan_start_spacing_min_ms": 7000}"#, // > 现生效 max 6000
+            r#"{"google_plan_start_spacing_max_ms": 1000}"#, // < 现生效 min 2000
+            r#"{"google_plan_replay_backoff_min_ms": 5000, "google_plan_replay_backoff_max_ms": 2000}"#,
+            r#"{"google_plan_affinity_ttl_secs": 9999999}"#,
+        ] {
+            let r = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(r.status(), 400, "expected 400 for {bad}");
+        }
+        let after_bad = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(after_bad["google_plan_start_spacing_min_ms"], 2_000);
+        assert_eq!(after_bad["google_plan_start_spacing_max_ms"], 6_000);
+
+        // 4) null 清除 overlay 回 YAML 默认
+        let reset = r#"{"google_plan_start_spacing_min_ms":null,"google_plan_start_spacing_max_ms":null,"google_plan_quiet_hours_enabled":null}"#;
+        let r = app.oneshot(req("PUT", "/settings", Some(reset))).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v2 = body_json(r).await;
+        assert_eq!(v2["google_plan_start_spacing_min_ms"], 100);
+        assert_eq!(v2["google_plan_start_spacing_max_ms"], 350);
+        assert_eq!(v2["google_plan_quiet_hours_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn codex_allow_fast_tier_and_codex_prices_validation_roundtrip() {
+        let (app, _store) = app();
+
+        // 1) 默认关闭 codex_allow_fast_tier
+        let r = app.clone().oneshot(req("GET", "/settings", None)).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let init = body_json(r).await;
+        assert_eq!(init["codex_allow_fast_tier"], false);
+
+        // 2) 开启 codex_allow_fast_tier + 配置带倍率覆盖的 codex_prices
+        let patch = r#"{
+            "codex_allow_fast_tier": true,
+            "codex_prices": {
+                "gpt-6.3-astra": {
+                    "input": 8.0,
+                    "cached_input": 0.4,
+                    "output": 40.0,
+                    "long_context": {"input": 16.0, "cached_input": 0.8, "output": 60.0},
+                    "priority_multiplier": 2.0,
+                    "flex_multiplier": 0.5
+                }
+            }
+        }"#;
+        let r = app.clone().oneshot(req("PUT", "/settings", Some(patch))).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v = body_json(r).await;
+        assert_eq!(v["codex_allow_fast_tier"], true);
+        assert_eq!(v["codex_prices"]["gpt-6.3-astra"]["priority_multiplier"], 2.0);
+        assert_eq!(v["codex_prices"]["gpt-6.3-astra"]["flex_multiplier"], 0.5);
+
+        // 3) 脏价格/倍率输入必须被 400 拒绝
+        for bad in [
+            r#"{"codex_prices":{"gpt-6.3-astra":{"input":-1,"cached_input":0,"output":1}}}"#,
+            r#"{"codex_prices":{"gpt-6.3-astra":{"input":8,"cached_input":0.4,"output":40,"priority_multiplier":0}}}"#,
+            r#"{"codex_prices":{"gpt-6.3-astra":{"input":8,"cached_input":0.4,"output":40,"flex_multiplier":-0.5}}}"#,
+            r#"{"codex_prices":{"":{"input":8,"cached_input":0.4,"output":40}}}"#,
+            r#"{"codex_allow_fast_tier":"yes"}"#,
+        ] {
+            let r = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(r.status(), 400, "脏设置必须被 400 拦截: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_scheduler_numeric_settings_default_and_validation_roundtrip() {
+        let (app, _store) = app();
+        let r = app.clone().oneshot(req("GET", "/settings", None)).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let init = body_json(r).await;
+        assert_eq!(init["codex_max_active_threads"], 0);
+        assert_eq!(init["codex_max_ws_per_account"], 3);
+        assert_eq!(init["codex_start_spacing_ms"], 3500);
+        assert_eq!(init["codex_default_max_concurrency"], 1);
+        assert_eq!(init["codex_default_affinity_hold_ms"], 20_000);
+
+        let r = app
+            .clone()
+            .oneshot(req(
+                "PUT",
+                "/settings",
+                Some(r#"{"codex_max_active_threads": 12, "codex_max_ws_per_account": 5, "codex_start_spacing_ms": 0}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v = body_json(r).await;
+        assert_eq!(v["codex_max_active_threads"], 12);
+        assert_eq!(v["codex_max_ws_per_account"], 5);
+        assert_eq!(v["codex_start_spacing_ms"], 0);
+
+        for bad in [
+            r#"{"codex_max_active_threads": -1}"#,
+            r#"{"codex_max_active_threads": 1001}"#,
+            r#"{"codex_max_active_threads": 1.5}"#,
+            r#"{"codex_max_ws_per_account": 0}"#,
+            r#"{"codex_default_max_concurrency": 0}"#,
+            r#"{"codex_start_spacing_ms": 60001}"#,
+            r#"{"codex_default_affinity_hold_ms": 120001}"#,
+        ] {
+            let r = app.clone().oneshot(req("PUT", "/settings", Some(bad))).await.unwrap();
+            assert_eq!(r.status(), 400, "越界/非整数 Codex 调度参数必须被 400 拦截: {bad}");
+        }
     }
 }

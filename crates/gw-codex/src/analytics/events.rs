@@ -1,4 +1,4 @@
-//! `codex/analytics-events/events` 的两种事件,字段与顺序照抄 Codex 0.170
+//! `codex/analytics-events/events` 的两种事件,字段与顺序照抄 Codex 0.177.3
 //! (`codex-rs/analytics/src/events.rs` 的 `ThreadInitializedEventParams` / `CodexTurnEventParams`,
 //! serde 按声明顺序序列化;`critical_path_*` 来自 `#[serde(flatten)]`,排最前)。
 //! `Option` 字段没有 `skip_serializing_if`,缺省时输出 `null`,与真 Codex 一致。
@@ -64,6 +64,8 @@ pub struct CriticalPath {
     pub critical_path_duration_ms: Option<u64>,
     pub critical_path_inference_ms: Option<u64>,
     pub critical_path_sampling_ms: Option<u64>,
+    pub critical_path_sampling_engine_ttft_ms: Option<u64>,
+    pub critical_path_sampling_engine_generation_ms: Option<u64>,
     pub critical_path_compaction_ms: Option<u64>,
     pub critical_path_auto_review_ms: Option<u64>,
     pub critical_path_auto_review_overhead_ms: Option<u64>,
@@ -80,6 +82,8 @@ impl CriticalPath {
             critical_path_duration_ms: None,
             critical_path_inference_ms: None,
             critical_path_sampling_ms: None,
+            critical_path_sampling_engine_ttft_ms: None,
+            critical_path_sampling_engine_generation_ms: None,
             critical_path_compaction_ms: None,
             critical_path_auto_review_ms: None,
             critical_path_auto_review_overhead_ms: None,
@@ -132,6 +136,7 @@ pub struct TurnEventParams {
     pub explicit_client_interrupt_requested_at_ms: Option<u64>,
     pub turn_error: Option<serde_json::Value>,
     pub codex_error_kind: Option<String>,
+    pub codex_error_subreason: Option<String>,
     pub codex_error_http_status_code: Option<u16>,
     pub usage_limit_window_minutes: Option<u16>,
     pub steer_count: Option<usize>,

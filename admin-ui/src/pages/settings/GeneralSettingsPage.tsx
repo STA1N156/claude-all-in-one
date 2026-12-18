@@ -32,17 +32,6 @@ export default function GeneralSettingsPage() {
           </CardContent>
         </Card>
 
-        <Card><CardHeader><CardTitle className="text-base">{t('settings.section.cache')}</CardTitle></CardHeader>
-          <CardContent className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <NumberField label={t('settings.field.cacheReadMultiplier')} value={form?.cache_read_multiplier ?? ''} onChange={(value) => set('cache_read_multiplier', value)} disabled={disabled} step="any" />
-            <NumberField label={t('settings.field.cacheCapRatio')} value={form?.cache_cap_ratio ?? ''} onChange={(value) => set('cache_cap_ratio', value)} disabled={disabled} step="any" />
-            <NumberField label={t('settings.field.cacheFloorRatio')} value={form?.cache_floor_ratio ?? ''} onChange={(value) => set('cache_floor_ratio', value)} disabled={disabled} step="any" />
-            <NumberField label={t('settings.field.cacheFloorMinInput')} value={form?.cache_floor_min_input ?? ''} onChange={(value) => set('cache_floor_min_input', value)} disabled={disabled} hint={t('settings.field.cacheFloorMinInputHint')} />
-            <NumberField label={t('settings.field.cacheSimTtlSecs')} value={form?.cache_sim_ttl_secs ?? ''} onChange={(value) => set('cache_sim_ttl_secs', value)} disabled={disabled} />
-            <NumberField label={t('settings.field.cacheMaxSessions')} value={form?.cache_max_sessions ?? ''} onChange={(value) => set('cache_max_sessions', value)} disabled={disabled} />
-          </CardContent>
-        </Card>
-
         <Card><CardHeader><CardTitle className="text-base">{t('settings.section.scheduler')}</CardTitle></CardHeader>
           <CardContent className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <NumberField label={t('settings.field.rateLimitCooldownSecs')} value={form?.rate_limit_cooldown_secs ?? ''} onChange={(value) => set('rate_limit_cooldown_secs', value)} disabled={disabled} />
@@ -64,6 +53,7 @@ export default function GeneralSettingsPage() {
 
         <Card><CardHeader><CardTitle className="text-base">{t('settings.section.warmup')}</CardTitle></CardHeader>
           <CardContent className="space-y-4">
+            <p className="text-xs text-muted-foreground">{t('settings.field.warmupSyncHint')}</p>
             <ToggleField label={t('settings.field.warmupEnabled')} hint={t('settings.field.warmupEnabledHint')} checked={form?.warmup_enabled ?? true} onChange={(value) => set('warmup_enabled', value)} disabled={disabled} />
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <NumberField label={t('settings.field.warmupPhase1Hours')} value={form?.warmup_phase1_hours ?? ''} onChange={(value) => set('warmup_phase1_hours', value)} disabled={disabled} />

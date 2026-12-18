@@ -71,6 +71,12 @@ fn route_system_like(messages: &[Value]) -> (Vec<Value>, Vec<String>) {
         }
         if seen_assistant {
             out.push(json!({"role": "user", "content": format!("<system_context>\n{text}\n</system_context>")}));
+        } else if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            // 项目边界只属于当前文本块，不能遮住后续块的框架身份。
+            promoted.extend(blocks.iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .filter(|text| !text.trim().is_empty()).map(str::to_owned));
         } else {
             promoted.push(text);
         }

@@ -86,7 +86,9 @@ impl EgressResolver {
 
 /// 修剪空串为 None(空字符串等价于"未设代理")。
 fn normalize(proxy: Option<String>) -> Option<String> {
-    proxy.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    proxy
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// 按 proxy URL 构建 client(socks5/http/https 均由 reqwest::Proxy::all 处理)。
@@ -96,6 +98,7 @@ fn build_proxy_client(url: &str) -> anyhow::Result<reqwest::Client> {
     // 超时对齐 worker base client 默认(见 gw-app egress.rs / DEFAULT_UPSTREAM_TIMEOUT_SECS):
     // 旧 300s/720s 会腰斩长流式响应,统一用 DEFAULT_UPSTREAM_TIMEOUT_SECS(2026-11-24 起 3600s)。
     let client = reqwest::Client::builder()
+        .http1_only()
         .timeout(Duration::from_secs(
             gw_core::config::DEFAULT_UPSTREAM_TIMEOUT_SECS,
         ))
@@ -114,7 +117,10 @@ mod tests {
     fn acct(extra: &[(&str, &str)]) -> Account {
         let mut map = BTreeMap::new();
         for (k, v) in extra {
-            map.insert((*k).to_string(), serde_json::Value::String((*v).to_string()));
+            map.insert(
+                (*k).to_string(),
+                serde_json::Value::String((*v).to_string()),
+            );
         }
         Account {
             account_id: "k".into(),
@@ -165,7 +171,10 @@ mod tests {
         let _c = r.client_for(&a);
         let cache = r.proxy_cache.lock();
         assert!(cache.contains_key("socks5://acct:1080"));
-        assert!(!cache.contains_key("http://default:8888"), "应用账号代理,不用默认");
+        assert!(
+            !cache.contains_key("http://default:8888"),
+            "应用账号代理,不用默认"
+        );
     }
 
     /// 热更新默认代理:下一次调用立即反映。

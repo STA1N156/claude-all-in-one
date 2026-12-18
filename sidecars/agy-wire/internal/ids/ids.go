@@ -38,6 +38,13 @@ func AgentRequestID(cascade string, unixMilli int64, traj string, n int) string 
 	return fmt.Sprintf("agent/%s/%d/%s/%d", cascade, unixMilli, traj, n)
 }
 
+// MonitorRequestID:1.5.22 起监控请求也用轨迹形态 agent_monitoring/<cascade>/<UnixMilli>/<traj>/<n>,
+// n = 待执行工具将占用的步号(模型步 + 1 + 本步第几个调用);1.5.11/1.5.18 是 agent_monitoring/<uuid>。
+// 2026-12-03 真 1.5.22 抓包 11/11(两级监控同 n、各自取发送时刻)。
+func MonitorRequestID(cascade string, unixMilli int64, traj string, n int) string {
+	return fmt.Sprintf("agent_monitoring/%s/%d/%s/%d", cascade, unixMilli, traj, n)
+}
+
 // PrefixedRequestID 复刻无轨迹形态:<prefix>/<uuid>(如 checkpoint/<uuid>)。
 func PrefixedRequestID(prefix string) string {
 	return prefix + "/" + UUID()

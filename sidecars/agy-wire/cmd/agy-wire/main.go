@@ -1,4 +1,4 @@
-// agy-wire:agy 1.5.11 的替身二进制。命令行与 agy 兼容(网关以 `acp --include-default-customizations=false
+// agy-wire:agy 1.6.0 的替身二进制。命令行与 agy 兼容(网关以 `acp --include-default-customizations=false
 // --disable-telemetry` 拉起),stdio 上说 ACP,对 Google 发与 agy 逐字节一致的 CCPA 请求。
 package main
 
@@ -29,7 +29,7 @@ func main() {
 		}
 	}
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
-		fmt.Println("1.5.22")
+		fmt.Println("1.6.0")
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "acp" {

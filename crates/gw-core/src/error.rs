@@ -57,6 +57,12 @@ pub enum UpstreamErrorKind {
     /// 动作:**不换号**(内容级确定性,换号一样拒)+ **不惩罚账号**(不是号的问题)+
     /// 对外 400,文案带上游给的类别与说明(见 [`UpstreamError::content_filtered`])。
     ContentFiltered,
+    /// **运行时协议守卫临时拦截**(如上游发生未核对协议漂移):
+    /// 仅表示本通道此刻不能安全按预期报文发出,不代表该号不支持此模型,也不是账号健康故障。
+    ///
+    /// 动作:**不惩罚账号**(不计失败/不禁用)+ **不写 6h `ModelNotAvailable` 负缓存** +
+    /// 首包未送达(`NotSubmitted`)时换轨/换号重试、全组命中对外回 503。
+    GuardBlocked,
     /// 历史里客户端回传的**思考签名被上游判无效**(400 `THINKING_SIGNATURE_INVALID`):
     /// 签名不是该上游签发、或配套内容被改过 —— 即伪造/篡改的签名。
     ///
@@ -124,6 +130,7 @@ impl UpstreamErrorKind {
                 | UpstreamErrorKind::ModelNotAvailable
                 | UpstreamErrorKind::Overloaded
                 | UpstreamErrorKind::ContentFiltered
+                | UpstreamErrorKind::GuardBlocked
                 | UpstreamErrorKind::SignatureInvalid
         )
     }
@@ -155,16 +162,22 @@ impl UpstreamErrorKind {
             // 稍后重试可能恢复。
             UpstreamErrorKind::RateLimited => "请求过于频繁,请稍后重试",
             UpstreamErrorKind::Overloaded => "服务繁忙,请稍后重试",
-            UpstreamErrorKind::Network | UpstreamErrorKind::ServerError => {
+            UpstreamErrorKind::Network
+            | UpstreamErrorKind::ServerError
+            | UpstreamErrorKind::GuardBlocked => {
                 "服务暂时不可用,请稍后重试"
             }
             UpstreamErrorKind::TemporarilyBlocked => "服务暂时不可用,请稍后重试",
+            // 内部定性就是"对该内容的确定性空流(疑 guardrail)"——对外要给用户
+            // 可操作的信息(改内容/换模型),而不是一句看不出所以然的"重试"
+            // (2026-08-24 用户报障:opus-5 被封控时用户只看到裸断流)。覆盖两种
+            // 真实成因:内容安全审核(kiro)+ 不支持的输入(cursor 图片附件)。
             UpstreamErrorKind::EmptyResponse => {
-                "该请求内容违反了Anthropic相关条款限制，可能涉及了生物安全/网络安全/模型越狱等内容，无法继续进行，请切换至非Opus 5/5.5模型，详情参考https://support.claude.com/zh-CN/articles/16049681"
+                "请求未通过上游的安全审核，请调整内容后重试。"
             }
             // 兜底文案;正常路径走 UpstreamError::content_filtered 带上游类别与说明。
             UpstreamErrorKind::ContentFiltered => {
-                "请求被模型的内容安全分类器拒绝。请调整内容、回退对话到更早的位置或更换模型后重试"
+                "请求被模型的内容安全分类器拒绝。请调整内容后重试"
             }
             UpstreamErrorKind::SignatureInvalid => {
                 "历史消息里的思考签名无效(不是本服务签发,或配套的思考内容被改动过),该会话已暂停。请开启新会话后重试"
@@ -191,6 +204,7 @@ impl fmt::Display for UpstreamErrorKind {
             UpstreamErrorKind::ModelNotAvailable => "model_not_available",
             UpstreamErrorKind::EmptyResponse => "empty_response",
             UpstreamErrorKind::ContentFiltered => "content_filtered",
+            UpstreamErrorKind::GuardBlocked => "guard_blocked",
             UpstreamErrorKind::SignatureInvalid => "signature_invalid",
             UpstreamErrorKind::Other => "other",
         };
@@ -216,6 +230,14 @@ impl RequestDelivery {
     pub fn may_have_executed(self) -> bool {
         matches!(self, Self::Submitted | Self::Unknown)
     }
+}
+
+/// 明确的账号处置事实，独立于普通请求错误和重试分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountIssue {
+    Suspended,
+    CredentialInvalid,
 }
 
 /// 上游错误。
@@ -265,6 +287,33 @@ pub struct UpstreamError {
     /// (INVALID_MODEL_ID):它是号受罚的信号,号池熔断要计数。只经
     /// [`Self::as_model_restriction`] 置位;默认 false,不设置的 provider 行为不变。
     pub model_restriction: bool,
+    /// 永久性账号/工作区拒绝（如 Codex 402 账单/工作区禁用或 403 `deactivated_workspace`），
+    /// 刷新 access_token 无法恢复，worker 不得再对 `/oauth/token` 做无意义刷新。
+    /// 只经 [`Self::as_non_refreshable`] 置位；默认 `false`。
+    pub non_refreshable: bool,
+    /// 上游返回的短窗口 429/突发现流建议退避时长（如 `Retry-After`）。
+    pub quota_retry_after: Option<std::time::Duration>,
+    /// 明确的账号处置事实（如封号/凭据彻底失效），供号池熔断记录。
+    pub account_issue: Option<AccountIssue>,
+    /// 账号处置事实首次观测到的 Unix 毫秒时间戳。
+    pub account_issue_observed_at_ms: Option<i64>,
+    /// [`UpstreamErrorKind::ModelNotAvailable`] 的**短暂**存活期:有值 = 这次只是号的模型目录此刻
+    /// 暂时没列出该模型(很快可能恢复),`(号,模型)` 标记只停这么久,而不是固定存活期(默认 6 小时)。
+    /// 只经 [`Self::with_unavailable_ttl`] 置位;默认 `None`,不设置的 provider 行为不变。
+    ///
+    /// 2026-12-14 线上:agy-wire 在某号一次刷新到的目录里短暂缺了 `gemini-4-neon-high`,只报了一次
+    /// `unknown model`,该号 neon 就被停了 6 小时(目录 6 分钟后就会再刷)。
+    pub unavailable_ttl: Option<std::time::Duration>,
+}
+
+/// 稳定的 `refresh_token` 摘要指纹（FNV-1a 64-bit，去首尾空白），跨 crate 核对凭据代际用。
+pub fn credential_refresh_token_fp(rt: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in rt.trim().as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 impl UpstreamError {
@@ -281,7 +330,35 @@ impl UpstreamError {
             quota_resets_at: None,
             unavailable_scope: Vec::new(),
             model_restriction: false,
+            non_refreshable: false,
+            quota_retry_after: None,
+            account_issue: None,
+            account_issue_observed_at_ms: None,
+            unavailable_ttl: None,
         }
+    }
+
+    /// 标记明确的账号处置事实（见 [`AccountIssue`]）。
+    pub fn with_account_issue(mut self, issue: AccountIssue) -> Self {
+        self.account_issue = Some(issue);
+        self
+    }
+
+    /// 记录账号处置事实观测时间（Unix 毫秒）。
+    pub fn with_account_issue_observed_at_ms(mut self, observed_at_ms: i64) -> Self {
+        self.account_issue_observed_at_ms = Some(observed_at_ms);
+        self
+    }
+
+    /// 标记为「不可通过刷新 token 恢复的永久账号/工作区拒绝」(见 [`Self::non_refreshable`])。
+    pub fn as_non_refreshable(mut self) -> Self {
+        self.non_refreshable = true;
+        self
+    }
+
+    /// 是否为可通过单锁刷新 OAuth access_token 恢复的 `TokenInvalid` 错误。
+    pub fn is_refreshable_token_error(&self) -> bool {
+        self.kind == UpstreamErrorKind::TokenInvalid && !self.non_refreshable
     }
 
     /// 标记为「号被上游限制使用该模型」(见 [`Self::model_restriction`])。
@@ -349,6 +426,12 @@ impl UpstreamError {
         S: Into<String>,
     {
         self.unavailable_scope = prefixes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 标注「模型不可用」只是短暂的(号的模型目录此刻暂缺),见 [`Self::unavailable_ttl`]。
+    pub fn with_unavailable_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.unavailable_ttl = Some(ttl);
         self
     }
 
@@ -421,7 +504,7 @@ impl UpstreamError {
             None => format!("类别:{category}"),
         };
         let visible = if explanation.is_empty() {
-            format!("请求被模型的内容安全分类器拒绝({label})。请调整内容、回退对话到更早的位置或更换模型后重试")
+            format!("请求被模型的内容安全分类器拒绝({label})。请调整内容后重试")
         } else {
             format!("请求被模型的内容安全分类器拒绝({label})。上游说明:{explanation}")
         };
@@ -476,15 +559,53 @@ const VENDOR_FINGERPRINTS: &[&str] = &[
     "openai",
     "chatgpt",
     "codex",
+    // Google / Google Plan 3P 通道(防上游拒答或报错带出渠道/产品/接口指纹)
+    "google",
+    "googleapis",
+    "gemini",
+    "vertex",
+    "model_armor",
+    "opencode",
+    "interactions",
+    "peruserquota",
+    "createperuserquota",
 ];
 
 /// 说明里是否带上游厂商 / 接口指纹。按**单词**比对(词以指纹开头即算,如 `KiroIDE`、
 /// `aws-sdk` 拆出的 `aws`),不做子串匹配 —— 否则 `laws` / `flaws` 这类普通英文会误伤,
-/// 把本该完整返回的拒答原因整段吞掉。实测说明是通用英文句子,这条只是防上游改文案的兜底。
+/// 把本该完整返回的拒答原因整段吞掉。含 `_` 的多词指纹(如 `model_armor`)按相邻词序
+/// (`MODEL_ARMOR` / `Model Armor` / `model-armor`)或拼合词(`modelarmor`)匹配,不误伤单独的
+/// `model` 或 `armor`。实测说明是通用英文句子,这条只是防上游改文案的兜底。
 fn contains_vendor_fingerprint(text: &str) -> bool {
-    text.to_ascii_lowercase()
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| VENDOR_FINGERPRINTS.iter().any(|f| w.starts_with(f)))
+        .filter(|w| !w.is_empty())
+        .collect();
+    VENDOR_FINGERPRINTS.iter().any(|&f| {
+        if f.contains('_') {
+            let parts: Vec<&str> = f.split('_').filter(|p| !p.is_empty()).collect();
+            if parts.is_empty() {
+                return false;
+            }
+            let joined = parts.concat();
+            words.iter().any(|w| w.starts_with(joined.as_str()))
+                || words.windows(parts.len()).any(|win| {
+                    win.iter()
+                        .zip(parts.iter())
+                        .enumerate()
+                        .all(|(idx, (w, p))| {
+                            if idx + 1 == parts.len() {
+                                w.starts_with(p)
+                            } else {
+                                *w == *p
+                            }
+                        })
+                })
+        } else {
+            words.iter().any(|w| w.starts_with(f))
+        }
+    })
 }
 
 /// 控制字符(含换行)换成空格、压掉连续空白、按字符封顶。
@@ -647,11 +768,11 @@ mod tests {
         assert!(!hidden.client_message().contains("foo@bar"), "账号标识绝不能外泄");
     }
 
-    /// 除指定的空回复提示外,默认文案不含厂商 / 接口指纹。
+    /// 全类别扫一遍:任何 kind 的中性文案都不许带厂商 / 接口指纹。
     #[test]
     fn no_kind_leaks_vendor_fingerprint() {
         use UpstreamErrorKind as K;
-        const KINDS: [K; 11] = [
+        const KINDS: [K; 12] = [
             K::TokenInvalid,
             K::RateLimited,
             K::TemporarilyBlocked,
@@ -661,6 +782,7 @@ mod tests {
             K::Overloaded,
             K::BadRequest,
             K::ModelNotAvailable,
+            K::EmptyResponse,
             K::ContentFiltered,
             K::Other,
         ];
@@ -721,6 +843,48 @@ mod tests {
         // 按单词比对:普通英文里含 aws 子串的词不算指纹,说明照常完整返回。
         let e = UpstreamError::content_filtered("X", "This request violates applicable laws and has flaws.");
         assert!(e.client_message().contains("violates applicable laws and has flaws."));
+    }
+
+    #[test]
+    fn content_filtered_drops_google_and_3p_vendor_fingerprints() {
+        for (cat, expl, leaked_needle) in [
+            ("MODEL_ARMOR", "Blocked by safety filter.", "model_armor"),
+            ("SAFETY", "Blocked by Google Model Armor policy.", "google"),
+            ("SAFETY", "Blocked by Model Armor.", "armor"),
+            ("SAFETY", "Endpoint oauth2.googleapis.com rejected request.", "googleapis"),
+            ("SAFETY", "Gemini safety policy blocked this turn.", "gemini"),
+            ("SAFETY", "Vertex AI guardrail triggered.", "vertex"),
+            ("SAFETY", "Unsupported opencode client header.", "opencode"),
+            ("SAFETY", "Interactions API refused content.", "interactions"),
+            ("SAFETY", "Missing generative-language.peruserquota scope.", "peruserquota"),
+            ("SAFETY", "Failed RPC createPerUserQuota for project.", "createperuserquota"),
+        ] {
+            let e = UpstreamError::content_filtered(cat, expl);
+            let out = e.client_message();
+            let low = out.to_ascii_lowercase();
+            assert!(
+                !low.contains(leaked_needle),
+                "cat={cat} expl={expl:?} 仍泄露 `{leaked_needle}`: {out}"
+            );
+            assert!(
+                e.message.contains(cat) && e.message.contains(expl),
+                "内部诊断必须保留原文: {}",
+                e.message
+            );
+        }
+
+        // 含单独的 "model" 或 "armor"（非相邻 model_armor）不应误杀正常英文拒答说明。
+        let benign = UpstreamError::content_filtered(
+            "SAFETY",
+            "The selected model refused to generate medieval armor blueprints.",
+        );
+        assert!(
+            benign
+                .client_message()
+                .contains("The selected model refused to generate medieval armor blueprints."),
+            "良性说明不应被 model_armor 误伤: {}",
+            benign.client_message()
+        );
     }
 
     #[test]

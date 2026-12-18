@@ -29,6 +29,7 @@ use crate::builtin_xlate::{DEFAULT_NO_TOOLS_GUARD, DEFAULT_TOOL_GUARD, DEFAULT_W
 use crate::fold_parts::{self, FoldEntry};
 use crate::mcp_bridge::SessionBridgeHandle;
 use crate::prompt_rewrite::PromptRewriter;
+use gw_core::clients::ClientSystemPolicy;
 
 /// 有状态 ACP 会话在注册表中的最大闲置存活时长(2 小时,与 `gw-cursor` 对齐)。
 pub const SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
@@ -56,6 +57,17 @@ pub enum AcpPromptBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    Resource {
+        resource: AcpResource,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpResource {
+    pub uri: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub blob: String,
 }
 
 // ─────────────────────── 热配置策略(Tool Guard & Tool Loop Nudge) ───────────────────────
@@ -143,42 +155,21 @@ fn short_hex_sha256(s: &str) -> String {
 
 // ─────────────────────── 计费头剥离与会话亲和键 ───────────────────────
 
-/// 剥离 Claude Code 每轮滚动的 `x-anthropic-billing-header: ...` 行。
+/// 剥离 Claude Code 每轮滚动的 `x-anthropic-billing-header: ...` 行（统一复用 `gw_core::normalize`）。
 pub fn strip_billing_header(text: &str) -> String {
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed
-            .to_ascii_lowercase()
-            .starts_with("x-anthropic-billing-header:")
-        {
-            continue;
-        }
-        kept.push(line);
-    }
-    kept.join("\n").trim().to_string()
+    gw_core::normalize::strip_rolling_fingerprints(text)
+        .trim()
+        .to_string()
 }
 
 /// 剥离消息正文内混入的 `x-anthropic-billing-header:` 行(若无该头则原样保留排版空白)。
 fn strip_billing_header_preserve_layout(text: &str) -> String {
-    if !text
-        .to_ascii_lowercase()
-        .contains("x-anthropic-billing-header:")
-    {
-        return text.to_string();
+    let cleaned = gw_core::normalize::strip_rolling_fingerprints(text);
+    if cleaned.len() == text.len() {
+        cleaned
+    } else {
+        cleaned.trim_start_matches('\n').to_string()
     }
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        if line
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("x-anthropic-billing-header:")
-        {
-            continue;
-        }
-        kept.push(line);
-    }
-    kept.join("\n").trim_start_matches('\n').to_string()
 }
 
 /// 跨账号防关联加盐:把客户端历史中的 `tool_use.id` / `tool_result.tool_use_id`
@@ -374,8 +365,24 @@ pub fn normalize_and_extract_system(body: &mut Value) -> String {
 /// 只改顶层 system 与前导 system/developer 消息合成的这段;会话中段的 `[System note]` 属于
 /// 消息指纹的一部分,不在这里改,免得动到续轮判定。会话亲和键仍按原文算([`affinity_key_from_body`]),
 /// 规则热更新不会把会话换到别的号上。
-pub fn client_system_for_upstream(body: &mut Value, policies: &ContextPolicies) -> String {
+/// 客户端系统提示(做过身份句改写),之后由调用方放进第一条用户输入(从不放上游的系统提示位置)。
+///
+/// `system_policy` 决定去留(见 [`ClientSystemPolicy`]):认不出的客户端返回空串,上游完全看不到它的系统提示。
+/// 不管去留都会归一化请求体(剥掉开头的 system / developer)。识别必须在归一化之前做:pi 的系统提示在
+/// developer 消息里,归一化后就认不出了。
+pub fn client_system_for_upstream(
+    body: &mut Value,
+    policies: &ContextPolicies,
+    system_policy: ClientSystemPolicy,
+) -> String {
+    let kind = gw_core::clients::recognize(&gw_core::clients::ClientSignals::from_body(body));
     let raw = normalize_and_extract_system(body);
+    if !system_policy.keeps(kind) {
+        if !raw.trim().is_empty() {
+            tracing::debug!(client = kind.as_str(), chars = raw.chars().count(), "agy 认不出的客户端,系统提示不发上游");
+        }
+        return String::new();
+    }
     let rewriter = policies.prompt_rewriter();
     let out = rewriter.rewrite(&raw);
     if !out.hits.is_empty() {
@@ -897,10 +904,35 @@ fn pending_builtin_matches(pending: Option<&PendingBuiltinResult>, incoming: &[S
 // ─────────────────────── 消息指纹与 Prompt 构造 ───────────────────────
 
 #[derive(Debug, Clone)]
+struct RenderedMedia {
+    mime_type: String,
+    data: String,
+    uri: Option<String>,
+}
+
+impl RenderedMedia {
+    fn acp_block(&self) -> AcpPromptBlock {
+        match &self.uri {
+            Some(uri) => AcpPromptBlock::Resource {
+                resource: AcpResource {
+                    uri: uri.clone(),
+                    mime_type: self.mime_type.clone(),
+                    blob: self.data.clone(),
+                },
+            },
+            None => AcpPromptBlock::Image {
+                data: self.data.clone(),
+                mime_type: self.mime_type.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct RenderedMsg {
     role: String,
     text: String,
-    images: Vec<(String, String)>, // (mime_type, base64_data)
+    media: Vec<RenderedMedia>,
     has_tool_result: bool,
     /// 本条消息里 `tool_result.tool_use_id` 原值(未加盐)。
     tool_result_ids: Vec<String>,
@@ -921,7 +953,7 @@ pub fn request_msg_fps(
     let _ = normalize_and_extract_system(body);
     render_all_messages(body, account_id, base_conv_id, echo_ring)
         .iter()
-        .map(|m| message_fp(&m.role, &m.text, m.images.len()))
+        .map(|m| message_fp(&m.role, &m.text, m.media.len()))
         .collect()
 }
 
@@ -1006,7 +1038,7 @@ fn text_bytes(blocks: &[AcpPromptBlock]) -> usize {
         .iter()
         .map(|b| match b {
             AcpPromptBlock::Text { text } => text.len(),
-            AcpPromptBlock::Image { .. } => 0,
+            AcpPromptBlock::Image { .. } | AcpPromptBlock::Resource { .. } => 0,
         })
         .sum()
 }
@@ -1068,15 +1100,16 @@ pub fn prepare_prompt(
     registry: &SessionRegistry,
     echo_ring: &ThinkingEchoRing,
     policies: &ContextPolicies,
+    system_policy: ClientSystemPolicy,
 ) -> PreparedPrompt {
     // 客户端系统提示放进新会话首条输入(见 [`place_client_system`]),追加段只放网关守则
-    let base_system = client_system_for_upstream(body, policies);
+    let base_system = client_system_for_upstream(body, policies, system_policy);
     let system_append = Some(gateway_system_append(has_client_tools, policies));
 
     let rendered = render_all_messages(body, account_id, base_conv_id, echo_ring);
     let all_msg_fps: Vec<u64> = rendered
         .iter()
-        .map(|m| message_fp(&m.role, &m.text, m.images.len()))
+        .map(|m| message_fp(&m.role, &m.text, m.media.len()))
         .collect();
     let roles: Vec<&str> = rendered.iter().map(|m| m.role.as_str()).collect();
     // 「末尾工具结果」按最后一条 assistant 之后的**全部**用户消息算(而非只看最后一条):
@@ -1191,14 +1224,11 @@ fn log_priming(priming: &[String], account_id: &str, base_conv_id: &str, mode: &
 /// 一条消息的内容块;文字超过单条上限时前面的部分排进返回的历史段。
 fn build_blocks_from_single_msg(msg: &RenderedMsg) -> (Vec<AcpPromptBlock>, Vec<String>) {
     let mut blocks = Vec::new();
-    for (mime, data) in &msg.images {
-        blocks.push(AcpPromptBlock::Image {
-            data: data.clone(),
-            mime_type: mime.clone(),
-        });
+    for item in &msg.media {
+        blocks.push(item.acp_block());
     }
     let (text, priming) = if msg.text.trim().is_empty() {
-        let placeholder = if !msg.images.is_empty() {
+        let placeholder = if !msg.media.is_empty() {
             "(请查看所附图片)".to_string()
         } else {
             "(empty)".to_string()
@@ -1240,11 +1270,8 @@ fn build_blocks_from_tail(msgs: &[RenderedMsg]) -> (Vec<AcpPromptBlock>, Vec<Str
         many => {
             let mut blocks = Vec::new();
             for m in many {
-                for (mime, data) in &m.images {
-                    blocks.push(AcpPromptBlock::Image {
-                        data: data.clone(),
-                        mime_type: mime.clone(),
-                    });
+                for item in &m.media {
+                    blocks.push(item.acp_block());
                 }
             }
             let mut buf = String::new();
@@ -1299,13 +1326,10 @@ fn build_folded_blocks(
         .unwrap_or(rendered.len() - 1);
 
     let mut blocks = Vec::new();
-    // 收集历史与当轮图片(已被 gw_media::media_cap 封顶过)
+    // 收集历史与当轮媒体(已被 gw_media::media_cap 封顶过)
     for m in rendered {
-        for (mime, data) in &m.images {
-            blocks.push(AcpPromptBlock::Image {
-                data: data.clone(),
-                mime_type: mime.clone(),
-            });
+        for item in &m.media {
+            blocks.push(item.acp_block());
         }
     }
 
@@ -1402,7 +1426,7 @@ fn render_all_messages(
         let content = m.get("content").unwrap_or(&Value::Null);
         let mut parts = Vec::new();
         let mut pure_user_parts = Vec::new();
-        let mut images = Vec::new();
+        let mut media = Vec::new();
         let mut has_tool_result = false;
         let mut tool_result_ids = Vec::new();
 
@@ -1441,12 +1465,14 @@ fn render_all_messages(
                             continue;
                         }
                         "image" => {
-                            if let Some((mime, data)) = extract_base64_image(b) {
-                                images.push((mime, data));
+                            if let Some((mime_type, data)) = extract_base64_image(b) {
+                                media.push(RenderedMedia { mime_type, data, uri: None });
                             }
                         }
                         "document" => {
-                            if let Some(doc_txt) = extract_document_text(b) {
+                            if let Some(item) = extract_pdf_resource(b) {
+                                media.push(item);
+                            } else if let Some(doc_txt) = extract_document_text(b) {
                                 parts.push(doc_txt);
                             }
                         }
@@ -1471,7 +1497,11 @@ fn render_all_messages(
                             let is_err =
                                 b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             let (res_txt, sub_imgs) = render_tool_result_inner(b.get("content"));
-                            images.extend(sub_imgs);
+                            media.extend(sub_imgs.into_iter().map(|(mime_type, data)| RenderedMedia {
+                                mime_type,
+                                data,
+                                uri: None,
+                            }));
                             let status = if is_err { "ERROR" } else { "OK" };
                             parts.push(format!(
                                 "[Tool Result (id={salted_id}, status={status})]:\n{res_txt}"
@@ -1487,7 +1517,7 @@ fn render_all_messages(
         out.push(RenderedMsg {
             role,
             text: parts.join("\n"),
-            images,
+            media,
             has_tool_result,
             tool_result_ids,
             pure_user_text: pure_user_parts.join("\n"),
@@ -1588,6 +1618,46 @@ fn extract_base64_image(block: &Value) -> Option<(String, String)> {
     Some((mime, data))
 }
 
+fn extract_pdf_resource(block: &Value) -> Option<RenderedMedia> {
+    let src = block.get("source")?;
+    if src.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let mime_type = src
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    if !mime_type.eq_ignore_ascii_case("application/pdf") {
+        return None;
+    }
+    let data = src
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let title = block
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("document");
+    Some(RenderedMedia {
+        mime_type: mime_type.to_string(),
+        data,
+        uri: Some(attachment_file_uri(title)),
+    })
+}
+
+fn attachment_file_uri(title: &str) -> String {
+    let mut uri = "file:///".to_string();
+    for byte in title.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 fn extract_document_text(block: &Value) -> Option<String> {
     let title = block
         .get("title")
@@ -1656,7 +1726,7 @@ mod tests {
     fn text_of(b: &AcpPromptBlock) -> &str {
         match b {
             AcpPromptBlock::Text { text } => text,
-            AcpPromptBlock::Image { .. } => "",
+            AcpPromptBlock::Image { .. } | AcpPromptBlock::Resource { .. } => "",
         }
     }
 
@@ -1717,7 +1787,7 @@ mod tests {
             "system": "You are Claude Code, Anthropic's official CLI for Claude.",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let p = prepare_prompt(&mut body, "acc", "conv-sys-1", 1, true, &registry, &echo_ring, &policies);
+        let p = prepare_prompt(&mut body, "acc", "conv-sys-1", 1, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll);
         let append = p.system_append.as_deref().unwrap_or("");
         assert!(!append.contains("You are Claude Code"), "身份句进系统提示会被谷歌 429");
         assert!(append.contains("<slash_commands>"), "覆盖 agy 自带斜杠命令一节");
@@ -1734,8 +1804,61 @@ mod tests {
             "system": "You are Claude Code, Anthropic's official CLI for Claude.",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let p3 = prepare_prompt(&mut body3, "acc", "conv-sys-2", 1, true, &registry, &echo_ring, &policies);
+        let p3 = prepare_prompt(&mut body3, "acc", "conv-sys-2", 1, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll);
         assert!(text_of(&p3.blocks[0]).contains("You are Claude Code"));
+    }
+
+    /// 12-11:老 ACP 路径默认策略下,认不出的客户端首条输入里没有系统提示块(也不留空壳);认得出的照旧带。
+    #[test]
+    fn acp_默认策略_认不出的客户端不带系统提示块() {
+        let registry = SessionRegistry::default();
+        let echo_ring = ThinkingEchoRing::default();
+        let policies = ContextPolicies::default();
+        let mut unknown = serde_json::json!({
+            "system": "You are a translator. CLIENT-RULES",
+            "messages": [{"role": "user", "content": "翻译这段话"}]
+        });
+        let p = prepare_prompt(&mut unknown, "acc", "conv-drop-1", 1, false, &registry, &echo_ring, &policies, ClientSystemPolicy::DropUnknown);
+        let first = text_of(&p.blocks[0]);
+        assert!(!first.contains("client_system_instructions") && !first.contains("CLIENT-RULES"), "{first}");
+        assert!(first.contains("翻译这段话"), "{first}");
+        let mut known = serde_json::json!({
+            "system": "You are an AI agent powered by DeepSeek Harness. DSH-RULES",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let p2 = prepare_prompt(&mut known, "acc", "conv-drop-2", 1, false, &registry, &echo_ring, &policies, ClientSystemPolicy::DropUnknown);
+        assert!(text_of(&p2.blocks[0]).contains("DSH-RULES"));
+    }
+
+    #[test]
+    fn chatbox形态请求在agy默认策略下与未知客户端基线一致() {
+        let assemble = |system: &str| {
+            let registry = SessionRegistry::default();
+            let echo_ring = ThinkingEchoRing::default();
+            let policies = ContextPolicies::default();
+            let mut body = serde_json::json!({
+                "system": system,
+                "tools": [{"name":"knowledge_base"},{"name":"parse_link"}],
+                "messages": [{"role":"user","content":"hi"}]
+            });
+            let prepared = prepare_prompt(
+                &mut body,
+                "acc",
+                "conv-chatbox-fallback",
+                1,
+                true,
+                &registry,
+                &echo_ring,
+                &policies,
+                ClientSystemPolicy::DropUnknown,
+            );
+            assert!(!all_text(&prepared.blocks).contains("client_system_instructions"));
+            assert!(!all_text(&prepared.blocks).contains("Chatbox"));
+            (all_text(&prepared.blocks), prepared.priming, prepared.system_append)
+        };
+        let actual = assemble("You are Chatbox agent, running inside the Chatbox client.\nCLIENT-RULES");
+        let baseline = assemble("You are a helpful assistant.\nCLIENT-RULES");
+        assert_eq!(actual, baseline);
     }
 
     #[test]
@@ -1753,8 +1876,8 @@ mod tests {
         let mut b1 = turn(1);
         let mut b2 = turn(3);
         let key_before = affinity_key_from_body(&b1);
-        let s1 = client_system_for_upstream(&mut b1, &policies);
-        let s2 = client_system_for_upstream(&mut b2, &policies);
+        let s1 = client_system_for_upstream(&mut b1, &policies, ClientSystemPolicy::KeepAll);
+        let s2 = client_system_for_upstream(&mut b2, &policies, ClientSystemPolicy::KeepAll);
         assert_eq!(s1, s2, "同一会话每轮发给上游的系统提示逐字节一致");
         assert!(s1.starts_with("You are a coding agent.\n\n# General"), "{s1}");
         assert!(!s1.contains("Codex"));
@@ -1763,7 +1886,7 @@ mod tests {
         // 热改规则不改变会话亲和键(亲和键按客户端原文算)
         policies.set_prompt_rewriter(crate::prompt_rewrite::PromptRewriter::from_setting("off").unwrap());
         assert_eq!(affinity_key_from_body(&turn(1)), key_before);
-        assert!(client_system_for_upstream(&mut turn(1), &policies).starts_with("You are Codex"));
+        assert!(client_system_for_upstream(&mut turn(1), &policies, ClientSystemPolicy::KeepAll).starts_with("You are Codex"));
     }
     use crate::mcp_bridge::LoopbackMcpBridge;
 
@@ -1815,7 +1938,7 @@ mod tests {
             "messages": [{ "role": "user", "content": "画一只骑自行车的鹈鹕" }]
         });
         let p1 = prepare_prompt(
-            &mut req1, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies,
+            &mut req1, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll,
         );
         let fps1 = p1.all_msg_fps.clone();
         let confirm_pending = |ids: Vec<&str>| {
@@ -1860,7 +1983,7 @@ mod tests {
         confirm_pending(vec!["toolu_a"]);
         let mut req2 = req2_with("toolu_a");
         let p2 = prepare_prompt(
-            &mut req2, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies,
+            &mut req2, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll,
         );
         assert_eq!(p2.warm_continue.as_ref().unwrap().acp_session_id, "acp-b");
         let AcpPromptBlock::Text { text } = p2.blocks.last().unwrap() else {
@@ -1874,7 +1997,7 @@ mod tests {
         confirm_pending(vec!["toolu_a"]);
         let mut req3 = req2_with("toolu_other");
         let p3 = prepare_prompt(
-            &mut req3, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies,
+            &mut req3, "acc-1", "conv-b", 7, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll,
         );
         assert!(p3.warm_continue.is_none());
         assert_eq!(p3.stale_acp_session_to_close.as_deref(), Some("acp-b"));
@@ -1917,7 +2040,7 @@ mod tests {
             ("assistant", "a2".into()), ("user", "u3".into()),
         ];
         let mut req = window(&convo);
-        let p = prepare_prompt(&mut req, "acc-1", "conv-w", 0, false, &registry, &echo_ring, &policies);
+        let p = prepare_prompt(&mut req, "acc-1", "conv-w", 0, false, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll);
         assert!(p.warm_continue.is_none());
         confirm(p.all_msg_fps);
 
@@ -1926,7 +2049,7 @@ mod tests {
             convo.push(("user", format!("question{round}")));
             // 客户端只发最近 5 条
             let mut req = window(&convo[convo.len() - 5..]);
-            let p = prepare_prompt(&mut req, "acc-1", "conv-w", 0, false, &registry, &echo_ring, &policies);
+            let p = prepare_prompt(&mut req, "acc-1", "conv-w", 0, false, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll);
             let warm = p.warm_continue.as_ref().unwrap_or_else(|| panic!("第 {round} 轮应续发"));
             assert_eq!(warm.acp_session_id, "acp-w");
             let sent = all_text(&p.blocks);
@@ -1956,7 +2079,7 @@ mod tests {
             "messages": [{ "role": "user", "content": "审查这个 PR" }]
         });
         let p1 = prepare_prompt(
-            &mut req1, "acc-1", "conv-t", 7, true, &registry, &echo_ring, &policies,
+            &mut req1, "acc-1", "conv-t", 7, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll,
         );
         let handle = Arc::new(bridge.register_session(&[]));
         registry.confirm(
@@ -1993,7 +2116,7 @@ mod tests {
             ]
         });
         let p2 = prepare_prompt(
-            &mut req2, "acc-1", "conv-t", 7, true, &registry, &echo_ring, &policies,
+            &mut req2, "acc-1", "conv-t", 7, true, &registry, &echo_ring, &policies, ClientSystemPolicy::KeepAll,
         );
         assert_eq!(p2.warm_continue.as_ref().unwrap().acp_session_id, "acp-t");
         assert!(p2.stale_acp_session_to_close.is_none());
@@ -2020,7 +2143,7 @@ mod tests {
         let mk = |role: &str, text: &str| RenderedMsg {
             role: role.into(),
             text: text.into(),
-            images: vec![],
+            media: vec![],
             has_tool_result: false,
             tool_result_ids: vec![],
             pure_user_text: if role == "user" { text.into() } else { String::new() },
@@ -2143,6 +2266,7 @@ mod tests {
             &registry,
             &echo_ring,
             &policies,
+            ClientSystemPolicy::KeepAll,
         );
         assert!(p1.warm_continue.is_none());
         assert_eq!(p1.all_msg_fps.len(), 1);
@@ -2187,6 +2311,7 @@ mod tests {
             &registry,
             &echo_ring,
             &policies,
+            ClientSystemPolicy::KeepAll,
         );
         assert_eq!(
             p2.warm_continue.as_ref().unwrap().acp_session_id,
@@ -2248,6 +2373,7 @@ mod tests {
             &registry,
             &echo_ring,
             &policies,
+            ClientSystemPolicy::KeepAll,
         );
         assert!(p_div.warm_continue.is_none());
         assert_eq!(
@@ -2327,6 +2453,7 @@ mod tests {
             &registry,
             &echo_ring,
             &policies,
+            ClientSystemPolicy::KeepAll,
         );
         let sys_a = p_a.system_append.as_deref().unwrap_or("");
         assert!(!sys_a.contains("cch="));
@@ -2397,6 +2524,7 @@ mod tests {
             &registry,
             &echo_ring,
             &policies,
+            ClientSystemPolicy::KeepAll,
         );
         assert!(p_b.warm_continue.is_none());
         assert_eq!(closed_a.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2405,5 +2533,40 @@ mod tests {
         let txt_b = all_text(&p_b.blocks);
         assert!(txt_b.contains(&format!("(id={salted_b})")));
         assert!(!txt_b.contains(&salted_a));
+    }
+
+    #[test]
+    fn acp_pdf_附件保留为_resource() {
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "读取 PDF"},
+                    {
+                        "type": "document",
+                        "title": "large-2.pdf",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "JVBERg=="
+                        }
+                    }
+                ]
+            }]
+        });
+        let ring = ThinkingEchoRing::default();
+        let (blocks, priming) = tail_prompt_blocks(&body, "acc", "conv", &ring);
+        assert!(priming.is_empty());
+        let resource = blocks.iter().find_map(|block| match block {
+            AcpPromptBlock::Resource { resource } => Some(resource),
+            _ => None,
+        }).expect("PDF 应生成 ACP resource");
+        assert_eq!(resource.uri, "file:///large-2.pdf");
+        assert_eq!(resource.mime_type, "application/pdf");
+        assert_eq!(resource.blob, "JVBERg==");
+        assert_eq!(attachment_file_uri("报告 最终.pdf"), "file:///%E6%8A%A5%E5%91%8A%20%E6%9C%80%E7%BB%88.pdf");
+        let wire = serde_json::to_value(&blocks).unwrap();
+        assert_eq!(wire[0]["type"], "resource");
+        assert_eq!(wire[0]["resource"]["mimeType"], "application/pdf");
     }
 }

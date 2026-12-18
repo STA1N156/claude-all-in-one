@@ -98,24 +98,120 @@ impl InstancesConfig {
 // ───────────────────────── accounts.yaml ─────────────────────────
 
 /// 账号配置(按组组织)。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AccountsConfig {
     /// 组名 → 组定义。
     pub groups: BTreeMap<String, AccountGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AccountGroup {
     /// 该组使用的 provider 家族。
     pub provider: String,
     /// 组内账号。
     pub accounts: Vec<Account>,
+    /// YAML 中省略了 `max_concurrency` 字段的 `account_id` 集合（供启动时按有效默认并发补齐）。
+    #[serde(skip)]
+    omitted_max_concurrency: std::collections::BTreeSet<String>,
+}
+
+impl<'de> Deserialize<'de> for AccountGroup {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawAccount {
+            account_id: String,
+            #[serde(default)]
+            provider: String,
+            #[serde(default)]
+            max_concurrency: Option<u32>,
+            #[serde(default)]
+            disabled: bool,
+            #[serde(default)]
+            created_at: i64,
+            #[serde(flatten, default)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct RawAccountGroup {
+            provider: String,
+            accounts: Vec<RawAccount>,
+        }
+        let raw = RawAccountGroup::deserialize(deserializer)?;
+        let mut omitted = std::collections::BTreeSet::new();
+        let mut accounts = Vec::with_capacity(raw.accounts.len());
+        for item in raw.accounts {
+            let max_concurrency = match item.max_concurrency {
+                Some(v) => v,
+                None => {
+                    omitted.insert(item.account_id.clone());
+                    2
+                }
+            };
+            accounts.push(Account {
+                account_id: item.account_id,
+                provider: item.provider,
+                max_concurrency,
+                disabled: item.disabled,
+                created_at: item.created_at,
+                extra: item.extra,
+            });
+        }
+        Ok(Self {
+            provider: raw.provider,
+            accounts,
+            omitted_max_concurrency: omitted,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawAccountsConfig {
+            groups: BTreeMap<String, AccountGroup>,
+        }
+        let raw = RawAccountsConfig::deserialize(deserializer)?;
+        Ok(Self { groups: raw.groups })
+    }
 }
 
 impl AccountsConfig {
     /// 取某组的账号列表。
     pub fn group(&self, name: &str) -> Option<&AccountGroup> {
         self.groups.get(name)
+    }
+
+    /// 检查某组内指定账号在 YAML 反序列化时是否省略了 `max_concurrency`。
+    pub fn is_max_concurrency_omitted(&self, group_name: &str, account_id: &str) -> bool {
+        self.groups
+            .get(group_name)
+            .is_some_and(|g| g.omitted_max_concurrency.contains(account_id))
+    }
+
+    /// 对 YAML 中**省略了** `max_concurrency` 的 Codex 账号按有效默认并发（YAML + DB overlay）补齐；
+    /// 显式填写的账号与非 Codex 账号原样保留。
+    pub fn apply_codex_default_max_concurrency(&mut self, codex_default: usize) {
+        let clamped = codex_default.clamp(1, u32::MAX as usize) as u32;
+        for group in self.groups.values_mut() {
+            for acc in &mut group.accounts {
+                let effective_provider = if acc.provider.is_empty() {
+                    group.provider.as_str()
+                } else {
+                    acc.provider.as_str()
+                };
+                if effective_provider.eq_ignore_ascii_case("codex")
+                    && group.omitted_max_concurrency.contains(&acc.account_id)
+                {
+                    acc.max_concurrency = clamped;
+                }
+            }
+        }
     }
 
     /// 取某组账号,并把组级 `provider` 传播到每个账号(账号级 provider 省略时)。
@@ -375,7 +471,345 @@ pub fn validate_cursor_thinking_mult(rules: &[ThinkingMultRule]) -> Result<(), S
     Ok(())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// 外部独立代理池 (`gw-egress`) 控制面连接配置（可选，放顶层以兼容旧 worker 镜像）。
+///
+/// 未配置 `url` 时 CAIO 完全保持原本地 `egress_pool` 逻辑；配置后管理面可实时拉取
+/// `gw-egress` 节点列表（国家/城市、IP 类型、风险分、占位与污点），手动选定代理时由控制面
+/// 申请 `mode: "direct"` + `permanent: true` 租约并将直连 URL 与地理快照落库进 `account.extra`。
+/// 数据面仍直接读 `extra.proxy` 直连上游，因此 `gw-egress` 短暂重启不影响在线转发。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EgressServiceConfig {
+    /// `gw-egress` HTTP 地址（如 `http://127.0.0.1:18090`）；留空时回落环境变量 `CAIO_EGRESS_URL`。
+    pub url: String,
+    /// `gw-egress` Bearer 令牌；留空时回落环境变量 `CAIO_EGRESS_TOKEN`（推荐，避免凭据进 yaml）。
+    pub token: String,
+    /// 默认租约独占策略（缺省 `"shared"`，允许同代理在 `max_leases` 上限内手动挂多号）。
+    /// 可选：`"shared"` | `"exclusive_per_provider"` | `"exclusive_global"`。
+    pub default_exclusivity: String,
+    /// 按 provider 覆写默认独占策略（键不区分大小写，如 `{"codex": "exclusive_per_provider"}`）。
+    pub provider_exclusivity: BTreeMap<String, String>,
+    /// 本实例在 `gw-egress` 中的 consumer 标识（可选，留空时回落 `CAIO_EGRESS_CONSUMER`）。
+    /// 配置后在租约签发校验与 `sync-existing` 存量认领时核对 `lease.consumer` 归属。
+    pub consumer: String,
+}
+
+impl Default for EgressServiceConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            default_exclusivity: "shared".to_string(),
+            provider_exclusivity: BTreeMap::new(),
+            consumer: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EgressServiceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_url = match self.url.split_once("://") {
+            Some((scheme, rest)) if rest.contains('@') => {
+                let after_at = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or("");
+                format!("{scheme}://[REDACTED]@{after_at}")
+            }
+            _ => self.url.clone(),
+        };
+        f.debug_struct("EgressServiceConfig")
+            .field("url", &safe_url)
+            .field("token", &if self.token.trim().is_empty() { "" } else { "[REDACTED]" })
+            .field("default_exclusivity", &self.default_exclusivity)
+            .field("provider_exclusivity", &self.provider_exclusivity)
+            .field("consumer", &self.consumer)
+            .finish()
+    }
+}
+
+impl EgressServiceConfig {
+    /// 严格校验租约独占策略名（空串回落 `"shared"`，非法拼写 fail-closed 报错）。
+    pub fn validate_exclusivity(raw: &str) -> Result<&'static str, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "shared" => Ok("shared"),
+            "exclusive_per_provider" => Ok("exclusive_per_provider"),
+            "exclusive_global" => Ok("exclusive_global"),
+            other => Err(format!(
+                "egress_service 非法独占策略 `{other}`（仅允许 shared / exclusive_per_provider / exclusive_global）"
+            )),
+        }
+    }
+
+    /// 严格校验 `gw-egress` 基础 URL：仅允许 `http://` / `https://`，且禁止 userinfo、query、fragment。
+    pub fn validate_base_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("egress_service.url 不能为空".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("http://") {
+            &trimmed["http://".len()..].get(..r.len()).unwrap_or("")
+        } else if let Some(r) = lower.strip_prefix("https://") {
+            &trimmed["https://".len()..].get(..r.len()).unwrap_or("")
+        } else {
+            return Err("egress_service.url 仅支持 http:// 或 https://".to_string());
+        };
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("egress_service.url 缺少主机名".to_string());
+        }
+        if rest.contains('@') {
+            return Err("egress_service.url 禁止携带 userinfo 凭据".to_string());
+        }
+        if rest.contains('?') || rest.contains('#') {
+            return Err("egress_service.url 禁止携带 query 或 fragment".to_string());
+        }
+        if rest.chars().any(char::is_whitespace) {
+            return Err("egress_service.url 不能包含空白字符".to_string());
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// 校验当前配置是否合法（用于启动与构造客户端时 fail-closed，避免拼错策略名静默退回 shared）。
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(u) = self.effective_url() {
+            Self::validate_base_url(&u)?;
+        }
+        Self::validate_exclusivity(&self.default_exclusivity)?;
+        for (provider, raw_mode) in &self.provider_exclusivity {
+            Self::validate_exclusivity(raw_mode)
+                .map_err(|e| format!("provider `{provider}`: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 解析合法独占策略名（已通过 [`Self::validate`] 后安全调用；空串回落 `"shared"`）。
+    pub fn normalize_exclusivity(raw: &str) -> &'static str {
+        Self::validate_exclusivity(raw).unwrap_or("shared")
+    }
+
+    /// 有效的 `gw-egress` 基础 URL（yaml 优先，环境变量 `CAIO_EGRESS_URL` 兜底，去末尾 `/`）。
+    pub fn effective_url(&self) -> Option<String> {
+        let from_yaml = self.url.trim().trim_end_matches('/');
+        if !from_yaml.is_empty() {
+            return Some(from_yaml.to_string());
+        }
+        std::env::var("CAIO_EGRESS_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 有效的 Bearer 令牌（yaml 优先，环境变量 `CAIO_EGRESS_TOKEN` 兜底）。
+    pub fn effective_token(&self) -> Option<String> {
+        let from_yaml = self.token.trim();
+        if !from_yaml.is_empty() {
+            return Some(from_yaml.to_string());
+        }
+        std::env::var("CAIO_EGRESS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 有效的 consumer 标识（yaml 优先，环境变量 `CAIO_EGRESS_CONSUMER` 兜底；空则返回 `None`）。
+    pub fn effective_consumer(&self) -> Option<String> {
+        let from_yaml = self.consumer.trim();
+        if !from_yaml.is_empty() {
+            return Some(from_yaml.to_string());
+        }
+        std::env::var("CAIO_EGRESS_CONSUMER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 是否已启用外部代理池集成。
+    pub fn is_enabled(&self) -> bool {
+        self.effective_url().is_some()
+    }
+
+    /// 按 provider 取应请求的租约独占策略（`provider_exclusivity` 优先，其次 `default_exclusivity`，缺省 `"shared"`）。
+    pub fn exclusivity_for(&self, provider: &str) -> &'static str {
+        let target = provider.trim().to_ascii_lowercase();
+        if !target.is_empty() {
+            for (k, v) in &self.provider_exclusivity {
+                if k.trim().eq_ignore_ascii_case(&target) {
+                    return Self::normalize_exclusivity(v);
+                }
+            }
+        }
+        Self::normalize_exclusivity(&self.default_exclusivity)
+    }
+}
+
+/// Google Plan (3P) 拟人化调度与节律控制参数（Phase 3，全部 `#[serde(default)]` 向后兼容）。
+///
+/// 挂在 [`SystemConfig::google_plan`] 顶层段（老镜像忽略未知顶层字段），并同步映射到
+/// [`SystemSettings`] 的 `google_plan_*` 热调字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GooglePlanSchedulerConfig {
+    /// 3P 通道会话亲和 TTL（秒，默认 21600 = 6 小时；防开发者短离后半截长对话空降新号）。
+    pub affinity_ttl_secs: u64,
+    /// 3P 通道亲和等待预算（毫秒，默认 5000 = 5 秒；0 = 不等待）。
+    pub affinity_hold_ms: u64,
+    /// 3P 单号最小起跑间隔下限（毫秒，默认 100；模拟正常客户端网络抖动、消除 0ms 机械连发；0 = 关闭）。
+    pub start_spacing_min_ms: u64,
+    /// 3P 单号最小起跑间隔上限（毫秒，默认 350；每次起跑在 `[min, max]` 间随机抽样，且老会话原地微等不切号）。
+    pub start_spacing_max_ms: u64,
+    /// 3P 新号是否纳入暖机限速（默认 `false`，不把 3P 订阅号压入 Kiro 暖机档位；需要时可后台热开）。
+    pub warmup_enabled: bool,
+    /// 租户/客户 → 固定账号子集大小（一致性哈希槽位数，默认 2；`0` = 关闭子集限制、退回全池选号）。
+    pub tenant_subset_size: usize,
+    /// 429/5xx 切号及 3P→AGY 跨轨重放前的随机退避下限（毫秒，默认 1500；0 = 关闭）。
+    pub replay_backoff_min_ms: u64,
+    /// 429/5xx 切号及 3P→AGY 跨轨重放前的随机退避上限（毫秒，默认 5000）。
+    pub replay_backoff_max_ms: u64,
+    /// 单号每小时请求软上限（默认 0 = 不限；> 0 时防短时烧穿共享配额）。
+    pub hourly_request_cap: u32,
+    /// 单号每日请求软上限（默认 0 = 不限；> 0 时平滑 30 天消费斜率）。
+    pub daily_request_cap: u32,
+    /// 可选低频/休眠窗开关（默认 `false`，按账号时区或全局时区的本地小时生效）。
+    pub quiet_hours_enabled: bool,
+    /// 休眠窗起始本地小时（0..=23，默认 1 = 01:00）。
+    pub quiet_hours_start: u8,
+    /// 休眠窗结束本地小时（0..=23，默认 7 = 07:00；支持跨午夜如 23 -> 7）。
+    pub quiet_hours_end: u8,
+    /// 休眠窗内允许的降速 RPM 上限（默认 1；`0` = 休眠窗内暂停向该号派发）。
+    pub quiet_hours_rpm: u32,
+    /// 仅对已绑定 3P（`has_google_plan_binding`）的双轨 AGY 账号生效：其 AGY 侧后台初始探活与定时巡检是否按活跃态懒触发（默认 `false`；纯 AGY 账号绝不受影响）。
+    pub agy_lazy_quota_probe: bool,
+}
+
+impl Default for GooglePlanSchedulerConfig {
+    fn default() -> Self {
+        Self {
+            affinity_ttl_secs: 21_600,
+            affinity_hold_ms: 5_000,
+            start_spacing_min_ms: 100,
+            start_spacing_max_ms: 350,
+            warmup_enabled: false,
+            tenant_subset_size: 2,
+            replay_backoff_min_ms: 1_500,
+            replay_backoff_max_ms: 5_000,
+            hourly_request_cap: 0,
+            daily_request_cap: 0,
+            quiet_hours_enabled: false,
+            quiet_hours_start: 1,
+            quiet_hours_end: 7,
+            quiet_hours_rpm: 1,
+            agy_lazy_quota_probe: false,
+        }
+    }
+}
+
+/// `google_plan_start_spacing_{min,max}_ms` 硬上限（60s，防止恶意/手误超大退避卡死请求或 `max - min + 1` 溢出）。
+pub const GOOGLE_PLAN_START_SPACING_MAX_CAP_MS: u64 = 60_000;
+/// `google_plan_replay_backoff_{min,max}_ms` 硬上限（60s，防止跨号/跨轨重放无限等待或 `max - min + 1` 溢出）。
+pub const GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS: u64 = 60_000;
+
+impl GooglePlanSchedulerConfig {
+    /// 规范化起跑间隔随机区间 `(min_ms, max_ms)`。
+    /// `start_spacing_min_ms == 0` 显式关闭起跑间隔，返回 `(0, 0)`；
+    /// 否则双端均夹紧到 `GOOGLE_PLAN_START_SPACING_MAX_CAP_MS` 且保证 `max_ms >= min_ms`。
+    pub fn normalized_start_spacing_ms(&self) -> (u64, u64) {
+        if self.start_spacing_min_ms == 0 {
+            return (0, 0);
+        }
+        let min = self.start_spacing_min_ms.min(GOOGLE_PLAN_START_SPACING_MAX_CAP_MS);
+        let max = self
+            .start_spacing_max_ms
+            .min(GOOGLE_PLAN_START_SPACING_MAX_CAP_MS)
+            .max(min);
+        (min, max)
+    }
+
+    /// 规范化跨号/跨轨重放前随机退避区间 `(min_ms, max_ms)`。
+    /// `replay_backoff_min_ms == 0` 显式关闭重放退避，返回 `(0, 0)`；
+    /// 否则双端均夹紧到 `GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS` 且保证 `max_ms >= min_ms`。
+    pub fn normalized_replay_backoff_ms(&self) -> (u64, u64) {
+        if self.replay_backoff_min_ms == 0 {
+            return (0, 0);
+        }
+        let min = self.replay_backoff_min_ms.min(GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS);
+        let max = self
+            .replay_backoff_max_ms
+            .min(GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS)
+            .max(min);
+        (min, max)
+    }
+
+    /// 判定给定本地小时（0..=23）是否落入休眠窗（半开区间 `[start, end)`，支持跨午夜）。
+    /// `quiet_hours_enabled == false` 或 `start == end` 时返回 `false`。
+    pub fn in_quiet_hours(&self, local_hour: u8) -> bool {
+        if !self.quiet_hours_enabled || local_hour >= 24 {
+            return false;
+        }
+        let s = self.quiet_hours_start % 24;
+        let e = self.quiet_hours_end % 24;
+        if s == e {
+            return false;
+        }
+        if s < e {
+            local_hour >= s && local_hour < e
+        } else {
+            local_hour >= s || local_hour < e
+        }
+    }
+
+    /// 校验配置合法性（admin 写侧与 worker 应用侧共用）。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.quiet_hours_start >= 24 {
+            return Err(format!(
+                "google_plan_quiet_hours_start={} 须在 0..=23",
+                self.quiet_hours_start
+            ));
+        }
+        if self.quiet_hours_end >= 24 {
+            return Err(format!(
+                "google_plan_quiet_hours_end={} 须在 0..=23",
+                self.quiet_hours_end
+            ));
+        }
+        if self.start_spacing_min_ms > GOOGLE_PLAN_START_SPACING_MAX_CAP_MS {
+            return Err(format!(
+                "google_plan_start_spacing_min_ms({}) 不得超过上限 {GOOGLE_PLAN_START_SPACING_MAX_CAP_MS}",
+                self.start_spacing_min_ms
+            ));
+        }
+        if self.start_spacing_max_ms > GOOGLE_PLAN_START_SPACING_MAX_CAP_MS {
+            return Err(format!(
+                "google_plan_start_spacing_max_ms({}) 不得超过上限 {GOOGLE_PLAN_START_SPACING_MAX_CAP_MS}",
+                self.start_spacing_max_ms
+            ));
+        }
+        if self.start_spacing_max_ms < self.start_spacing_min_ms {
+            return Err(format!(
+                "google_plan_start_spacing_max_ms({}) 不得小于 google_plan_start_spacing_min_ms({})",
+                self.start_spacing_max_ms, self.start_spacing_min_ms
+            ));
+        }
+        if self.replay_backoff_min_ms > GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS {
+            return Err(format!(
+                "google_plan_replay_backoff_min_ms({}) 不得超过上限 {GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS}",
+                self.replay_backoff_min_ms
+            ));
+        }
+        if self.replay_backoff_max_ms > GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS {
+            return Err(format!(
+                "google_plan_replay_backoff_max_ms({}) 不得超过上限 {GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS}",
+                self.replay_backoff_max_ms
+            ));
+        }
+        if self.replay_backoff_max_ms < self.replay_backoff_min_ms {
+            return Err(format!(
+                "google_plan_replay_backoff_max_ms({}) 不得小于 google_plan_replay_backoff_min_ms({})",
+                self.replay_backoff_max_ms, self.replay_backoff_min_ms
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemConfig {
     #[serde(default)]
     pub cache: CacheConfig,
@@ -486,12 +920,28 @@ pub struct SystemConfig {
     /// 只改给客户端的线上用量,caio 入库用量不变。热配置,30 秒生效。**只影响 cursor 家族。**
     #[serde(default)]
     pub cursor_context_report_mult: Option<f64>,
+    /// 子机 hub 的本地口(worker / admin 经它访问子机上的 dario)。空 = 默认
+    /// [`crate::node::DEFAULT_HUB_URL`]。
+    ///
+    /// 放在**顶层**而不是 `dario` 段:`DarioSidecarConfig` 带 `deny_unknown_fields`,
+    /// 所有容器共用一份 system.yaml,往那里加字段会让还没升级的老镜像起不来。
+    /// 顶层没有 deny,老镜像会忽略它。
+    #[serde(default)]
+    pub node_hub_url: String,
     /// dario 的 CC 模板数据(dario 产物里的 `dist/cc-template-data.json`,只读挂进 worker-dario)。
     /// 翻译成 Claude Code 报文时用其中的版本、身份行、CC 工具定义与字段顺序 —— 跟着 dario 升级走,
     /// 不在 caio 里硬编码。空 / 读不到 = 不翻译(行为同 `dario_cc_translate=off`)。
     ///
+    /// 与 [`Self::node_hub_url`] 同理放在**顶层**:`dario` 段带 `deny_unknown_fields`,只升级
+    /// worker-dario 时其余老镜像读到新字段会起不来。
     #[serde(default)]
     pub dario_cc_template_path: String,
+    /// 子机远端 bash(/exec)的独立钥匙。与 dario.api_key 分开:后者的持有面太广
+    /// (管理器、worker、每个 dario 进程),不能让它等于「全舰队的 shell」。
+    /// 空 = exec 关闭(fail-closed)。也可用环境变量 CAIO_EXEC_KEY(子机 hub 容器
+    /// 共享这份 system.yaml,不需要单独传参)。同样放**顶层**(老镜像会忽略它)。
+    #[serde(default)]
+    pub node_exec_key: Option<String>,
     /// Claude Code 自动模式安全分类器请求的处理方式(省钱开关,默认关)。
     /// 详见 [`crate::config::automode`]。同样放**顶层**(老镜像会忽略它)。
     #[serde(default)]
@@ -530,7 +980,130 @@ pub struct SystemConfig {
     /// 格式与校验见 [`crate::config::agy_prompt`]。
     #[serde(default)]
     pub agy_prompt_rewrites: String,
+    /// AGY 账号挂载的第三方 Agent 通道（Google Plan / 3P）全局总开关（默认关闭，未启用时零副作用）。
+    #[serde(default)]
+    pub agy_third_party_enabled: bool,
+    /// AGY 账号同时具备 AGY 与第三方通道时的默认额度优先级（`third_party_first` / `agy_first`）。
+    #[serde(default = "default_agy_third_party_priority")]
+    pub agy_third_party_priority: String,
+    /// Kiro 渠道追加在客户端系统提示末尾的网关文字(只在请求带工具时追加)。
+    /// 空 = gw-kiro 内置默认(工具调用说明);`off` = 什么都不加;其余 = 原样用这段文字。
+    /// 2026-12-01 起取代原先写死的身份覆盖 / 隐私策略 / 「静默服从」四段注入。
+    #[serde(default)]
+    pub kiro_system_suffix: String,
+    /// Codex 是否上报 analytics-events（默认 `false`，匹配官方 `[analytics] enabled = false`）。
+    #[serde(default)]
+    pub codex_analytics_enabled: bool,
+    /// Codex 是否允许 Fast 加速档（`service_tier: "priority"` / `"fast"`，默认 `false` 防止未配 2x 计费前加倍消耗号池额度）。
+    #[serde(default)]
+    pub codex_allow_fast_tier: bool,
+    /// Codex 泛 `/v1/responses` 未显式指定 `reasoning.effort` 时的默认保底档位（默认 `"medium"`）。
+    #[serde(default = "default_codex_default_reasoning_effort")]
+    pub codex_default_reasoning_effort: String,
+    /// 外部独立代理池 (`gw-egress`) 控制面连接配置（顶层可选段，老镜像自动忽略）。
+    #[serde(default)]
+    pub egress_service: EgressServiceConfig,
+    /// Google Plan (3P) 拟人化调度与节律控制参数（Phase 3，老镜像忽略顶层未知段）。
+    #[serde(default)]
+    pub google_plan: GooglePlanSchedulerConfig,
 }
+
+fn default_codex_default_reasoning_effort() -> String {
+    "medium".to_owned()
+}
+
+fn default_agy_third_party_priority() -> String {
+    "third_party_first".to_string()
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            cache: Default::default(),
+            admin: Default::default(),
+            scheduler: Default::default(),
+            image: Default::default(),
+            experimental: Default::default(),
+            thinking: Default::default(),
+            upstream_timeout_secs: 0,
+            max_request_body_bytes: 0,
+            max_responses_body_bytes: 0,
+            dario: Default::default(),
+            cursor_extra_models: Default::default(),
+            kiro_extra_models: Default::default(),
+            cursor_tool_guard: Default::default(),
+            dario_cc_translate: Default::default(),
+            env_normalize: Default::default(),
+            cursor_tool_loop_nudge: Default::default(),
+            cursor_hold_tool_streams: false,
+            cursor_blob_history: false,
+            cursor_thinking_mult: Default::default(),
+            cursor_cache_floor_ratio: None,
+            cursor_context_report_mult: None,
+            node_hub_url: Default::default(),
+            dario_cc_template_path: Default::default(),
+            node_exec_key: None,
+            auto_mode_classifier: Default::default(),
+            batch_guard: Default::default(),
+            refusal_guard: Default::default(),
+            pool_breaker: Default::default(),
+            agy_binary_path: Default::default(),
+            agy_extra_models: Default::default(),
+            agy_web_search: None,
+            agy_hold_tool_streams: None,
+            agy_tool_guard: Default::default(),
+            agy_tool_loop_nudge: Default::default(),
+            agy_prompt_rewrites: Default::default(),
+            agy_third_party_enabled: false,
+            agy_third_party_priority: default_agy_third_party_priority(),
+            kiro_system_suffix: Default::default(),
+            codex_analytics_enabled: false,
+            codex_allow_fast_tier: false,
+            codex_default_reasoning_effort: default_codex_default_reasoning_effort(),
+            egress_service: Default::default(),
+            google_plan: Default::default(),
+        }
+    }
+}
+
+/// `kiro_system_suffix` 的长度上限(字符)。它会追加到几乎每条带工具的 Kiro 请求里,
+/// 粘进一大段会让每条请求多出成千上万 token、所有会话的 history[0] 全变 —— 写侧与 worker 侧同源拦。
+pub const KIRO_SYSTEM_SUFFIX_MAX_CHARS: usize = 2000;
+
+impl SystemConfig {
+    /// 有效的 hub 本地口地址。
+    pub fn effective_node_hub_url(&self) -> &str {
+        let s = self.node_hub_url.trim();
+        if s.is_empty() {
+            crate::node::DEFAULT_HUB_URL
+        } else {
+            s
+        }
+    }
+
+    /// 有效的 exec 钥匙:yaml 优先,环境变量 CAIO_EXEC_KEY 兜底;两头都空 = exec 关闭。
+    pub fn effective_node_exec_key(&self) -> Option<String> {
+        let from_yaml = self.node_exec_key.as_deref().unwrap_or("").trim();
+        if !from_yaml.is_empty() {
+            return Some(from_yaml.to_string());
+        }
+        std::env::var("CAIO_EXEC_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// 有效的 Codex 默认推理保底档位（空串回落 `"medium"`）。
+    pub fn effective_codex_default_reasoning_effort(&self) -> &str {
+        let s = self.codex_default_reasoning_effort.trim();
+        if s.is_empty() {
+            "medium"
+        } else {
+            s
+        }
+    }
+}
+
+
+
+
 
 /// 一个热追加的 cursor 模型条目(见 [`SystemConfig::cursor_extra_models`])。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,7 +1288,7 @@ impl AdminConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheConfig {
-    /// 本地前缀缓存命中统计开关。
+    /// 启用本地 Kiro 前缀缓存。
     #[serde(default = "default_cache_enabled")]
     pub enabled: bool,
     pub read_multiplier: f64,
@@ -1017,6 +1590,21 @@ pub struct SchedulerConfig {
     /// 的号;都报过就挑次数最少的。只是偏好、不封禁:并发满或全部过载时照常回落。
     #[serde(default = "default_codex_overload_steer_secs")]
     pub codex_overload_steer_secs: u64,
+    /// Codex 单号最大活跃线程数（拟人化并发上限，默认 0 = 不限；可热调或通过账号 extra.max_active_threads 单独设置）。
+    #[serde(default = "default_codex_max_active_threads")]
+    pub codex_max_active_threads: usize,
+    /// Codex 单号最大活跃 WebSocket 连接数上限（默认 3，最小 1）。
+    #[serde(default = "default_codex_max_ws_per_account")]
+    pub codex_max_ws_per_account: usize,
+    /// Codex 单号请求启动最小间隔毫秒（默认 3500ms；0 = 关）。
+    #[serde(default = "default_codex_start_spacing_ms")]
+    pub codex_start_spacing_ms: u64,
+    /// Codex 新建/未配置账号默认单号并发上限（默认 1）。
+    #[serde(default = "default_codex_default_max_concurrency")]
+    pub codex_default_max_concurrency: usize,
+    /// Codex 默认会话亲和粘性等待预算毫秒（默认 20_000ms）。
+    #[serde(default = "default_codex_default_affinity_hold_ms")]
+    pub codex_default_affinity_hold_ms: u64,
     /// (号,模型)被上游判「模型不可用」(含号被限制使用该模型)后,多久内不再把该模型派给
     /// 这个号(秒,默认 6h)。到期自动再试。
     #[serde(default = "default_model_unavailable_ttl_secs")]
@@ -1031,6 +1619,12 @@ pub struct SchedulerConfig {
     /// 内容/封禁类错误(见 `UpstreamErrorKind::worth_switching_account`)命中首个号即止,更不受影响。
     #[serde(default = "default_max_switch_attempts")]
     pub max_switch_attempts: u32,
+    /// Dario 账号普通 429 限流的冷却时长(秒,默认 60)。
+    ///
+    /// 全局 `rate_limit_cooldown_secs`(300)大于单请求 180s 截止,会让一次 429
+    /// 直接改锚换号;60s 内冷却可在请求截止前结束,原号排队即可,锚点不动。
+    #[serde(default = "default_dario_rate_limit_cooldown_secs")]
+    pub dario_rate_limit_cooldown_secs: u64,
     /// **排队等冷却**的最长等待毫秒数。`0` = 关闭(与本开关引入前逐字节等价)。
     ///
     /// 背景(2026-07-31):企业号的上游并发是**跨租户共享**的,一堆人在抢同一个池子,
@@ -1101,7 +1695,7 @@ pub struct SchedulerConfig {
     pub tier_hold_window_ms: u64,
     /// **低优先新号暖机**总开关(默认开):调度 rank >= 100 的号按号龄(accounts.created_at)
     /// 获得更低的有效 RPM 上限;rank < 100 的高优号(成员边 @0 的 POWER/PRO MAX 等)
-    /// 完全不受影响。背景:新导入的账号一上线就被鲸客流量瞬时灌满
+    /// 完全不受影响。背景:restock 补货的新号一上线就被鲸客流量瞬时灌满
     /// (2026-08-10 ha7477062:新号几分钟内打到封号),上游对新号的节奏容忍远低于老号。
     ///
     /// 有效 RPM = min(账号 `extra.rpm_limit`, 暖机上限) —— 暖机只收紧、**绝不放宽**
@@ -1141,7 +1735,7 @@ pub struct SchedulerConfig {
     /// 号龄 < `hours`)有效 RPM 收紧到 `rpm`;`hours = 0` = 该组**显式关闭暖机**。
     /// 未列出的分组走上面的全局两期暖机(由 `warmup_enabled` 总管)。
     ///
-    /// 背景:全局暖机是为 kiro 新导入的账号设计的(2026-08-10 ha7477062),但它按 rank
+    /// 背景:全局暖机是为 kiro 补货新号设计的(2026-08-10 ha7477062),但它按 rank
     /// 一刀切,把 cursor 订阅号也限到了 2 RPM(2026-08-11 CUR 组 503 事故)。分组策略
     /// 让「哪个组要保护、保护多狠、保护多久」可按业务线分别拍板,互不拖累。
     #[serde(default)]
@@ -1263,7 +1857,7 @@ fn default_tier_hold_ms() -> u64 {
 fn default_tier_hold_window_ms() -> u64 {
     0
 }
-/// 暖机默认**开启**:新导入的账号是封号重灾区,默认保护;高优号不受影响,老号(>24h)无感。
+/// 暖机默认**开启**:补货新号是封号重灾区,默认保护;高优号不受影响,老号(>24h)无感。
 fn default_warmup_enabled() -> bool {
     true
 }
@@ -1306,6 +1900,9 @@ fn default_quota_poll_enabled() -> bool {
 fn default_max_switch_attempts() -> u32 {
     2
 }
+fn default_dario_rate_limit_cooldown_secs() -> u64 {
+    60
+}
 fn default_affinity_ttl_secs() -> u64 {
     1800
 }
@@ -1320,6 +1917,21 @@ fn default_affinity_migrate_up() -> bool {
 /// 默认 300 秒:对齐上游过载回包里的 retry-after(300~375s)。
 fn default_codex_overload_steer_secs() -> u64 {
     300
+}
+fn default_codex_max_active_threads() -> usize {
+    0
+}
+fn default_codex_max_ws_per_account() -> usize {
+    3
+}
+fn default_codex_start_spacing_ms() -> u64 {
+    3500
+}
+fn default_codex_default_max_concurrency() -> usize {
+    1
+}
+fn default_codex_default_affinity_hold_ms() -> u64 {
+    20_000
 }
 fn default_model_unavailable_ttl_secs() -> u64 {
     6 * 3600
@@ -1340,9 +1952,15 @@ impl Default for SchedulerConfig {
             affinity_hold_ms: default_affinity_hold_ms(),
             affinity_migrate_up: default_affinity_migrate_up(),
             codex_overload_steer_secs: default_codex_overload_steer_secs(),
+            codex_max_active_threads: default_codex_max_active_threads(),
+            codex_max_ws_per_account: default_codex_max_ws_per_account(),
+            codex_start_spacing_ms: default_codex_start_spacing_ms(),
+            codex_default_max_concurrency: default_codex_default_max_concurrency(),
+            codex_default_affinity_hold_ms: default_codex_default_affinity_hold_ms(),
             model_unavailable_ttl_secs: default_model_unavailable_ttl_secs(),
             quota_poll_enabled: default_quota_poll_enabled(),
             max_switch_attempts: default_max_switch_attempts(),
+            dario_rate_limit_cooldown_secs: default_dario_rate_limit_cooldown_secs(),
             queue_wait_ms: default_queue_wait_ms(),
             rate_limit_pace_ms: default_rate_limit_pace_ms(),
             rate_limit_pace_max_strikes: default_rate_limit_pace_max_strikes(),
@@ -1436,7 +2054,7 @@ fn default_cache_enabled() -> bool {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: default_cache_enabled(),
             read_multiplier: DEFAULT_CACHE_READ_MULTIPLIER,
             cap_ratio: DEFAULT_CACHE_CAP_RATIO,
             floor_ratio: DEFAULT_CACHE_FLOOR_RATIO,
@@ -1463,6 +2081,52 @@ pub struct CodexPriceSpec {
     /// (输入/缓存 ×2、输出 ×1.5,各模型以价目表为准)。`None` = 该模型没有长上下文档,一律按上面的价。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_context: Option<CodexPriceTier>,
+    /// Fast / Priority 加速档价格倍率（`service_tier="priority"`/`"fast"`）。
+    /// `None` 时默认 `2.0`（对齐 OpenAI Priority Processing 2x 标价）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_multiplier: Option<f64>,
+    /// Flex 低价档价格倍率（`service_tier="flex"`）。
+    /// `None` 时默认 `0.5`（对齐 OpenAI Flex Processing 0.5x 标价）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex_multiplier: Option<f64>,
+}
+
+/// 校验 `codex_prices` 表中每项价格与倍率均为有限非负/正数，避免脏配置破坏成本估算。
+pub fn validate_codex_prices(
+    prices: &std::collections::BTreeMap<String, CodexPriceSpec>,
+) -> Result<(), String> {
+    let check_price = |model: &str, field: &str, v: f64| -> Result<(), String> {
+        if !v.is_finite() || v < 0.0 || v > 100_000.0 {
+            return Err(format!("{model}.{field} 须为 0–100000 之间的有限数"));
+        }
+        Ok(())
+    };
+    let check_mult = |model: &str, field: &str, v: f64| -> Result<(), String> {
+        if !v.is_finite() || v <= 0.0 || v > 100.0 {
+            return Err(format!("{model}.{field} 须为 (0, 100] 之间的有限正数"));
+        }
+        Ok(())
+    };
+    for (model, spec) in prices {
+        if model.trim().is_empty() {
+            return Err("codex_prices 模型名不能为空".to_owned());
+        }
+        check_price(model, "input", spec.input)?;
+        check_price(model, "cached_input", spec.cached_input)?;
+        check_price(model, "output", spec.output)?;
+        if let Some(long) = &spec.long_context {
+            check_price(model, "long_context.input", long.input)?;
+            check_price(model, "long_context.cached_input", long.cached_input)?;
+            check_price(model, "long_context.output", long.output)?;
+        }
+        if let Some(m) = spec.priority_multiplier {
+            check_mult(model, "priority_multiplier", m)?;
+        }
+        if let Some(m) = spec.flex_multiplier {
+            check_mult(model, "flex_multiplier", m)?;
+        }
+    }
+    Ok(())
 }
 
 /// 一档单价(美元 / 百万 token)。
@@ -1506,8 +2170,8 @@ pub struct CodexPriceTier {
 pub struct SystemSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy: Option<String>,
-    /// 出口代理池(美国多 IP):导入/新建账号时按「当前分配最少」自动挑一个写进
-    /// `account.extra.proxy`(粘性,每账号固定一个出口 IP,把账号均衡铺满 N 个 IP)。
+    /// 出口代理池(美国多 IP):导入/新建账号时随机分配(池内逐轮洗牌),不做负载均衡,
+    /// 选中的 URL 写进 `account.extra.proxy`(粘性,每账号固定一个出口 IP)。
     /// 与 `default_proxy` 一样**不进** [`SystemConfig`]:它不是运行开关,而是 admin
     /// 导入/新建/rebalance handler 直接读的分配源。空/None = 不自动分配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1516,7 +2180,7 @@ pub struct SystemSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_prices: Option<std::collections::BTreeMap<String, CodexPriceSpec>>,
     // —— cache ——
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub cache_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_multiplier: Option<f64>,
@@ -1827,6 +2491,59 @@ pub struct SystemSettings {
     pub agy_tool_loop_nudge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_prompt_rewrites: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_third_party_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_third_party_priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_system_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_analytics_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_allow_fast_tier: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_default_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_max_active_threads: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_max_ws_per_account: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_start_spacing_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_default_max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_default_affinity_hold_ms: Option<u64>,
+    // —— google_plan (Phase 3 拟人化调度与节律参数,详见 GooglePlanSchedulerConfig) ——
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_affinity_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_affinity_hold_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_start_spacing_min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_start_spacing_max_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_warmup_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_tenant_subset_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_replay_backoff_min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_replay_backoff_max_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_hourly_request_cap: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_daily_request_cap: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_quiet_hours_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_quiet_hours_start: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_quiet_hours_end: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_quiet_hours_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_plan_agy_lazy_quota_probe: Option<bool>,
     /// 兜住本版本**不认识**的 overlay key(新镜像写、旧镜像读的滚动升级窗口)。
     ///
     /// 存在的唯一理由是让「一个陌生 key」不再作废整份 overlay。它有两个消费者:
@@ -1886,6 +2603,11 @@ impl SystemSettings {
         if let Some(v) = self.affinity_hold_ms { base.scheduler.affinity_hold_ms = v; }
         if let Some(v) = self.affinity_migrate_up { base.scheduler.affinity_migrate_up = v; }
         if let Some(v) = self.codex_overload_steer_secs { base.scheduler.codex_overload_steer_secs = v; }
+        if let Some(v) = self.codex_max_active_threads { base.scheduler.codex_max_active_threads = v; }
+        if let Some(v) = self.codex_max_ws_per_account { base.scheduler.codex_max_ws_per_account = v.max(1); }
+        if let Some(v) = self.codex_start_spacing_ms { base.scheduler.codex_start_spacing_ms = v; }
+        if let Some(v) = self.codex_default_max_concurrency { base.scheduler.codex_default_max_concurrency = v; }
+        if let Some(v) = self.codex_default_affinity_hold_ms { base.scheduler.codex_default_affinity_hold_ms = v; }
         if let Some(v) = self.model_unavailable_ttl_secs { base.scheduler.model_unavailable_ttl_secs = v; }
         if let Some(v) = self.quota_poll_enabled { base.scheduler.quota_poll_enabled = v; }
         if let Some(v) = self.warmup_enabled { base.scheduler.warmup_enabled = v; }
@@ -2056,6 +2778,45 @@ impl SystemSettings {
         if let Some(v) = &self.agy_prompt_rewrites {
             base.agy_prompt_rewrites = v.clone();
         }
+        if let Some(v) = self.agy_third_party_enabled {
+            base.agy_third_party_enabled = v;
+        }
+        if let Some(v) = &self.agy_third_party_priority {
+            if let Ok(p) = crate::account::GlobalThirdPartyPriority::parse(v) {
+                base.agy_third_party_priority = p.as_str().to_string();
+            }
+        }
+        if let Some(v) = &self.kiro_system_suffix {
+            base.kiro_system_suffix = v.clone();
+        }
+        if let Some(v) = self.codex_analytics_enabled {
+            base.codex_analytics_enabled = v;
+        }
+        if let Some(v) = self.codex_allow_fast_tier {
+            base.codex_allow_fast_tier = v;
+        }
+        if let Some(v) = &self.codex_default_reasoning_effort {
+            base.codex_default_reasoning_effort = v.clone();
+        }
+        if let Some(v) = self.google_plan_affinity_ttl_secs { base.google_plan.affinity_ttl_secs = v; }
+        if let Some(v) = self.google_plan_affinity_hold_ms { base.google_plan.affinity_hold_ms = v; }
+        if let Some(v) = self.google_plan_start_spacing_min_ms { base.google_plan.start_spacing_min_ms = v; }
+        if let Some(v) = self.google_plan_start_spacing_max_ms { base.google_plan.start_spacing_max_ms = v; }
+        if let Some(v) = self.google_plan_warmup_enabled { base.google_plan.warmup_enabled = v; }
+        if let Some(v) = self.google_plan_tenant_subset_size { base.google_plan.tenant_subset_size = v; }
+        if let Some(v) = self.google_plan_replay_backoff_min_ms { base.google_plan.replay_backoff_min_ms = v; }
+        if let Some(v) = self.google_plan_replay_backoff_max_ms { base.google_plan.replay_backoff_max_ms = v; }
+        if let Some(v) = self.google_plan_hourly_request_cap { base.google_plan.hourly_request_cap = v; }
+        if let Some(v) = self.google_plan_daily_request_cap { base.google_plan.daily_request_cap = v; }
+        if let Some(v) = self.google_plan_quiet_hours_enabled { base.google_plan.quiet_hours_enabled = v; }
+        if let Some(v) = self.google_plan_quiet_hours_start {
+            if v < 24 { base.google_plan.quiet_hours_start = v; }
+        }
+        if let Some(v) = self.google_plan_quiet_hours_end {
+            if v < 24 { base.google_plan.quiet_hours_end = v; }
+        }
+        if let Some(v) = self.google_plan_quiet_hours_rpm { base.google_plan.quiet_hours_rpm = v; }
+        if let Some(v) = self.google_plan_agy_lazy_quota_probe { base.google_plan.agy_lazy_quota_probe = v; }
     }
 
     /// 由**有效** SystemConfig + 独立的 default_proxy 反构出全量(每字段都 Some)。
@@ -2066,8 +2827,8 @@ impl SystemSettings {
             // egress_pool 不属 SystemConfig(同 default_proxy);from_effective 不重建它,
             // 调用方(settings::effective)从 overlay 原样回灌。
             egress_pool: None,
-            cache_enabled: Some(cfg.cache.enabled),
             codex_prices: None,
+            cache_enabled: Some(cfg.cache.enabled),
             cache_read_multiplier: Some(cfg.cache.read_multiplier),
             cache_cap_ratio: Some(cfg.cache.cap_ratio),
             cache_floor_ratio: Some(cfg.cache.floor_ratio),
@@ -2197,7 +2958,40 @@ impl SystemSettings {
             agy_tool_loop_nudge: Some(cfg.agy_tool_loop_nudge.clone()),
             // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认规则。
             agy_prompt_rewrites: Some(cfg.agy_prompt_rewrites.clone()),
+            agy_third_party_enabled: Some(cfg.agy_third_party_enabled),
+            agy_third_party_priority: Some(
+                crate::account::GlobalThirdPartyPriority::parse(&cfg.agy_third_party_priority)
+                    .map(|p| p.as_str())
+                    .unwrap_or("third_party_first")
+                    .to_string(),
+            ),
             // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认文字。
+            kiro_system_suffix: Some(cfg.kiro_system_suffix.clone()),
+            codex_analytics_enabled: Some(cfg.codex_analytics_enabled),
+            codex_allow_fast_tier: Some(cfg.codex_allow_fast_tier),
+            codex_default_reasoning_effort: Some(
+                cfg.effective_codex_default_reasoning_effort().to_owned(),
+            ),
+            codex_max_active_threads: Some(cfg.scheduler.codex_max_active_threads),
+            codex_max_ws_per_account: Some(cfg.scheduler.codex_max_ws_per_account.max(1)),
+            codex_start_spacing_ms: Some(cfg.scheduler.codex_start_spacing_ms),
+            codex_default_max_concurrency: Some(cfg.scheduler.codex_default_max_concurrency),
+            codex_default_affinity_hold_ms: Some(cfg.scheduler.codex_default_affinity_hold_ms),
+            google_plan_affinity_ttl_secs: Some(cfg.google_plan.affinity_ttl_secs),
+            google_plan_affinity_hold_ms: Some(cfg.google_plan.affinity_hold_ms),
+            google_plan_start_spacing_min_ms: Some(cfg.google_plan.start_spacing_min_ms),
+            google_plan_start_spacing_max_ms: Some(cfg.google_plan.start_spacing_max_ms),
+            google_plan_warmup_enabled: Some(cfg.google_plan.warmup_enabled),
+            google_plan_tenant_subset_size: Some(cfg.google_plan.tenant_subset_size),
+            google_plan_replay_backoff_min_ms: Some(cfg.google_plan.replay_backoff_min_ms),
+            google_plan_replay_backoff_max_ms: Some(cfg.google_plan.replay_backoff_max_ms),
+            google_plan_hourly_request_cap: Some(cfg.google_plan.hourly_request_cap),
+            google_plan_daily_request_cap: Some(cfg.google_plan.daily_request_cap),
+            google_plan_quiet_hours_enabled: Some(cfg.google_plan.quiet_hours_enabled),
+            google_plan_quiet_hours_start: Some(cfg.google_plan.quiet_hours_start),
+            google_plan_quiet_hours_end: Some(cfg.google_plan.quiet_hours_end),
+            google_plan_quiet_hours_rpm: Some(cfg.google_plan.quiet_hours_rpm),
+            google_plan_agy_lazy_quota_probe: Some(cfg.google_plan.agy_lazy_quota_probe),
             // 全量视图由本进程的有效配置构造,按定义不含未知 key。
             unknown: Default::default(),
         }
@@ -2299,6 +3093,14 @@ mod tests {
         assert_eq!(cfg2.dario.api_key, "local-key");
     }
 
+    /// 自动补货 2026-12 下线,`SystemConfig` 不再有 `restock` 段。线上 system.yaml 里还留着那一段
+    /// (含密钥):必须照常启动,不能因为多出来的段拒绝解析。
+    #[test]
+    fn leftover_restock_section_in_system_yaml_is_ignored() {
+        let yaml = "restock:\n  enabled: true\n  base_url: \"https://drop.kiro.ss\"\n  api_key: \"usr-abc\"\nmax_request_body_bytes: 123\n";
+        let cfg: SystemConfig = serde_yaml::from_str(yaml).expect("多出来的 restock 段要被忽略");
+        assert_eq!(cfg.max_request_body_bytes, 123);
+    }
 
     #[test]
     fn parse_instances_with_local_ip_and_proxy() {
@@ -2814,6 +3616,23 @@ workers:
     }
 
     #[test]
+    fn settings_kiro_system_suffix_overlay_roundtrip() {
+        // None 保留基线(空 = 内置默认);Some 覆盖;from_effective 必须回灌(worker 30s 轮询靠它,
+        // 漏了的话后台删掉 overlay 后 worker 回不到默认文字)。
+        let mut base = SystemConfig::default();
+        assert_eq!(base.kiro_system_suffix, "");
+        SystemSettings::default().apply_to(&mut base);
+        assert_eq!(base.kiro_system_suffix, "", "None 时保留基线");
+        let s = SystemSettings { kiro_system_suffix: Some("off".into()), ..Default::default() };
+        s.apply_to(&mut base);
+        assert_eq!(base.kiro_system_suffix, "off");
+        let full = SystemSettings::from_effective(&base, None);
+        assert_eq!(full.kiro_system_suffix.as_deref(), Some("off"));
+        let full_default = SystemSettings::from_effective(&SystemConfig::default(), None);
+        assert_eq!(full_default.kiro_system_suffix.as_deref(), Some(""), "默认也要带(空串)");
+    }
+
+    #[test]
     fn settings_q_endpoint_default_off_overlay_and_roundtrip() {
         // 无 env 时默认关(runtime.kiro.dev)。
         assert!(!super::default_q_endpoint(), "q_endpoint 默认关(无 KIRO_Q_ENDPOINT)");
@@ -2859,5 +3678,299 @@ workers:
         let v = serde_json::to_value(&full).unwrap();
         let back: Vec<KiroExtraModelSpec> = serde_json::from_value(v["kiro_extra_models"].clone()).unwrap();
         assert_eq!(back, base.kiro_extra_models);
+    }
+
+    #[test]
+    fn codex_hardening_hot_settings_defaults_and_roundtrip() {
+        let mut base = SystemConfig::default();
+        assert!(!base.codex_analytics_enabled);
+        assert!(!base.codex_allow_fast_tier);
+        assert_eq!(base.effective_codex_default_reasoning_effort(), "medium");
+        assert_eq!(base.scheduler.codex_max_active_threads, 0);
+        assert_eq!(base.scheduler.codex_max_ws_per_account, 3);
+        assert_eq!(base.scheduler.codex_start_spacing_ms, 3500);
+        assert_eq!(base.scheduler.codex_default_max_concurrency, 1);
+        assert_eq!(base.scheduler.codex_default_affinity_hold_ms, 20_000);
+
+        let overlay = SystemSettings {
+            codex_analytics_enabled: Some(true),
+            codex_allow_fast_tier: Some(true),
+            codex_default_reasoning_effort: Some("high".into()),
+            codex_max_active_threads: Some(2),
+            codex_max_ws_per_account: Some(4),
+            codex_start_spacing_ms: Some(4500),
+            codex_default_max_concurrency: Some(2),
+            codex_default_affinity_hold_ms: Some(30_000),
+            ..Default::default()
+        };
+        overlay.apply_to(&mut base);
+        let full = SystemSettings::from_effective(&base, None);
+        assert_eq!(full.codex_analytics_enabled, Some(true));
+        assert_eq!(full.codex_allow_fast_tier, Some(true));
+        assert_eq!(full.codex_default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(full.codex_max_active_threads, Some(2));
+        assert_eq!(full.codex_max_ws_per_account, Some(4));
+        assert_eq!(full.codex_start_spacing_ms, Some(4500));
+        assert_eq!(full.codex_default_max_concurrency, Some(2));
+        assert_eq!(full.codex_default_affinity_hold_ms, Some(30_000));
+    }
+
+    #[test]
+    fn accounts_config_preserves_omitted_yaml_max_concurrency_for_codex_default() {
+        let yaml = r#"
+groups:
+  codex-g:
+    provider: codex
+    accounts:
+      - account_id: cx-omitted
+        refresh_token: rt1
+      - account_id: cx-explicit
+        max_concurrency: 3
+        refresh_token: rt2
+  kiro-g:
+    provider: kiro
+    accounts:
+      - account_id: kr-omitted
+        refresh_token: rt3
+"#;
+        let mut cfg: AccountsConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.is_max_concurrency_omitted("codex-g", "cx-omitted"));
+        assert!(!cfg.is_max_concurrency_omitted("codex-g", "cx-explicit"));
+        assert!(cfg.is_max_concurrency_omitted("kiro-g", "kr-omitted"));
+
+        cfg.apply_codex_default_max_concurrency(1);
+        let cx_group = cfg.group("codex-g").unwrap();
+        assert_eq!(cx_group.accounts[0].max_concurrency, 1);
+        assert_eq!(cx_group.accounts[1].max_concurrency, 3);
+        assert_eq!(cfg.group("kiro-g").unwrap().accounts[0].max_concurrency, 2);
+    }
+
+    #[test]
+    fn egress_service_config_defaults_and_debug_redaction() {
+        let cfg: SystemConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(cfg.egress_service.url.trim().is_empty());
+        assert_eq!(cfg.egress_service.default_exclusivity, "shared");
+        assert_eq!(cfg.egress_service.exclusivity_for("agy"), "shared");
+        assert_eq!(cfg.egress_service.exclusivity_for("codex"), "shared");
+        assert_eq!(cfg.egress_service.exclusivity_for("claude-dario"), "shared");
+
+        let yaml = r#"
+egress_service:
+  url: "http://127.0.0.1:18090/"
+  token: "egress-super-secret-token-xyz"
+  default_exclusivity: "shared"
+  provider_exclusivity:
+    CODEX: "exclusive_per_provider"
+"#;
+        let cfg: SystemConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.egress_service.validate().is_ok());
+        assert_eq!(cfg.egress_service.effective_url().as_deref(), Some("http://127.0.0.1:18090"));
+        assert_eq!(
+            cfg.egress_service.effective_token().as_deref(),
+            Some("egress-super-secret-token-xyz")
+        );
+        assert_eq!(cfg.egress_service.exclusivity_for("codex"), "exclusive_per_provider");
+        assert_eq!(cfg.egress_service.exclusivity_for("agy"), "shared");
+
+        let dbg = format!("{:?}", cfg.egress_service);
+        assert!(
+            !dbg.contains("egress-super-secret-token-xyz"),
+            "EgressServiceConfig Debug 不得泄漏 token: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+
+        let bad_mode_yaml = r#"
+egress_service:
+  url: "http://127.0.0.1:18090"
+  provider_exclusivity:
+    codex: "exclusive_per_providr"
+"#;
+        let bad_mode: SystemConfig = serde_yaml::from_str(bad_mode_yaml).unwrap();
+        assert!(bad_mode.egress_service.validate().is_err());
+
+        let bad_url_cfg = EgressServiceConfig {
+            url: "http://admin:secretpass@127.0.0.1:18090".to_string(),
+            ..Default::default()
+        };
+        assert!(bad_url_cfg.validate().is_err());
+        assert!(!format!("{bad_url_cfg:?}").contains("secretpass"));
+        assert!(EgressServiceConfig::validate_base_url("http://127.0.0.1:18090?a=1").is_err());
+        assert!(EgressServiceConfig::validate_base_url("socks5://127.0.0.1:18090").is_err());
+    }
+
+    #[test]
+    fn agy_third_party_settings_defaults_overlay_and_roundtrip() {
+        let base = SystemConfig::default();
+        assert!(!base.agy_third_party_enabled);
+        assert_eq!(base.agy_third_party_priority, "third_party_first");
+
+        let from_empty_yaml: SystemConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(!from_empty_yaml.agy_third_party_enabled);
+        assert_eq!(from_empty_yaml.agy_third_party_priority, "third_party_first");
+
+        let mut cfg = SystemConfig::default();
+        SystemSettings::default().apply_to(&mut cfg);
+        assert!(!cfg.agy_third_party_enabled);
+        assert_eq!(cfg.agy_third_party_priority, "third_party_first");
+
+        let overlay: SystemSettings = serde_json::from_value(serde_json::json!({
+            "agy_third_party_enabled": true,
+            "agy_third_party_priority": "agy_first",
+        }))
+        .unwrap();
+        assert!(overlay.unknown.is_empty());
+        overlay.apply_to(&mut cfg);
+        assert!(cfg.agy_third_party_enabled);
+        assert_eq!(cfg.agy_third_party_priority, "agy_first");
+
+        // 非法 priority 在 apply_to 时被忽略，保留已有值
+        let bad_overlay: SystemSettings = serde_json::from_value(serde_json::json!({
+            "agy_third_party_priority": "unknown_priority",
+        }))
+        .unwrap();
+        bad_overlay.apply_to(&mut cfg);
+        assert_eq!(cfg.agy_third_party_priority, "agy_first");
+
+        let full = SystemSettings::from_effective(&cfg, None);
+        assert_eq!(full.agy_third_party_enabled, Some(true));
+        assert_eq!(full.agy_third_party_priority.as_deref(), Some("agy_first"));
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["agy_third_party_enabled"], true);
+        assert_eq!(v["agy_third_party_priority"], "agy_first");
+    }
+
+    #[test]
+    fn google_plan_phase3_config_defaults_overlay_and_helpers() {
+        let base = SystemConfig::default();
+        assert_eq!(base.google_plan, GooglePlanSchedulerConfig::default());
+        assert_eq!(base.google_plan.affinity_ttl_secs, 21_600);
+        assert_eq!(base.google_plan.affinity_hold_ms, 5_000);
+        assert_eq!(base.google_plan.normalized_start_spacing_ms(), (100, 350));
+        assert_eq!(base.google_plan.normalized_replay_backoff_ms(), (1_500, 5_000));
+        assert!(!base.google_plan.warmup_enabled);
+        assert_eq!(base.google_plan.tenant_subset_size, 2);
+        assert_eq!(base.google_plan.hourly_request_cap, 0);
+        assert_eq!(base.google_plan.daily_request_cap, 0);
+        assert!(!base.google_plan.quiet_hours_enabled);
+        assert!(!base.google_plan.agy_lazy_quota_probe);
+        assert!(base.google_plan.validate().is_ok());
+
+        // 向后兼容: 空 YAML 反序列化得到完整默认
+        let from_empty: SystemConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(from_empty.google_plan, GooglePlanSchedulerConfig::default());
+
+        // 部分 YAML 字段覆盖其余走默认
+        let partial: SystemConfig = serde_yaml::from_str(
+            "google_plan:\n  affinity_ttl_secs: 28800\n  quiet_hours_enabled: true\n  quiet_hours_start: 23\n  quiet_hours_end: 6\n",
+        )
+        .unwrap();
+        assert_eq!(partial.google_plan.affinity_ttl_secs, 28_800);
+        assert_eq!(partial.google_plan.affinity_hold_ms, 5_000);
+        assert!(partial.google_plan.in_quiet_hours(23));
+        assert!(partial.google_plan.in_quiet_hours(0));
+        assert!(partial.google_plan.in_quiet_hours(5));
+        assert!(!partial.google_plan.in_quiet_hours(6));
+        assert!(!partial.google_plan.in_quiet_hours(12));
+
+        // 热调 overlay 往返
+        let overlay: SystemSettings = serde_json::from_value(serde_json::json!({
+            "google_plan_affinity_ttl_secs": 14400,
+            "google_plan_affinity_hold_ms": 6000,
+            "google_plan_start_spacing_min_ms": 2000,
+            "google_plan_start_spacing_max_ms": 4500,
+            "google_plan_warmup_enabled": false,
+            "google_plan_tenant_subset_size": 3,
+            "google_plan_replay_backoff_min_ms": 2000,
+            "google_plan_replay_backoff_max_ms": 6000,
+            "google_plan_hourly_request_cap": 20,
+            "google_plan_daily_request_cap": 120,
+            "google_plan_quiet_hours_enabled": true,
+            "google_plan_quiet_hours_start": 2,
+            "google_plan_quiet_hours_end": 8,
+            "google_plan_quiet_hours_rpm": 0,
+            "google_plan_agy_lazy_quota_probe": true,
+        }))
+        .unwrap();
+        assert!(overlay.unknown.is_empty(), "unknown keys: {:?}", overlay.unknown);
+        let mut cfg = SystemConfig::default();
+        overlay.apply_to(&mut cfg);
+        assert_eq!(cfg.google_plan.affinity_ttl_secs, 14_400);
+        assert_eq!(cfg.google_plan.affinity_hold_ms, 6_000);
+        assert_eq!(cfg.google_plan.normalized_start_spacing_ms(), (2_000, 4_500));
+        assert!(!cfg.google_plan.warmup_enabled);
+        assert_eq!(cfg.google_plan.tenant_subset_size, 3);
+        assert_eq!(cfg.google_plan.normalized_replay_backoff_ms(), (2_000, 6_000));
+        assert_eq!(cfg.google_plan.hourly_request_cap, 20);
+        assert_eq!(cfg.google_plan.daily_request_cap, 120);
+        assert!(cfg.google_plan.in_quiet_hours(3));
+        assert!(!cfg.google_plan.in_quiet_hours(8));
+        assert_eq!(cfg.google_plan.quiet_hours_rpm, 0);
+        assert!(cfg.google_plan.agy_lazy_quota_probe);
+
+        let full = SystemSettings::from_effective(&cfg, None);
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["google_plan_affinity_ttl_secs"], 14_400);
+        assert_eq!(v["google_plan_tenant_subset_size"], 3);
+        assert_eq!(v["google_plan_agy_lazy_quota_probe"], true);
+
+        // 非法区间与非法小时被 validate 拒绝
+        let bad = GooglePlanSchedulerConfig {
+            quiet_hours_start: 25,
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad_spacing = GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 5_000,
+            start_spacing_max_ms: 1_000,
+            ..Default::default()
+        };
+        assert!(bad_spacing.validate().is_err());
+
+        // min == 0 显式关闭起跑间隔/重放退避，即使 max 保留默认值也归 (0, 0)
+        let disabled = GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 4_000,
+            replay_backoff_min_ms: 0,
+            replay_backoff_max_ms: 5_000,
+            ..Default::default()
+        };
+        assert!(disabled.validate().is_ok());
+        assert_eq!(disabled.normalized_start_spacing_ms(), (0, 0));
+        assert_eq!(disabled.normalized_replay_backoff_ms(), (0, 0));
+
+        // 超过硬上限（含 u64::MAX）被 validate 拒绝，且 normalized_* 兜底夹紧不溢出
+        let huge = GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 1,
+            start_spacing_max_ms: u64::MAX,
+            replay_backoff_min_ms: u64::MAX,
+            replay_backoff_max_ms: u64::MAX,
+            ..Default::default()
+        };
+        assert!(huge.validate().is_err());
+        let (s_min, s_max) = huge.normalized_start_spacing_ms();
+        assert_eq!((s_min, s_max), (1, GOOGLE_PLAN_START_SPACING_MAX_CAP_MS));
+        assert!(s_max.checked_sub(s_min).and_then(|d| d.checked_add(1)).is_some());
+        let (r_min, r_max) = huge.normalized_replay_backoff_ms();
+        assert_eq!(
+            (r_min, r_max),
+            (
+                GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS,
+                GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS
+            )
+        );
+        assert!(r_max.checked_sub(r_min).and_then(|d| d.checked_add(1)).is_some());
+
+        let over_cap_min = GooglePlanSchedulerConfig {
+            start_spacing_min_ms: GOOGLE_PLAN_START_SPACING_MAX_CAP_MS + 1,
+            start_spacing_max_ms: GOOGLE_PLAN_START_SPACING_MAX_CAP_MS + 1,
+            ..Default::default()
+        };
+        assert!(over_cap_min.validate().is_err());
+        let over_cap_replay = GooglePlanSchedulerConfig {
+            replay_backoff_min_ms: 100,
+            replay_backoff_max_ms: GOOGLE_PLAN_REPLAY_BACKOFF_MAX_CAP_MS + 1,
+            ..Default::default()
+        };
+        assert!(over_cap_replay.validate().is_err());
     }
 }

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
-use gw_core::error::{UpstreamError, UpstreamErrorKind};
+use gw_core::error::{RequestDelivery, UpstreamError, UpstreamErrorKind};
 use gw_core::provider::{
-    AccountQuota, CallCtx, ChatRequest, ChatStream, ChatUsage, QuotaWindow, SseEvent, StreamItem,
+    AccountQuota, CallCtx, ChatStream, ChatUsage, QuotaWindow, SseEvent, StreamItem,
 };
 use crate::DarioConfig;
 
@@ -12,17 +12,17 @@ use crate::DarioConfig;
 
 /// 每账号最近一次的 Anthropic 限额利用率快照。`util5h`/`util7d` 是**分数**(0–1,原始头值),
 /// 转 `AccountQuota` 时 ×100 变百分比;**`None` = 本窗口未知**(该响应没带这个头),与"0%"区分
-/// (避免 5h-only 响应把未知的 7d 显示成 0%,对抗审查 #2)。OAuth/Max 没有只读用量接口,
-/// 只能从真实聊天流量的响应头(`anthropic-ratelimit-unified-5h/7d-utilization`,由 dario sidecar
-/// 原样转发)捕获。
+/// (避免 5h-only 响应把未知的 7d 显示成 0%)。聊天响应头用于补充 OAuth 用量接口的缓存。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DarioRateLimit {
     /// 5 小时滚动窗口利用率(分数 0–1);`None` = 本窗口未知。
     pub util5h: Option<f64>,
     /// 7 天滚动窗口利用率(分数 0–1);`None` = 本窗口未知。
     pub util7d: Option<f64>,
-    /// 窗口重置 unix 秒(Anthropic 给统一的 reset,各窗口共用)。
-    pub reset: Option<i64>,
+    pub reset5h: Option<i64>,
+    pub reset7d: Option<i64>,
+    pub observed5h: i64,
+    pub observed7d: i64,
     /// 限额状态串(`anthropic-ratelimit-unified-status`,如 allowed/rejected),作标签展示。
     pub status: String,
 }
@@ -38,12 +38,13 @@ impl DarioRateLimit {
     pub(crate) fn merge_present(&mut self, fresh: &DarioRateLimit) {
         if fresh.util5h.is_some() {
             self.util5h = fresh.util5h;
+            self.observed5h = fresh.observed5h;
+            self.reset5h = fresh.reset5h.or(self.reset5h.filter(|t| *t > fresh.observed5h));
         }
         if fresh.util7d.is_some() {
             self.util7d = fresh.util7d;
-        }
-        if fresh.reset.is_some() {
-            self.reset = fresh.reset;
+            self.observed7d = fresh.observed7d;
+            self.reset7d = fresh.reset7d.or(self.reset7d.filter(|t| *t > fresh.observed7d));
         }
         if !fresh.status.is_empty() {
             self.status = fresh.status.clone();
@@ -55,10 +56,10 @@ impl DarioRateLimit {
     pub(crate) fn to_quota(&self) -> Option<AccountQuota> {
         let mut windows = Vec::new();
         if let Some(u) = self.util5h {
-            windows.push(QuotaWindow { label: "5h".into(), percent_used: u * 100.0, reset_at: self.reset, ..Default::default() });
+            windows.push(QuotaWindow { label: "5h".into(), percent_used: u * 100.0, reset_at: self.reset5h, observed_at: Some(self.observed5h), ..Default::default() });
         }
         if let Some(u) = self.util7d {
-            windows.push(QuotaWindow { label: "7d".into(), percent_used: u * 100.0, reset_at: self.reset, ..Default::default() });
+            windows.push(QuotaWindow { label: "7d".into(), percent_used: u * 100.0, reset_at: self.reset7d, observed_at: Some(self.observed7d), ..Default::default() });
         }
         if windows.is_empty() {
             return None;
@@ -82,16 +83,23 @@ pub(crate) fn parse_dario_ratelimit(headers: &reqwest::header::HeaderMap) -> Opt
     if util5h.is_none() && util7d.is_none() {
         return None;
     }
-    let reset = headers
-        .get("anthropic-ratelimit-unified-reset")
+    let get_reset = |key: &str| headers
+        .get(key)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok());
+    // unified-reset 不说明属于哪个窗口，不能同时当成 5h 和 7d 的重置时间。
+    let reset5h = get_reset("anthropic-ratelimit-unified-5h-reset");
+    let reset7d = get_reset("anthropic-ratelimit-unified-7d-reset");
     let status = headers
         .get("anthropic-ratelimit-unified-status")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    Some(DarioRateLimit { util5h, util7d, reset, status })
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs() as i64;
+    Some(DarioRateLimit { util5h, util7d, reset5h, reset7d,
+        observed5h: if util5h.is_some() { now } else { 0 },
+        observed7d: if util7d.is_some() { now } else { 0 }, status })
 }
 
 // ── Task 3.1: Usage accumulator ──────────────────────────────────────────────
@@ -248,12 +256,29 @@ pub(crate) fn drain_sse_frames(buf: &str) -> (Vec<(String, String)>, String) {
 ///    强制设它=只能走普通档,不会 400。
 ///    ⚠️ 这是**速度/计费档**,与 `output_config.effort`(思考强度)、`thinking` 完全无关,
 ///    本函数绝不触碰它们——thinking 强度由客户端原样保留。
-fn prepare_forwarded_body(mut body: serde_json::Value) -> serde_json::Value {
-    if let serde_json::Value::Object(ref mut m) = body {
-        m.insert("stream".into(), serde_json::Value::Bool(true));
-        m.insert("service_tier".into(), serde_json::Value::String("standard_only".into()));
-    }
-    body
+///
+/// 直接从借用的 body 写出字节(两个顶层字段走覆盖视图),不复制请求树;键序与 `Map` 相同。
+pub(crate) fn forwarded_body_bytes(body: &serde_json::Value) -> Vec<u8> {
+    let serde_json::Value::Object(m) = body else {
+        return serde_json::to_vec(body).expect("序列化请求体");
+    };
+    let stream = serde_json::Value::Bool(true);
+    let standard = serde_json::Value::String("standard_only".into());
+    let mut view: std::collections::BTreeMap<&str, &serde_json::Value> =
+        m.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    view.insert("stream", &stream);
+    view.insert("service_tier", &standard);
+    serde_json::to_vec(&view).expect("序列化请求体")
+}
+
+/// 已备好、发往 dario 的一条请求。
+pub(crate) struct Outbound<'a> {
+    pub body: Vec<u8>,
+    pub reverse: Option<crate::cc::ReverseMapper>,
+    /// 走了透传或翻译时的客户端类型(回包日志用)。
+    pub client: Option<crate::cc::CcClientKind>,
+    /// 仅原生 CC 透传时带上的客户端控制 beta。
+    pub anthropic_beta: Option<&'a str>,
 }
 
 // ── 会话亲和键 ───────────────────────────────────────────────────────────────
@@ -263,10 +288,9 @@ fn prepare_forwarded_body(mut body: serde_json::Value) -> serde_json::Value {
 /// 优先级:
 /// ① `metadata.user_id` 里的 **session_id(UUID)** —— Claude Code 原生会话 ID,跨轮恒定、
 ///    与消息内容无关,且在**请求 body 内**(不受 caio router 第一跳丢客户端 header 影响)。
-///    这是最稳的键:同一会话的每一轮都拿到同一个 key → 永远钉同号 → 缓存最大化。
-/// ② 回退:首条用户消息文本哈希([`affinity_from_body`])。无 metadata 的客户端(裸 API 调用)
-///    仍能在「同会话首条文本稳定」下粘同号;弱点是不同会话若首条文本恰好相同会撞同号(可接受,
-///    只影响负载分布,不影响正确性)。
+///    worker 的显式会话头优先于这里的派生；账号不可用时仍可正常换号。
+/// ② 回退:完整首条用户内容哈希([`affinity_from_body`])，包含所有文本、图片和工具块。
+///    同客户的两个会话若完整首消息相同，仍需显式会话标识区分。
 ///
 /// 两路都拿不到 → `None`(调用方退化为无亲和的 LRU 选号)。
 pub(crate) fn affinity_key_from_body(body: &serde_json::Value) -> Option<String> {
@@ -298,8 +322,7 @@ fn extract_session_id(user_id: &str) -> Option<String> {
     // 回退:查找 "session_" 之后的 36 字符 UUID
     if let Some(pos) = user_id.find("session_") {
         let rest = &user_id[pos + "session_".len()..];
-        if rest.len() >= 36 {
-            let candidate = &rest[..36];
+        if let Some(candidate) = rest.get(..36) {
             if is_valid_uuid(candidate) {
                 return Some(candidate.to_string());
             }
@@ -313,29 +336,49 @@ fn is_valid_uuid(s: &str) -> bool {
     s.len() == 36 && s.chars().filter(|c| *c == '-').count() == 4
 }
 
-/// 基于**首条用户消息文本**的稳定哈希键(亲和回退路径)。
-/// 无用户消息或文本为空 → `None`。`DefaultHasher` 在单进程内确定性,足够 per-worker 会话钉号。
+/// 完整首条 user content 的稳定哈希；不含后续轮次，续轮不漂移。
 pub(crate) fn affinity_from_body(body: &serde_json::Value) -> Option<String> {
     let msgs = body.get("messages")?.as_array()?;
-    let first_user_text = msgs
+    let content = msgs
         .iter()
         .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .and_then(|m| match m.get("content") {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(serde_json::Value::Array(blocks)) => blocks
-                .iter()
-                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .and_then(|b| b.get("text").and_then(|t| t.as_str()))
-                .map(str::to_string),
-            _ => None,
-        })?;
-    if first_user_text.trim().is_empty() {
-        return None;
+        .and_then(|m| m.get("content"))?;
+    match content {
+        serde_json::Value::String(s) if !s.trim().is_empty() => {},
+        serde_json::Value::Array(blocks) if !blocks.is_empty() => {},
+        _ => return None,
     }
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    first_user_text.hash(&mut h);
-    Some(format!("dario-{:016x}", h.finish()))
+    let semantic = serde_json::to_string(&SessionContent(content)).unwrap();
+    Some(format!("dario-content-{}", gw_core::routing::short_hash(&["dario-first-user-v1", &semantic])))
+}
+
+/// 缓存断点可逐轮移动；仅忽略内容块的传输标记，不改工具 input/source 等语义字段。
+struct SessionContent<'a>(&'a serde_json::Value);
+
+impl serde::Serialize for SessionContent<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            serde_json::Value::Array(blocks) => {
+                let mut seq = serializer.serialize_seq(Some(blocks.len()))?;
+                for block in blocks { seq.serialize_element(&SessionContent(block))?; }
+                seq.end()
+            }
+            serde_json::Value::Object(block) => {
+                let mut map = serializer.serialize_map(None)?;
+                for (key, value) in block {
+                    if key == "cache_control" { continue; }
+                    if key == "content" {
+                        map.serialize_entry(key, &SessionContent(value))?;
+                    } else {
+                        map.serialize_entry(key, value)?;
+                    }
+                }
+                map.end()
+            }
+            value => serde::Serialize::serialize(value, serializer),
+        }
+    }
 }
 
 // ── Task 3.2: chat status classifier ─────────────────────────────────────────
@@ -356,18 +399,84 @@ pub(crate) fn affinity_from_body(body: &serde_json::Value) -> Option<String> {
 /// - **503 `No accounts available in pool`**:该号在 dario 内部的鉴权冷却或限流窗口里 → 限流;
 /// - **429**(含 dario 本地 `pool_parked`)→ 限流。
 pub(crate) fn classify_chat_status(code: u16, body: &str) -> UpstreamErrorKind {
+    if let Some(issue) = crate::account_issue::classify(code, body) {
+        return match issue {
+            gw_core::error::AccountIssue::Suspended => UpstreamErrorKind::TemporarilyBlocked,
+            gw_core::error::AccountIssue::CredentialInvalid => UpstreamErrorKind::TokenInvalid,
+        };
+    }
     match code {
         400 => UpstreamErrorKind::BadRequest,
         401 => UpstreamErrorKind::ServerError,
         402 => UpstreamErrorKind::QuotaExhausted, // Anthropic monthly quota (aligns gw-kiro)
-        403 if body.to_lowercase().contains("suspend") => UpstreamErrorKind::TemporarilyBlocked,
         403 => UpstreamErrorKind::BadRequest, // model/region/permission; not a dead token
         429 => UpstreamErrorKind::RateLimited,
         503 if body.contains("dario_overage_guard") => UpstreamErrorKind::TemporarilyBlocked,
         503 if body.contains("No accounts available in pool") => UpstreamErrorKind::RateLimited,
-        500..=599 => UpstreamErrorKind::ServerError,
+        // 上游 5xx 是模型端点/容量问题,不是账号健康问题:归 Overloaded 后
+        // 1) 不累加 failure_count、不禁用账号;2) 不换号(单号 pool 也无号可换);
+        // 3) 是否可同号重试另由送达证据决定,不能仅凭 5xx 推断尚未执行。
+        // 529 是 Anthropic 明确的 overloaded_error;500/502/503/504 同样不该
+        // 由某个健康账号背锅(2026-07-25 opus-5 事故的同一教训)。
+        500..=599 => UpstreamErrorKind::Overloaded,
         _ => UpstreamErrorKind::Other,
     }
+}
+
+pub(crate) fn chat_status_error(code: u16, body: &str) -> UpstreamError {
+    let kind = classify_chat_status(code, body);
+    let delivery = if kind == UpstreamErrorKind::Overloaded {
+        // 普通 5xx 也可能是旧 dario 在上游提交后合成的 502/504。
+        // 只有结构化的 529 过载拒绝能证明未接纳,免罚号不等于允许重放。
+        let rejected = code == 529
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+                v["type"] == "error" && v["error"]["type"] == "overloaded_error"
+            });
+        if rejected { RequestDelivery::NotSubmitted } else { RequestDelivery::Unknown }
+    } else {
+        RequestDelivery::Untracked
+    };
+    let mut error = UpstreamError::new(
+        kind,
+        format!("dario/anthropic {code}: {}", body.chars().take(500).collect::<String>()),
+    )
+    .with_status(code)
+    .with_delivery(delivery);
+    error.account_issue = crate::account_issue::classify(code, body);
+    error
+}
+
+/// 只用明确的窗口耗尽证据区分普通限速；未来的 reset 本身不代表额度已用完。
+fn chat_response_error(code: u16, headers: &reqwest::header::HeaderMap, body: &str) -> UpstreamError {
+    let mut error = chat_status_error(code, body);
+    if code != 429 {
+        return error;
+    }
+    let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let parked = headers.get("x-dario-upstream-rejection").is_some_and(|v| v == "pool_parked")
+        || serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v["reason"] == "pool_parked");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs();
+    let mut reset_wait: Option<u64> = None;
+    let mut exhausted = false;
+    for window in ["5h", "7d"] {
+        let utilization = headers.get(format!("anthropic-ratelimit-unified-{window}-utilization"))
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok());
+        if utilization.is_some_and(|v| v >= 1.0) {
+            exhausted = true;
+            if let Some(reset) = headers.get(format!("anthropic-ratelimit-unified-{window}-reset"))
+                .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).filter(|reset| *reset > now) {
+                reset_wait = Some(reset_wait.unwrap_or(0).max(reset - now));
+            }
+        }
+    }
+    if let Some(seconds) = if parked || exhausted { reset_wait.into_iter().chain(retry_after).max() } else { None } {
+        error.kind = UpstreamErrorKind::QuotaExhausted;
+        error.delivery = RequestDelivery::NotSubmitted;
+        error.quota_retry_after = Some(std::time::Duration::from_secs(seconds.max(1)));
+    }
+    error
 }
 
 // ── Task 3.2: Forward to dario sidecar ───────────────────────────────────────
@@ -386,48 +495,42 @@ pub(crate) async fn chat_via_sidecar(
     cfg: &DarioConfig,
     client: &reqwest::Client,
     ratelimit: RateLimitStore,
-    req: ChatRequest,
-    prepared: crate::cc::Prepared,
+    outbound: Outbound<'_>,
     ctx: &CallCtx,
     url: &str,
 ) -> Result<ChatStream, UpstreamError> {
     // 凭证、身份(device_id / account_uuid)、出口代理都在该号自己的 dario 进程里,
     // 这里只带入站鉴权与会话键。
-    let session_id = ctx.session_id.clone();
-    let api_key = cfg.api_key.clone();
+    let session_id = ctx.session_id.as_str();
 
-    let crate::cc::Prepared { bytes: cc_bytes, reverse: mut cc_reverse, client: cc_client } = prepared;
+    let Outbound { body, reverse: mut cc_reverse, client: cc_client, anthropic_beta } = outbound;
 
     let mut rb = client
         .post(url)
         .header("content-type", "application/json")
-        .header("x-api-key", &api_key); // dario 入站鉴权(DARIO_API_KEY)
+        .header("x-api-key", &cfg.api_key); // dario 入站鉴权(DARIO_API_KEY)
+    // 只恢复原生 CC 明确携带的逐轮控制协议;其余 beta、鉴权与身份仍由 dario 管理。
+    if let Some(beta) = anthropic_beta {
+        rb = rb.header("anthropic-beta", beta);
+    }
     // 只在非空时发 x-session-id:空串会让 dario 把所有无会话请求并成同一个会话。
     // 进程以 --session-per-client 启动:同号不同会话各有自己的上游会话 ID。
     //
-    // ctx.session_id 可能是「组名\0会话键」的命名空间亲和键(group_scoped_affinity_key,
-    // 按组隔离钉扎)——**NUL 进不了 HTTP 头**(reqwest 直接 builder error:2026-10-12 dario
-    // 组经 router 的请求全灭、0ms 502 Network 的根因)。进头前把不可见字符折叠成 '~':
-    // 它只是 dario 侧 --session-per-client 的会话键,确定性即可,不影响 worker 侧亲和。
+    // 摘要完整命名空间，保留 NUL/Unicode 的区别且不把客户身份泄露到 HTTP 头。
     if !session_id.is_empty() {
-        let safe: String = session_id
-            .chars()
-            .map(|c| if c.is_ascii_graphic() { c } else { '~' })
-            .collect();
-        rb = rb.header("x-session-id", safe);
+        rb = rb.header("x-session-id", format!("caio-session-v1-{}", gw_core::routing::short_hash(&["dario-sidecar-v1", session_id])));
     }
 
-    // 翻译 / 透传路径的字节已按 CC 字段顺序写好(见 crate::cc);否则照旧:归一转发给 sidecar 的
-    // body(强制流式 + 屏蔽 fast 档,见 prepare_forwarded_body)再序列化。
-    let rb = match cc_bytes {
-        Some(bytes) => rb.body(bytes),
-        None => rb.json(&prepare_forwarded_body(req.body)),
-    };
+    // 翻译 / 透传路径的字节已按 CC 字段顺序写好(见 crate::cc);否则是 forwarded_body_bytes 的结果。
     let resp = rb
+        .body(body)
         .send()
         .await
+        // 连不上本机 dario 进程是基础设施故障(supervisor 重启/进程回收),
+        // 不是这个账号的错:标为连带故障,不扣账号健康、不累计连续失败。
         .map_err(|e| UpstreamError::network(format!("dario 进程连接失败: {e}"))
-            .with_delivery(gw_core::error::RequestDelivery::Unknown))?;
+            .with_delivery(gw_core::error::RequestDelivery::Unknown)
+            .as_collateral_failure())?;
 
     let status = resp.status();
 
@@ -460,16 +563,37 @@ pub(crate) async fn chat_via_sidecar(
 
     if !status.is_success() {
         let code = status.as_u16();
+        let response_headers = resp.headers().clone();
+        // 子机号:hub 的标记(子机离线/排空/途中断开)与子机侧的阶段标记(ensure / dario
+        // 转发失败),都不是 Anthropic 的回答,先于状态码分类处理。
+        let mark = crate::supervisor::node_mark(resp.headers());
+        let stage = resp
+            .headers()
+            .get(gw_core::node::HDR_STAGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let text = resp.text().await.unwrap_or_default();
-        let kind = classify_chat_status(code, &text);
-        return Err(UpstreamError::new(
-            kind,
-            format!(
-                "dario/anthropic {code}: {}",
-                text.chars().take(500).collect::<String>()
-            ),
-        )
-        .with_status(code));
+        if let Some(mark) = mark {
+            return Err(crate::supervisor::node_mark_error(mark, &text));
+        }
+        match stage.as_deref() {
+            Some(gw_core::node::STAGE_ENSURE) => {
+                // 带 x-caio-stage: ensure 的回包只可能来自子机(本机路径不经过它)。
+                return Err(crate::supervisor::ensure_failure(&ctx.account.account_id, code, &text, true));
+            }
+            Some(gw_core::node::STAGE_DARIO) => {
+                // agent 自己产的 502/504(连不上 dario / dario 没回响应头)。这是远端基础设施
+                // 状态,不该计入账号健康(同 node_mark_error 的理由,用 RateLimited);
+                // 投递语义是 Unknown —— 请求可能已发到 dario,就地失败,不换号重发。
+                return Err(UpstreamError::new(
+                    UpstreamErrorKind::RateLimited,
+                    format!("子机转发 dario 失败({code}): {}", text.chars().take(200).collect::<String>()),
+                )
+                .with_delivery(gw_core::error::RequestDelivery::Unknown));
+            }
+            _ => {}
+        }
+        return Err(chat_response_error(code, &response_headers, &text));
     }
 
     // Stream response bytes, parse SSE frames on the fly.
@@ -495,6 +619,15 @@ pub(crate) async fn chat_via_sidecar(
                         // a malformed SSE event.
                         match serde_json::from_str::<serde_json::Value>(&data_str) {
                             Ok(data) => {
+                                if event == "error" || data["type"] == "error" {
+                                    let error = chat_status_error(403, &data_str)
+                                        .with_delivery(RequestDelivery::Submitted);
+                                    if error.account_issue.is_some() {
+                                        yield Ok(StreamItem::Usage(std::mem::take(&mut acc).into_usage()));
+                                        yield Err(error);
+                                        return;
+                                    }
+                                }
                                 // 翻译过工具名的回包:工具调用改回客户端的名字与参数(按块缓冲)。
                                 let events = match cc_reverse.as_mut() {
                                     Some(m) => m.on_event(event, data),
@@ -648,6 +781,35 @@ mod tests {
         assert!(leftover.is_empty());
     }
 
+    #[test]
+    fn windows_unicode_sse_survives_every_byte_split() {
+        let args = serde_json::json!({"file_path": "C:\\Users\\用户\\项目😀\\文件.txt", "content": "第一行\r\n第二行\r\n"}).to_string();
+        let data = serde_json::json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": args}});
+        let frame = format!("event: content_block_delta\ndata: {data}\n\n");
+        for split in 0..=frame.len() {
+            let (mut frames, mut rest) = drain_sse_frames_bytes(&frame.as_bytes()[..split]);
+            rest.extend_from_slice(&frame.as_bytes()[split..]);
+            let (tail, rest) = drain_sse_frames_bytes(&rest);
+            frames.extend(tail);
+            assert!(rest.is_empty());
+            assert_eq!(frames.len(), 1, "split={split}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&frames[0].1).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn windows_history_with_lone_utf16_surrogate_fails_on_every_replay() {
+        let raw = br#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"C:\\Users\\test\r\n\ud83d"}]}]}"#;
+        for _ in 0..2 {
+            assert!(axum::Json::<serde_json::Value>::from_bytes(raw).is_err());
+        }
+        let paired = br#"{"text":"\ud83d\ude00","literal":"\\ud83d"}"#;
+        let parsed = axum::Json::<serde_json::Value>::from_bytes(paired).unwrap();
+        assert_eq!(parsed.0["text"], "😀");
+        assert_eq!(parsed.0["literal"], r"\ud83d");
+    }
+
     // ── Fix3: classify_chat_status tests ─────────────────────────────────────
 
     #[test]
@@ -678,7 +840,105 @@ mod tests {
         assert_eq!(classify_chat_status(401, "unauthorized"), UpstreamErrorKind::ServerError);
         assert_eq!(classify_chat_status(402, "quota"), UpstreamErrorKind::QuotaExhausted);
         assert_eq!(classify_chat_status(429, "rate limited"), UpstreamErrorKind::RateLimited);
-        assert_eq!(classify_chat_status(503, "server error"), UpstreamErrorKind::ServerError);
+        assert_eq!(classify_chat_status(503, "server error"), UpstreamErrorKind::Overloaded);
+    }
+
+    #[test]
+    fn quota_window_parked_carries_reset_without_guessing_from_429() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "13256".parse().unwrap());
+        for marker_in_header in [false, true] {
+            let body = if marker_in_header {
+                headers.insert("x-dario-upstream-rejection", "pool_parked".parse().unwrap());
+                "{}"
+            } else {
+                r#"{"reason":"pool_parked","error":{"type":"rate_limit_error"}}"#
+            };
+            let error = chat_response_error(429, &headers, body);
+            assert_eq!(error.kind, UpstreamErrorKind::QuotaExhausted);
+            assert_eq!(error.quota_retry_after, Some(std::time::Duration::from_secs(13256)));
+            assert_eq!(error.delivery, RequestDelivery::NotSubmitted);
+            assert!(error.account_issue.is_none());
+        }
+        headers.remove("x-dario-upstream-rejection");
+        let error = chat_response_error(429, &headers, r#"{"error":{"type":"rate_limit_error"}}"#);
+        assert_eq!(error.kind, UpstreamErrorKind::RateLimited, "retry-after 长也不能单独证明额度耗尽");
+        assert!(error.quota_retry_after.is_none());
+    }
+
+    #[test]
+    fn quota_window_uses_only_exhausted_windows_and_longest_reset() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("anthropic-ratelimit-unified-5h-utilization", "1.02".parse().unwrap());
+        headers.insert("anthropic-ratelimit-unified-5h-reset", (now + 300).to_string().parse().unwrap());
+        headers.insert("anthropic-ratelimit-unified-7d-utilization", "0.25".parse().unwrap());
+        headers.insert("anthropic-ratelimit-unified-7d-reset", (now + 7200).to_string().parse().unwrap());
+        let error = chat_response_error(429, &headers, "{}");
+        assert_eq!(error.kind, UpstreamErrorKind::QuotaExhausted);
+        assert!((299..=300).contains(&error.quota_retry_after.unwrap().as_secs()));
+        headers.insert("anthropic-ratelimit-unified-7d-utilization", "1".parse().unwrap());
+        let error = chat_response_error(429, &headers, "{}");
+        assert!((7199..=7200).contains(&error.quota_retry_after.unwrap().as_secs()));
+        headers.insert("anthropic-ratelimit-unified-5h-utilization", "0.5".parse().unwrap());
+        headers.insert("anthropic-ratelimit-unified-7d-utilization", "0.25".parse().unwrap());
+        assert_eq!(chat_response_error(429, &headers, "{}").kind, UpstreamErrorKind::RateLimited);
+        assert_eq!(chat_response_error(503, &headers, "{}").kind, UpstreamErrorKind::Overloaded);
+    }
+
+    #[tokio::test]
+    async fn quota_window_sidecar_keeps_parked_headers_in_error() {
+        let app = axum::Router::new().route("/v1/messages", axum::routing::post(|| async {
+            (axum::http::StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "13256"), ("x-dario-upstream-rejection", "pool_parked")],
+                r#"{"error":{"type":"rate_limit_error"},"reason":"pool_parked"}"#)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let account = Arc::new(gw_core::account::Account {
+            account_id: "synthetic".into(), provider: "claude-dario".into(), max_concurrency: 1,
+            disabled: false, created_at: 0, extra: Default::default(),
+        });
+        let ctx = CallCtx { account, session_id: "synthetic-session".into(), cache_key: String::new() };
+        let outbound = Outbound { body: b"{}".to_vec(), reverse: None, client: None, anthropic_beta: None };
+        let result = chat_via_sidecar(&Default::default(), &reqwest::Client::new(), Default::default(), outbound, &ctx, &url).await;
+        server.abort();
+        let Err(error) = result else { panic!("mock must reject") };
+        assert_eq!(error.kind, UpstreamErrorKind::QuotaExhausted);
+        assert_eq!(error.quota_retry_after, Some(std::time::Duration::from_secs(13256)));
+        assert_eq!(error.delivery, RequestDelivery::NotSubmitted);
+    }
+
+    #[test]
+    fn chat_status_error_unproven_5xx_is_unknown_and_spares_health() {
+        for (code, body) in [
+            (500, r#"{"type":"error","error":{"type":"api_error"}}"#),
+            (502, r#"{"error":"Proxy error","message":"Failed to reach upstream API"}"#),
+            (503, "Service unavailable"),
+            (504, r#"{"error":"Upstream timeout","message":"Anthropic did not respond within 300s"}"#),
+            (529, "overloaded_error"),
+            (529, r#"{"type":"error","error":{"type":"api_error","message":"overloaded_error"}}"#),
+            (529, r#"{"error":{"type":"overloaded_error"}}"#),
+            (529, r#"{"type":"error","error":{"type":"overloaded_error"}"#),
+            (502, r#"{"type":"error","error":{"type":"overloaded_error"}}"#),
+        ] {
+            let error = chat_status_error(code, body);
+            assert_eq!(error.kind, UpstreamErrorKind::Overloaded, "{code}: {body}");
+            assert_eq!(error.status_code, Some(code));
+            assert_eq!(error.delivery, RequestDelivery::Unknown, "{code}: {body}");
+            assert!(error.kind.spares_account_health());
+        }
+    }
+
+    #[test]
+    fn chat_status_error_explicit_529_rejection_is_not_submitted() {
+        let error = chat_status_error(529,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"synthetic"}"#);
+        assert_eq!(error.kind, UpstreamErrorKind::Overloaded);
+        assert_eq!(error.delivery, RequestDelivery::NotSubmitted);
+        assert_eq!(error.status_code, Some(529));
+        assert!(error.kind.spares_account_health());
     }
 
     #[test]
@@ -696,6 +956,10 @@ mod tests {
             classify_chat_status(503, r#"{"error":"No accounts available in pool","message":"all accounts are rate-limited or in auth cool-down; retry shortly"}"#),
             UpstreamErrorKind::RateLimited
         );
+        // 已知的本地拒绝不受普通 5xx 的送达收紧影响。
+        for body in ["dario_overage_guard", "No accounts available in pool"] {
+            assert_eq!(chat_status_error(503, body).delivery, RequestDelivery::Untracked);
+        }
     }
 
     #[test]
@@ -707,6 +971,58 @@ mod tests {
         assert!(k.is_some());
         // Same first-user text → same key (process-stable)
         assert_eq!(k, affinity_from_body(&b));
+    }
+
+    #[test]
+    fn affinity_hashes_all_first_user_blocks_including_image_only_and_tools() {
+        use serde_json::json;
+        let body = |content| json!({"messages":[{"role":"user","content":content}]});
+        let a = body(json!([{"type":"text","text":"same"}, {"type":"text","text":"A"}]));
+        let b = body(json!([{"type":"text","text":"same"}, {"type":"text","text":"B"}]));
+        assert_ne!(affinity_from_body(&a), affinity_from_body(&b));
+        for kind in ["image", "tool_result"] {
+            let a = body(json!([{"type":kind,"source":{"data":"A"},"content":"A"}]));
+            let mut b = a.clone();
+            b["messages"][0]["content"][0]["source"]["data"] = json!("B");
+            assert!(affinity_from_body(&a).is_some());
+            assert_ne!(affinity_from_body(&a), affinity_from_body(&b));
+            let mut turn2 = a.clone();
+            turn2["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"reply"}), json!({"role":"user","content":"next"})]);
+            assert_eq!(affinity_from_body(&a), affinity_from_body(&turn2));
+        }
+    }
+
+    #[test]
+    fn unicode_metadata_does_not_slice_inside_a_character() {
+        let uid = format!("session_{}😀tail", "a".repeat(35));
+        assert_eq!(extract_session_id(&uid), None);
+        let body = serde_json::json!({"metadata":{"user_id":uid}, "messages":[{"role":"user","content":"fallback"}]});
+        assert_eq!(affinity_key_from_body(&body), affinity_from_body(&body));
+    }
+
+    #[test]
+    fn cache_breakpoints_and_later_tool_turns_do_not_change_content_session() {
+        use serde_json::json;
+        let body = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"same"},
+            {"type":"image","source":{"type":"base64","data":"fake"}},
+            {"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"result"}]}
+        ]}]});
+        let expected = affinity_from_body(&body);
+        for index in 0..3 {
+            let mut cached = body.clone();
+            cached["messages"][0]["content"][index]["cache_control"] = json!({"type":"ephemeral","ttl":"1h"});
+            cached["messages"][0]["content"][2]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+            cached["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Read","input":{}}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"new result"}]})]);
+            assert_eq!(expected, affinity_from_body(&cached));
+        }
+        let mut tool_input = json!({"messages":[{"role":"user","content":[{"type":"tool_use","input":{"cache_control":1}}]}]});
+        let before = affinity_from_body(&tool_input);
+        tool_input["messages"][0]["content"][0]["input"]["cache_control"] = json!(2);
+        assert_ne!(before, affinity_from_body(&tool_input), "工具 input 内同名业务字段不能被当传输标记剔除");
     }
 
     #[test]
@@ -782,6 +1098,31 @@ mod tests {
         assert_eq!(extract_session_id("session_not-a-valid-uuid"), None);
     }
 
+    fn prepare_forwarded_body(body: serde_json::Value) -> serde_json::Value {
+        serde_json::from_slice(&forwarded_body_bytes(&body)).unwrap()
+    }
+
+    /// 改造前的写法:拿到一份自有的 body 就地覆盖两个字段,再由 reqwest `.json()` 序列化。
+    fn legacy_forwarded_bytes(mut body: serde_json::Value) -> Vec<u8> {
+        if let serde_json::Value::Object(ref mut m) = body {
+            m.insert("stream".into(), serde_json::Value::Bool(true));
+            m.insert("service_tier".into(), serde_json::Value::String("standard_only".into()));
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    #[test]
+    fn forwarded_bytes_match_the_owned_rewrite_byte_for_byte() {
+        for body in fixtures::sample_bodies() {
+            assert_eq!(
+                forwarded_body_bytes(&body),
+                legacy_forwarded_bytes(body.clone()),
+                "{}",
+                body.to_string().chars().take(120).collect::<String>()
+            );
+        }
+    }
+
     #[test]
     fn forwarded_body_forces_stream_and_blocks_fast_keeps_thinking() {
         // 客户端开了 /fast(service_tier:auto)+ 拉满思考强度 + 结构化输出。
@@ -824,19 +1165,23 @@ mod tests {
         h.insert("anthropic-ratelimit-unified-5h-utilization", HeaderValue::from_static("0.37"));
         h.insert("anthropic-ratelimit-unified-7d-utilization", HeaderValue::from_static("0.12"));
         h.insert("anthropic-ratelimit-unified-reset", HeaderValue::from_static("1750000000"));
+        h.insert("anthropic-ratelimit-unified-5h-reset", HeaderValue::from_static("1750000100"));
+        h.insert("anthropic-ratelimit-unified-7d-reset", HeaderValue::from_static("1750500000"));
         h.insert("anthropic-ratelimit-unified-status", HeaderValue::from_static("allowed"));
         let s = parse_dario_ratelimit(&h).expect("应解析出快照");
         assert_eq!(s.util5h, Some(0.37));
         assert_eq!(s.util7d, Some(0.12));
-        assert_eq!(s.reset, Some(1_750_000_000));
+        assert_eq!(s.reset5h, Some(1_750_000_100));
+        assert_eq!(s.reset7d, Some(1_750_500_000));
         assert_eq!(s.status, "allowed");
         // 分数 → 百分比窗口
         let q = s.to_quota().expect("两窗口齐全应有 quota");
         assert_eq!(q.windows.len(), 2);
         assert_eq!(q.windows[0].label, "5h");
         assert!((q.windows[0].percent_used - 37.0).abs() < 1e-6);
-        assert_eq!(q.windows[0].reset_at, Some(1_750_000_000));
+        assert_eq!(q.windows[0].reset_at, Some(1_750_000_100));
         assert_eq!(q.windows[1].label, "7d");
+        assert_eq!(q.windows[1].reset_at, Some(1_750_500_000));
         assert!((q.windows[1].percent_used - 12.0).abs() < 1e-6);
         assert_eq!(q.currency.as_deref(), Some("allowed"));
         // 积分字段保持 0(dario 无积分概念)
@@ -860,7 +1205,7 @@ mod tests {
         let s = parse_dario_ratelimit(&h).expect("有 5h 即应解析");
         assert_eq!(s.util5h, Some(1.05));
         assert_eq!(s.util7d, None); // 未知,不是 0
-        assert_eq!(s.reset, None);
+        assert_eq!(s.reset5h, None);
         let q = s.to_quota().expect("有 5h 即应有 quota");
         // 只渲染已知窗口:不伪造 7d 0%(对抗审查 #2)。
         assert_eq!(q.windows.len(), 1);
@@ -871,26 +1216,91 @@ mod tests {
     }
 
     #[test]
+    fn unified_reset_does_not_invent_two_window_deadlines() {
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-ratelimit-unified-5h-utilization", HeaderValue::from_static("0.2"));
+        h.insert("anthropic-ratelimit-unified-7d-utilization", HeaderValue::from_static("0.3"));
+        h.insert("anthropic-ratelimit-unified-reset", HeaderValue::from_static("1750000000"));
+        let q = parse_dario_ratelimit(&h).unwrap().to_quota().unwrap();
+        assert!(q.windows.iter().all(|w| w.reset_at.is_none()));
+        let mut old = DarioRateLimit { util5h: Some(0.9), reset5h: Some(100), ..Default::default() };
+        old.merge_present(&DarioRateLimit { util5h: Some(0.1), observed5h: 200, ..Default::default() });
+        assert_eq!(old.reset5h, None, "新周期不沿用已到期的旧 reset");
+    }
+
+    #[test]
     fn merge_present_keeps_last_known_other_window() {
         // 先有 5h+7d,再来一份 5h-only:7d 应保留上次已知值,而非被抹成未知/0。
         let mut acc = DarioRateLimit {
             util5h: Some(0.30),
             util7d: Some(0.10),
-            reset: Some(100),
+            reset5h: Some(100),
+            reset7d: Some(700),
             status: "allowed".into(),
+            ..Default::default()
         };
         let fresh_5h_only = DarioRateLimit {
             util5h: Some(0.55),
             util7d: None,
-            reset: Some(200),
+            reset5h: Some(200),
             status: String::new(),
+            ..Default::default()
         };
         acc.merge_present(&fresh_5h_only);
         assert_eq!(acc.util5h, Some(0.55), "5h 应被更新");
         assert_eq!(acc.util7d, Some(0.10), "7d 应保留上次已知值");
-        assert_eq!(acc.reset, Some(200), "reset 带到则更新");
+        assert_eq!(acc.reset5h, Some(200));
+        assert_eq!(acc.reset7d, Some(700), "7d 重置时间不能被 5h 的覆盖");
         assert_eq!(acc.status, "allowed", "status 缺失则保留旧值");
         let q = acc.to_quota().expect("merge 后两窗口齐全");
         assert_eq!(q.windows.len(), 2);
+    }
+}
+
+/// 发送路径字节对比用的代表性请求:工具、图片、各形态 system、thinking、fast 档、非对象。
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use serde_json::{json, Value};
+
+    pub(crate) fn sample_bodies() -> Vec<Value> {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let tools = json!([
+            {"name": "Bash", "description": "Run a shell command", "input_schema": {"type": "object",
+                "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["command"]}},
+            {"name": "Read", "description": "读取文件 😀", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}},
+             "cache_control": {"type": "ephemeral"}}
+        ]);
+        vec![
+            json!({"model": "claude-opus-4-8", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+            json!({
+                "model": "claude-opus-5-5", "max_tokens": 64000, "stream": false, "service_tier": "auto",
+                "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.312;"},
+                           {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}],
+                "tools": tools, "tool_choice": {"type": "auto"},
+                "thinking": {"type": "enabled", "budget_tokens": 31999},
+                "output_config": {"effort": "max"},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+                "metadata": {"user_id": "user_abc_account__session_11111111-2222-4333-8444-555555555555"},
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
+                        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}},
+                        {"type": "text", "text": "C:\\Users\\用户\\项目 \"quoted\" \u{0001} tab\t\r\n换行"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "let me think", "signature": "EqQBCkYIBxgCKkA="},
+                        {"type": "redacted_thinking", "data": "EmwKAhgB"},
+                        {"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "ls -la", "timeout": 1.5e3}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_01", "is_error": false,
+                         "content": [{"type": "text", "text": "total 0"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]}
+                ]
+            }),
+            json!({"model": "claude-sonnet-4-6", "system": "You are helpful.", "temperature": 0.7, "top_k": 5, "stop_sequences": ["\n\nHuman:"],
+                   "stream": true, "service_tier": "standard_only", "messages": [{"role": "user", "content": "OS Version: Windows 11 Home China 10.0.22631"}],
+                   "thinking": {"type": "adaptive"}, "big": u64::MAX, "neg": -1, "f": 0.1, "nul": null, "empty": {}, "arr": []}),
+            json!({}),
+            json!([1, 2, 3]),
+            json!("not an object"),
+        ]
     }
 }

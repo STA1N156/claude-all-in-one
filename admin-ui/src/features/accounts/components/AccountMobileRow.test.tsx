@@ -12,9 +12,11 @@ import {
   type AccountConcurrencyFilter,
   type AccountStatusFilter,
 } from '../lib'
+import { formatQuotaTime } from '../quota'
 import type { AccountRow, AccountRuntimeEntry } from '../types'
 import { AccountMobileRow } from './AccountMobileRow'
 import { AccountsHealthBar } from './AccountsHealthBar'
+import { AccountsTable } from './AccountsTable'
 
 let root: Root | null = null
 let container: HTMLDivElement | null = null
@@ -234,6 +236,99 @@ describe('账号手机紧凑行', () => {
     expect(container!.textContent).not.toContain('SELF_SERVE_BUSINESS_PROLITE')
     expect(container!.querySelector('[data-mobile-pool="Codex"]')).not.toBeNull()
   })
+
+  it('google-plan 7d 授权寿命在手机卡片渲染进度条、到期时间和 Ultra 3P 档位（不显示 —）', () => {
+    const gp: AccountRow = { ...account, account_id: 'gp-1', group_name: 'GOOGLE_PLAN', provider: 'google-plan' }
+    const exp = Math.floor(Date.now() / 1000) + 4 * 86_400
+    const runtime: AccountRuntimeEntry = {
+      ...live,
+      status: {
+        ...live.status,
+        account_id: gp.account_id,
+        quota: {
+          used: 72, limit: 168, remaining: 96, percent_used: 42.85,
+          plan_tier: 'Ultra 3P',
+          windows: [{ label: '7d 授权寿命', percent_used: 42.85, reset_at: exp }],
+        },
+      },
+    }
+    render(<AccountMobileRow row={gp} runtime={runtime} groupColors={new Map()} providerFilter="google-plan" actions={[]} />)
+    expect(container!.querySelector('[data-mobile-quota-unknown]')).toBeNull()
+    expect(container!.querySelector('[title="ULTRA 3P"]')!.textContent).toBe('ULTRA 3P')
+    expect(container!.querySelector('[data-mobile-pool="授权寿命"]')).not.toBeNull()
+    expect(container!.querySelector('[data-quota-slot="7d"]')).not.toBeNull()
+    expect(container!.querySelector('[data-meter-value]')!.textContent).toBe('43%')
+    expect(container!.querySelector('[data-quota-expiry]')!.textContent).toBe(`到期：${formatQuotaTime(exp, 'zh')}`)
+
+    act(() => container!.querySelector<HTMLButtonElement>('article > button')!.click())
+    const expanded = container!.querySelector('dl')!
+    expect(expanded.textContent).toContain('7d 授权寿命 43%')
+    expect(expanded.textContent).toContain('后到期')
+    expect(expanded.textContent).not.toContain('后重置')
+  })
+
+  it('L1 移动端菜单：纯 3P AGY 与 agy_disabled 账号隐藏对话测试与刷新 token；正常 AGY 与独立 google-plan 保留', () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false, media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {},
+      addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    }))
+    const rows: AccountRow[] = [
+      { ...account, account_id: 'agy-pure-3p', agy_has_credentials: false, agy_disabled: true, google_plan_bound: true },
+      { ...account, account_id: 'agy-off', agy_has_credentials: true, agy_disabled: true, google_plan_bound: true },
+      { ...account, account_id: 'agy-ok', agy_has_credentials: true, agy_disabled: false },
+      { ...account, account_id: 'gp-only', provider: 'google-plan', group_name: 'GOOGLE_PLAN' },
+    ]
+    render(
+      <AccountsTable
+        data={rows}
+        loading={false}
+        runtimeByAccount={new Map()}
+        runtimeState="ready"
+        groupColors={new Map()}
+        quotaKind="windows"
+        showOnDemand={false}
+        loggedCreditsByAccount={undefined}
+        busyId={null}
+        onToggleDisabled={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onReset={vi.fn()}
+        onRefresh={vi.fn()}
+        onViewModels={vi.fn()}
+        onEditOnDemand={vi.fn()}
+        onUseResetCard={vi.fn()}
+        onTestChat={vi.fn()}
+        onResetCredit={vi.fn()}
+      />,
+    )
+
+    const menuLabelsFor = (id: string): string[] => {
+      const article = container!.querySelector(`article[data-account-row="${id}"]`)!
+      const menuBtn = article.querySelector<HTMLButtonElement>('[data-account-actions] button')!
+      act(() => menuBtn.click())
+      const items = [...article.querySelectorAll<HTMLButtonElement>('[data-account-actions] div div button')]
+        .map((b) => b.textContent ?? '')
+      act(() => menuBtn.click())
+      return items
+    }
+
+    const pure3pLabels = menuLabelsFor('agy-pure-3p')
+    expect(pure3pLabels.some((l) => l.includes('对话测试'))).toBe(false)
+    expect(pure3pLabels.some((l) => l.includes('强制刷新'))).toBe(false)
+
+    const agyOffLabels = menuLabelsFor('agy-off')
+    expect(agyOffLabels.some((l) => l.includes('对话测试'))).toBe(false)
+    expect(agyOffLabels.some((l) => l.includes('强制刷新'))).toBe(false)
+
+    const agyOkLabels = menuLabelsFor('agy-ok')
+    expect(agyOkLabels.some((l) => l.includes('对话测试'))).toBe(true)
+    expect(agyOkLabels.some((l) => l.includes('强制刷新'))).toBe(true)
+
+    const gpLabels = menuLabelsFor('gp-only')
+    expect(gpLabels.some((l) => l.includes('对话测试'))).toBe(true)
+    expect(gpLabels.some((l) => l.includes('强制刷新'))).toBe(true)
+  })
 })
 
 describe('健康概览组件', () => {
@@ -310,5 +405,97 @@ describe('健康概览组件', () => {
     expect(container!.querySelector<HTMLButtonElement>('[data-health-filter="ok"]')!.getAttribute('aria-pressed')).toBe('true')
     expect(container!.querySelector<HTMLButtonElement>('[data-health-filter="full"]')!.getAttribute('aria-pressed')).toBe('true')
     expect(container!.querySelector('[data-testid="filtered-rows"]')!.textContent).toBe('agy-inspection-001')
+  })
+
+  it('活跃会话上限打满时在桌面并发列与手机展开详情中醒目标注，不限时仅在提示中显示', () => {
+    const codexRow: AccountRow = {
+      account_id: 'codex-cap-001', group_name: 'CODEX', provider: 'codex', max_concurrency: 4,
+      priority: 0, disabled: false, extra: {}, created_at: 1,
+      groups: [{ name: 'CODEX', priority: 0 }],
+    }
+    const cappedRuntime: AccountRuntimeEntry = {
+      online: true,
+      status: {
+        account_id: codexRow.account_id, priority: 0, disabled: false, reason: '',
+        cooldown_remaining_secs: 0, failure_count: 0, available_permits: 4, max_concurrency: 4,
+        rpm_used: 1, rpm_limit: 24, active_threads: 3, thread_cap: 3,
+      },
+    }
+    const uncappedRuntime: AccountRuntimeEntry = {
+      ...cappedRuntime,
+      status: { ...cappedRuntime.status, thread_cap: 0 },
+    }
+
+    // 桌面视图：并发空闲 0/4，但会话 3/3 满载时必须明确标红
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: true, media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {},
+      addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    }))
+    render(
+      <AccountsTable
+        data={[codexRow]}
+        loading={false}
+        runtimeByAccount={new Map([[codexRow.account_id, cappedRuntime]])}
+        runtimeState="ready"
+        groupColors={new Map()}
+        quotaKind="windows"
+        showOnDemand={false}
+        loggedCreditsByAccount={new Map()}
+        busyId={null}
+        onToggleDisabled={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onReset={vi.fn()}
+        onRefresh={vi.fn()}
+        onViewModels={vi.fn()}
+        onEditOnDemand={vi.fn()}
+        onUseResetCard={vi.fn()}
+        onTestChat={vi.fn()}
+        onResetCredit={vi.fn()}
+      />,
+    )
+    const capPill = container!.querySelector('[data-account-thread-cap="full"]')!
+    expect(capPill).not.toBeNull()
+    expect(capPill.textContent).toBe('会话 3/3')
+    expect(capPill.getAttribute('title')).toContain('活跃会话已满：3/3')
+
+    // 切到不限（thread_cap=0）：桌面不渲染告警胶囊，提示保留活跃会话数
+    act(() => root!.unmount())
+    container?.remove()
+    render(
+      <AccountsTable
+        data={[codexRow]}
+        loading={false}
+        runtimeByAccount={new Map([[codexRow.account_id, uncappedRuntime]])}
+        runtimeState="ready"
+        groupColors={new Map()}
+        quotaKind="windows"
+        showOnDemand={false}
+        loggedCreditsByAccount={new Map()}
+        busyId={null}
+        onToggleDisabled={vi.fn()}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onReset={vi.fn()}
+        onRefresh={vi.fn()}
+        onViewModels={vi.fn()}
+        onEditOnDemand={vi.fn()}
+        onUseResetCard={vi.fn()}
+        onTestChat={vi.fn()}
+        onResetCredit={vi.fn()}
+      />,
+    )
+    expect(container!.querySelector('[data-account-thread-cap]')).toBeNull()
+    expect(container!.querySelector('[data-account-concurrency]')!.getAttribute('title')).toContain('活跃会话：3（不限）')
+
+    // 手机视图展开后展示活跃会话行
+    act(() => root!.unmount())
+    container?.remove()
+    render(<AccountMobileRow row={codexRow} runtime={cappedRuntime} groupColors={new Map()} providerFilter="codex" actions={[]} />)
+    act(() => container!.querySelector<HTMLButtonElement>('article > button')!.click())
+    const mobileCap = container!.querySelector('[data-account-thread-cap="full"]')!
+    expect(mobileCap).not.toBeNull()
+    expect(mobileCap.textContent).toBe('3/3')
   })
 })

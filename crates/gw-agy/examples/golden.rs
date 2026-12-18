@@ -170,12 +170,9 @@ async fn run_one(
                 serde_json::to_vec_pretty(&body)?,
             )?;
             let started = now_ms();
-            let req = ChatRequest {
-                model: model.as_str().unwrap_or("").to_string(),
-                stream: true,
-                body,
-                end_user: String::new(),
-            };
+            let mut req = ChatRequest::from_anthropic_body(body);
+            req.model = model.as_str().unwrap_or("").to_string();
+            req.stream = true;
             let mut events = Vec::new();
             let mut usage = Value::Null;
             let mut error = Value::Null;

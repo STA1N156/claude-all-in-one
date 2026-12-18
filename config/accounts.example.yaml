@@ -38,3 +38,16 @@ groups:
         auth_method: api_key
         kiro_api_key: "ksk_REPLACE_ME"
         region: us-east-1
+
+  # Google Antigravity(Gemini)账号组示例(provider: agy):
+  # 推荐在后台直接粘贴 sub2api 导出包或 CLIProxyAPI JSON 批量导入,
+  # 每个账号绑定专属美区 HTTP 代理(防关联)。
+  # AGY:
+  #   provider: agy
+  #   accounts:
+  #     - account_id: agy-01
+  #       max_concurrency: 5
+  #       refresh_token: "1//06REPLACE_ME"
+  #       proxy: "http://user:pass@us-proxy-host:port"
+  #       email: "example@gmail.com"
+  #       project_id: "aicode-consumers"

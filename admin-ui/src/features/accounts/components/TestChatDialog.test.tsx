@@ -39,7 +39,10 @@ function setValue(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
 describe('TestChatDialog', () => {
   it('按 provider 给默认模型', () => {
     expect(defaultTestModel('codex')).toBe('gpt-6.2-astra')
-    expect(defaultTestModel('agy')).toBe('gemini-4-carbon')
+    expect(defaultTestModel('agy')).toBe('gemini-4-hydrogen')
+    expect(defaultTestModel('google-plan')).toBe('gemini-4-hydrogen')
+    expect(defaultTestModel('google-plan')).not.toBe('gemini-4-carbon')
+    expect(defaultTestModel('google-plan')).not.toBe('gemini-3.8-flash')
     expect(defaultTestModel('kiro')).toBe('claude-haiku-5-5')
     expect(defaultTestModel('cursor')).toBe('')
   })

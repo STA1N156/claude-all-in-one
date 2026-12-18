@@ -48,7 +48,7 @@ func TestAgentRequestShape1518(t *testing.T) {
 	if v.Request.Labels["trajectory_source"] != "CORTEX_TRAJECTORY_SOURCE_CLI" {
 		t.Fatalf("缺 trajectory_source: %v", v.Request.Labels)
 	}
-	if !strings.Contains(string(body), `"trajectory_id":"t","trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CLI","used_claude"`) {
+	if !strings.Contains(string(body), sp(`"trajectory_id":"t","trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CLI","used_claude"`)) {
 		t.Fatal("trajectory_source 应按键序排在 trajectory_id 与 used_claude 之间")
 	}
 	if v.Request.SessionID != "3411051010743398812" || v.Request.SessionID != ids.SessionID(cascade) {
@@ -61,9 +61,9 @@ func TestAgentRequestShape1518(t *testing.T) {
 
 func TestMonitorRequestShape1522(t *testing.T) {
 	cascade := "664c2143-30c4-40ba-8dfa-3df0c79441b7"
-	body := RenderMonitor("x", "gemini-3.5-flash-lite", "MINIMAL", cascade)
+	body := RenderMonitor("x", "gemini-3.5-flash-lite", "MINIMAL", cascade, "ede14c11-bdf5-4230-b09d-a114136a55f4", 2)
 	// 1.5.22:内层键序 contents → generationConfig → sessionId,sessionId 与同会话 agent 请求一致。
-	if !strings.Contains(string(body), `"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"sessionId":"3411051010743398812"},"model":`) {
+	if !strings.Contains(string(body), sp(`"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"sessionId":"3411051010743398812"},"model":`)) {
 		t.Fatalf("监控请求内层应为 contents + generationConfig + sessionId: %s", body)
 	}
 }

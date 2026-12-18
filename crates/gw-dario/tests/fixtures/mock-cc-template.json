@@ -1,0 +1,18 @@
+{
+  "_version": "test",
+  "agent_identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "system_prompt": "Synthetic CC base instructions.",
+  "system_prompt_variants": {
+    "fable-5-2": "Synthetic CC Fable 5.2 instructions.",
+    "fable-5-1": "Synthetic CC Fable 5.1 instructions.",
+    "opus-5-5": "Synthetic CC Opus 5.5 instructions.",
+    "sonnet-5-5": "Synthetic CC Sonnet 5.5 instructions.",
+    "haiku-5-5": "Synthetic CC Haiku 5.5 instructions."
+  },
+  "tools": [
+    {"name": "Read", "description": "Fake read tool", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}},
+    {"name": "Bash", "description": "Fake shell tool", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+    {"name": "PowerShell", "description": "Fake Windows shell tool", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+  ],
+  "body_field_order": ["model", "messages", "system", "tools", "metadata", "max_tokens", "thinking", "context_management", "output_config", "stream"]
+}

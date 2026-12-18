@@ -1,10 +1,13 @@
 //! claude-all-in-one 二进制入口。
 //!
-//! 单二进制多角色:`--mode all` / `--mode router` / `--mode worker --instance N`;
+//! 单二进制多角色:`--mode router` / `--mode worker --instance N`;
+//! 子机相关:`--mode hub`(主机上等子机来连)/ `--mode node`(子机)。
 //! 见 docs/ARCHITECTURE.md §1。
 
 mod admin;
 mod egress;
+mod node_modes;
+mod notify;
 mod registry;
 mod router;
 mod websearch;
@@ -26,6 +29,9 @@ pub const BUILD_COMMIT: &str = match option_env!("GW_BUILD_COMMIT") {
 /// 内网头:router 鉴权后把客户 key 透传给 worker,worker 据此把 usage 归属到该客户。
 /// 仅在 router→worker 的 localhost 内网跳使用(对外 Authorization 不透传给 worker)。
 pub const CLIENT_KEY_HEADER: &str = "x-gw-client-key";
+
+/// Router 从原始 UA 生成的布尔标记；不透传客户端同名头或原始 UA。
+pub(crate) const DESKTOP_GATEWAY_HEADER: &str = "x-gw-desktop-gateway";
 
 /// 内网头:本次请求所属的**分组名**。worker 据此取该组的成员视图(哪些号可见 +
 /// 组内优先级),不在成员集里的号对本次请求不存在。
@@ -116,12 +122,14 @@ pub(crate) async fn shutdown_signal(role: &'static str) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
-    /// 单容器快速启动:同一进程内同时运行 router 和一个 worker。
-    All,
     /// 前置路由:鉴权 + session→worker 亲和 + 转发。
     Router,
     /// 实际反代:绑定固定出口 + 管理一组账号。
     Worker,
+    /// 主机侧子机 hub:公网 TLS 口等子机来连,本地口把 worker/admin 的请求转进子机。
+    Hub,
+    /// 子机:主动连主机 hub,把主机的请求转给本机的 dario 管理器 / dario 进程。
+    Node,
 }
 
 #[derive(Debug, Parser)]
@@ -134,6 +142,8 @@ struct Args {
     /// worker 实例号(--mode worker 必填,对应 instances.yaml 的 instance)。
     #[arg(long)]
     instance: Option<u32>,
+
+
 
     /// instances.yaml 路径。
     #[arg(long, default_value = "config/instances.yaml")]
@@ -150,6 +160,42 @@ struct Args {
     /// SQLite 控制面路径。
     #[arg(long, default_value = "data/control.db")]
     db: PathBuf,
+
+    /// hub:子机连进来的公网监听地址。
+    #[arg(long, default_value = "0.0.0.0:38993")]
+    hub_listen: String,
+
+    /// hub:给本机 worker/admin 用的回环监听地址。
+    #[arg(long, default_value = "127.0.0.1:8790")]
+    hub_local: String,
+
+    /// hub:子机连主机用的地址(`host:port`),写进后台生成的完整令牌。
+    #[arg(long)]
+    public_addr: Option<String>,
+
+    /// hub:自签证书目录(要和库一起备份:证书变了所有子机都连不上)。
+    #[arg(long, default_value = "data/node-hub")]
+    cert_dir: PathBuf,
+
+    /// 子机:主机 hub 地址 `host:port`(也可用 CAIO_MASTER;完整令牌自带)。
+    #[arg(long)]
+    master: Option<String>,
+
+    /// 子机:主机证书指纹(也可用 CAIO_FP;完整令牌自带)。
+    #[arg(long)]
+    fp: Option<String>,
+
+    /// 子机:加入令牌(也可用 CAIO_TOKEN)。
+    #[arg(long)]
+    token: Option<String>,
+
+    /// 子机:安装 ID(也可用 CAIO_INSTALL_ID)。
+    #[arg(long)]
+    install_id: Option<String>,
+
+    /// 子机:本机 dario 管理器地址(也可用 CAIO_SUP_URL,默认 http://127.0.0.1:8788)。
+    #[arg(long)]
+    sup_url: Option<String>,
 }
 
 #[tokio::main]
@@ -164,21 +210,6 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     match args.mode {
-        Mode::All => {
-            let instance = args.instance.unwrap_or(0);
-            tracing::info!(instance, "启动 all-in-one 快速部署模式");
-            tokio::try_join!(
-                router::run(&args.instances, &args.db, &args.system),
-                worker::run(
-                    instance,
-                    &args.instances,
-                    &args.accounts,
-                    &args.system,
-                    &args.db,
-                ),
-            )?;
-            Ok(())
-        }
         Mode::Router => {
             tracing::info!("启动 router 角色");
             router::run(&args.instances, &args.db, &args.system).await
@@ -196,6 +227,29 @@ async fn main() -> anyhow::Result<()> {
                 &args.db,
             )
             .await
+        }
+        Mode::Hub => {
+            tracing::info!(version = %node_modes::version(), "启动子机 hub 角色");
+            node_modes::run_hub(node_modes::HubArgs {
+                system: &args.system,
+                db: &args.db,
+                listen: args.hub_listen,
+                local: args.hub_local,
+                public_addr: args.public_addr,
+                cert_dir: args.cert_dir,
+            })
+            .await
+        }
+        Mode::Node => {
+            let opts = node_modes::node_options(node_modes::NodeArgs {
+                master: args.master,
+                fp: args.fp,
+                token: args.token,
+                install_id: args.install_id,
+                sup_url: args.sup_url,
+            })?;
+            tracing::info!(version = %opts.version, node = %opts.node_id, master = %opts.master, "启动子机角色");
+            gw_node::agent::run(opts).await
         }
     }
 }

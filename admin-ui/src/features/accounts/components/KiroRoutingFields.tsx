@@ -21,8 +21,8 @@ interface KiroRoutingFieldsProps {
 /**
  * Kiro 号专属的三个调度字段：上游端点、FREE 号付费模型开关、中档优先目标负载。
  *
- * 端点给「默认 / 老端点 / 新协议」三档；号上已经写了 `runtime` / `q-rest` 这类排查值时，
- * 把它作为第三个选项显示出来，不让弹窗把现值藏掉（否则用户以为是默认，一保存就被改写）。
+ * 端点包含历史手选值与 1.6.42 的自动分组、Generate、Responses；号上已经写了
+ * `runtime` / `q-rest` 这类排查值时，保留原值选项，不让弹窗把现值藏掉。
  * 三个字段都是热改，约 30 秒内经 worker 同步生效，不用重启。
  */
 export function KiroRoutingFields({
@@ -39,9 +39,11 @@ export function KiroRoutingFields({
   const endpointOptions: SegmentOption<string>[] = [
     { value: '', label: t('accounts.kiroEndpoint.default') },
     { value: 'q', label: t('accounts.kiroEndpoint.q') },
+    { value: 'auto', label: t('accounts.kiroEndpoint.auto') },
+    { value: 'generate', label: t('accounts.kiroEndpoint.generate') },
     { value: 'responses', label: t('accounts.kiroEndpoint.responses') },
   ]
-  if (originalEndpoint !== '' && originalEndpoint !== 'q' && originalEndpoint !== 'responses') {
+  if (!['', 'q', 'auto', 'generate', 'responses'].includes(originalEndpoint)) {
     endpointOptions.push({ value: originalEndpoint, label: originalEndpoint })
   }
 

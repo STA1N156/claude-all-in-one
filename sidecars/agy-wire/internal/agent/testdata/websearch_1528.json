@@ -1,0 +1,1474 @@
+{
+ "_source": "官方 agy 1.5.28 内置 search_web 数据面抓包(2026-12-10,6 个样本)",
+ "_note": "抓包脱敏把 grounding 重定向 URL 换成 <redacted>,顺带吃掉了来源行的结尾 ')' 和部分 '[n] ' 前缀,所以来源区不能逐字节比:正文(含插入的 [n] 引用标记)逐字节比,来源区按「每个 chunk 一行 [n] [title](uri)、顺序与 chunk 一致」结构比(official_sources_block 保留脱敏原文备查)。",
+ "samples": [
+  {
+   "query": "2026年12月10日 国内 国际 重要新闻 头条",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "2026年12月10日 国内 国际 重要新闻 头条"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=ddfe17681ca36ffbeb86a66f3d50a7f0794fcdaab6ef339844986d4215b0d559>",
+          "text": "以下为您整理的 **2026年12月10日** 国内外重要新闻头条：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   中央经济工作会议于12月9日至10日在北京举行。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作。会议指出，今年实现了“十五五”良好开局，并强调明年要坚持稳中求进工作总基调，实施更加积极有效的财政政策和宏观政策，着力推动高质量发展。\n\n2. **沪渝蓉高铁崇太长江隧道顺利贯通**\n   12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进破壁而出，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道正式贯通。该隧道全长14.25千米，建成后将实现高铁过江不减速，并彻底结束崇明岛不通高铁的历史。\n\n3. **国新办举行中国加入世贸组织25周年新闻发布会**\n   国务院新闻办公室于10日下午举行新闻发布会，介绍中国加入世贸组织（WTO）25年来的相关情况。国际贸易谈判代表兼商务部副部长李成钢在会上表示，中国作为“超级买家”愿扩大进口，并强调与其关注“贸易赤字”，不如更多关注“信任赤字”，反对个别国家滥用国家安全概念和泛化产业补贴。\n\n4. **外交部举行“世界人权日”相关活动**\n   12月10日“世界人权日”当天，外交部部长助理蔡伟出席第三期经济、社会及文化权利人才研修班开班式并致辞，深入宣介中国经社文权利保障成就，表示中国愿同各方一道推动国际人权治理，携手构建人类命运共同体。\n\n---\n\n### **国际要闻**\n\n1. **美国会公布2027财年国防授权法案妥协版本**\n   当地时间12月8日晚至10日，美国国会两党公布了拨款规模达1.15万亿美元的2027财年国防授权法案妥协版本。该法案涵盖军人薪水及武器采购开支，但最终剔除了此前草案中将国防部更名为“战争部”的争议条款，预计将于本月底前进行投票表决。\n\n2. **国际航协：伊朗战事致全球航司累计多飞7330万公里**\n   国际航空运输协会（IATA）发布的最新报告显示，受伊朗战事及相关空域限制影响，3月至10月全球航空公司为绕行相关空域累计多飞行7330万公里（相当于地月往返95次的距离），导致航班平均航程增加、油耗与碳排放上升。\n\n3. **沙特首都利雅得地标建筑遭袭**\n   也门胡塞武装近期对沙特阿拉伯发动导弹袭击，导致沙特首都利雅得的一座地标性摩天大楼受损，并造成至少13人受伤。国际社会对中东紧张局势的外溢效应持续表示关切。"
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "2026年12月10日 新闻头条",
+         "2026年12月10日 国内新闻 国际新闻"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">2026年12月10日 新闻头条</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">2026年12月10日 国内新闻 国际新闻</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "moj.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "thepaper.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "people.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "zaobao.com.sg"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "mfa.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "chinanews.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "xinouzhou.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "voachinese.com"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 148,
+           "endIndex": 207,
+           "text": "中央经济工作会议于12月9日至10日在北京举行"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 210,
+           "endIndex": 392,
+           "text": "中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 395,
+           "endIndex": 593,
+           "text": "会议指出，今年实现了“十五五”良好开局，并强调明年要坚持稳中求进工作总基调，实施更加积极有效的财政政策和宏观政策，着力推动高质量发展"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 654,
+           "endIndex": 865,
+           "text": "12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进破壁而出，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道正式贯通"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 868,
+           "endIndex": 984,
+           "text": "该隧道全长14.25千米，建成后将实现高铁过江不减速，并彻底结束崇明岛不通高铁的历史"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1062,
+           "endIndex": 1186,
+           "text": "国务院新闻办公室于10日下午举行新闻发布会，介绍中国加入世贸组织（WTO）25年来的相关情况"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1189,
+           "endIndex": 1387,
+           "text": "国际贸易谈判代表兼商务部副部长李成钢在会上表示，中国作为“超级买家”愿扩大进口，并强调与其关注“贸易赤字”，不如更多关注“信任赤字”"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1517,
+           "endIndex": 1803,
+           "text": "12月10日“世界人权日”当天，外交部部长助理蔡伟出席第三期经济、社会及文化权利人才研修班开班式并致辞，深入宣介中国经社文权利保障成就，表示中国愿同各方一道推动国际人权治理，携手构建人类命运共同体"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1901,
+           "endIndex": 2037,
+           "text": "当地时间12月8日晚至10日，美国国会两党公布了拨款规模达1.15万亿美元的2027财年国防授权法案妥协版本"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2040,
+           "endIndex": 2175,
+           "text": "该法案涵盖军人薪水及武器采购开支，但最终剔除了此前草案中将国防部更名为“战争部”的争议条款"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2040,
+           "endIndex": 2220,
+           "text": "该法案涵盖军人薪水及武器采购开支，但最终剔除了此前草案中将国防部更名为“战争部”的争议条款，预计将于本月底前进行投票表决"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2303,
+           "endIndex": 2592,
+           "text": "国际航空运输协会（IATA）发布的最新报告显示，受伊朗战事及相关空域限制影响，3月至10月全球航空公司为绕行相关空域累计多飞行7330万公里（相当于地月往返95次的距离），导致航班平均航程增加、油耗与碳排放上升"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2647,
+           "endIndex": 2802,
+           "text": "也门胡塞武装近期对沙特阿拉伯发动导弹袭击，导致沙特首都利雅得的一座地标性摩天大楼受损，并造成至少13人受伤"
+          },
+          "groundingChunkIndices": [
+           7
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "以下为您整理的 **2026年12月10日** 国内外重要新闻头条：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   中央经济工作会议于12月9日至10日在北京举行[1]。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作[1]。会议指出，今年实现了“十五五”良好开局，并强调明年要坚持稳中求进工作总基调，实施更加积极有效的财政政策和宏观政策，着力推动高质量发展[1]。\n\n2. **沪渝蓉高铁崇太长江隧道顺利贯通**\n   12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进破壁而出，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道正式贯通[2]。该隧道全长14.25千米，建成后将实现高铁过江不减速，并彻底结束崇明岛不通高铁的历史[2]。\n\n3. **国新办举行中国加入世贸组织25周年新闻发布会**\n   国务院新闻办公室于10日下午举行新闻发布会，介绍中国加入世贸组织（WTO）25年来的相关情况[3]。国际贸易谈判代表兼商务部副部长李成钢在会上表示，中国作为“超级买家”愿扩大进口，并强调与其关注“贸易赤字”，不如更多关注“信任赤字”[4]，反对个别国家滥用国家安全概念和泛化产业补贴。\n\n4. **外交部举行“世界人权日”相关活动**\n   12月10日“世界人权日”当天，外交部部长助理蔡伟出席第三期经济、社会及文化权利人才研修班开班式并致辞，深入宣介中国经社文权利保障成就，表示中国愿同各方一道推动国际人权治理，携手构建人类命运共同体[5]。\n\n---\n\n### **国际要闻**\n\n1. **美国会公布2027财年国防授权法案妥协版本**\n   当地时间12月8日晚至10日，美国国会两党公布了拨款规模达1.15万亿美元的2027财年国防授权法案妥协版本[6]。该法案涵盖军人薪水及武器采购开支，但最终剔除了此前草案中将国防部更名为“战争部”的争议条款[6]，预计将于本月底前进行投票表决[6]。\n\n2. **国际航协：伊朗战事致全球航司累计多飞7330万公里**\n   国际航空运输协会（IATA）发布的最新报告显示，受伊朗战事及相关空域限制影响，3月至10月全球航空公司为绕行相关空域累计多飞行7330万公里（相当于地月往返95次的距离），导致航班平均航程增加、油耗与碳排放上升[7]。\n\n3. **沙特首都利雅得地标建筑遭袭**\n   也门胡塞武装近期对沙特阿拉伯发动导弹袭击，导致沙特首都利雅得的一座地标性摩天大楼受损，并造成至少13人受伤[8]。国际社会对中东紧张局势的外溢效应持续表示关切。",
+   "official_sources_block": "[1] [moj.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [thepaper.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [people.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [zaobao.com.sg](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [mfa.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [chinanews.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [xinouzhou.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [voachinese.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  },
+  {
+   "query": "top world news December 10 2026 headlines",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "top world news December 10 2026 headlines"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=816b43acd9716571d36656331e095651165c17b81fad4d389999a2094c6c8777>",
+          "text": "Here are the top world news headlines for December 10, 2026:\n\n* **Israeli Political Shakeup:** Former military chief Gadi Eisenkot’s coalition bloc gained momentum ahead of a parliamentary vote after securing a crucial agreement with the ultra-Orthodox United Torah Judaism (UTJ) party, bringing him closer to potentially ousting Prime Minister Benjamin Netanyahu. Meanwhile, Netanyahu rallied supporters outside the Knesset, condemning the alliance.\n* **US Federal Reserve Rate Decision:** The U.S. Federal Reserve unanimously voted to raise its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional hikes next year as inflation remains elevated above target levels.\n* **Global Cybersecurity Escalations:** Australia reported being hit by an escalating wave of cyberattacks, while security researchers and tech watchdogs warned of increasing vulnerabilities, including concerns regarding AI systems being leveraged for cyber threats.\n* **Canada's Strategy to Reduce US Reliance:** The Canadian government unveiled a comprehensive new geopolitical and trade strategy aimed at decreasing its economic dependency on the United States.\n* **Regional Conflicts & Middle East Tensions:** Border and regional frictions continued to draw international concern, highlighted by a reported cross-border strike involving Afghanistan and Pakistan in Balochistan, alongside ongoing regional threats targeting energy infrastructure in the Middle East."
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "world news headlines December 10 2026",
+         "top news December 10 2026"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">world news headlines December 10 2026</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">top news December 10 2026</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "10things.news"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "wng.org"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "indiatoday.in"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "bworldonline.com"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 64,
+           "endIndex": 365,
+           "text": "**Israeli Political Shakeup:** Former military chief Gadi Eisenkot’s coalition bloc gained momentum ahead of a parliamentary vote after securing a crucial agreement with the ultra-Orthodox United Torah Judaism (UTJ) party, bringing him closer to potentially ousting Prime Minister Benjamin Netanyahu"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 367,
+           "endIndex": 451,
+           "text": "Meanwhile, Netanyahu rallied supporters outside the Knesset, condemning the alliance"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 455,
+           "endIndex": 729,
+           "text": "**US Federal Reserve Rate Decision:** The U.S. Federal Reserve unanimously voted to raise its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional hikes next year as inflation remains elevated above target levels"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 733,
+           "endIndex": 837,
+           "text": "**Global Cybersecurity Escalations:** Australia reported being hit by an escalating wave of cyberattacks"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 733,
+           "endIndex": 996,
+           "text": "**Global Cybersecurity Escalations:** Australia reported being hit by an escalating wave of cyberattacks, while security researchers and tech watchdogs warned of increasing vulnerabilities, including concerns regarding AI systems being leveraged for cyber threats"
+          },
+          "groundingChunkIndices": [
+           2,
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1000,
+           "endIndex": 1194,
+           "text": "**Canada's Strategy to Reduce US Reliance:** The Canadian government unveiled a comprehensive new geopolitical and trade strategy aimed at decreasing its economic dependency on the United States"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1198,
+           "endIndex": 1411,
+           "text": "**Regional Conflicts & Middle East Tensions:** Border and regional frictions continued to draw international concern, highlighted by a reported cross-border strike involving Afghanistan and Pakistan in Balochistan"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1198,
+           "endIndex": 1498,
+           "text": "**Regional Conflicts & Middle East Tensions:** Border and regional frictions continued to draw international concern, highlighted by a reported cross-border strike involving Afghanistan and Pakistan in Balochistan, alongside ongoing regional threats targeting energy infrastructure in the Middle East"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "Here are the top world news headlines for December 10, 2026:\n\n* **Israeli Political Shakeup:** Former military chief Gadi Eisenkot’s coalition bloc gained momentum ahead of a parliamentary vote after securing a crucial agreement with the ultra-Orthodox United Torah Judaism (UTJ) party, bringing him closer to potentially ousting Prime Minister Benjamin Netanyahu[1]. Meanwhile, Netanyahu rallied supporters outside the Knesset, condemning the alliance[1].\n* **US Federal Reserve Rate Decision:** The U.S. Federal Reserve unanimously voted to raise its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional hikes next year as inflation remains elevated above target levels[2].\n* **Global Cybersecurity Escalations:** Australia reported being hit by an escalating wave of cyberattacks[1], while security researchers and tech watchdogs warned of increasing vulnerabilities, including concerns regarding AI systems being leveraged for cyber threats[3][4].\n* **Canada's Strategy to Reduce US Reliance:** The Canadian government unveiled a comprehensive new geopolitical and trade strategy aimed at decreasing its economic dependency on the United States[1].\n* **Regional Conflicts & Middle East Tensions:** Border and regional frictions continued to draw international concern, highlighted by a reported cross-border strike involving Afghanistan and Pakistan in Balochistan[3], alongside ongoing regional threats targeting energy infrastructure in the Middle East[3].",
+   "official_sources_block": "[1] [10things.news](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [wng.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [indiatoday.in](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [bworldonline.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  },
+  {
+   "query": "今日要闻 国内外重要新闻 最新消息",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "今日要闻 国内外重要新闻 最新消息"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=ed15a89712a599100e3309738f4e150e8f3e11e13cf52d09a5bcfdf9abd1de89>",
+          "text": "以下为您整理的**国内要闻**与**国际最新消息**（截至2026年12月10日）：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   * **核心内容**：中央经济工作会议于12月9日至10日在北京举行。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作。会议指出，今年是“十五五”开局之年，我国经济稳健前行，动能向新、结构向优态势更趋明显，实现了“十五五”良好开局。\n2. **中国经济“十五五”良好开局成效显著**\n   * 相关回顾数据显示，面对错综复杂的外部环境和国内转型阵痛，前三季度中国经济同比增长4.6%，新质生产力引领带动作用不断增强，高技术制造和数智经济对增长贡献率保持在四成以上，绿色低碳转型持续深入。\n3. **国务院台办举行例行新闻发布会**\n   * 发言人在会上就两岸旅游交流、岛内各界呼吁解除赴大陆旅游“禁团令”等作出回应，批评民进党当局出于政治私利阻挠两岸民间往来，并强调大陆始终秉持“两岸一家亲”理念，积极推动两岸人员往来正常化。\n\n---\n\n### **国际热点新闻**\n\n1. **美联储宣布如期加息**\n   * 美联储最新利率决议宣布将联邦基金利率上调0.25个百分点。分析指出，受地缘冲突及能源、通胀等因素影响，全球主要经济体仍在持续应对复杂的金融与宏观经济挑战。\n2. **英伟达CEO黄仁勋出席美国会闭门听证会**\n   * 英伟达首席执行官黄仁勋于12月10日前往美国众议院常设情报特别委员会进行闭门涉密听证会，其芯片涉嫌违规转运及出口管制等相关问题成为国会追查的焦点。此外，英伟达近期披露其将年度基本工资调降至1美元。\n3. **中东局势与国际能源、供应链动态**\n   * 国际社会持续高度关注中东地区及波斯湾航运安全。相关国际组织和多国呼吁有关各方保持冷静克制、防止局势进一步升级，以避免对全球供应链、能源价格以及世界经济复苏造成更大冲击。"
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "今日新闻头条 2026年6月10日",
+         "今日要闻 国内外重要新闻 最新消息 2026年6月10日"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">今日新闻头条 2026年6月10日</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">今日要闻 国内外重要新闻 最新消息 2026年6月10日</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "china.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "ce.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "hxw.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "gwytb.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "voachinese.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "google.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "un.org"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "mfa.gov.cn"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 170,
+           "endIndex": 248,
+           "text": "**核心内容**：中央经济工作会议于12月9日至10日在北京举行"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 251,
+           "endIndex": 350,
+           "text": "中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 251,
+           "endIndex": 433,
+           "text": "中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 436,
+           "endIndex": 601,
+           "text": "会议指出，今年是“十五五”开局之年，我国经济稳健前行，动能向新、结构向优态势更趋明显，实现了“十五五”良好开局"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 669,
+           "endIndex": 946,
+           "text": "相关回顾数据显示，面对错综复杂的外部环境和国内转型阵痛，前三季度中国经济同比增长4.6%，新质生产力引领带动作用不断增强，高技术制造和数智经济对增长贡献率保持在四成以上，绿色低碳转型持续深入"
+          },
+          "groundingChunkIndices": [
+           1,
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1005,
+           "endIndex": 1281,
+           "text": "发言人在会上就两岸旅游交流、岛内各界呼吁解除赴大陆旅游“禁团令”等作出回应，批评民进党当局出于政治私利阻挠两岸民间往来，并强调大陆始终秉持“两岸一家亲”理念，积极推动两岸人员往来正常化"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1359,
+           "endIndex": 1435,
+           "text": "美联储最新利率决议宣布将联邦基金利率上调0.25个百分点"
+          },
+          "groundingChunkIndices": [
+           4,
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1438,
+           "endIndex": 1579,
+           "text": "分析指出，受地缘冲突及能源、通胀等因素影响，全球主要经济体仍在持续应对复杂的金融与宏观经济挑战"
+          },
+          "groundingChunkIndices": [
+           6,
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1647,
+           "endIndex": 1855,
+           "text": "英伟达首席执行官黄仁勋于12月10日前往美国众议院常设情报特别委员会进行闭门涉密听证会，其芯片涉嫌违规转运及出口管制等相关问题成为国会追查的焦点"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1858,
+           "endIndex": 1928,
+           "text": "此外，英伟达近期披露其将年度基本工资调降至1美元"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2059,
+           "endIndex": 2239,
+           "text": "相关国际组织和多国呼吁有关各方保持冷静克制、防止局势进一步升级，以避免对全球供应链、能源价格以及世界经济复苏造成更大冲击"
+          },
+          "groundingChunkIndices": [
+           7,
+           6
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "以下为您整理的**国内要闻**与**国际最新消息**（截至2026年12月10日）：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   * **核心内容**：中央经济工作会议于12月9日至10日在北京举行[1]。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话[1]，总结2026年经济工作，分析当前经济形势，部署2027年经济工作[1]。会议指出，今年是“十五五”开局之年，我国经济稳健前行，动能向新、结构向优态势更趋明显，实现了“十五五”良好开局[1]。\n2. **中国经济“十五五”良好开局成效显著**\n   * 相关回顾数据显示，面对错综复杂的外部环境和国内转型阵痛，前三季度中国经济同比增长4.6%，新质生产力引领带动作用不断增强，高技术制造和数智经济对增长贡献率保持在四成以上，绿色低碳转型持续深入[2][3]。\n3. **国务院台办举行例行新闻发布会**\n   * 发言人在会上就两岸旅游交流、岛内各界呼吁解除赴大陆旅游“禁团令”等作出回应，批评民进党当局出于政治私利阻挠两岸民间往来，并强调大陆始终秉持“两岸一家亲”理念，积极推动两岸人员往来正常化[4]。\n\n---\n\n### **国际热点新闻**\n\n1. **美联储宣布如期加息**\n   * 美联储最新利率决议宣布将联邦基金利率上调0.25个百分点[5][6]。分析指出，受地缘冲突及能源、通胀等因素影响，全球主要经济体仍在持续应对复杂的金融与宏观经济挑战[7][6]。\n2. **英伟达CEO黄仁勋出席美国会闭门听证会**\n   * 英伟达首席执行官黄仁勋于12月10日前往美国众议院常设情报特别委员会进行闭门涉密听证会，其芯片涉嫌违规转运及出口管制等相关问题成为国会追查的焦点[5]。此外，英伟达近期披露其将年度基本工资调降至1美元[5]。\n3. **中东局势与国际能源、供应链动态**\n   * 国际社会持续高度关注中东地区及波斯湾航运安全。相关国际组织和多国呼吁有关各方保持冷静克制、防止局势进一步升级，以避免对全球供应链、能源价格以及世界经济复苏造成更大冲击[8][7]。",
+   "official_sources_block": "[1] [china.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [ce.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [hxw.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [gwytb.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [voachinese.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [google.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [un.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> [mfa.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted> Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  },
+  {
+   "query": "2026年12月10日 国内 国际 重要新闻 热点",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "2026年12月10日 国内 国际 重要新闻 热点"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=a3d985818f4b30c743437e6b5a7b3ae0275806768c94f4e447f7b9f6526e79eb>",
+          "text": "2026年12月10日，国内外的多项重要新闻、政策发布以及热点事件备受关注：\n\n### 一、 国内要闻与政策热点\n\n1. **中央经济工作会议在北京举行**\n   * **核心内容**：中央经济工作会议于12月9日至10日在北京举行。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话。会议总结了2026年经济工作，分析当前经济形势，并全面部署了2027年经济工作，强调要坚持稳中求进工作总基调，把实施扩大内需战略和就业优先战略摆在突出位置，实施积极有为的宏观政策。\n\n2. **国新办举行新闻发布会介绍中国加入世贸组织25周年有关情况**\n   * **核心内容**：12月10日下午，国务院新闻办公室举行新闻发布会。相关负责人介绍，中国加入世贸组织25年来，极大地提高了开放水平，货物进口增长了9倍多，连续17年成为全球第二大进口市场，关税总水平已降至7.3%，低于加入世贸组织时的承诺，为全球经贸发展作出了巨大贡献。\n\n3. **国内成品油价格不作调整**\n   * **核心内容**：据国家发改委网站12月10日消息，根据近期国际市场原油价格变化及现行国内成品油价格机制测算，本次调价金额每吨不足50元。国家发改委宣布本次汽、柴油价格不作调整，未调金额纳入下次调价时累加或冲抵。\n\n4. **军队战略规划工作条例发布**\n   * **核心内容**：中央军委主席习近平日前签署命令，发布《军队战略规划工作条例》，自2027年1月1日起施行。该条例的发布施行将进一步提升军队战略规划工作的法治化水平。\n\n5. **全国铁路将实行2027年一季度列车运行图**\n   * **核心内容**：全国铁路计划自2026年12月28日零时起实行新运行图。新图进一步优化了货运开行方案，安排开行大宗直达货物列车423列，增强西煤东运、疆煤外运和北粮南运能力，全力保障冬季能源与国民经济平稳运行。\n\n---\n\n### 二、 国际与外交热点\n\n1. **外交部举行例行记者会：回应世界人权日与日方动向**\n   * **核心内容**：12月10日是世界人权日，外交部发言人毛宁在例行记者会上表示，中国坚持人民幸福生活是最大的人权，连续制定实施五期国家人权行动计划，为全球人权治理树立了典范。同时，针对日本政府计划在安保文件中确立所谓“拒止能力”，中方表示强烈关切，敦促日方不要以“防御”为名提升进攻能力、打破战后体制。此外，外交部宣布全国人大常委会副委员长肖捷将代表中方出席12月12日在马来西亚举行的东海岸铁路运营启动仪式。\n\n2. **全球媒体高度关注中国11月经济数据及政策走向**\n   * **核心内容**：随着国家统计局此前公布11月份CPI（同比上涨0.6%）和PPI数据，以及前11个月进出口总值超49.8万亿元，国际媒体与经济学家普遍认为，中国工业领域上游成本压力趋于缓和，高技术制造业与外贸展现出强劲韧性，宏观政策在需求侧的精准发力将继续保持中国经济平稳运行。"
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "2026年12月10日 国内国际新闻",
+         "2026年12月10日 新闻热点"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">2026年12月10日 国内国际新闻</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">2026年12月10日 新闻热点</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "moj.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "people.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "sxcoal.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "ifnews.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "chinanews.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "bjd.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "china-embassy.gov.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "chinanews.com.cn"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 192,
+           "endIndex": 270,
+           "text": "**核心内容**：中央经济工作会议于12月9日至10日在北京举行"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 273,
+           "endIndex": 372,
+           "text": "中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 375,
+           "endIndex": 476,
+           "text": "会议总结了2026年经济工作，分析当前经济形势，并全面部署了2027年经济工作"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 375,
+           "endIndex": 626,
+           "text": "会议总结了2026年经济工作，分析当前经济形势，并全面部署了2027年经济工作，强调要坚持稳中求进工作总基调，把实施扩大内需战略和就业优先战略摆在突出位置，实施积极有为的宏观政策"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 724,
+           "endIndex": 807,
+           "text": "**核心内容**：12月10日下午，国务院新闻办公室举行新闻发布会"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 810,
+           "endIndex": 977,
+           "text": "相关负责人介绍，中国加入世贸组织25年来，极大地提高了开放水平，货物进口增长了9倍多，连续17年成为全球第二大进口市场"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 810,
+           "endIndex": 1047,
+           "text": "相关负责人介绍，中国加入世贸组织25年来，极大地提高了开放水平，货物进口增长了9倍多，连续17年成为全球第二大进口市场，关税总水平已降至7.3%，低于加入世贸组织时的承诺"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1330,
+           "endIndex": 1438,
+           "text": "国家发改委宣布本次汽、柴油价格不作调整，未调金额纳入下次调价时累加或冲抵"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1492,
+           "endIndex": 1631,
+           "text": "**核心内容**：中央军委主席习近平日前签署命令，发布《军队战略规划工作条例》，自2027年1月1日起施行"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1634,
+           "endIndex": 1718,
+           "text": "该条例的发布施行将进一步提升军队战略规划工作的法治化水平"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1788,
+           "endIndex": 1872,
+           "text": "**核心内容**：全国铁路计划自2026年12月28日零时起实行新运行图"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1875,
+           "endIndex": 2073,
+           "text": "新图进一步优化了货运开行方案，安排开行大宗直达货物列车423列，增强西煤东运、疆煤外运和北粮南运能力，全力保障冬季能源与国民经济平稳运行"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2199,
+           "endIndex": 2441,
+           "text": "**核心内容**：12月10日是世界人权日，外交部发言人毛宁在例行记者会上表示，中国坚持人民幸福生活是最大的人权，连续制定实施五期国家人权行动计划，为全球人权治理树立了典范"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2444,
+           "endIndex": 2633,
+           "text": "同时，针对日本政府计划在安保文件中确立所谓“拒止能力”，中方表示强烈关切，敦促日方不要以“防御”为名提升进攻能力、打破战后体制"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2636,
+           "endIndex": 2787,
+           "text": "此外，外交部宣布全国人大常委会副委员长肖捷将代表中方出席12月12日在马来西亚举行的东海岸铁路运营启动仪式"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2867,
+           "endIndex": 3240,
+           "text": "**核心内容**：随着国家统计局此前公布11月份CPI（同比上涨0.6%）和PPI数据，以及前11个月进出口总值超49.8万亿元，国际媒体与经济学家普遍认为，中国工业领域上游成本压力趋于缓和，高技术制造业与外贸展现出强劲韧性，宏观政策在需求侧的精准发力将继续保持中国经济平稳运行"
+          },
+          "groundingChunkIndices": [
+           7
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "2026年12月10日，国内外的多项重要新闻、政策发布以及热点事件备受关注：\n\n### 一、 国内要闻与政策热点\n\n1. **中央经济工作会议在北京举行**\n   * **核心内容**：中央经济工作会议于12月9日至10日在北京举行[1]。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话[1]。会议总结了2026年经济工作，分析当前经济形势，并全面部署了2027年经济工作[1]，强调要坚持稳中求进工作总基调，把实施扩大内需战略和就业优先战略摆在突出位置，实施积极有为的宏观政策[1]。\n\n2. **国新办举行新闻发布会介绍中国加入世贸组织25周年有关情况**\n   * **核心内容**：12月10日下午，国务院新闻办公室举行新闻发布会[2]。相关负责人介绍，中国加入世贸组织25年来，极大地提高了开放水平，货物进口增长了9倍多，连续17年成为全球第二大进口市场[3]，关税总水平已降至7.3%，低于加入世贸组织时的承诺[4]，为全球经贸发展作出了巨大贡献。\n\n3. **国内成品油价格不作调整**\n   * **核心内容**：据国家发改委网站12月10日消息，根据近期国际市场原油价格变化及现行国内成品油价格机制测算，本次调价金额每吨不足50元。国家发改委宣布本次汽、柴油价格不作调整，未调金额纳入下次调价时累加或冲抵[5]。\n\n4. **军队战略规划工作条例发布**\n   * **核心内容**：中央军委主席习近平日前签署命令，发布《军队战略规划工作条例》，自2027年1月1日起施行[6]。该条例的发布施行将进一步提升军队战略规划工作的法治化水平[6]。\n\n5. **全国铁路将实行2027年一季度列车运行图**\n   * **核心内容**：全国铁路计划自2026年12月28日零时起实行新运行图[3]。新图进一步优化了货运开行方案，安排开行大宗直达货物列车423列，增强西煤东运、疆煤外运和北粮南运能力，全力保障冬季能源与国民经济平稳运行[3]。\n\n---\n\n### 二、 国际与外交热点\n\n1. **外交部举行例行记者会：回应世界人权日与日方动向**\n   * **核心内容**：12月10日是世界人权日，外交部发言人毛宁在例行记者会上表示，中国坚持人民幸福生活是最大的人权，连续制定实施五期国家人权行动计划，为全球人权治理树立了典范[7]。同时，针对日本政府计划在安保文件中确立所谓“拒止能力”，中方表示强烈关切，敦促日方不要以“防御”为名提升进攻能力、打破战后体制[7]。此外，外交部宣布全国人大常委会副委员长肖捷将代表中方出席12月12日在马来西亚举行的东海岸铁路运营启动仪式[7]。\n\n2. **全球媒体高度关注中国11月经济数据及政策走向**\n   * **核心内容**：随着国家统计局此前公布11月份CPI（同比上涨0.6%）和PPI数据，以及前11个月进出口总值超49.8万亿元，国际媒体与经济学家普遍认为，中国工业领域上游成本压力趋于缓和，高技术制造业与外贸展现出强劲韧性，宏观政策在需求侧的精准发力将继续保持中国经济平稳运行[8]。",
+   "official_sources_block": "[1] [moj.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[2] [people.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[3] [sxcoal.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[4] [ifnews.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[5] [chinanews.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[6] [bjd.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[7] [china-embassy.gov.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[8] [chinanews.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n\nNote: Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  },
+  {
+   "query": "world news headlines December 10 2026",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "world news headlines December 10 2026"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=99270e601bf9d22e856203f349466d201e56ebd82d111fe321f182ad08887f07>",
+          "text": "Major world news headlines and current events for **December 10, 2026**:\n\n### **Global Economics & Markets**\n* **Federal Reserve Rate Decision:** Following a unanimous vote, the U.S. Federal Reserve raised its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional rate hikes next year as inflation remains elevated. \n* **AI Infrastructure Jitters:** Global stock markets and tech futures drifted lower following news that Nvidia-backed AI data-center developer Nscale paused financing and work on a massive West Virginia campus project intended for Anthropic, reigniting questions over the funding and buildout pace of the AI boom.\n\n### **Technology & AI Safety**\n* **Microsoft AI Warning:** Microsoft issued a public warning suggesting that the world is on \"borrowed time\" regarding artificial intelligence safety measures, urging stronger international frameworks to manage escalating systemic risks.\n* **UK Social Media Regulations:** The United Kingdom advanced preparations for a strict ban preventing children under 16 from accessing mainstream social media platforms, slated to take effect starting next May.\n\n### **International Conflicts & Regional Developments**\n* **Ukraine Update:** The General Staff of the Armed Forces of Ukraine reported ongoing heavy combat, releasing updated estimates on cumulative Russian military personnel and equipment losses.\n* **Cross-Border Clashes:** Tensions flared in South Asia as reports indicated an Afghan strike targeted a facility in Pakistan's Balochistan province, resulting in reported casualties.\n* **Middle East & Domestic Politics:** In Israel, political focus turned toward the Knesset as the parliament prepared for high-stakes votes regarding opposition figures and coalition dynamics, alongside ongoing regional security operations. \n\n### **Business & Industry**\n* **Aviation Milestone:** Air India officially received its first Airbus A350-1000, making history as the first Indian carrier to integrate the European manufacturer's flagship wide-body aircraft into its fleet.\n* **Pharma Pipeline Shakeup:** French drugmaker Sanofi announced a sweeping overhaul of its research and development pipeline, pivoting away from specific oncology and neurology programs to realign its future medical focus."
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "world news headlines December 10 2026",
+         "news December 10 2026"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">world news headlines December 10 2026</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">news December 10 2026</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "wng.org"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "eurasiabusinessnews.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "indiatoday.in"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "mod.gov.ua"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "wuft.org"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "indianexpress.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "mmm-online.com"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 111,
+           "endIndex": 375,
+           "text": "**Federal Reserve Rate Decision:** Following a unanimous vote, the U.S. Federal Reserve raised its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional rate hikes next year as inflation remains elevated"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 380,
+           "endIndex": 691,
+           "text": "**AI Infrastructure Jitters:** Global stock markets and tech futures drifted lower following news that Nvidia-backed AI data-center developer Nscale paused financing and work on a massive West Virginia campus project intended for Anthropic, reigniting questions over the funding and buildout pace of the AI boom"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 727,
+           "endIndex": 962,
+           "text": "**Microsoft AI Warning:** Microsoft issued a public warning suggesting that the world is on \"borrowed time\" regarding artificial intelligence safety measures, urging stronger international frameworks to manage escalating systemic risks"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 966,
+           "endIndex": 1175,
+           "text": "**UK Social Media Regulations:** The United Kingdom advanced preparations for a strict ban preventing children under 16 from accessing mainstream social media platforms, slated to take effect starting next May"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1236,
+           "endIndex": 1425,
+           "text": "**Ukraine Update:** The General Staff of the Armed Forces of Ukraine reported ongoing heavy combat, releasing updated estimates on cumulative Russian military personnel and equipment losses"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1429,
+           "endIndex": 1611,
+           "text": "**Cross-Border Clashes:** Tensions flared in South Asia as reports indicated an Afghan strike targeted a facility in Pakistan's Balochistan province, resulting in reported casualties"
+          },
+          "groundingChunkIndices": [
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1615,
+           "endIndex": 1853,
+           "text": "**Middle East & Domestic Politics:** In Israel, political focus turned toward the Knesset as the parliament prepared for high-stakes votes regarding opposition figures and coalition dynamics, alongside ongoing regional security operations"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1887,
+           "endIndex": 2095,
+           "text": "**Aviation Milestone:** Air India officially received its first Airbus A350-1000, making history as the first Indian carrier to integrate the European manufacturer's flagship wide-body aircraft into its fleet"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2099,
+           "endIndex": 2319,
+           "text": "**Pharma Pipeline Shakeup:** French drugmaker Sanofi announced a sweeping overhaul of its research and development pipeline, pivoting away from specific oncology and neurology programs to realign its future medical focus"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "Major world news headlines and current events for **December 10, 2026**:\n\n### **Global Economics & Markets**\n* **Federal Reserve Rate Decision:** Following a unanimous vote, the U.S. Federal Reserve raised its benchmark interest rate by a quarter of a percentage point, with officials signaling the possibility of additional rate hikes next year as inflation remains elevated[1]. \n* **AI Infrastructure Jitters:** Global stock markets and tech futures drifted lower following news that Nvidia-backed AI data-center developer Nscale paused financing and work on a massive West Virginia campus project intended for Anthropic, reigniting questions over the funding and buildout pace of the AI boom[2].\n\n### **Technology & AI Safety**\n* **Microsoft AI Warning:** Microsoft issued a public warning suggesting that the world is on \"borrowed time\" regarding artificial intelligence safety measures, urging stronger international frameworks to manage escalating systemic risks[3].\n* **UK Social Media Regulations:** The United Kingdom advanced preparations for a strict ban preventing children under 16 from accessing mainstream social media platforms, slated to take effect starting next May[3].\n\n### **International Conflicts & Regional Developments**\n* **Ukraine Update:** The General Staff of the Armed Forces of Ukraine reported ongoing heavy combat, releasing updated estimates on cumulative Russian military personnel and equipment losses[4].\n* **Cross-Border Clashes:** Tensions flared in South Asia as reports indicated an Afghan strike targeted a facility in Pakistan's Balochistan province, resulting in reported casualties[3].\n* **Middle East & Domestic Politics:** In Israel, political focus turned toward the Knesset as the parliament prepared for high-stakes votes regarding opposition figures and coalition dynamics, alongside ongoing regional security operations[5]. \n\n### **Business & Industry**\n* **Aviation Milestone:** Air India officially received its first Airbus A350-1000, making history as the first Indian carrier to integrate the European manufacturer's flagship wide-body aircraft into its fleet[6].\n* **Pharma Pipeline Shakeup:** French drugmaker Sanofi announced a sweeping overhaul of its research and development pipeline, pivoting away from specific oncology and neurology programs to realign its future medical focus[7].",
+   "official_sources_block": "[1] [wng.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[2] [eurasiabusinessnews.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[3] [indiatoday.in](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[4] [mod.gov.ua](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[5] [wuft.org](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[6] [indianexpress.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[7] [mmm-online.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n\nNote: Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  },
+  {
+   "query": "今日要闻 2026年12月10日 新华网 央视新闻",
+   "req": {
+    "project": "aicode-consumers",
+    "request": {
+     "contents": [
+      {
+       "role": "user",
+       "parts": [
+        {
+         "text": "今日要闻 2026年12月10日 新华网 央视新闻"
+        }
+       ]
+      }
+     ],
+     "systemInstruction": {
+      "role": "user",
+      "parts": [
+       {
+        "text": "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+       }
+      ]
+     },
+     "tools": [
+      {
+       "googleSearch": {
+        "enhancedContent": {
+         "imageSearch": {
+          "maxResultCount": 5
+         }
+        }
+       }
+      }
+     ],
+     "generationConfig": {
+      "candidateCount": 1
+     }
+    },
+    "model": "gemini-3.5-flash-lite",
+    "userAgent": "antigravity",
+    "requestType": "web_search"
+   },
+   "resp": {
+    "response": {
+     "candidates": [
+      {
+       "content": {
+        "role": "model",
+        "parts": [
+         {
+          "thoughtSignature": "<redacted-signature:len=232;sha256=46e0e8d959599efdb939ceea14f98e0e954ecce9562805a30b07d4d239ead176>",
+          "text": "以下为您梳理了**2026年12月10日**新华网与央视新闻报道的国内及国际部分今日要闻：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   * 中央经济工作会议于12月9日至10日在北京举行。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作。\n2. **国新办举行新闻发布会：介绍中国加入世贸组织25周年成果**\n   * 国务院新闻办公室10日举行发布会，介绍中国加入世贸组织25年来的发展成就。数据显示，加入世贸组织25年来，中国经济总量增长11倍多（由世界第六位上升至第二位），货物贸易增长11倍多（跃居世界第一），服务贸易增长13倍多（位居世界第二）。\n3. **重大交通工程：沪渝蓉高铁崇太长江隧道贯通**\n   * 12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道顺利贯通。未来高铁将实现约两分钟下穿长江且“过江不减速”，并彻底结束崇明岛不通高铁的历史。\n4. **中国汽车产业：1至11月出口量首次突破千万辆**\n   * 中国汽车工业协会10日发布的数据显示，2026年前11个月，我国汽车出口量达到1030.3万辆（同比增长62.4%），**历史上首次突破1000万辆大关**。其中，新能源汽车出口517.4万辆，占比超过50%，实现了出口数量与结构双突破。\n5. **国家体育总局印发《奥运争光计划纲要（2026-2035年）》**\n   * 国家体育总局近日正式印发该纲要，提出到2035年，我国竞技体育综合实力和国际影响力大幅提升，奥运会等世界大赛成绩稳定保持在世界前列，实现夏季与冬季项目、优势与基础大项及“三大球”的全面均衡发展。\n6. **工业互联网平台培育培优工作启动**\n   * 工业和信息化部10日对外发布通知及相关方案，部署开展工业互联网平台培育培优工作，以智能化升级为主要方向，打造多层次、系统化的新一代工业互联网平台体系。\n7. **南极考察动态：中国第42、43次南极考察中山站越冬队完成交接**\n   * 中国第42次和第43次南极考察中山站越冬队10日在中国南极中山站顺利完成交接仪式，21名坚守岗位405天的越冬队员圆满完成各项长期科学观测与保障任务。\n\n---\n\n### **国际与社会热点**\n\n1. **俄罗斯总统普京举行“年度盘点”活动**\n   * 俄罗斯总统普京的“年度盘点”大型记者会暨同民众直播连线活动于当地时间10日在莫斯科举行。活动前夕已收到来自俄民众的超过200万个提问。\n2. **国际篮联：2027年男篮世界杯筹备稳步推进，无移出卡塔尔计划**\n   * 针对外界关注的中东局势影响，国际篮联秘书长扎格里斯于9日晚至10日的全球线上媒体大会上明确表示，2027年多哈男篮世界杯筹备工作已进入高峰，国际篮联**没有把赛事移出卡塔尔的想法**，并将持续开展安全评估保障各方权益。\n3. **尼日利亚发生校园遭袭绑架事件**\n   * 尼日利亚中北部科吉州的一所中学8日遭武装人员袭击，造成一名教师遇难，并有至少25名学生（包含多名女生和男生）被绑架，当地警方目前正全力开展搜救工作。\n4. **国家海洋预报台发布海浪蓝色警报**\n   * 受冷空气影响，国家海洋预报台10日发布海浪蓝色警报，预计台湾海峡、南海北部将出现大到巨浪，提醒相关海域作业船只与沿海单位提前做好防范。"
+         }
+        ]
+       },
+       "groundingMetadata": {
+        "webSearchQueries": [
+         "央视新闻 2026年12月10日 今日要闻",
+         "新华网 2026年12月10日 今日要闻"
+        ],
+        "searchEntryPoint": {
+         "renderedContent": "<style>\n.container {\n  align-items: center;\n  border-radius: 8px;\n  display: flex;\n  font-family: Google Sans, Roboto, sans-serif;\n  font-size: 14px;\n  line-height: 20px;\n  padding: 8px 12px;\n}\n.chip {\n  display: inline-block;\n  border: solid 1px;\n  border-radius: 16px;\n  min-width: 14px;\n  padding: 5px 16px;\n  text-align: center;\n  user-select: none;\n  margin: 0 8px;\n  -webkit-tap-highlight-color: transparent;\n}\n.carousel {\n  overflow: auto;\n  scrollbar-width: none;\n  white-space: nowrap;\n  margin-right: -12px;\n}\n.headline {\n  display: flex;\n  margin-right: 4px;\n}\n.gradient-container {\n  position: relative;\n}\n.gradient {\n  position: absolute;\n  transform: translate(3px, -9px);\n  height: 36px;\n  width: 9px;\n}\n@media (prefers-color-scheme: light) {\n  .container {\n    background-color: #fafafa;\n    box-shadow: 0 0 0 1px #0000000f;\n  }\n  .headline-label {\n    color: #1f1f1f;\n  }\n  .chip {\n    background-color: #ffffff;\n    border-color: #d2d2d2;\n    color: #5e5e5e;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #f2f2f2;\n  }\n  .chip:focus {\n    background-color: #f2f2f2;\n  }\n  .chip:active {\n    background-color: #d8d8d8;\n    border-color: #b6b6b6;\n  }\n  .logo-dark {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #fafafa 15%, #fafafa00 100%);\n  }\n}\n@media (prefers-color-scheme: dark) {\n  .container {\n    background-color: #1f1f1f;\n    box-shadow: 0 0 0 1px #ffffff26;\n  }\n  .headline-label {\n    color: #fff;\n  }\n  .chip {\n    background-color: #2c2c2c;\n    border-color: #3c4043;\n    color: #fff;\n    text-decoration: none;\n  }\n  .chip:hover {\n    background-color: #353536;\n  }\n  .chip:focus {\n    background-color: #353536;\n  }\n  .chip:active {\n    background-color: #464849;\n    border-color: #53575b;\n  }\n  .logo-light {\n    display: none;\n  }\n  .gradient {\n    background: linear-gradient(90deg, #1f1f1f 15%, #1f1f1f00 100%);\n  }\n}\n</style>\n<div class=\"container\">\n  <div class=\"headline\">\n    <svg class=\"logo-light\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M42.8622 27.0064C42.8622 25.7839 42.7525 24.6084 42.5487 23.4799H26.3109V30.1568H35.5897C35.1821 32.3041 33.9596 34.1222 32.1258 35.3448V39.6864H37.7213C40.9814 36.677 42.8622 32.2571 42.8622 27.0064V27.0064Z\" fill=\"#4285F4\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 43.8555C30.9659 43.8555 34.8687 42.3195 37.7213 39.6863L32.1258 35.3447C30.5898 36.3792 28.6306 37.0061 26.3109 37.0061C21.8282 37.0061 18.0195 33.9811 16.6559 29.906H10.9194V34.3573C13.7563 39.9841 19.5712 43.8555 26.3109 43.8555V43.8555Z\" fill=\"#34A853\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M16.6559 29.8904C16.3111 28.8559 16.1074 27.7588 16.1074 26.6146C16.1074 25.4704 16.3111 24.3733 16.6559 23.3388V18.8875H10.9194C9.74388 21.2072 9.06992 23.8247 9.06992 26.6146C9.06992 29.4045 9.74388 32.022 10.9194 34.3417L15.3864 30.8621L16.6559 29.8904V29.8904Z\" fill=\"#FBBC05\"/>\n      <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M26.3109 16.2386C28.85 16.2386 31.107 17.1164 32.9095 18.8091L37.8466 13.8719C34.853 11.082 30.9659 9.3736 26.3109 9.3736C19.5712 9.3736 13.7563 13.245 10.9194 18.8875L16.6559 23.3388C18.0195 19.2636 21.8282 16.2386 26.3109 16.2386V16.2386Z\" fill=\"#EA4335\"/>\n    </svg>\n    <svg class=\"logo-dark\" width=\"18\" height=\"18\" viewBox=\"0 0 48 48\" xmlns=\"http://www.w3.org/2000/svg\">\n      <circle cx=\"24\" cy=\"23\" fill=\"#FFF\" r=\"22\"/>\n      <path d=\"M33.76 34.26c2.75-2.56 4.49-6.37 4.49-11.26 0-.89-.08-1.84-.29-3H24.01v5.99h8.03c-.4 2.02-1.5 3.56-3.07 4.56v.75l3.91 2.97h.88z\" fill=\"#4285F4\"/>\n      <path d=\"M15.58 25.77A8.845 8.845 0 0 0 24 31.86c1.92 0 3.62-.46 4.97-1.31l4.79 3.71C31.14 36.7 27.65 38 24 38c-5.93 0-11.01-3.4-13.45-8.36l.17-1.01 4.06-2.85h.8z\" fill=\"#34A853\"/>\n      <path d=\"M15.59 20.21a8.864 8.864 0 0 0 0 5.58l-5.03 3.86c-.98-2-1.53-4.25-1.53-6.64 0-2.39.55-4.64 1.53-6.64l1-.22 3.81 2.98.22 1.08z\" fill=\"#FBBC05\"/>\n      <path d=\"M24 14.14c2.11 0 4.02.75 5.52 1.98l4.36-4.36C31.22 9.43 27.81 8 24 8c-5.93 0-11.01 3.4-13.45 8.36l5.03 3.85A8.86 8.86 0 0 1 24 14.14z\" fill=\"#EA4335\"/>\n    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n  <div class=\"carousel\">\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">央视新闻 2026年12月10日 今日要闻</a>\n<a class=\"chip\" href=\"https://www.google.com/search?q=%3Credacted%3E&client=%3Credacted%3E&safesearch=%3Credacted%3E\">新华网 2026年12月10日 今日要闻</a>\n  </div>\n</div>"
+        },
+        "groundingChunks": [
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "people.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "china.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "cctv.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "ce.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "cctv.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "china.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "people.com.cn"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "ifnews.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "xinhuanet.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "xinhuanet.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "xinhuanet.com"
+          }
+         },
+         {
+          "web": {
+           "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>",
+           "title": "chinanews.com.cn"
+          }
+         }
+        ],
+        "groundingSupports": [
+         {
+          "segment": {
+           "startIndex": 187,
+           "endIndex": 246,
+           "text": "中央经济工作会议于12月9日至10日在北京举行"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 249,
+           "endIndex": 431,
+           "text": "中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作"
+          },
+          "groundingChunkIndices": [
+           0
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 525,
+           "endIndex": 625,
+           "text": "国务院新闻办公室10日举行发布会，介绍中国加入世贸组织25年来的发展成就"
+          },
+          "groundingChunkIndices": [
+           1,
+           2
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 628,
+           "endIndex": 852,
+           "text": "数据显示，加入世贸组织25年来，中国经济总量增长11倍多（由世界第六位上升至第二位），货物贸易增长11倍多（跃居世界第一），服务贸易增长13倍多（位居世界第二）"
+          },
+          "groundingChunkIndices": [
+           1
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 929,
+           "endIndex": 1128,
+           "text": "12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道顺利贯通"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1131,
+           "endIndex": 1248,
+           "text": "未来高铁将实现约两分钟下穿长江且“过江不减速”，并彻底结束崇明岛不通高铁的历史"
+          },
+          "groundingChunkIndices": [
+           3
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1325,
+           "endIndex": 1505,
+           "text": "中国汽车工业协会10日发布的数据显示，2026年前11个月，我国汽车出口量达到1030.3万辆（同比增长62.4%），**历史上首次突破1000万辆大关**"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1508,
+           "endIndex": 1609,
+           "text": "其中，新能源汽车出口517.4万辆，占比超过50%，实现了出口数量与结构双突破"
+          },
+          "groundingChunkIndices": [
+           4
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 1698,
+           "endIndex": 1978,
+           "text": "国家体育总局近日正式印发该纲要，提出到2035年，我国竞技体育综合实力和国际影响力大幅提升，奥运会等世界大赛成绩稳定保持在世界前列，实现夏季与冬季项目、优势与基础大项及“三大球”的全面均衡发展"
+          },
+          "groundingChunkIndices": [
+           5
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2040,
+           "endIndex": 2258,
+           "text": "工业和信息化部10日对外发布通知及相关方案，部署开展工业互联网平台培育培优工作，以智能化升级为主要方向，打造多层次、系统化的新一代工业互联网平台体系"
+          },
+          "groundingChunkIndices": [
+           6
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2357,
+           "endIndex": 2557,
+           "text": "中国第42次和第43次南极考察中山站越冬队10日在中国南极中山站顺利完成交接仪式，21名坚守岗位405天的越冬队员圆满完成各项长期科学观测与保障任务"
+          },
+          "groundingChunkIndices": [
+           7
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2662,
+           "endIndex": 2787,
+           "text": "俄罗斯总统普京的“年度盘点”大型记者会暨同民众直播连线活动于当地时间10日在莫斯科举行"
+          },
+          "groundingChunkIndices": [
+           8
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2790,
+           "endIndex": 2850,
+           "text": "活动前夕已收到来自俄民众的超过200万个提问"
+          },
+          "groundingChunkIndices": [
+           8
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 2949,
+           "endIndex": 3251,
+           "text": "针对外界关注的中东局势影响，国际篮联秘书长扎格里斯于9日晚至10日的全球线上媒体大会上明确表示，2027年多哈男篮世界杯筹备工作已进入高峰，国际篮联**没有把赛事移出卡塔尔的想法**，并将持续开展安全评估保障各方权益"
+          },
+          "groundingChunkIndices": [
+           9
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 3310,
+           "endIndex": 3523,
+           "text": "尼日利亚中北部科吉州的一所中学8日遭武装人员袭击，造成一名教师遇难，并有至少25名学生（包含多名女生和男生）被绑架，当地警方目前正全力开展搜救工作"
+          },
+          "groundingChunkIndices": [
+           10
+          ]
+         },
+         {
+          "segment": {
+           "startIndex": 3585,
+           "endIndex": 3779,
+           "text": "受冷空气影响，国家海洋预报台10日发布海浪蓝色警报，预计台湾海峡、南海北部将出现大到巨浪，提醒相关海域作业船只与沿海单位提前做好防范"
+          },
+          "groundingChunkIndices": [
+           11
+          ]
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "want_body": "以下为您梳理了**2026年12月10日**新华网与央视新闻报道的国内及国际部分今日要闻：\n\n### **国内要闻**\n\n1. **中央经济工作会议在北京举行**\n   * 中央经济工作会议于12月9日至10日在北京举行[1]。中共中央总书记、国家主席、中央军委主席习近平出席会议并发表重要讲话，总结2026年经济工作，分析当前经济形势，部署2027年经济工作[1]。\n2. **国新办举行新闻发布会：介绍中国加入世贸组织25周年成果**\n   * 国务院新闻办公室10日举行发布会，介绍中国加入世贸组织25年来的发展成就[2][3]。数据显示，加入世贸组织25年来，中国经济总量增长11倍多（由世界第六位上升至第二位），货物贸易增长11倍多（跃居世界第一），服务贸易增长13倍多（位居世界第二）[2]。\n3. **重大交通工程：沪渝蓉高铁崇太长江隧道贯通**\n   * 12月10日，我国自主研制的世界最大直径高铁盾构机“领航号”完成超长距离掘进，标志着沪渝蓉高铁沪宁段关键控制性工程——崇太长江隧道顺利贯通[4]。未来高铁将实现约两分钟下穿长江且“过江不减速”，并彻底结束崇明岛不通高铁的历史[4]。\n4. **中国汽车产业：1至11月出口量首次突破千万辆**\n   * 中国汽车工业协会10日发布的数据显示，2026年前11个月，我国汽车出口量达到1030.3万辆（同比增长62.4%），**历史上首次突破1000万辆大关**[5]。其中，新能源汽车出口517.4万辆，占比超过50%，实现了出口数量与结构双突破[5]。\n5. **国家体育总局印发《奥运争光计划纲要（2026-2035年）》**\n   * 国家体育总局近日正式印发该纲要，提出到2035年，我国竞技体育综合实力和国际影响力大幅提升，奥运会等世界大赛成绩稳定保持在世界前列，实现夏季与冬季项目、优势与基础大项及“三大球”的全面均衡发展[6]。\n6. **工业互联网平台培育培优工作启动**\n   * 工业和信息化部10日对外发布通知及相关方案，部署开展工业互联网平台培育培优工作，以智能化升级为主要方向，打造多层次、系统化的新一代工业互联网平台体系[7]。\n7. **南极考察动态：中国第42、43次南极考察中山站越冬队完成交接**\n   * 中国第42次和第43次南极考察中山站越冬队10日在中国南极中山站顺利完成交接仪式，21名坚守岗位405天的越冬队员圆满完成各项长期科学观测与保障任务[8]。\n\n---\n\n### **国际与社会热点**\n\n1. **俄罗斯总统普京举行“年度盘点”活动**\n   * 俄罗斯总统普京的“年度盘点”大型记者会暨同民众直播连线活动于当地时间10日在莫斯科举行[9]。活动前夕已收到来自俄民众的超过200万个提问[9]。\n2. **国际篮联：2027年男篮世界杯筹备稳步推进，无移出卡塔尔计划**\n   * 针对外界关注的中东局势影响，国际篮联秘书长扎格里斯于9日晚至10日的全球线上媒体大会上明确表示，2027年多哈男篮世界杯筹备工作已进入高峰，国际篮联**没有把赛事移出卡塔尔的想法**，并将持续开展安全评估保障各方权益[10]。\n3. **尼日利亚发生校园遭袭绑架事件**\n   * 尼日利亚中北部科吉州的一所中学8日遭武装人员袭击，造成一名教师遇难，并有至少25名学生（包含多名女生和男生）被绑架，当地警方目前正全力开展搜救工作[11]。\n4. **国家海洋预报台发布海浪蓝色警报**\n   * 受冷空气影响，国家海洋预报台10日发布海浪蓝色警报，预计台湾海峡、南海北部将出现大到巨浪，提醒相关海域作业船只与沿海单位提前做好防范[12]。",
+   "official_sources_block": "[1] [people.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[2] [china.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[3] [cctv.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[4] [ce.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[5] [cctv.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[6] [china.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[7] [people.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[8] [ifnews.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[9] [xinhuanet.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[10] [xinhuanet.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[11] [xinhuanet.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n[12] [chinanews.com.cn](https://vertexaisearch.cloud.google.com/grounding-api-redirect/<redacted>\n\nNote: Source URLs are HTTP redirects; check where they resolve if you need the direct link."
+  }
+ ]
+}

@@ -150,27 +150,162 @@ pub fn spawn_trip_alert(trip: &Trip, breaker: &PoolBreakerConfig) {
     });
 }
 
+/// 对告警邮件里的账号 ID / 邮箱做脱敏打码（L1），防止邮件正文泄漏原始账号标识或邮箱 PII。
+pub fn mask_account_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "***".to_string();
+    }
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        let local_chars: Vec<char> = local.chars().collect();
+        let masked_local = if local_chars.len() >= 3 {
+            let prefix: String = local_chars[..2].iter().collect();
+            format!("{prefix}***")
+        } else {
+            "***".to_string()
+        };
+        let domain_chars: Vec<char> = domain.chars().collect();
+        let masked_domain = if domain_chars.len() >= 2 {
+            format!("{}***", domain_chars[0])
+        } else {
+            "***".to_string()
+        };
+        return format!("{masked_local}@{masked_domain}");
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    match chars.len() {
+        0..=4 => "****".to_string(),
+        5..=8 => {
+            let prefix: String = chars[..2].iter().collect();
+            let suffix = chars[chars.len() - 1];
+            format!("{prefix}***{suffix}")
+        }
+        _ => {
+            let prefix: String = chars[..3].iter().collect();
+            let suffix: String = chars[chars.len() - 2..].iter().collect();
+            format!("{prefix}***{suffix}")
+        }
+    }
+}
+
+/// 协议守卫拦截的邮件标题与正文（纯安全枚举字段，不含凭据/URL/邮箱）。
+pub fn compose_guard_blocked(
+    provider: &str,
+    group: &str,
+    account_id: &str,
+    code: &str,
+    field: &str,
+    available: usize,
+    total: usize,
+) -> (String, String) {
+    let masked_target = if account_id == provider || account_id == "oauth" {
+        account_id.to_string()
+    } else {
+        mask_account_id(account_id)
+    };
+    let subject = format!("[caio] {provider} 协议守卫拦截（组 {group}：{code}）");
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "拦截时间:{}(北京时间)",
+        beijing_datetime(super::pool_breaker::now_ms())
+    );
+    let _ = writeln!(body, "通道:{provider}  分组:{group}  触发对象:{masked_target}");
+    let _ = writeln!(body, "拦截码:{code}  字段:{field}");
+    let _ = writeln!(body, "当前可用账号:{available}/{total}");
+    let _ = writeln!(body);
+    let _ = writeln!(
+        body,
+        "说明:协议守卫检测到上游协议或客户端策略漂移，已按 fail-closed 拦截。请核查后台日志，确认兼容后手动重置协议守卫。"
+    );
+    (subject, body)
+}
+
+/// 协议守卫告警:配置齐了就在后台发一封,立即返回(不阻塞调用方)。没配置 / 没有运行时 → 什么都不做。
+pub fn spawn_guard_alert(
+    provider: &str,
+    group: &str,
+    account_id: &str,
+    code: &str,
+    field: &str,
+    available: usize,
+    total: usize,
+) {
+    let Some(cfg) = CONFIG.get().and_then(Option::as_ref).cloned() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (subject, body) =
+        compose_guard_blocked(provider, group, account_id, code, field, available, total);
+    handle.spawn(async move {
+        match send(&cfg, subject, body).await {
+            Ok(()) => tracing::info!(recipients = cfg.to.len(), "协议守卫拦截:告警邮件已发送"),
+            Err(e) => tracing::warn!("协议守卫拦截:告警邮件发送失败: {e}"),
+        }
+    });
+}
+
 /// 邮件标题与正文(纯函数,测试直接用)。
 pub fn compose(trip: &Trip, breaker: &PoolBreakerConfig) -> (String, String) {
-    let window_min = super::pool_breaker::trip_window_secs(trip, breaker) / 60;
-    let reason = format!("{window_min} 分钟内 {} 个号{}", trip.events.len(), super::pool_breaker::trip_what(trip));
-    let subject = format!("[caio] Kiro 号池已熔断（原因：{reason}）");
+    let is_google_plan = super::pool_breaker::is_google_plan_trip(trip);
+    let (pool_name, reason, threshold_note, impact) = if is_google_plan {
+        let kinds = summarize_kinds(trip);
+        (
+            "Google Ultra 3P",
+            format!("上游 OAuth 客户端被停用（{kinds}）"),
+            "Google 服务端触发合作方客户端停用时立即熔断".to_string(),
+            "Google Ultra 3P 号池已暂停接单,新请求一律回 503(下游自动回落 AGY),在途转发停止。",
+        )
+    } else {
+        let window_min = super::pool_breaker::trip_window_secs(trip, breaker) / 60;
+        (
+            "Kiro",
+            format!("{window_min} 分钟内 {} 个号{}", trip.events.len(), super::pool_breaker::trip_what(trip)),
+            format!("阈值:{window_min} 分钟内 {} 个号", breaker.threshold),
+            // Kiro 熔断只挡新请求,不切在途流(同 main 文案,审查 S7)。
+            "Kiro 号池已暂停接单,新请求一律回 503(下游会换渠道),在途请求不受影响。",
+        )
+    };
+    let subject = format!("[caio] {pool_name} 号池已熔断（原因：{reason}）");
     let mut body = String::new();
     let _ = writeln!(body, "熔断时间:{}(北京时间)", beijing_datetime(trip.at));
-    let _ = writeln!(body, "原因:{reason}(阈值:{window_min} 分钟内 {} 个号)", breaker.threshold);
-    let _ = writeln!(body, "影响:Kiro 号池已暂停接单,新请求一律回 503(下游会换渠道),在途请求不受影响。");
+    let _ = writeln!(body, "原因:{reason}({threshold_note})");
+    let _ = writeln!(body, "影响:{impact}");
     let _ = writeln!(body);
     let _ = writeln!(body, "出事的号({} 个):", trip.events.len());
     for e in &trip.events {
-        let _ = writeln!(body, "- {}  {}  {}", beijing_datetime(e.at), e.account, e.kind.label());
+        // Kiro 号同 main 列原始账号 ID(运维据此定位触发的号,审查 S7);3P 号以邮箱为标识,掩码脱敏。
+        let shown = if is_google_plan {
+            mask_account_id(&e.account)
+        } else {
+            e.account.clone()
+        };
+        let _ = writeln!(body, "- {}  {}  {}", beijing_datetime(e.at), shown, e.kind.label());
     }
     let _ = writeln!(body);
     let _ = writeln!(
         body,
-        "恢复方法:先确认原因(例如找到并停掉新出现的批量负载),再到管理后台页面顶部的熔断横幅点「恢复接单」。\
+        "恢复方法:先确认原因(例如找到并停掉新出现的批量负载或异常请求),再到管理后台页面顶部的熔断横幅点「恢复接单」。\
          熔断不会自动恢复,worker 重启也不会。"
     );
     (subject, body)
+}
+
+fn summarize_kinds(trip: &Trip) -> String {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for e in &trip.events {
+        let label = e.kind.label();
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    if labels.is_empty() {
+        "账号异常".to_string()
+    } else {
+        labels.join("、")
+    }
 }
 
 fn build_message(cfg: &EmailConfig, subject: String, body: String) -> Result<Message, String> {
@@ -291,9 +426,28 @@ mod tests {
         let (subject, body) = compose(&trip(), &PoolBreakerConfig::default());
         assert_eq!(subject, "[caio] Kiro 号池已熔断（原因：30 分钟内 3 个号被封或掉 FREE）");
         assert!(body.contains("熔断时间:2026-11-09 10:29:00(北京时间)"), "{body}");
+        // 审查 S7:Kiro 熔断告警同 main 列原始账号 ID、在途请求不受影响。
         assert!(body.contains("- 2026-11-09 10:00:00  acc-a  被封"), "{body}");
         assert!(body.contains("acc-b  掉 FREE"), "{body}");
         assert!(body.contains("恢复接单"), "{body}");
+        assert!(body.contains("在途请求不受影响"), "{body}");
+    }
+
+    #[test]
+    fn compose_google_plan_trip() {
+        let gplan_trip = Trip {
+            at: T0,
+            events: vec![Event {
+                account: "alice.smith@gmail.com".into(),
+                kind: EventKind::GooglePlanClientDisabled,
+                at: T0,
+            }],
+        };
+        let (subject, body) = compose(&gplan_trip, &PoolBreakerConfig::default());
+        assert!(subject.starts_with("[caio] Google Ultra 3P 号池已熔断"), "{subject}");
+        assert!(body.contains("Google Ultra 3P 号池已暂停接单"), "{body}");
+        assert!(body.contains("al***@g***"), "{body}");
+        assert!(!body.contains("alice.smith") && !body.contains("gmail.com"), "不得泄漏原始邮箱: {body}");
     }
 
     #[test]
@@ -317,5 +471,32 @@ mod tests {
         assert!(transport(&c).is_ok());
         let starttls = EmailConfig { port: 587, ..c };
         assert!(transport(&starttls).is_ok());
+    }
+
+    #[test]
+    fn compose_guard_blocked_formats_safe_subject_and_body() {
+        let (subject, body) = compose_guard_blocked(
+            "google-plan",
+            "AGY",
+            "google-plan",
+            "inference_dpop_required",
+            "www-authenticate",
+            2,
+            5,
+        );
+        assert!(subject.contains("google-plan") && subject.contains("inference_dpop_required"), "{subject}");
+        assert!(body.contains("AGY") && body.contains("www-authenticate") && body.contains("2/5"), "{body}");
+
+        let (_, body_acct) = compose_guard_blocked(
+            "google-plan",
+            "AGY",
+            "user@example.com",
+            "inference_dpop_required",
+            "www-authenticate",
+            2,
+            5,
+        );
+        assert!(body_acct.contains("us***@e***"), "{body_acct}");
+        assert!(!body_acct.contains("user@example.com"), "协议守卫邮件不得泄漏原始邮箱: {body_acct}");
     }
 }

@@ -101,6 +101,9 @@ export function useLegacySettingsController(additionalFields: SettingField[] = [
       ...buildLegacyRequest(form, schedulerForm, cacheStrategyForm, envNormalizeForm, data),
       ...additionalResult.patch,
     }
+    for (const key of Object.keys(patch) as (keyof typeof patch)[]) {
+      if (key.startsWith('cache_')) delete patch[key]
+    }
     if (Object.keys(patch).length === 0) { setDirty(false); setSaved(true); return }
     mutation.mutate(patch, {
       onSuccess: (newData) => {

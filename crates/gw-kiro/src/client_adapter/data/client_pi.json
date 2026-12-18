@@ -1,0 +1,251 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 1024,
+  "stream": true,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "..."
+        }
+      ]
+    },
+    {
+      "role": "developer",
+      "content": "You are an expert coding assistant operating inside pi, a coding agent harness.\n\n<project_context>\n<redacted>\n</project_context>"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<redacted>"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "..."
+        },
+        {
+          "type": "tool_use",
+          "id": "call-pi-read",
+          "name": "read",
+          "input": {
+            "path": "/workspace/sample.rs",
+            "offset": 1,
+            "limit": 20
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call-pi-write",
+          "name": "write",
+          "input": {
+            "path": "/workspace/output.rs",
+            "content": "<redacted>"
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call-pi-bash",
+          "name": "bash",
+          "input": {
+            "command": "cargo test",
+            "timeout": 2
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call-pi-read",
+          "content": "<redacted>"
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "call-pi-write",
+          "content": "<redacted>"
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "call-pi-bash",
+          "content": "<redacted>"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "read",
+      "description": "Read a file with line numbers. Offset is the 1-based first line and limit is the number of lines.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the file"
+          },
+          "offset": {
+            "type": "number",
+            "description": "1-based first line"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Maximum number of lines"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "write",
+      "description": "Create or replace a file with the full content.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the file"
+          },
+          "content": {
+            "type": "string",
+            "description": "Full file content"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "edit",
+      "description": "Edit a file with exact replacements. Newer versions accept an edits array.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "oldText": {
+            "type": "string"
+          },
+          "newText": {
+            "type": "string"
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "oldText": {
+                  "type": "string"
+                },
+                "newText": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bash",
+      "description": "Run a shell command in a fresh process. Timeout is measured in seconds.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Timeout in seconds"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "grep",
+      "description": "Search file contents.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "literal": {
+            "type": "boolean"
+          },
+          "context": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "find",
+      "description": "Find files by path pattern.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ls",
+      "description": "List a directory.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

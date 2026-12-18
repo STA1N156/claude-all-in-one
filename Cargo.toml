@@ -11,6 +11,8 @@ members = [
     "crates/gw-dario",
     "crates/gw-cursor",
     "crates/gw-agy",
+    "crates/gw-google-plan",
+    "crates/gw-node",
     "crates/gw-media",
 ]
 
@@ -31,6 +33,8 @@ gw-claude-subprocess = { path = "crates/gw-claude-subprocess" }
 gw-dario = { path = "crates/gw-dario" }
 gw-cursor = { path = "crates/gw-cursor" }
 gw-agy = { path = "crates/gw-agy" }
+gw-google-plan = { path = "crates/gw-google-plan" }
+gw-node = { path = "crates/gw-node" }
 gw-media = { path = "crates/gw-media" }
 async-stream = "0.3"
 
@@ -90,7 +94,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.10", features = ["v4", "fast-rng"] }
 regex = "1"
+rand = "0.9"
 sha2 = "0.10"
+ring = "0.17"
 base64 = "0.22"
 crc = "3"
 parking_lot = "0.12"

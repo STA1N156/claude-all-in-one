@@ -182,6 +182,67 @@ fn hex16(bytes: &[u8]) -> String {
     bytes.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+/// 原生 `/v1/responses`（Codex 线缆）入站请求头严格白名单（全小写精确名，零黑名单、零前缀通配）。
+///
+/// 绝不放行 `authorization` / `x-api-key` / `cookie` / `x-gw-*` / `x-oai-attestation` /
+/// `x-codex-turn-state` 或任何未登记的自定义头；`session_id` 仅在入口归一化为 `session-id`。
+pub const ALLOWED_INBOUND_RESPONSES_HEADERS: &[&str] = &[
+    "version",
+    "originator",
+    "user-agent",
+    "x-codex-installation-id",
+    "x-codex-exclude-stream-fields",
+    "x-codex-exclude",
+    "x-codex-beta-features",
+    "x-client-request-id",
+    "session-id",
+    "thread-id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+    "x-codex-parent-thread-id",
+    "x-openai-subagent",
+    "x-openai-internal-codex-responses-lite",
+    "x-codex-routing-hint",
+];
+
+/// Router -> Worker `/v1/responses` 额外需要透传给 Worker 解压或识别的传输头（不直传上游）。
+pub const ALLOWED_ROUTER_EXTRA_RESPONSES_HEADERS: &[&str] = &[
+    "content-encoding",
+    "openai-beta",
+];
+
+/// 原生 `/v1/responses` 上游 -> 下游响应头严格白名单（全小写精确名，零黑名单、零前缀通配）。
+///
+/// 仅回传客户端诊断与额度展示所需精确头名；`x-codex-turn-state` 及未知上游内部头一律不回传。
+pub const ALLOWED_DOWNSTREAM_RESPONSES_HEADERS: &[&str] = &[
+    "x-request-id",
+    "openai-processing-ms",
+    "openai-version",
+    "openai-model",
+    "openai-organization",
+    "openai-project",
+    "x-codex-primary-used-percent",
+    "x-codex-primary-window-minutes",
+    "x-codex-primary-reset-after-seconds",
+    "x-codex-secondary-used-percent",
+    "x-codex-secondary-window-minutes",
+    "x-codex-secondary-reset-after-seconds",
+    "x-codex-plan-type",
+    "x-codex-active-limit",
+];
+
+pub fn is_allowed_inbound_responses_header(name: &str) -> bool {
+    ALLOWED_INBOUND_RESPONSES_HEADERS
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+pub fn is_allowed_downstream_responses_header(name: &str) -> bool {
+    ALLOWED_DOWNSTREAM_RESPONSES_HEADERS
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

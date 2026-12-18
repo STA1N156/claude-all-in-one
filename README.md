@@ -105,20 +105,21 @@ flowchart BT
 | `/admin/api/*` | router | accounts / groups / keys / usage / import / reset(admin token 鉴权) |
 | `GET /health` | both | worker 版含各账号运行态 + 配额缓存 |
 
-## Zeabur 一键部署
+## 运行
 
-1. Zeabur 新建项目,选择 **GitHub → 部署此仓库**。
-2. 保持默认设置,Zeabur 会自动使用根目录 `Dockerfile`,只需把 HTTP 端口设为 `8080`。
-3. 部署完成后打开 `https://你的域名/admin`。默认密码是 `123456`。
-4. 登录后先添加 Kiro 账号,再创建客户端密钥即可使用 `/v1/messages`。
+```bash
+# 配置:复制 example 并填写(真实配置已 gitignore)
+cp config/system.example.yaml config/system.yaml
+cp config/instances.example.yaml config/instances.yaml
 
-如需修改管理密码,在 Zeabur 添加环境变量 `ADMIN_TOKEN` 并重新部署。建议给服务挂载一个持久化卷到 `/app/data`,用于保留账号、密钥和统计;不挂载也能运行,但重新部署后数据会清空。
+cargo build --release
+./target/release/claude-all-in-one --mode router
+./target/release/claude-all-in-one --mode worker --instance 0
+```
 
-## 思考模式
+前端开发:`cd admin-ui && bun install && bun run build`(产物内嵌进 router 二进制)。
 
-普通模型名默认不主动开启思考，包括 Opus。加 `-thinking` 或 `-reasoning` 后缀可开启，默认强度固定为 `high`。客户端显式的 `thinking`、`reasoning_effort` 或 `reasoning.effort` 优先于后缀，预算不会被自动抬高。关闭时不发送上游强度字段；5.5 等自带思考的模型按上游默认行为处理。
-
-设置页的「本地前缀缓存」只需配置开关、有效期（默认 5 分钟，1–10080 分钟）和最高命中率（默认 90%，0–100%，支持小数）。关闭后使用上游缓存数据，旧版积分反推、缓存倍率与保底比例不再影响本地命中结果。
+测试:`cargo test --workspace`。
 
 ## 演进记录
 

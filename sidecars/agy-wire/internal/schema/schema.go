@@ -12,6 +12,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
+	"slices"
 	"strings"
 
 	"agywire/internal/pj"
@@ -40,18 +42,117 @@ func WriteToolElement(w *pj.Buf, server string, t MCPTool) error {
 	return nil
 }
 
-// WriteToolDecl 只写声明对象 {name,description,parameters}(1.5.18 所有工具共用一个包装)。
-func WriteToolDecl(w *pj.Buf, server string, t MCPTool) error {
-	var root map[string]any
-	if len(t.InputSchema) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(t.InputSchema))
-		dec.UseNumber()
-		if err := dec.Decode(&root); err != nil {
-			return fmt.Errorf("工具 %s 的 inputSchema 不是对象: %w", t.Name, err)
+// NormalizeMCPTools 过滤本 MCP 接入路径不能无损表达的 schema,并按工具名稳定排序。
+func NormalizeMCPTools(in []MCPTool) []MCPTool {
+	out := make([]MCPTool, 0, len(in))
+	for _, t := range in {
+		if _, err := toolRoot(t); err == nil {
+			out = append(out, t)
+		} else {
+			log.Printf("MCP 工具资格过滤: %v", err)
 		}
 	}
-	if root == nil {
-		root = map[string]any{"type": "object"}
+	slices.SortStableFunc(out, func(a, b MCPTool) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+func toolRoot(t MCPTool) (map[string]any, error) {
+	if len(t.InputSchema) == 0 {
+		return map[string]any{"type": "object"}, nil
+	}
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(t.InputSchema))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, fmt.Errorf("工具 %s 的 inputSchema 无效: %w", t.Name, err)
+	}
+	if value == nil {
+		return map[string]any{"type": "object"}, nil
+	}
+	if b, ok := value.(bool); ok {
+		if b {
+			return map[string]any{"type": "object"}, nil
+		}
+		return nil, fmt.Errorf("工具 %s 的顶层 false schema 无法转换", t.Name)
+	}
+	root, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("工具 %s 的 inputSchema 不是对象", t.Name)
+	}
+	if err := normalizeSchema(root); err != nil {
+		return nil, fmt.Errorf("工具 %s: %w", t.Name, err)
+	}
+	return root, nil
+}
+
+func normalizeSchema(s map[string]any) error {
+	if required, ok := s["required"].([]any); ok {
+		seen := map[string]bool{}
+		for _, item := range required {
+			name, ok := item.(string)
+			if !ok || seen[name] {
+				return fmt.Errorf("required 含重复项或非字符串")
+			}
+			seen[name] = true
+		}
+	}
+	if items, ok := s["items"]; ok {
+		switch v := items.(type) {
+		case []any:
+			return fmt.Errorf("Draft-07 tuple items 不受支持")
+		case map[string]any:
+			if err := normalizeSchema(v); err != nil {
+				return err
+			}
+		case bool:
+			if !v {
+				return fmt.Errorf("false items schema 无法转换")
+			}
+			s["items"] = map[string]any{}
+		}
+	}
+	for _, key := range []string{"properties", "defs"} {
+		props, ok := s[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		for name, value := range props {
+			switch v := value.(type) {
+			case map[string]any:
+				if err := normalizeSchema(v); err != nil {
+					return err
+				}
+			case bool:
+				if !v {
+					return fmt.Errorf("属性 %s 的 false schema 无法转换", name)
+				}
+				props[name] = map[string]any{}
+			}
+		}
+	}
+	if anyOf, ok := s["anyOf"].([]any); ok {
+		for i, value := range anyOf {
+			switch v := value.(type) {
+			case map[string]any:
+				if err := normalizeSchema(v); err != nil {
+					return err
+				}
+			case bool:
+				if !v {
+					return fmt.Errorf("anyOf 的 false schema 无法转换")
+				}
+				anyOf[i] = map[string]any{}
+			}
+		}
+	}
+	return nil
+}
+
+// WriteToolDecl 只写声明对象 {name,description,parameters}(1.5.18 所有工具共用一个包装)。
+func WriteToolDecl(w *pj.Buf, server string, t MCPTool) error {
+	root, err := toolRoot(t)
+	if err != nil {
+		return err
 	}
 	root = withToolSummary(root)
 	w.ObjStart()
@@ -63,6 +164,18 @@ func WriteToolDecl(w *pj.Buf, server string, t MCPTool) error {
 	}
 	w.ObjEnd()
 	return nil
+}
+
+// DeclaresProperty:客户端工具的 inputSchema 顶层 properties 里是否自带该参数。
+func DeclaresProperty(t MCPTool, prop string) bool {
+	var root struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if len(t.InputSchema) == 0 || json.Unmarshal(t.InputSchema, &root) != nil {
+		return false
+	}
+	_, ok := root.Properties[prop]
+	return ok
 }
 
 // withToolSummary 返回注入了 toolSummary 的新顶层 schema(不改原对象)。
@@ -80,10 +193,21 @@ func withToolSummary(root map[string]any) map[string]any {
 	props["toolSummary"] = map[string]any{"type": "string", "description": ToolSummaryDescription}
 	out["properties"] = props
 	var req []any
+	has := false
 	if r, ok := root["required"].([]any); ok {
 		req = append(req, r...)
+		for _, v := range r {
+			if v == "toolSummary" {
+				has = true
+			}
+		}
 	}
-	out["required"] = append(req, "toolSummary")
+	// 客户端工具自己把 toolSummary 列为必填(agy 客户端的 run_command 等)时不重复追加:
+	// JSON Schema 2020-12 要求 required 元素唯一,Claude 上游对重复项直接 400(Gemini 不查)。
+	if !has {
+		req = append(req, "toolSummary")
+	}
+	out["required"] = req
 	if _, ok := out["type"]; !ok {
 		out["type"] = "object"
 	}

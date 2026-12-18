@@ -1,9 +1,11 @@
-// Package transport 复刻 agy 1.5.11 发往 Google 的 HTTP 传输层(传输层自 1.5.9 起未变,同一 Go 提交)。
+// Package transport 复刻 agy 发往 Google 的 HTTP 传输层(Transport 构造自 1.5.9 起未变,变的只是 Go 提交)。
 //
 // 依据(见 CHANGELOG 与二进制分析报告):
 //   - agy 的 codeassistclient.newCloudCodeTransport = Clone(DefaultTransport) + MaxIdleConns=100
 //   - 清空 TLSNextProto + 从 ALPN 删 h2 → CCPA 通路强制 HTTP/1.1;
-//   - 必须用与 agy 同一上游提交(298f53e483)编译,ClientHello 才逐字段一致(已用假代理实测比对);
+//   - 必须用与 agy 同一上游 Go 提交编译,ClientHello 才逐字段一致:1.5.9~1.5.27 是 298f53e483,
+//     1.5.28 起是 747bcf6f41(2026-12-10 假代理实测逐字段一致,golden 见 testdata/clienthello_agy_1528.json,
+//     由 TestClientHelloMatchesAgy1528 把关);
 //   - 每个账号走自己的出口代理,失败即关闭,绝不退回直连。
 package transport
 
@@ -20,11 +22,9 @@ import (
 	"sync"
 )
 
-// UserAgent 是 agy 1.5.22 在 ACP 模式下的 UA(2026-12-03 实验号双侧抓包,真 agy 原文;1.5.18 为 cl=1030252320)。
-// 1.5.11 时是 `…/1.5.11 (…; cl=1024248524; …)`;升级时版本号和 cl 构建号一起换。
-// 注意:服务端按 UA 版本下发实验开关(1.5.18 会打开 update_steps / conversations / swarm_pane),
-// 改 UA 必须同时改工具表和系统提示,否则「UA 报新版、工具还是旧版」反而更显眼。
-const UserAgent = "antigravity/cli/1.5.22 (aidev_client; os_type=linux; arch=amd64; cl=1034017464; auth_method=consumer; datacollection_opt_in=false; host_path=acp-client/1.0.0)"
+// UserAgent 是 agy 1.6.0 在 ACP 模式下的 UA(2026-12-18 Ultra 5x 号官方抓包原文)。
+// 升级时版本号和 cl 构建号一起换,并同步工具表和系统提示。
+const UserAgent = "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824; auth_method=consumer; datacollection_opt_in=false; host_path=acp-client/1.0.0)"
 
 // ErrNoProxy 表示账号没有配置出口代理(fail-closed,绝不直连)。
 var ErrNoProxy = errors.New("账号没有出口代理,拒绝直连")
@@ -78,8 +78,7 @@ func (p *Pool) Client(proxyURL string) (*http.Client, error) {
 	return c, nil
 }
 
-// BodyMode 决定请求体的线上形态:agy 的生成请求是流式写出(Transfer-Encoding: chunked),
-// 控制面小请求带 Content-Length。
+// BodyMode 决定请求体是否带 Content-Length。agy 1.6.0 的生成请求和控制面小请求都带长度。
 type BodyMode int
 
 const (
@@ -87,21 +86,27 @@ const (
 	BodyNone BodyMode = iota
 	// BodyLength 带 Content-Length(控制面 POST)。
 	BodyLength
-	// BodyChunked 不给长度,Go 自动分块发送(streamGenerateContent)。
+	// BodyChunked 不给长度,Go 自动分块发送。
 	BodyChunked
 )
 
 // Spec 描述一个要发往 Google 的请求。头部只设这几个,其余(Host、Content-Length /
 // Transfer-Encoding、Accept-Encoding: gzip)由 net/http 按 agy 同样的规则补齐,
-// 线上顺序自然是 Host / User-Agent / 长度或分块 / Authorization / Content-Type / Accept-Encoding。
+// 线上顺序自然是 Host / User-Agent / 长度或分块 / Authorization / Content-Encoding / Content-Type / Accept-Encoding。
 type Spec struct {
-	Method      string
-	URL         string
-	Body        []byte
-	Mode        BodyMode
-	BearerToken string // 空 = 不带 Authorization
-	UserAgent   string // 空 = 不设(net/http 自动写 Go-http-client/1.1)
-	ContentType string // 空 = 不设
+	Method          string
+	URL             string
+	Body            []byte
+	Mode            BodyMode
+	BearerToken     string // 空 = 不带 Authorization
+	UserAgent       string // 空 = 不设(net/http 自动写 Go-http-client/1.1)
+	ContentType     string // 空 = 不设
+	ContentEncoding string // 空 = 不设;1.6.0 的 streamGenerateContent 固定为 gzip
+	// AccountTrack 是 `X-Aicode-Account-Track` 头的值,空 = 不带。官方 1.5.30 只对 unified 登录
+	// (1.5.30+ 个人登录新客户端)的令牌在带 antigravity UA 的请求上发,值就是令牌存储的 auth_method
+	// (`consumer` / `business`);旧登录令牌不发(12-13 抓包)。net/http 按头名排序写出,
+	// 自然落在 Content-Type 之后、Accept-Encoding 之前,与官方顺序一致。
+	AccountTrack string
 }
 
 // Build 按 Spec 构造请求。
@@ -127,8 +132,14 @@ func Build(ctx context.Context, s Spec) (*http.Request, error) {
 	if s.BearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+s.BearerToken)
 	}
+	if s.ContentEncoding != "" {
+		req.Header.Set("Content-Encoding", s.ContentEncoding)
+	}
 	if s.ContentType != "" {
 		req.Header.Set("Content-Type", s.ContentType)
+	}
+	if s.AccountTrack != "" {
+		req.Header.Set("X-Aicode-Account-Track", s.AccountTrack)
 	}
 	return req, nil
 }

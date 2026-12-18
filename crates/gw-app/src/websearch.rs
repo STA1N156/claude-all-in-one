@@ -498,8 +498,23 @@ fn strip_web_search_tool(body: &mut Value) {
 ///
 /// 为什么用回调而不是把 scheduler 传进来:websearch 不该依赖调度层。而漏记/漏拦会让
 /// 一轮 web search 的 N 次续轮调用全部不计入 RPM —— 单个请求就能把号推过阈值。
+fn is_severe_round_error(e: &UpstreamError) -> bool {
+    matches!(
+        e.kind,
+        UpstreamErrorKind::GuardBlocked
+            | UpstreamErrorKind::TemporarilyBlocked
+            | UpstreamErrorKind::QuotaExhausted
+            | UpstreamErrorKind::TokenInvalid
+    ) || e.account_issue.is_some()
+}
+
+/// 续轮严重错误回调：用于 `round > 1` 降级收尾前把 `GuardBlocked` / `Suspended` /
+/// `QuotaExhausted` / `TokenInvalid` 上报给调度器与号池熔断器。
+pub type OnRoundError<'a> = &'a (dyn Fn(&UpstreamError) + Send + Sync);
+
 pub type OnUpstreamCall<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
+#[allow(dead_code)]
 pub async fn run_loop(
     provider: Arc<dyn Provider>,
     ctx: &CallCtx,
@@ -507,6 +522,19 @@ pub async fn run_loop(
     spec: WebSearchSpec,
     first_stream: ChatStream,
     on_upstream_call: OnUpstreamCall<'_>,
+) -> Result<(Vec<SseEvent>, ChatUsage), UpstreamError> {
+    run_loop_with_round_error(provider, ctx, base_req, spec, first_stream, on_upstream_call, None)
+        .await
+}
+
+pub async fn run_loop_with_round_error(
+    provider: Arc<dyn Provider>,
+    ctx: &CallCtx,
+    base_req: &ChatRequest,
+    spec: WebSearchSpec,
+    first_stream: ChatStream,
+    on_upstream_call: OnUpstreamCall<'_>,
+    on_round_error: Option<OnRoundError<'_>>,
 ) -> Result<(Vec<SseEvent>, ChatUsage), UpstreamError> {
     let mut messages: Vec<Value> = base_req
         .body
@@ -531,6 +559,11 @@ pub async fn run_loop(
             Err(e) => {
                 if round == 1 {
                     return Err(e); // 首轮失败:交 worker 走错误/重试路径。
+                }
+                if is_severe_round_error(&e) {
+                    if let Some(cb) = on_round_error {
+                        cb(&e);
+                    }
                 }
                 degraded = true;
                 break;
@@ -666,7 +699,12 @@ pub async fn run_loop(
         }
         match provider.chat(next_req, ctx).await {
             Ok(s) => cur_stream = s,
-            Err(_) => {
+            Err(e) => {
+                if is_severe_round_error(&e) {
+                    if let Some(cb) = on_round_error {
+                        cb(&e);
+                    }
+                }
                 // 后续轮发起失败:优雅降级(已得搜索结果照常返回,保 usage)。
                 degraded = true;
                 break;

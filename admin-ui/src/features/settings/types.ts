@@ -8,11 +8,10 @@ export type BatchGuardMode = 'off' | 'observe' | 'enforce'
 export interface SystemSettings {
   /** 全局默认出口代理 URL；null = 走节点源 IP。 */
   default_proxy: string | null
-  /** 出口代理池（美国多 IP）：导入/新建账号时按最少使用自动分配粘性出口。null/空 = 不自动分配。 */
+  /** 出口代理池（美国多 IP）：导入/新建账号时随机分配粘性出口，同批每轮不重复。null/空 = 不自动分配。 */
   egress_pool: string[] | null
-  /** 本地前缀缓存命中统计开关。 */
-  cache_enabled?: boolean
   /** 缓存读取倍率（浮点）。 */
+  cache_enabled?: boolean
   cache_read_multiplier: number
   /** 缓存上限比例（浮点）。 */
   cache_cap_ratio: number
@@ -112,7 +111,23 @@ export interface SystemSettings {
    *  prompt 缓存、真实命中 82-92% 省积分；runtime.kiro.dev 端点实测真实缓存 0%、计费 ~2x）。默认关。 */
   q_endpoint: boolean
   /** 渠道专属热设置；类型与 Rust SystemSettings 对齐。 */
-  codex_prices?: Record<string, { input: number; cached_input: number; output: number; long_context?: unknown }> | null
+  codex_allow_fast_tier?: boolean
+  codex_max_active_threads?: number
+  codex_max_ws_per_account?: number
+  codex_start_spacing_ms?: number
+  codex_default_max_concurrency?: number
+  codex_default_affinity_hold_ms?: number
+  codex_prices?: Record<
+    string,
+    {
+      input: number
+      cached_input: number
+      output: number
+      long_context?: unknown
+      priority_multiplier?: number
+      flex_multiplier?: number
+    }
+  > | null
   cursor_extra_models?: Array<Record<string, unknown>>
   kiro_extra_models?: Array<Record<string, unknown>>
   cursor_tool_guard?: string
@@ -130,6 +145,10 @@ export interface SystemSettings {
   agy_tool_guard?: string
   agy_tool_loop_nudge?: string
   agy_prompt_rewrites?: string
+  /** AGY 第三方 Agent（3P）通道全局总开关。 */
+  agy_third_party_enabled?: boolean
+  /** AGY 账号默认额度优先级（单账号为 inherit 时遵循此值）。 */
+  agy_third_party_priority?: AgyThirdPartyPriority
   batch_guard_volume_mode?: BatchGuardMode
   batch_guard_volume_threshold?: number
   batch_guard_session_mode?: BatchGuardMode
@@ -243,6 +262,11 @@ export interface WorkerSettingsView {
     provider_hot?: boolean
   } | null
 }
+
+/** AGY 第三方通道默认优先级全集。与后端 `agy_third_party_priority` 一致。 */
+export const AGY_THIRD_PARTY_PRIORITIES = ['third_party_first', 'agy_first'] as const
+
+export type AgyThirdPartyPriority = (typeof AGY_THIRD_PARTY_PRIORITIES)[number]
 
 /** 上游 effort 档位全集（由低到高）。与后端 `VALID_EFFORTS` 一致。 */
 export const THINKING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const

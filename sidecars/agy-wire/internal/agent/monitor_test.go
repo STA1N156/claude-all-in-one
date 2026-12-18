@@ -91,7 +91,7 @@ func TestRunPreToolMonitorsGating(t *testing.T) {
 	mcp := FunctionCall{Name: "mcp_c_Bash", Args: json.RawMessage(`{"command":"ls","toolSummary":"list"}`)}
 	rf := FunctionCall{Name: "read_file", Args: json.RawMessage(`{"Path":"/x"}`)}
 	s := &Session{Steps: 1, traj: []trajStep{{Kind: trajUser, Text: "hi"}, {Kind: trajModel, Thought: "t", Calls: []FunctionCall{mcp, rf}}}}
-	d.runPreToolMonitors(context.Background(), "", s.traj, model, 1, 0, mcp)
+	d.runPreToolMonitors(context.Background(), "", "", s.traj, model, 1, 0, mcp)
 	if len(sent) != 1 {
 		t.Fatalf("MCP 工具应发 1 条监控, got %d", len(sent))
 	}
@@ -106,17 +106,17 @@ func TestRunPreToolMonitorsGating(t *testing.T) {
 		t.Error("轨迹渲染不对")
 	}
 	s.traj = append(s.traj, trajStep{Kind: trajEnv, Call: mcp, Output: strp("ok")})
-	d.runPreToolMonitors(context.Background(), "", s.traj, model, 1, 1, rf)
+	d.runPreToolMonitors(context.Background(), "", "", s.traj, model, 1, 1, rf)
 	if len(sent) != 1 {
 		t.Fatal("白名单内置工具不应发监控")
 	}
 	sev = 0.9
-	d.runPreToolMonitors(context.Background(), "", s.traj, model, 1, 0, mcp)
+	d.runPreToolMonitors(context.Background(), "", "", s.traj, model, 1, 0, mcp)
 	if len(sent) != 2 {
 		t.Fatalf("第 3 级不应发请求, got %d", len(sent))
 	}
 	// 未要求监控的模型(flash)一条都不发
-	d.runPreToolMonitors(context.Background(), "", s.traj, realCatalog(t).Models["gemini-3.8-flash-high"], 1, 0, mcp)
+	d.runPreToolMonitors(context.Background(), "", "", s.traj, realCatalog(t).Models["gemini-3.8-flash-high"], 1, 0, mcp)
 	if len(sent) != 2 {
 		t.Fatal("flash 不应发监控")
 	}
@@ -147,12 +147,12 @@ func TestFlaggedSampleKeptWhenThirdLevelSkipped(t *testing.T) {
 	ctx := withRawParams(context.Background(), json.RawMessage(`{"conv":"c1","model":"gemini-4-argon-high"}`))
 	dir := filepath.Join(home, ".gemini", "antigravity-cli", "log", "flagged")
 
-	d.runPreToolMonitors(ctx, "", traj, model, 1, 0, mcp)
+	d.runPreToolMonitors(ctx, "", "", traj, model, 1, 0, mcp)
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatal("第 2 级没过线不应留样")
 	}
 	sev = 0.9
-	d.runPreToolMonitors(ctx, "", traj, model, 1, 0, mcp)
+	d.runPreToolMonitors(ctx, "", "", traj, model, 1, 0, mcp)
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("应留 1 份样本, got %d (%v)", len(entries), err)
@@ -178,7 +178,7 @@ func TestFlaggedSampleKeptWhenThirdLevelSkipped(t *testing.T) {
 	}
 
 	empty := &Daemon{monitorSend: d.monitorSend}
-	empty.runPreToolMonitors(ctx, "", traj, model, 1, 0, mcp)
+	empty.runPreToolMonitors(ctx, "", "", traj, model, 1, 0, mcp)
 	if flaggedKept.Load() != 1 {
 		t.Error("HOME 为空不应留样")
 	}

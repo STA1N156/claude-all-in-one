@@ -8,11 +8,12 @@ import type { WindowCost } from '@/features/usage/types'
 import { useI18n } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
 
-import { type QuotaKind } from '../lib'
+import { isAgyLaneInactive, type QuotaKind } from '../lib'
 import { collectMobilePoolNames, mobilePoolGridStyle, shouldShowMobilePoolHeader } from '../mobile-quota'
-import type { AccountRow, AccountRuntimeEntry } from '../types'
+import type { AccountRow, AccountRuntimeEntry, UpdateAccountPayload } from '../types'
 import { AccountMobileRow } from './AccountMobileRow'
 import { AccountTableRow, type RuntimeQueryState } from './AccountTableRow'
+import { pendingRedeemIdOf } from './ResetCreditDialog'
 
 interface AccountsTableProps {
   data: AccountRow[] | undefined
@@ -21,11 +22,11 @@ interface AccountsTableProps {
   runtimeByAccount: Map<string, AccountRuntimeEntry>
   runtimeState: RuntimeQueryState
   groupColors: Map<string, string>
-  providerFilter: string
+  providerFilter?: string
   quotaKind: QuotaKind
   showOnDemand: boolean
   loggedCreditsByAccount: Map<string, number> | undefined
-  windowCosts: Map<string, WindowCost> | undefined
+  windowCosts?: Map<string, WindowCost> | undefined
   busyId: string | null
   onToggleDisabled: (row: AccountRow) => void
   onEdit: (row: AccountRow) => void
@@ -34,18 +35,25 @@ interface AccountsTableProps {
   onRefresh: (id: string) => void
   onViewModels: (row: AccountRow) => void
   onEditOnDemand: (row: AccountRow) => void
+  onUseResetCard?: (row: AccountRow, anchor: HTMLButtonElement) => void
   onTestChat: (row: AccountRow) => void
   onResetCredit: (row: AccountRow) => void
+  onReauth?: (row: AccountRow) => void
+  onUpdateGooglePlan?: (id: string, patch: UpdateAccountPayload) => unknown | Promise<unknown>
+  onResetGooglePlan?: (id: string) => void
+  onBindGooglePlan?: (row: AccountRow) => void
 }
 
 export function AccountsTable(props: AccountsTableProps) {
   const {
-    data, loading, empty, runtimeByAccount, runtimeState, groupColors, providerFilter, quotaKind, showOnDemand,
+    data, loading, empty, runtimeByAccount, runtimeState, groupColors, providerFilter = 'all', quotaKind, showOnDemand,
     loggedCreditsByAccount, windowCosts, busyId, onToggleDisabled, onEdit, onDelete,
-    onReset, onRefresh, onViewModels, onEditOnDemand, onTestChat, onResetCredit,
+    onReset, onRefresh, onViewModels, onEditOnDemand, onUseResetCard, onTestChat, onResetCredit, onReauth,
+    onUpdateGooglePlan, onResetGooglePlan, onBindGooglePlan,
   } = props
   const { t } = useI18n()
   const desktop = useMediaQuery('(min-width: 768px)')
+  const showResetCards = (data ?? []).some((r) => r.provider === 'claude-dario')
   const rows = data ?? []
   const runtimeFor = (row: AccountRow) => runtimeByAccount.get(row.account_id)
   const poolNames = collectMobilePoolNames(rows, runtimeByAccount)
@@ -60,6 +68,7 @@ export function AccountsTable(props: AccountsTableProps) {
     { id: 'provider', label: labels.provider }, { id: 'status', label: labels.status },
     { id: 'quota', label: quotaKind === 'windows' ? t('table.quotaWindows') : quotaKind === 'credits' ? t('table.credits') : t('table.quota'), right: true },
     ...(showOnDemand ? [{ id: 'ondemand', label: t('table.onDemand'), right: true }] : []),
+    ...(showResetCards ? [{ id: 'resetCards', label: t('table.resetCards'), right: true }] : []),
     { id: 'concurrency', label: labels.concurrency, right: true }, { id: 'rpm', label: labels.rpm, right: true },
     { id: 'queue', label: t('table.queue'), right: true }, { id: 'priority', label: t('table.priority'), right: true },
     { id: 'failures', label: t('table.failures'), right: true }, { id: 'totals', label: t('table.totalSuccessFail'), right: true },
@@ -69,14 +78,22 @@ export function AccountsTable(props: AccountsTableProps) {
   const mobileActions = (row: AccountRow): ResponsiveAction[] => {
     const runtime = runtimeFor(row)
     const busy = busyId === row.account_id
+    const agyLaneInactive = isAgyLaneInactive(row, runtime)
     const actions: ResponsiveAction[] = []
-    if (['kiro', 'cursor', 'agy'].includes(row.provider)) actions.push({ id: 'models', label: t('accounts.action.viewModels'), onSelect: () => onViewModels(row), disabled: busy })
+    if (['kiro', 'cursor', 'agy', 'google-plan'].includes(row.provider)) actions.push({ id: 'models', label: t('accounts.action.viewModels'), onSelect: () => onViewModels(row), disabled: busy })
+    if (row.provider === 'google-plan') actions.push({ id: 'reauth', label: t('accounts.action.reauth'), onSelect: () => onReauth?.(row), disabled: busy })
     if (row.provider === 'cursor') actions.push({ id: 'ondemand', label: t('table.onDemand'), onSelect: () => onEditOnDemand(row), disabled: busy })
-    actions.push({ id: 'testchat', label: t('accounts.testChat.title'), onSelect: () => onTestChat(row), disabled: busy })
+    if (!agyLaneInactive) {
+      actions.push({ id: 'testchat', label: t('accounts.testChat.title'), onSelect: () => onTestChat(row), disabled: busy })
+    }
     const credits = runtime?.online ? (runtime.status.quota?.reset_credits ?? 0) : 0
-    if (credits > 0) actions.push({ id: 'resetcredit', label: t('accounts.resetCredit.action', { n: credits }), onSelect: () => onResetCredit(row), disabled: busy })
+    if (credits > 0 || pendingRedeemIdOf(row.account_id) !== undefined) {
+      actions.push({ id: 'resetcredit', label: t('accounts.resetCredit.action', { n: credits }), onSelect: () => onResetCredit(row), disabled: busy })
+    }
+    if (!agyLaneInactive) {
+      actions.push({ id: 'refresh', label: t('accounts.action.refresh'), onSelect: () => onRefresh(row.account_id), disabled: busy })
+    }
     actions.push(
-      { id: 'refresh', label: t('accounts.action.refresh'), onSelect: () => onRefresh(row.account_id), disabled: busy },
       { id: 'toggle', label: row.disabled ? t('accounts.action.enable') : t('accounts.action.disable'), onSelect: () => onToggleDisabled(row), disabled: busy },
       { id: 'edit', label: t('accounts.action.edit'), onSelect: () => onEdit(row), disabled: busy },
       { id: 'delete', label: t('accounts.action.delete'), onSelect: () => onDelete(row.account_id), disabled: busy, destructive: true, confirmLabel: t('accounts.delete.hint') },
@@ -103,16 +120,23 @@ export function AccountsTable(props: AccountsTableProps) {
           providerFilter={providerFilter}
           actions={mobileActions(row)}
           poolNames={poolNames}
+          windowCosts={windowCosts}
+          busy={busyId === row.account_id}
+          onUpdateGooglePlan={onUpdateGooglePlan}
+          onResetGooglePlan={onResetGooglePlan}
+          onBindGooglePlan={onBindGooglePlan}
         />
       )}
       desktopRows={rows.map((row) => (
         <AccountTableRow key={row.account_id} row={row} runtime={runtimeFor(row)} runtimeState={runtimeState}
-          groupColors={groupColors} quotaKind={quotaKind} showOnDemand={showOnDemand}
+          groupColors={groupColors} quotaKind={quotaKind} showOnDemand={showOnDemand} showResetCards={showResetCards}
           loggedCredits={loggedCreditsByAccount === undefined || row.provider !== 'kiro' ? undefined : (loggedCreditsByAccount.get(row.account_id) ?? 0)}
           windowCosts={windowCosts} busy={busyId === row.account_id} onToggleDisabled={onToggleDisabled}
           onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh}
-          onViewModels={onViewModels} onEditOnDemand={onEditOnDemand}
-          onTestChat={onTestChat} onResetCredit={onResetCredit} />
+          onViewModels={onViewModels} onEditOnDemand={onEditOnDemand} onUseResetCard={onUseResetCard}
+          onTestChat={onTestChat} onResetCredit={onResetCredit} onReauth={onReauth}
+          colSpan={desktopColumns.length} onUpdateGooglePlan={onUpdateGooglePlan}
+          onResetGooglePlan={onResetGooglePlan} onBindGooglePlan={onBindGooglePlan} />
       ))}
     />
   )

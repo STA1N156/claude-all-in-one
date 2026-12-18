@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import App from '@/App'
+import { isUnauthorizedError } from '@/lib/api'
 import { I18nProvider } from '@/lib/i18n'
 
 import './styles/globals.css'
@@ -10,7 +11,7 @@ import './styles/globals.css'
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: 1,
+      retry: (failureCount, error) => !isUnauthorizedError(error) && failureCount < 1,
       refetchOnWindowFocus: false,
       staleTime: 30_000,
     },

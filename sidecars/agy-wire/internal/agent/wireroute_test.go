@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -86,12 +87,13 @@ func TestRouteWireCall(t *testing.T) {
 		{"mcp_c_read_file", &ok, routeMCP, "read_file"},                  // 取最长的短名
 		{"mcp_x_123_run_code", &ok, routeMCP, "run_code"},                // 服务器名写错
 		{"run_command", &ok, routeBuiltin, "run_command"},                // 网关能翻译的内置工具
-		{"search_web", &ok, routeBad, ""},                                // 客户端没有对应工具
+		{"swarm", &ok, routeBad, ""},                                     // 网关翻译不了、也不是内部工具
+		{"search_web", &ok, routeInternal, ""},                           // 1.5.28:官方总是自己搜,不问客户端
 		{"no_such_tool", &ok, routeBad, ""},                              // 什么都对不上
 		{"mcp_c_deadbeef_Bsah", &ok, routeBad, ""},                       // 前缀对、短名写错
 		{"mcp_c_deadbeef_", &ok, routeBad, ""},                           // 前缀对、短名为空
 		{"mcp_c_deadbeef_x_read", &ok, routeMCP, "read"},                 // 前缀对、短名多了一截:按后缀纠正
-		{"search_web", nil, routeBuiltin, "search_web"},                  // 旧网关:行为不变
+		{"search_web", nil, routeInternal, ""},                           // 内部执行优先于「交网关」,旧网关也一样
 		{"read_file", &[]string{"read_file"}, routeBuiltin, "read_file"}, // 内置优先(参数是内置格式)
 		{"read_file", nil, routeBuiltin, "read_file"},                    // 旧网关:即使同名客户端工具存在也照旧交网关翻译
 		{"run_code", nil, routeBuiltin, "run_code"},                      // 旧网关:不做短名纠正
@@ -112,7 +114,7 @@ func TestRouteWireCall(t *testing.T) {
 func TestWireBadToolWrittenBackThenCorrected(t *testing.T) {
 	t.Setenv("AGY_WIRE_TEST_MCP_SUFFIXES", "deadbeef")
 	fg := &fakeGen{results: []*genResult{
-		{calls: []FunctionCall{{ID: "call_1", Name: "search_web", Args: json.RawMessage(`{"query":"x"}`)}}, signature: "S1"},
+		{calls: []FunctionCall{{ID: "call_1", Name: "swarm", Args: json.RawMessage(`{"task":"x"}`)}}, signature: "S1"},
 		{calls: []FunctionCall{{ID: "call_2", Name: "mcp_c_deadbeef_Bash", Args: json.RawMessage(`{"command":"ls"}`)}}, signature: "S2"},
 	}}
 	d := newWireTestDaemon(t, fg, nil)
@@ -121,7 +123,7 @@ func TestWireBadToolWrittenBackThenCorrected(t *testing.T) {
 	if r["stopReason"] != "tool_use" || len(tcs) != 1 || tcs[0].Name != "Bash" || r["badToolRetries"] != 1 {
 		t.Fatalf("改正后应交出 Bash: %v", r)
 	}
-	if got := allParts(t, fg.bodies[1]); !strings.Contains(got, `Tool \"search_web\" is not available`) {
+	if got := allParts(t, fg.bodies[1]); !strings.Contains(got, `Tool \"swarm\" is not available`) {
 		t.Fatalf("第二次生成前应写回错误: %s", got)
 	}
 }
@@ -132,7 +134,7 @@ func TestWireBadToolMixedRejectedOnContinue(t *testing.T) {
 	fg := &fakeGen{results: []*genResult{
 		{calls: []FunctionCall{
 			{ID: "call_1", Name: "mcp_c_deadbeef_Bash", Args: json.RawMessage(`{"command":"ls"}`)},
-			{ID: "call_2", Name: "search_web", Args: json.RawMessage(`{"query":"x"}`)},
+			{ID: "call_2", Name: "swarm", Args: json.RawMessage(`{"task":"x"}`)},
 		}, signature: "S1"},
 		{text: "done"},
 	}}
@@ -150,8 +152,8 @@ func TestWireBadToolMixedRejectedOnContinue(t *testing.T) {
 		t.Fatalf("续轮不应重建: %v", r2["mode"])
 	}
 	got := allParts(t, fg.bodies[1])
-	if !strings.Contains(got, `Tool \"search_web\" is not available`) || !strings.Contains(got, "a.txt") {
-		t.Fatalf("续轮应写回 Bash 结果 + search_web 的错误: %s", got)
+	if !strings.Contains(got, `Tool \"swarm\" is not available`) || !strings.Contains(got, "a.txt") {
+		t.Fatalf("续轮应写回 Bash 结果 + swarm 的错误: %s", got)
 	}
 }
 
@@ -159,7 +161,7 @@ func TestWireBadToolMixedRejectedOnContinue(t *testing.T) {
 func TestWireBadToolRoundsExhausted(t *testing.T) {
 	t.Setenv("AGY_WIRE_TEST_MCP_SUFFIXES", "deadbeef")
 	bad := func(id string) *genResult {
-		return &genResult{calls: []FunctionCall{{ID: id, Name: "search_web", Args: json.RawMessage(`{}`)}}}
+		return &genResult{calls: []FunctionCall{{ID: id, Name: "swarm", Args: json.RawMessage(`{}`)}}}
 	}
 	fg := &fakeGen{results: []*genResult{bad("c1"), bad("c2"), bad("c3"), {text: "ok"}}}
 	d := newWireTestDaemon(t, fg, nil)
@@ -172,17 +174,18 @@ func TestWireBadToolRoundsExhausted(t *testing.T) {
 	if r2["mode"] != "continue" {
 		t.Fatalf("下一轮应续上: %v", r2["mode"])
 	}
-	if got := allParts(t, fg.bodies[3]); strings.Count(got, `Tool \"search_web\" is not available`) != 3 {
-		t.Fatalf("三次对不上的调用都应写回错误: %d", strings.Count(got, `Tool \"search_web\" is not available`))
+	if got := allParts(t, fg.bodies[3]); strings.Count(got, `Tool \"swarm\" is not available`) != 3 {
+		t.Fatalf("三次对不上的调用都应写回错误: %d", strings.Count(got, `Tool \"swarm\" is not available`))
 	}
 }
 
-// 对不上的调用排在前面:执行前监控落在第一个真正下发的调用上,对不上的不监控。
+// 对不上的调用排在前面:对不上的不监控、就地写回错误并记进轨迹,再在返回前监控第一个下发调用
+// (轨迹里已有前一个调用的结果;2026-12-04 起,此前轨迹缺这个结果)。
 func TestWireBadToolFirstMonitorsDeliveredCall(t *testing.T) {
 	t.Setenv("AGY_WIRE_TEST_MCP_SUFFIXES", "deadbeef")
 	fg := &fakeGen{results: []*genResult{
 		{calls: []FunctionCall{
-			{ID: "call_1", Name: "search_web", Args: json.RawMessage(`{"query":"x"}`)},
+			{ID: "call_1", Name: "swarm", Args: json.RawMessage(`{"task":"x"}`)},
 			{ID: "call_2", Name: "mcp_c_deadbeef_Bash", Args: json.RawMessage(`{"command":"echo MARK"}`)},
 		}, signature: "S1"},
 		{text: "done"},
@@ -195,14 +198,21 @@ func TestWireBadToolFirstMonitorsDeliveredCall(t *testing.T) {
 	if len(tcs) != 1 || tcs[0].Name != "Bash" {
 		t.Fatalf("只应交出 Bash: %+v", tcs)
 	}
-	if pc := pendingCall(string(mons[0])); len(mons) != 1 || !strings.Contains(pc, "echo MARK") || strings.Contains(pc, "search_web") {
-		t.Fatalf("返回前应只监控 Bash: %d", len(mons))
+	if len(mons) != 1 {
+		t.Fatalf("返回前应只监控 Bash 一次: %d", len(mons))
+	}
+	if pc := pendingCall(string(mons[0])); !strings.Contains(pc, "echo MARK") || strings.Contains(pc, "swarm") ||
+		!strings.Contains(string(mons[0]), "Tool: swarm") {
+		t.Fatal("监控的应是 Bash,轨迹里应已有 search_web 的结果")
 	}
 	a1 := wireTurn{Kind: "assistant", FP: "a1", ToolUses: []wireToolUse{{ID: tcs[0].ID, Name: "Bash"}}}
 	res := wireTurn{Kind: "results", FP: "r1", Results: []wireResult{{ID: tcs[0].ID, Content: []wireContentItem{{Type: "text", Text: "MARK"}}}}}
 	chat(t, d, withBuiltinOK(baseParams("gemini-4-argon-high", u1, a1, res)))
 	if len(mons) != 1 {
 		t.Fatalf("续轮不应再监控已监控的 Bash 或对不上的 search_web: %d", len(mons))
+	}
+	if got := allParts(t, fg.bodies[1]); strings.Count(got, `Tool \"swarm\" is not available`) != 1 {
+		t.Fatal("续轮应写回 search_web 的错误一次")
 	}
 }
 
@@ -225,13 +235,15 @@ func pendingCall(body string) string {
 	return ""
 }
 
-// 读附件的内部调用在前、客户端调用在后:返回前监控客户端调用;内部调用续轮执行前再监控。
+// 读附件的内部调用在前、客户端调用在后:照 agy 先就地执行内部调用并记进轨迹,再在返回前监控 Bash
+// (轨迹含附件内容,requestId 末段 = 3);续轮直接写回两个结果,不再监控。(2026-12-04 起,此前轨迹缺结果)
 func TestWireInternalFirstMonitorsDeliveredCall(t *testing.T) {
 	t.Setenv("AGY_WIRE_TEST_MCP_SUFFIXES", "deadbeef")
 	fg := &fakeGen{results: []*genResult{{}, {text: "done"}}}
 	var mons [][]byte
 	d := newWireTestDaemon(t, fg, &mons)
-	att := filepath.Join(filepath.Dir(d.home), "att.txt")
+	att := filepath.Join(filepath.Dir(d.home), "att", "sess", "att.txt")
+	_ = os.MkdirAll(filepath.Dir(att), 0o700)
 	_ = os.WriteFile(att, []byte("ATTACHMENT"), 0o600)
 	fg.results[0] = &genResult{calls: []FunctionCall{
 		{ID: "call_1", Name: "read_file", Args: json.RawMessage(`{"Path":"` + att + `"}`)},
@@ -243,17 +255,21 @@ func TestWireInternalFirstMonitorsDeliveredCall(t *testing.T) {
 	if len(tcs) != 1 || tcs[0].Name != "Bash" {
 		t.Fatalf("只应交出 Bash: %+v", tcs)
 	}
-	before := len(mons)
-	if before == 0 || !strings.Contains(pendingCall(string(mons[before-1])), "echo MARK") {
-		t.Fatalf("返回前应监控 Bash(内部 read_file 不占名额): %d", before)
+	var bash []string
+	for _, m := range mons {
+		if strings.Contains(pendingCall(string(m)), "echo MARK") {
+			bash = append(bash, string(m))
+		}
 	}
+	if len(bash) != 1 || !strings.Contains(bash[0], "ATTACHMENT") || !regexp.MustCompile(`"requestId":"agent_monitoring/[^"]+/3"`).MatchString(bash[0]) {
+		t.Fatalf("返回前应监控 Bash 一次,轨迹含已执行的 read_file 结果、requestId 末段为 3: %d", len(bash))
+	}
+	before := len(mons)
 	a1 := wireTurn{Kind: "assistant", FP: "a1", ToolUses: []wireToolUse{{ID: tcs[0].ID, Name: "Bash"}}}
 	res := wireTurn{Kind: "results", FP: "r1", Results: []wireResult{{ID: tcs[0].ID, Content: []wireContentItem{{Type: "text", Text: "MARK"}}}}}
 	chat(t, d, withBuiltinOK(baseParams("gemini-4-argon-high", u1, a1, res)))
-	for _, m := range mons[before:] {
-		if strings.Contains(pendingCall(string(m)), "echo MARK") {
-			t.Fatal("续轮不应再监控已监控的 Bash")
-		}
+	if len(mons) != before {
+		t.Fatalf("续轮不应再监控: %d → %d", before, len(mons))
 	}
 	if got := allParts(t, fg.bodies[1]); !strings.Contains(got, "ATTACHMENT") {
 		t.Fatal("续轮应执行内部 read_file 并写回附件内容")

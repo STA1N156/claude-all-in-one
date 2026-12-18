@@ -26,8 +26,9 @@ const (
 
 type wireCallRoute struct {
 	kind   wireRouteKind
-	name   string // 交给网关的名字(MCP 短名 / 内置工具名)
-	reject string // routeBad 时写回给模型的错误说明
+	name   string          // 交给网关的名字(MCP 短名 / 内置工具名)
+	args   json.RawMessage // 非空时覆盖 fc.Args
+	reject string          // routeBad 时写回给模型的错误说明
 }
 
 // routeWireCall 判定一个调用的去向。顺序:

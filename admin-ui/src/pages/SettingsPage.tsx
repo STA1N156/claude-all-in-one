@@ -2,7 +2,7 @@ import { Info } from 'lucide-react'
 import { NavLink, Outlet } from 'react-router-dom'
 
 import { useI18n } from '@/lib/i18n'
-import { PROVIDERS } from '@/lib/providers'
+import { STANDALONE_PROVIDERS } from '@/lib/providers'
 import { cn } from '@/lib/utils'
 
 export default function SettingsPage() {
@@ -10,7 +10,7 @@ export default function SettingsPage() {
   const tabs = [
     { to: '/settings/general', label: t('settings.tab.general') },
     { to: '/settings/guard', label: t('settings.tab.guard') },
-    ...PROVIDERS.map((provider) => ({ to: `/settings/providers/${provider.id}`, label: provider.name })),
+    ...STANDALONE_PROVIDERS.map((provider) => ({ to: `/settings/providers/${provider.id}`, label: provider.name })),
     { to: '/settings/workers', label: t('settings.tab.workers') },
   ]
   return (

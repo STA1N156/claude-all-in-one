@@ -81,13 +81,23 @@ describe('全渠道订阅档', () => {
     }))).toBe(tier)
   })
 
-  it('agy、Cursor 读取 plan_tier，规范成大写且保留完整套餐名', () => {
+  it('agy、Cursor、google-plan 读取 plan_tier，规范成大写且保留完整套餐名', () => {
     expect(deriveAccountTier(row('a'), runtime('a', {
       quota: { used: 0, limit: 0, remaining: 0, percent_used: 0, plan_tier: 'ultra' },
     }))).toBe('ULTRA')
     expect(deriveAccountTier(row('c', 'cursor'), runtime('c', {
       quota: { used: 0, limit: 0, remaining: 0, percent_used: 0, plan_tier: 'paid' },
     }))).toBe('PAID')
+    const gpRow = row('gp1', 'google-plan')
+    const gpRuntime = runtime('gp1', {
+      quota: { used: 0, limit: 168, remaining: 168, percent_used: 0, plan_tier: 'Ultra 3P' },
+    })
+    expect(deriveAccountTier(gpRow, gpRuntime)).toBe('ULTRA 3P')
+    expect(matchesTierFilter(gpRow, gpRuntime, 'ULTRA 3P')).toBe(true)
+    expect(matchesTierFilter(gpRow, gpRuntime, 'PRO')).toBe(false)
+    expect(buildTierOptions([gpRow], map([gpRuntime]), 'google-plan')).toEqual([
+      { tier: 'ULTRA 3P', count: 1 },
+    ])
   })
 
   it.each([

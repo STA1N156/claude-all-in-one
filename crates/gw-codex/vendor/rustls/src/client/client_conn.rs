@@ -18,7 +18,7 @@ use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
 use crate::error::Error;
 use crate::kernel::KernelConnection;
 use crate::log::trace;
-use crate::msgs::enums::NamedGroup;
+use crate::msgs::enums::{ExtensionType, NamedGroup};
 use crate::msgs::handshake::ClientExtensionsInput;
 use crate::msgs::persist;
 use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
@@ -294,6 +294,38 @@ pub struct ClientConfig {
     ///
     /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
     pub send_ticket_request: Option<TicketRequest>,
+
+    /// Optional explicit ClientHello wire profile for exact OS-native TLS parity
+    /// (cipher order, extension order, record version, and wire-only extensions).
+    /// When `None`, standard rustls behavior is used unchanged.
+    pub client_hello_profile: Option<ClientHelloProfile>,
+}
+
+/// Wire-level ClientHello layout profile for deterministic OS-native TLS parity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientHelloProfile {
+    /// TLS record layer version for the initial ClientHello record.
+    pub initial_record_version: ProtocolVersion,
+    /// Exact cipher suite list on the wire (does not auto-append SCSV).
+    pub cipher_suites: Vec<CipherSuite>,
+    /// Exact `supported_groups` list on the wire.
+    pub named_groups: Vec<NamedGroup>,
+    /// Exact `signature_algorithms` list on the wire.
+    pub signature_schemes: Vec<SignatureScheme>,
+    /// Fixed extension wire order (disables rustls extension randomization).
+    pub extension_order: Vec<ExtensionType>,
+    /// Omit `supported_versions` (0x002b) when negotiating pure TLS 1.2.
+    pub omit_supported_versions_on_tls12: bool,
+    /// Include `status_request` (0x0005, OCSP).
+    pub include_status_request: bool,
+    /// Include empty `renegotiation_info` (0xff01, `[0x00]`).
+    pub include_renegotiation_info: bool,
+    /// Include empty `encrypt_then_mac` (0x0016).
+    pub include_encrypt_then_mac: bool,
+    /// Include empty `signed_certificate_timestamp` (0x0012).
+    pub include_sct: bool,
+    /// Include empty `session_ticket` (0x0023) on non-resuming handshakes.
+    pub include_empty_session_ticket: bool,
 }
 
 /// Desired session ticket counts for the RFC 9149 `ticket_request` extension.

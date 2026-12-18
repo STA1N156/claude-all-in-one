@@ -91,7 +91,7 @@ impl Thinking {
     /// 🟢 借鉴 static_flow `exposes_anthropic_thinking`(types.rs:79),但口径对齐我方:
     /// - `enabled`:总是暴露(客户端显式要 thinking)。
     /// - `adaptive`:仅当 `display=="summarized"`(客户端要思考摘要)或带 `output_config`
-    ///   (后缀开启思考时会同时带 OutputConfig,代表"要思考")才暴露。
+    ///   (我方 override 给 Opus 默认开 adaptive 时会同时带 OutputConfig,代表"要思考")才暴露。
     /// - 其它:不暴露。
     ///
     /// 解耦动机:`hidden_thinking = is_enabled && !exposes` —— 给上游开思考保智力,
@@ -178,7 +178,7 @@ impl OutputConfig {
 /// (全场最短),而它的加密体反而比 low 大 48%。要看深度就看签名长度和耗时。
 ///
 /// 这个值只在**客户端没说话**时用。显式点了 `max` 的请求照原样上 wire、不降级
-    /// (见 `thinking_policy` 的 `explicit_effort_survives_all_three_api_conversions`)。
+/// (见 `thinking_policy` 的 `client_max_effort_reaches_the_wire_undowngraded`)。
 ///
 /// 注意这是 caio 的**策略默认**,与"客户端给了脏值时回落到该模型 schema 的 `default`"
 /// 是两件事 —— 后者见 `thinking_policy::EffortWish::ModelDefault`。
@@ -300,6 +300,36 @@ pub struct MessagesRequest {
     /// 无人实现），收到时仅记日志、不报错——客户端通常会在本地回退应用同等裁剪。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_management: Option<serde_json::Value>,
+}
+
+/// 会话亲和键用的 [`MessagesRequest`] 影子:字段与校验口径逐一对齐(解析失败与否一致),
+/// 但不复制消息正文 —— 任何 JSON 值都能解成 `serde_json::Value`,故正文只需存在。
+/// 哈希要用的正文由调用方直接从原 `&Value` 读。
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct AffinityProbe {
+    pub model: String,
+    pub max_tokens: i32,
+    pub messages: Vec<MessageRole>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default, deserialize_with = "deserialize_system")]
+    pub system: Option<Vec<SystemMessage>>,
+    pub tools: Option<Vec<Tool>>,
+    pub tool_choice: Option<serde::de::IgnoredAny>,
+    pub thinking: Option<Thinking>,
+    pub output_config: Option<OutputConfig>,
+    pub metadata: Option<Metadata>,
+    #[serde(default)]
+    pub context_management: Option<serde::de::IgnoredAny>,
+}
+
+/// [`Message`] 的影子:只留 role,content 必须存在但不复制。
+#[derive(Debug, Deserialize)]
+pub(crate) struct MessageRole {
+    pub role: String,
+    #[serde(rename = "content")]
+    _content: serde::de::IgnoredAny,
 }
 
 /// 反序列化 system 字段，支持字符串或数组格式

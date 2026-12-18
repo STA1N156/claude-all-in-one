@@ -5,6 +5,7 @@ import {
   collectMobilePoolNames,
   formatMobileQuotaPercent,
   groupMobileQuotaPools,
+  isAuthLifetimeWindow,
   mobileCreditDisplay,
   mobilePoolGridStyle,
   mobileQuotaBarWidth,
@@ -85,6 +86,27 @@ describe('手机额度窗口分池与槽位', () => {
       status: { quota: { windows: [win('New Model 周')] } },
     } as never]])
     expect(collectMobilePoolNames([account], runtime)).toEqual(['New Model'])
+  })
+
+  it('前导 7d 标签（如 google-plan 的「7d 授权寿命」）正确归入周槽，不再退化成 —', () => {
+    expect(splitWindowLabel('7d 授权寿命')).toEqual({ poolName: '授权寿命', slot: 'weekly' })
+    expect(splitWindowLabel('7d: 授权寿命')).toEqual({ poolName: '授权寿命', slot: 'weekly' })
+    expect(splitWindowLabel('7d Fable')).toEqual({ poolName: 'Fable', slot: 'weekly' })
+    expect(splitWindowLabel('5h Burst')).toEqual({ poolName: 'Burst', slot: 'fiveHour' })
+
+    const authWin: QuotaWindow = { label: '7d 授权寿命', percent_used: 43.2, reset_at: 1_800_000_000 }
+    const pools = groupMobileQuotaPools([authWin], 'Ultra 3P')
+    expect(pools).toEqual([{ name: '授权寿命', weekly: authWin }])
+
+    const gp = row('google-plan')
+    const runtime = new Map([[gp.account_id, {
+      online: true,
+      status: { quota: { windows: [authWin] } },
+    } as never]])
+    expect(collectMobilePoolNames([gp], runtime)).toEqual(['授权寿命'])
+    expect(shouldShowMobilePoolHeader('google-plan', [gp])).toBe(true)
+    expect(isAuthLifetimeWindow('google-plan', authWin)).toBe(true)
+    expect(isAuthLifetimeWindow('agy', win('Gemini 周'))).toBe(false)
   })
 })
 

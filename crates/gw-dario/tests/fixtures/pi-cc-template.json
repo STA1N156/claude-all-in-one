@@ -1,0 +1,10 @@
+{
+  "_version": "pi-test",
+  "agent_identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "system_prompt": "Synthetic CC base instructions.",
+  "tools": [
+    {"name": "Read", "description": "Synthetic read tool", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}}},
+    {"name": "Write", "description": "Synthetic write tool", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}}}}
+  ],
+  "body_field_order": ["model", "messages", "system", "tools", "metadata", "max_tokens", "thinking", "context_management", "output_config", "stream"]
+}

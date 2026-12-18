@@ -11,10 +11,8 @@
 //! ⚠️ 本模块只做**纯算术**:`cost_usd` 把传入的四个**已分桶**数量各自乘单价相加,
 //! 自身**不做任何减法/归一**。它对"input 桶"的语义无知——传进来的 input 必须已是
 //! Anthropic 口径的"未命中缓存输入"。
-//! caio 的存储口径与此**不同**:`usage_records.input_tokens` 存的是**总上下文**
-//! (含 cache_read 子集,见 chat.rs 收尾)。因此调用方(`admin/usage.rs::model_cost`)
-//! 必须先 `input - cache_read` 得到未命中输入再传入,否则缓存 token 会被重复计费。
-//! 减法的责任在调用方,不在本模块。
+//! Kiro 的 input 是含缓存的总量,折算前须扣除缓存读取;Dario 的 input 已是
+//! Anthropic 未缓存输入,不能再减缓存。统计查询按账号 provider 分桶后分别折算。
 
 /// 单模型四档单价(USD / 1M tokens)。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,15 +103,42 @@ fn schedule_for(model: &str) -> Option<&'static [PriceStep]> {
     }
 }
 
-/// 模型在 `unix_ts` 时刻的单价;未识别 → `None`。
-pub fn price_at(model: &str, unix_ts: i64) -> Option<ModelPrice> {
-    let steps = schedule_for(model)?;
+/// Dario 原生 Anthropic 价格(USD / 1M tokens,2026-11-10 价表)。
+/// 缓存写入沿用 usage_records 保存的总量,按 5 分钟 TTL 折算。
+pub fn anthropic_price_for(model: &str, long_context: bool) -> Option<ModelPrice> {
+    let lower = model.to_ascii_lowercase();
+    let model = lower.strip_suffix("-thinking").unwrap_or(&lower);
+    let model = match model.rsplit_once('-') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => model,
+    };
+    match model {
+        "claude-fable-5-2" => Some(ModelPrice { input: 8.0, output: 40.0, cache_read: 0.2, cache_creation: 10.0 }),
+        "claude-opus-5-5" => Some(ModelPrice { input: 4.0, output: 20.0, cache_read: 0.2, cache_creation: 5.0 }),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => Some(OPUS[0].price),
+        "claude-sonnet-5-5" => Some(ModelPrice { input: 2.0, output: 10.0, cache_read: 0.1, cache_creation: 2.5 }),
+        "claude-sonnet-5" => Some(ModelPrice { input: 2.0, output: 10.0, cache_read: 0.2, cache_creation: 2.5 }),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" => Some(SONNET[0].price),
+        "claude-haiku-5-5" if long_context => Some(ModelPrice { input: 0.5, output: 2.5, cache_read: 0.05, cache_creation: 0.625 }),
+        "claude-haiku-5-5" => Some(ModelPrice { input: 0.1, output: 0.5, cache_read: 0.01, cache_creation: 0.125 }),
+        "claude-haiku-4-5" => Some(HAIKU[0].price),
+        _ => None,
+    }
+}
+
+fn step_price_at(steps: &[PriceStep], unix_ts: i64) -> Option<ModelPrice> {
     steps
         .iter()
         .take_while(|s| s.from_unix <= unix_ts)
         .last()
         .or_else(|| steps.first())
         .map(|s| s.price)
+}
+
+/// 模型在 `unix_ts` 时刻的单价;未识别 → `None`。
+pub fn price_at(model: &str, unix_ts: i64) -> Option<ModelPrice> {
+    let steps = schedule_for(model)?;
+    step_price_at(steps, unix_ts)
 }
 
 /// 模型**现在**的单价;未识别 → `None`。
@@ -139,6 +164,51 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 请求按记录时间计价；结束时间不包含在内。
+pub fn price_segments(since: i64, until: i64) -> Vec<(i64, i64)> {
+    if until <= since {
+        return Vec::new();
+    }
+    let mut bounds = vec![since];
+    bounds.extend(price_change_points(since, until));
+    bounds.push(until);
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+pub const DEFAULT_CODEX_PRIORITY_MULTIPLIER: f64 = 2.0;
+pub const DEFAULT_CODEX_FLEX_MULTIPLIER: f64 = 0.5;
+
+pub fn codex_price(price: &crate::config::CodexPriceSpec, long_context: bool) -> ModelPrice {
+    codex_price_for_tier(price, long_context, "")
+}
+
+/// 按长上下文与 `service_tier` 计算 Codex 单价：
+/// - `priority` / `fast`：默认 ×2.0（可用 `priority_multiplier` 覆盖）；
+/// - `flex`：默认 ×0.5（可用 `flex_multiplier` 覆盖）；
+/// - 其余（`""` / `default` / 未知）：×1.0。
+pub fn codex_price_for_tier(
+    price: &crate::config::CodexPriceSpec,
+    long_context: bool,
+    service_tier: &str,
+) -> ModelPrice {
+    let base = match (&price.long_context, long_context) {
+        (Some(long), true) => p(long.input, long.output, long.cached_input, 0.0),
+        _ => p(price.input, price.output, price.cached_input, 0.0),
+    };
+    let mult = match service_tier.trim().to_ascii_lowercase().as_str() {
+        "priority" | "fast" => price
+            .priority_multiplier
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or(DEFAULT_CODEX_PRIORITY_MULTIPLIER),
+        "flex" => price
+            .flex_multiplier
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or(DEFAULT_CODEX_FLEX_MULTIPLIER),
+        _ => 1.0,
+    };
+    p(base.input * mult, base.output * mult, base.cache_read * mult, base.cache_creation * mult)
 }
 
 #[cfg(test)]
@@ -201,5 +271,59 @@ mod tests {
             vec![GEMINI_4_PROMO_END, GEMINI_38_FLASH_PROMO_END]
         );
         assert!(price_change_points(GEMINI_4_PROMO_END, GEMINI_4_PROMO_END + 10).is_empty(), "起点本身不算");
+    }
+
+    #[test]
+    fn anthropic_prices_resolve_models_aliases_and_context_tiers() {
+        let opus = anthropic_price_for("Claude-Opus-5-5-thinking", false).unwrap();
+        assert!((opus.cost_usd(2, 100, 100_000, 10_000) - 0.072008).abs() < 1e-9);
+        assert_eq!(anthropic_price_for("claude-sonnet-4-5-20250929-thinking", false).unwrap().input, 3.0);
+        assert_eq!(anthropic_price_for("claude-sonnet-5-5", false).unwrap().cache_read, 0.1);
+        assert_eq!(anthropic_price_for("claude-haiku-5-5", false).unwrap().input, 0.1);
+        assert_eq!(anthropic_price_for("claude-haiku-5-5", true).unwrap().input, 0.5);
+        for model in ["claude-fable-5-2", "Claude-Fable-5-2-thinking"] {
+            for long_context in [false, true] {
+                let fable = anthropic_price_for(model, long_context).unwrap();
+                assert!((fable.cost_usd(1_000_000, 1_000_000, 1_000_000, 1_000_000) - 58.2).abs() < 1e-9);
+                assert_eq!((fable.input, fable.output, fable.cache_read, fable.cache_creation), (8.0, 40.0, 0.2, 10.0));
+            }
+        }
+        assert!(anthropic_price_for("claude-opus-unknown", false).is_none());
+        assert_eq!(price_for("claude-opus-5-5").unwrap().cache_read, 0.5, "Kiro 原有价表不变");
+    }
+
+    #[test]
+    fn codex_price_for_tier_applies_priority_and_flex_multipliers() {
+        let spec = crate::config::CodexPriceSpec {
+            input: 8.0,
+            cached_input: 0.4,
+            output: 40.0,
+            long_context: Some(crate::config::CodexPriceTier {
+                input: 16.0,
+                cached_input: 0.8,
+                output: 60.0,
+            }),
+            priority_multiplier: None,
+            flex_multiplier: None,
+        };
+        assert_eq!(codex_price_for_tier(&spec, false, ""), p(8.0, 40.0, 0.4, 0.0));
+        assert_eq!(codex_price_for_tier(&spec, false, "default"), p(8.0, 40.0, 0.4, 0.0));
+        assert_eq!(codex_price_for_tier(&spec, false, "priority"), p(16.0, 80.0, 0.8, 0.0));
+        assert_eq!(codex_price_for_tier(&spec, true, "priority"), p(32.0, 120.0, 1.6, 0.0));
+        assert_eq!(codex_price_for_tier(&spec, false, "flex"), p(4.0, 20.0, 0.2, 0.0));
+
+        let custom = crate::config::CodexPriceSpec {
+            priority_multiplier: Some(1.5),
+            flex_multiplier: Some(0.75),
+            ..spec
+        };
+        let p_custom = codex_price_for_tier(&custom, false, "priority");
+        assert!((p_custom.input - 12.0).abs() < 1e-12);
+        assert!((p_custom.output - 60.0).abs() < 1e-12);
+        assert!((p_custom.cache_read - 0.6).abs() < 1e-12);
+        let f_custom = codex_price_for_tier(&custom, false, "flex");
+        assert!((f_custom.input - 6.0).abs() < 1e-12);
+        assert!((f_custom.output - 30.0).abs() < 1e-12);
+        assert!((f_custom.cache_read - 0.3).abs() < 1e-12);
     }
 }

@@ -61,10 +61,17 @@ pub struct KiroRequest {
     /// 缓存安全:位于 `conversationState` 之外,不参与前缀。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_mode: Option<String>,
+    /// 1.6.42 `system_field_injection` 抽出的首条系统提示；历史协议恒为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
 }
 
 /// 普通网关流量的代理模式。Kiro 客户端在非 hook/spec/summarization 场景恒取此值。
 pub const DEFAULT_AGENT_MODE: &str = "vibe";
+/// R23 default-v2 路由的 IDE 主对话模式；仅新适配档案使用。
+pub const DEFAULT_V2_AGENT_MODE: &str = "default-v2";
+pub const SUB_AGENT_AGENT_MODE: &str = "general-task-execution";
+pub const SESSION_TITLE_AGENT_MODE: &str = "session-title";
 
 #[cfg(test)]
 mod tests {
@@ -77,8 +84,9 @@ mod tests {
         use crate::kiro_types::conversation::{
             ConversationState, CurrentMessage, UserInputMessage,
         };
-        let cs = ConversationState::new("conv-1")
-            .with_current_message(CurrentMessage::new(UserInputMessage::new("hi", "claude-opus-5")));
+        let cs = ConversationState::new("conv-1").with_current_message(CurrentMessage::new(
+            UserInputMessage::new("hi", "claude-opus-5"),
+        ));
         let req = KiroRequest {
             conversation_state: cs,
             profile_arn: Some("arn:x".into()),
@@ -86,11 +94,18 @@ mod tests {
                 serde_json::json!({"output_config":{"effort":"xhigh"}}),
             ),
             agent_mode: Some(DEFAULT_AGENT_MODE.to_string()),
+            system_prompt: None,
         };
         let s = serde_json::to_string(&req).unwrap();
         // 必发的顶层字段
-        assert!(s.contains(r#""agentMode":"vibe""#), "agentMode 必发,实际={s}");
-        assert!(s.contains(r#""additionalModelRequestFields""#), "思考档位字段必发");
+        assert!(
+            s.contains(r#""agentMode":"vibe""#),
+            "agentMode 必发,实际={s}"
+        );
+        assert!(
+            s.contains(r#""additionalModelRequestFields""#),
+            "思考档位字段必发"
+        );
         assert!(s.contains(r#""profileArn""#));
         // **不得**多发的字段 —— 真客户端普通消息压根没有它
         assert!(
@@ -102,7 +117,10 @@ mod tests {
         m.user_input_message_context.tool_results =
             vec![crate::kiro_types::tool::ToolResult::success("tu-1", "ok")];
         let s2 = serde_json::to_string(&m).unwrap();
-        assert!(s2.contains("userInputMessageContext"), "有工具结果时必须发出,实际={s2}");
+        assert!(
+            s2.contains("userInputMessageContext"),
+            "有工具结果时必须发出,实际={s2}"
+        );
     }
 
     /// legacy 形态(0.12.155 时代)的顶层字段:无 agentMode、无
@@ -114,16 +132,21 @@ mod tests {
         use crate::kiro_types::conversation::{
             ConversationState, CurrentMessage, UserInputMessage,
         };
-        let cs = ConversationState::new("conv-1")
-            .with_current_message(CurrentMessage::new(UserInputMessage::new("hi", "claude-opus-5")));
+        let cs = ConversationState::new("conv-1").with_current_message(CurrentMessage::new(
+            UserInputMessage::new("hi", "claude-opus-5"),
+        ));
         let req = KiroRequest {
             conversation_state: cs,
             profile_arn: Some("arn:x".into()),
             additional_model_request_fields: None,
             agent_mode: None,
+            system_prompt: None,
         };
         let s = serde_json::to_string(&req).unwrap();
-        assert!(!s.contains("agentMode"), "legacy 形态不发 agentMode,实际={s}");
+        assert!(
+            !s.contains("agentMode"),
+            "legacy 形态不发 agentMode,实际={s}"
+        );
         assert!(
             !s.contains("additionalModelRequestFields"),
             "legacy 形态不发结构化思考字段,实际={s}"

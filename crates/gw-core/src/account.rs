@@ -7,10 +7,146 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// 认证链及其注册上下文必须一起比较；普通运行时字段独立处理。
+/// 挂载在 AGY 账号 extra 中的 Google Plan (3P) 凭据与配置键前缀。
+pub const GOOGLE_PLAN_EXTRA_PREFIX: &str = "google_plan_";
+
+/// Google Plan (3P) 绑定修订号键：每次绑定、续签、3P 导入合并或解绑时单调推进，
+/// 用于阻断在解绑/并发更新之前发起的旧 OAuth 会话反写复活旧凭据。
+/// 解绑时故意保留并推进该键（不放入 `GOOGLE_PLAN_ALL_EXTRA_KEYS`）。
+pub const GOOGLE_PLAN_REV_KEY: &str = "google_plan_rev";
+
+/// 短生命周期访问令牌键（常规每小时 AT 刷新时变更，不代表账号换绑或根凭据轮换）。
+/// 用于将 `at_gen`（仅过滤旧 AT 迟到 `TokenInvalid`）与 `root_cred_gen`（隔离额度/冷却与租约有效性）拆开。
+pub const ACCESS_TOKEN_EXTRA_KEYS: &[&str] = &[
+    "access_token",
+    "expires_at",
+];
+
+/// 主通道根凭据与注册上下文键（不含短生命周期 `access_token` / `expires_at`，7 项）；
+/// 变更代表刷新令牌、设备密钥或客户端凭据等根级身份变化，应推进 `root_cred_gen`。
+pub const ROOT_CREDENTIAL_EXTRA_KEYS: &[&str] = &[
+    "refresh_token",
+    "client_id",
+    "client_secret",
+    "auth_region",
+    "auth_method",
+    "dpop_key",
+    "auth_issued_at",
+];
+
+/// 宿主/主通道的认证链及其注册上下文键（`ROOT_CREDENTIAL_EXTRA_KEYS ∪ ACCESS_TOKEN_EXTRA_KEYS`，9 项）；
+/// 与 3P 凭据链严格隔离。
+pub const PRIMARY_CREDENTIAL_EXTRA_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "expires_at",
+    "client_id",
+    "client_secret",
+    "auth_region",
+    "auth_method",
+    "dpop_key",
+    "auth_issued_at",
+];
+
+/// 挂载在 AGY 账号 extra 中的 Google Plan (3P) 短生命周期访问令牌键（2 项）。
+pub const GOOGLE_PLAN_ACCESS_TOKEN_EXTRA_KEYS: &[&str] = &[
+    "google_plan_access_token",
+    "google_plan_expires_at",
+];
+
+/// 挂载在 AGY 账号 extra 中的 Google Plan (3P) 根凭据键（不含短生命周期 AT，3 项）。
+pub const GOOGLE_PLAN_ROOT_CREDENTIAL_EXTRA_KEYS: &[&str] = &[
+    "google_plan_refresh_token",
+    "google_plan_dpop_key",
+    "google_plan_auth_issued_at",
+];
+
+/// 挂载在 AGY 账号 extra 中的 Google Plan (3P) 认证链键（`google_plan_*` 前缀，5 项）。
+pub const GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS: &[&str] = &[
+    "google_plan_refresh_token",
+    "google_plan_access_token",
+    "google_plan_expires_at",
+    "google_plan_dpop_key",
+    "google_plan_auth_issued_at",
+];
+
+/// 是否为主通道短生命周期访问令牌键（`access_token` / `expires_at`）。
+pub fn is_access_token_extra_key(key: &str) -> bool {
+    ACCESS_TOKEN_EXTRA_KEYS.contains(&key)
+}
+
+/// 是否为主通道根凭据/注册上下文键（不含 `access_token` / `expires_at`）。
+pub fn is_root_credential_extra_key(key: &str) -> bool {
+    ROOT_CREDENTIAL_EXTRA_KEYS.contains(&key)
+}
+
+/// 是否为主通道任一认证链键（`ROOT_CREDENTIAL_EXTRA_KEYS ∪ ACCESS_TOKEN_EXTRA_KEYS`）。
+pub fn is_primary_credential_extra_key(key: &str) -> bool {
+    PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&key)
+}
+
+/// 将缺失键与 `Value::Null` 视为等价空值，避免 `Value::Null` 语义不一致误触发凭据变更判定。
+fn extra_non_null<'a>(
+    map: &'a BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    map.get(key).filter(|v| !v.is_null())
+}
+
+/// 比较两份 `extra` 的根凭据键（[`ROOT_CREDENTIAL_EXTRA_KEYS`]）是否发生变化（忽略短生命周期 AT）。
+pub fn root_credentials_differ(
+    a: &BTreeMap<String, serde_json::Value>,
+    b: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    ROOT_CREDENTIAL_EXTRA_KEYS
+        .iter()
+        .any(|k| extra_non_null(a, k) != extra_non_null(b, k))
+}
+
+/// 比较两份 `extra` 的短生命周期访问令牌键（[`ACCESS_TOKEN_EXTRA_KEYS`]）是否发生变化。
+pub fn access_token_differs(
+    a: &BTreeMap<String, serde_json::Value>,
+    b: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    ACCESS_TOKEN_EXTRA_KEYS
+        .iter()
+        .any(|k| extra_non_null(a, k) != extra_non_null(b, k))
+}
+
+/// 认证链及其注册上下文全部键（主通道 + Google Plan 3P 并集）；普通运行时字段独立处理。
 pub const CREDENTIAL_EXTRA_KEYS: &[&str] = &[
     "access_token", "refresh_token", "expires_at", "client_id", "client_secret",
-    "auth_region", "auth_method",
+    "auth_region", "auth_method", "dpop_key", "auth_issued_at",
+    "google_plan_refresh_token", "google_plan_access_token", "google_plan_expires_at",
+    "google_plan_dpop_key", "google_plan_auth_issued_at",
+];
+
+/// 解绑 Google Plan (3P) 时需要从账号 extra 中原子移除的全部键。
+pub const GOOGLE_PLAN_ALL_EXTRA_KEYS: &[&str] = &[
+    "google_plan_refresh_token",
+    "google_plan_dpop_key",
+    "google_plan_access_token",
+    "google_plan_expires_at",
+    "google_plan_auth_issued_at",
+    "google_plan_client_profile",
+    "google_plan_email",
+    "google_plan_sub",
+    "google_plan_enabled",
+    "google_plan_priority",
+    "google_plan_proxy",
+    "google_plan_egress_lease_id",
+    "google_plan_egress_proxy_id",
+    "google_plan_egress_geo",
+];
+
+/// 由服务端 `gw-egress` 集成独占维护的账号 `extra` 字段，严禁外部管理面请求直接伪造或篡改。
+pub const SERVER_MANAGED_EGRESS_EXTRA_KEYS: &[&str] = &[
+    "egress_lease_id",
+    "egress_proxy_id",
+    "egress_geo",
+    "google_plan_egress_lease_id",
+    "google_plan_egress_proxy_id",
+    "google_plan_egress_geo",
 ];
 
 /// 待写字段的比较基准与目标值。None 表示字段缺失，不等同于 JSON null。
@@ -95,7 +231,7 @@ pub struct Account {
     /// 是否禁用。
     #[serde(default)]
     pub disabled: bool,
-    /// 建档时刻(Unix 秒,来自 accounts.created_at;对 新导入的账号≈上游激活时间)。
+    /// 建档时刻(Unix 秒,来自 accounts.created_at;对 restock 补货号≈上游激活时间)。
     /// 低优先新号暖机按它算号龄。**0 = 未知**(accounts.yaml 降级加载/手工构造):
     /// 未知号龄按「已毕业」处理、不暖机 —— fail-open 到引入暖机前的既有行为,
     /// 绝不因元数据缺失把老号误判成新号限流。
@@ -173,6 +309,223 @@ fn allowlist_pattern_matches(pat: &str, model: &str) -> bool {
         }
         None => pat.eq_ignore_ascii_case(model),
     }
+}
+
+/// 账号级第三方通道（Google Plan / 3P）额度优先级策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThirdPartyPriority {
+    Inherit,
+    ThirdPartyFirst,
+    AgyFirst,
+}
+
+/// 全局第三方通道（Google Plan / 3P）默认额度优先级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalThirdPartyPriority {
+    ThirdPartyFirst,
+    AgyFirst,
+}
+
+impl GlobalThirdPartyPriority {
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "third_party_first" => Ok(Self::ThirdPartyFirst),
+            "agy_first" => Ok(Self::AgyFirst),
+            _ => Err("agy_third_party_priority 只能是 third_party_first 或 agy_first"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPartyFirst => "third_party_first",
+            Self::AgyFirst => "agy_first",
+        }
+    }
+}
+
+impl ThirdPartyPriority {
+    pub fn from_account(account: &Account) -> Self {
+        account
+            .extra_str("google_plan_priority")
+            .and_then(|s| Self::parse(s).ok())
+            .unwrap_or(Self::Inherit)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::ThirdPartyFirst => "third_party_first",
+            Self::AgyFirst => "agy_first",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "inherit" => Ok(Self::Inherit),
+            "third_party_first" => Ok(Self::ThirdPartyFirst),
+            "agy_first" => Ok(Self::AgyFirst),
+            _ => Err("google_plan_priority 只能是 inherit、third_party_first 或 agy_first"),
+        }
+    }
+
+    pub fn resolve(self, global: GlobalThirdPartyPriority) -> GlobalThirdPartyPriority {
+        match self {
+            Self::Inherit => global,
+            Self::ThirdPartyFirst => GlobalThirdPartyPriority::ThirdPartyFirst,
+            Self::AgyFirst => GlobalThirdPartyPriority::AgyFirst,
+        }
+    }
+}
+
+/// AGY 主通道是否已关闭（显式置 `agy_disabled=true`，或缺少 AGY `refresh_token`）。
+pub fn is_agy_channel_disabled(account: &Account) -> bool {
+    account
+        .extra
+        .get("agy_disabled")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || account
+            .extra_str("refresh_token")
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+}
+
+/// 账号是否已绑定 Google Plan (3P) 凭据（`google_plan_refresh_token` 与 `google_plan_dpop_key` 均非空）。
+pub fn has_google_plan_binding(account: &Account) -> bool {
+    let rt_ok = account
+        .extra_str("google_plan_refresh_token")
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let dpop_ok = account
+        .extra_str("google_plan_dpop_key")
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    rt_ok && dpop_ok
+}
+
+/// 账号的 Google Plan (3P) 通道是否启用（缺省 `true`）。
+pub fn is_google_plan_enabled(account: &Account) -> bool {
+    account
+        .extra
+        .get("google_plan_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// 校验并解析 AGY 宿主账号 3P 通道出口代理（admin 写侧校验、store 事务与 worker 投影共用同一口径）：
+/// - `agy_channel_disabled == true`（显式关闭 AGY 或无 AGY `refresh_token` 的纯 3P 号）：
+///   仅单轨生效，允许独立 `google_plan_proxy`（优先于 `host_proxy`）；
+/// - `agy_channel_disabled == false`（同 Google 账号双轨同时启用）：
+///   禁止 `google_plan_proxy` 偏离 `host_proxy`（避免同号双 IP 分裂触发风控），偏离则返回 `Err`。
+pub fn validate_google_plan_proxy_alignment<'a>(
+    agy_channel_disabled: bool,
+    host_proxy: Option<&'a str>,
+    gp_proxy: Option<&'a str>,
+) -> Result<Option<&'a str>, &'static str> {
+    let host = host_proxy.map(str::trim).filter(|s| !s.is_empty());
+    let gp = gp_proxy.map(str::trim).filter(|s| !s.is_empty());
+    if agy_channel_disabled {
+        return Ok(gp.or(host));
+    }
+    if gp.is_some() && gp != host {
+        return Err("AGY 主通道未关闭时，google_plan_proxy 不得偏离宿主 proxy（避免同号双 IP 分裂）；请先置 agy_disabled=true 或保持与宿主 proxy 一致");
+    }
+    Ok(host)
+}
+
+/// 判定宿主 AGY 账号的 3P 独立代理是否与活跃 AGY 主通道发生双 IP 分裂。
+pub fn has_google_plan_proxy_mismatch(account: &Account) -> bool {
+    validate_google_plan_proxy_alignment(
+        is_agy_channel_disabled(account),
+        account.extra_str("proxy"),
+        account.extra_str("google_plan_proxy"),
+    )
+    .is_err()
+}
+
+/// 解析宿主 AGY 账号在 3P (`google-plan`) 通道上的有效出口代理：
+/// - `is_agy_channel_disabled(account) == true`：`google_plan_proxy` 优先，回落宿主 `proxy`；
+/// - `is_agy_channel_disabled(account) == false`：**强制对齐宿主 `proxy`**，绝不静默放行双 IP 分裂。
+pub fn effective_google_plan_proxy(account: &Account) -> Option<&str> {
+    let host_proxy = account
+        .extra_str("proxy")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if is_agy_channel_disabled(account) {
+        account
+            .extra_str("google_plan_proxy")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(host_proxy)
+    } else {
+        host_proxy
+    }
+}
+
+/// 将宿主（通常为 `agy`）账号投影为可供 `GooglePlanProvider` 直接消费的虚拟 `google-plan` 账号。
+///
+/// 出口代理遵循 [`effective_google_plan_proxy`]：当宿主 AGY 主通道启用（`is_agy_channel_disabled == false`）时，
+/// 强制与宿主 `proxy` 对齐并在检测到 `google_plan_proxy` 偏离时记 warn，防止同一 Google 账号双轨双 IP 分裂。
+pub fn project_google_plan_account(parent: &Account) -> Option<Account> {
+    if !has_google_plan_binding(parent) {
+        return None;
+    }
+
+    let mut extra = BTreeMap::new();
+    const MAPPED_KEYS: &[(&str, &str)] = &[
+        ("google_plan_refresh_token", "refresh_token"),
+        ("google_plan_dpop_key", "dpop_key"),
+        ("google_plan_access_token", "access_token"),
+        ("google_plan_expires_at", "expires_at"),
+        ("google_plan_auth_issued_at", "auth_issued_at"),
+        ("google_plan_client_profile", "client_profile"),
+        ("google_plan_email", "email"),
+        ("google_plan_sub", "sub"),
+    ];
+    for &(src, dst) in MAPPED_KEYS {
+        if let Some(val) = parent.extra.get(src) {
+            if !val.is_null() {
+                extra.insert(dst.to_string(), val.clone());
+            }
+        }
+    }
+
+    if has_google_plan_proxy_mismatch(parent) {
+        tracing::warn!(
+            account = %parent.account_id,
+            "AGY 主通道启用时 google_plan_proxy 偏离宿主 proxy，3P 投影强制对齐宿主 proxy（若需独立代理请先设置 agy_disabled=true）"
+        );
+    }
+    if let Some(p) = effective_google_plan_proxy(parent) {
+        extra.insert("proxy".to_string(), serde_json::Value::String(p.to_string()));
+    }
+
+    for key in [
+        "priority",
+        MODEL_ALLOWLIST_KEY,
+        "queue_enabled",
+        "google_plan_priority",
+        "rpm_limit",
+        "preferred_load",
+        "timezone",
+        "env_persona",
+    ] {
+        if let Some(val) = parent.extra.get(key) {
+            if !val.is_null() {
+                extra.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+
+    Some(Account {
+        account_id: parent.account_id.clone(),
+        provider: "google-plan".to_string(),
+        max_concurrency: parent.max_concurrency,
+        disabled: parent.disabled || !is_google_plan_enabled(parent),
+        created_at: parent.created_at,
+        extra,
+    })
 }
 
 #[cfg(test)]
@@ -283,5 +636,263 @@ disabled: true
             &allowlist_acct(Some(serde_json::json!(["gr*k"]))),
             "grok-4.5"
         ));
+    }
+
+    #[test]
+    fn credential_extra_keys_include_google_plan_dpop_and_issued_at() {
+        assert_eq!(PRIMARY_CREDENTIAL_EXTRA_KEYS.len(), 9);
+        assert_eq!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.len(), 5);
+        assert_eq!(
+            CREDENTIAL_EXTRA_KEYS.len(),
+            PRIMARY_CREDENTIAL_EXTRA_KEYS.len() + GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.len()
+        );
+        for k in PRIMARY_CREDENTIAL_EXTRA_KEYS {
+            assert!(!k.starts_with(GOOGLE_PLAN_EXTRA_PREFIX));
+            assert!(!GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(k));
+            assert!(CREDENTIAL_EXTRA_KEYS.contains(k));
+        }
+        for k in GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS {
+            assert!(k.starts_with(GOOGLE_PLAN_EXTRA_PREFIX));
+            assert!(!PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(k));
+            assert!(CREDENTIAL_EXTRA_KEYS.contains(k));
+        }
+        assert!(PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&"dpop_key"));
+        assert!(PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&"auth_issued_at"));
+        assert!(PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&"refresh_token"));
+        assert!(PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&"access_token"));
+        assert!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&"google_plan_refresh_token"));
+        assert!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&"google_plan_access_token"));
+        assert!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&"google_plan_expires_at"));
+        assert!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&"google_plan_dpop_key"));
+        assert!(GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.contains(&"google_plan_auth_issued_at"));
+        assert_eq!(GOOGLE_PLAN_EXTRA_PREFIX, "google_plan_");
+        assert!(GOOGLE_PLAN_ALL_EXTRA_KEYS
+            .iter()
+            .all(|k| k.starts_with(GOOGLE_PLAN_EXTRA_PREFIX)));
+
+        // H3: ROOT_CREDENTIAL_EXTRA_KEYS 与 ACCESS_TOKEN_EXTRA_KEYS 互斥且并集等于 PRIMARY_CREDENTIAL_EXTRA_KEYS
+        assert_eq!(ACCESS_TOKEN_EXTRA_KEYS, &["access_token", "expires_at"]);
+        assert_eq!(
+            ROOT_CREDENTIAL_EXTRA_KEYS.len() + ACCESS_TOKEN_EXTRA_KEYS.len(),
+            PRIMARY_CREDENTIAL_EXTRA_KEYS.len()
+        );
+        for k in ACCESS_TOKEN_EXTRA_KEYS {
+            assert!(is_access_token_extra_key(k));
+            assert!(!is_root_credential_extra_key(k));
+            assert!(is_primary_credential_extra_key(k));
+        }
+        for k in ROOT_CREDENTIAL_EXTRA_KEYS {
+            assert!(is_root_credential_extra_key(k));
+            assert!(!is_access_token_extra_key(k));
+            assert!(is_primary_credential_extra_key(k));
+        }
+        assert_eq!(
+            GOOGLE_PLAN_ROOT_CREDENTIAL_EXTRA_KEYS.len() + GOOGLE_PLAN_ACCESS_TOKEN_EXTRA_KEYS.len(),
+            GOOGLE_PLAN_CREDENTIAL_EXTRA_KEYS.len()
+        );
+
+        let mut a = BTreeMap::new();
+        a.insert("refresh_token".into(), serde_json::json!("rt-1"));
+        a.insert("access_token".into(), serde_json::json!("at-1"));
+        a.insert("expires_at".into(), serde_json::json!("2026-12-12T01:00:00Z"));
+        let mut b = a.clone();
+        b.insert("access_token".into(), serde_json::json!("at-2"));
+        b.insert("expires_at".into(), serde_json::json!("2026-12-12T02:00:00Z"));
+        assert!(!root_credentials_differ(&a, &b), "常规 AT 刷新不得判为根凭据变更");
+        assert!(access_token_differs(&a, &b));
+
+        // Null vs 缺失等价，防 M1 误触发
+        let mut c = a.clone();
+        c.insert("dpop_key".into(), serde_json::Value::Null);
+        assert!(!root_credentials_differ(&a, &c));
+
+        let mut d = a.clone();
+        d.insert("refresh_token".into(), serde_json::json!("rt-2"));
+        assert!(root_credentials_differ(&a, &d));
+    }
+
+    #[test]
+    fn third_party_priority_parse_resolve_and_from_account() {
+        assert_eq!(
+            GlobalThirdPartyPriority::parse("third_party_first"),
+            Ok(GlobalThirdPartyPriority::ThirdPartyFirst)
+        );
+        assert_eq!(
+            GlobalThirdPartyPriority::parse("agy_first"),
+            Ok(GlobalThirdPartyPriority::AgyFirst)
+        );
+        assert!(GlobalThirdPartyPriority::parse("inherit").is_err());
+        assert_eq!(GlobalThirdPartyPriority::ThirdPartyFirst.as_str(), "third_party_first");
+        assert_eq!(GlobalThirdPartyPriority::AgyFirst.as_str(), "agy_first");
+
+        assert_eq!(ThirdPartyPriority::parse("inherit"), Ok(ThirdPartyPriority::Inherit));
+        assert_eq!(
+            ThirdPartyPriority::parse("third_party_first"),
+            Ok(ThirdPartyPriority::ThirdPartyFirst)
+        );
+        assert_eq!(ThirdPartyPriority::parse("agy_first"), Ok(ThirdPartyPriority::AgyFirst));
+        assert!(ThirdPartyPriority::parse("invalid").is_err());
+
+        assert_eq!(ThirdPartyPriority::Inherit.as_str(), "inherit");
+        assert_eq!(ThirdPartyPriority::ThirdPartyFirst.as_str(), "third_party_first");
+        assert_eq!(ThirdPartyPriority::AgyFirst.as_str(), "agy_first");
+
+        assert_eq!(
+            ThirdPartyPriority::Inherit.resolve(GlobalThirdPartyPriority::AgyFirst),
+            GlobalThirdPartyPriority::AgyFirst
+        );
+        assert_eq!(
+            ThirdPartyPriority::ThirdPartyFirst.resolve(GlobalThirdPartyPriority::AgyFirst),
+            GlobalThirdPartyPriority::ThirdPartyFirst
+        );
+        assert_eq!(
+            ThirdPartyPriority::AgyFirst.resolve(GlobalThirdPartyPriority::ThirdPartyFirst),
+            GlobalThirdPartyPriority::AgyFirst
+        );
+
+        let mut acct = allowlist_acct(None);
+        assert_eq!(ThirdPartyPriority::from_account(&acct), ThirdPartyPriority::Inherit);
+        acct.extra
+            .insert("google_plan_priority".into(), serde_json::json!("agy_first"));
+        assert_eq!(ThirdPartyPriority::from_account(&acct), ThirdPartyPriority::AgyFirst);
+        acct.extra
+            .insert("google_plan_priority".into(), serde_json::json!("bogus"));
+        assert_eq!(ThirdPartyPriority::from_account(&acct), ThirdPartyPriority::Inherit);
+    }
+
+    #[test]
+    fn agy_channel_disabled_and_google_plan_projection() {
+        let mut parent = Account {
+            account_id: "agy-1".into(),
+            provider: "agy".into(),
+            max_concurrency: 3,
+            disabled: false,
+            created_at: 1_700_000_000,
+            extra: BTreeMap::new(),
+        };
+        assert!(is_agy_channel_disabled(&parent), "无 refresh_token 视为 AGY 通道禁用");
+        assert!(!has_google_plan_binding(&parent));
+        assert!(is_google_plan_enabled(&parent));
+        assert!(project_google_plan_account(&parent).is_none());
+
+        parent.extra.insert("refresh_token".into(), serde_json::json!("agy-rt"));
+        assert!(!is_agy_channel_disabled(&parent));
+        parent.extra.insert("agy_disabled".into(), serde_json::json!(true));
+        assert!(is_agy_channel_disabled(&parent));
+
+        parent.extra.insert("google_plan_refresh_token".into(), serde_json::json!("gp-rt"));
+        assert!(!has_google_plan_binding(&parent), "缺少 dpop_key 不算已绑定");
+        parent.extra.insert("google_plan_dpop_key".into(), serde_json::json!("gp-dpop"));
+        parent.extra.insert("google_plan_access_token".into(), serde_json::json!("gp-at"));
+        parent.extra.insert("google_plan_expires_at".into(), serde_json::json!("2026-12-12T00:00:00Z"));
+        parent.extra.insert("google_plan_auth_issued_at".into(), serde_json::json!("2026-12-11T00:00:00Z"));
+        parent.extra.insert("google_plan_client_profile".into(), serde_json::json!("opencode"));
+        parent.extra.insert("google_plan_email".into(), serde_json::json!("u@gmail.com"));
+        parent.extra.insert("google_plan_sub".into(), serde_json::json!("sub-1"));
+        parent.extra.insert("proxy".into(), serde_json::json!("http://parent-proxy:8080"));
+        parent.extra.insert("priority".into(), serde_json::json!(10));
+        parent.extra.insert("model_allowlist".into(), serde_json::json!(["gemini-4-*"]));
+        parent.extra.insert("queue_enabled".into(), serde_json::json!(true));
+        parent.extra.insert("google_plan_priority".into(), serde_json::json!("third_party_first"));
+        parent.extra.insert("rpm_limit".into(), serde_json::json!(12));
+        parent.extra.insert("preferred_load".into(), serde_json::json!(2));
+
+        assert!(has_google_plan_binding(&parent));
+        let proj = project_google_plan_account(&parent).expect("should project");
+        assert_eq!(proj.account_id, "agy-1");
+        assert_eq!(proj.provider, "google-plan");
+        assert_eq!(proj.max_concurrency, 3);
+        assert_eq!(proj.created_at, 1_700_000_000);
+        assert!(!proj.disabled);
+        assert_eq!(proj.extra_str("refresh_token"), Some("gp-rt"));
+        assert_eq!(proj.extra_str("dpop_key"), Some("gp-dpop"));
+        assert_eq!(proj.extra_str("access_token"), Some("gp-at"));
+        assert_eq!(proj.extra_str("expires_at"), Some("2026-12-12T00:00:00Z"));
+        assert_eq!(proj.extra_str("auth_issued_at"), Some("2026-12-11T00:00:00Z"));
+        assert_eq!(proj.extra_str("client_profile"), Some("opencode"));
+        assert_eq!(proj.extra_str("email"), Some("u@gmail.com"));
+        assert_eq!(proj.extra_str("sub"), Some("sub-1"));
+        assert_eq!(proj.extra_str("proxy"), Some("http://parent-proxy:8080"));
+        assert_eq!(proj.extra.get("priority"), Some(&serde_json::json!(10)));
+        assert_eq!(proj.extra.get("model_allowlist"), Some(&serde_json::json!(["gemini-4-*"])));
+        assert_eq!(proj.extra.get("queue_enabled"), Some(&serde_json::json!(true)));
+        assert_eq!(proj.extra_str("google_plan_priority"), Some("third_party_first"));
+        assert_eq!(proj.extra.get("rpm_limit"), Some(&serde_json::json!(12)));
+        assert_eq!(proj.extra.get("preferred_load"), Some(&serde_json::json!(2)));
+
+        // google_plan_proxy 优先于 parent proxy（当 agy_disabled=true 时）；google_plan_enabled=false 使投影账号 disabled=true
+        parent.extra.insert("google_plan_proxy".into(), serde_json::json!("http://gp-proxy:9090"));
+        parent.extra.insert("google_plan_enabled".into(), serde_json::json!(false));
+        assert!(!is_google_plan_enabled(&parent));
+        assert!(!has_google_plan_proxy_mismatch(&parent), "agy_disabled=true 允许独立 google_plan_proxy");
+        let proj2 = project_google_plan_account(&parent).expect("should project when disabled");
+        assert!(proj2.disabled);
+        assert_eq!(proj2.extra_str("proxy"), Some("http://gp-proxy:9090"));
+    }
+
+    #[test]
+    fn google_plan_projection_enforces_proxy_alignment_when_agy_active() {
+        let mut parent = Account {
+            account_id: "agy-dual".into(),
+            provider: "agy".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 1_700_000_000,
+            extra: BTreeMap::new(),
+        };
+        parent.extra.insert("refresh_token".into(), serde_json::json!("agy-rt"));
+        parent.extra.insert("proxy".into(), serde_json::json!("http://host-proxy:8080"));
+        parent.extra.insert("google_plan_refresh_token".into(), serde_json::json!("gp-rt"));
+        parent.extra.insert("google_plan_dpop_key".into(), serde_json::json!("gp-dk"));
+        parent.extra.insert("google_plan_proxy".into(), serde_json::json!("http://split-proxy:9090"));
+        parent.extra.insert("timezone".into(), serde_json::json!("America/New_York"));
+        parent.extra.insert("env_persona".into(), serde_json::json!("p3"));
+
+        // AGY 主通道启用（agy_disabled=false）且 google_plan_proxy != proxy -> 标记失配并强制对齐宿主 proxy
+        assert!(!is_agy_channel_disabled(&parent));
+        assert!(has_google_plan_proxy_mismatch(&parent));
+        assert!(validate_google_plan_proxy_alignment(
+            false,
+            Some("http://host-proxy:8080"),
+            Some("http://split-proxy:9090"),
+        )
+        .is_err());
+        assert_eq!(effective_google_plan_proxy(&parent), Some("http://host-proxy:8080"));
+
+        let proj = project_google_plan_account(&parent).expect("projected");
+        assert_eq!(
+            proj.extra_str("proxy"),
+            Some("http://host-proxy:8080"),
+            "双轨同号不得静默使用偏离的 google_plan_proxy 造成双 IP 分裂"
+        );
+        assert_eq!(proj.extra_str("timezone"), Some("America/New_York"));
+        assert_eq!(proj.extra_str("env_persona"), Some("p3"));
+
+        // google_plan_proxy 与宿主 proxy 一致时合法且无失配
+        parent.extra.insert("google_plan_proxy".into(), serde_json::json!("http://host-proxy:8080"));
+        assert!(!has_google_plan_proxy_mismatch(&parent));
+        assert_eq!(
+            validate_google_plan_proxy_alignment(
+                false,
+                Some("http://host-proxy:8080"),
+                Some("http://host-proxy:8080"),
+            ),
+            Ok(Some("http://host-proxy:8080"))
+        );
+
+        // 显式关闭 AGY 主通道（agy_disabled=true）后允许使用独立 google_plan_proxy
+        parent.extra.insert("agy_disabled".into(), serde_json::json!(true));
+        parent.extra.insert("google_plan_proxy".into(), serde_json::json!("http://split-proxy:9090"));
+        assert!(!has_google_plan_proxy_mismatch(&parent));
+        assert_eq!(
+            validate_google_plan_proxy_alignment(
+                true,
+                Some("http://host-proxy:8080"),
+                Some("http://split-proxy:9090"),
+            ),
+            Ok(Some("http://split-proxy:9090"))
+        );
+        let proj_solo = project_google_plan_account(&parent).expect("projected");
+        assert_eq!(proj_solo.extra_str("proxy"), Some("http://split-proxy:9090"));
     }
 }

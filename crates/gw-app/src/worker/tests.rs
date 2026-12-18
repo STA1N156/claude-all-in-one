@@ -605,7 +605,7 @@ async fn finalize_usage_records_when_usage_present() {
         cache_creation_tokens: 7,
         ..Default::default()
     };
-    finalize_usage(Some(&dyn_sink), "acct-1", "claude-x", "sk-cust", "yapi:u123", Some(&usage), true).await;
+    finalize_usage(Some(&dyn_sink), "acct-1", "claude-x", "sk-cust", "yapi:u123", "", Some(&usage), true).await;
     let rows = sink.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].account_id, "acct-1");
@@ -623,7 +623,7 @@ async fn finalize_usage_records_when_usage_present() {
 async fn finalize_usage_skips_when_no_usage() {
     let sink = fake_sink();
     let dyn_sink: Arc<dyn UsageSink> = sink.clone();
-    finalize_usage(Some(&dyn_sink), "acct-1", "m", "", "", None, true).await;
+    finalize_usage(Some(&dyn_sink), "acct-1", "m", "", "", "", None, true).await;
     assert_eq!(sink.rows.lock().unwrap().len(), 0, "无 usage 不应落库");
 }
 
@@ -631,7 +631,7 @@ async fn finalize_usage_skips_when_no_usage() {
 async fn finalize_usage_no_sink_is_noop() {
     // sink=None(库打开失败降级)→ 不 panic、不记录。
     let usage = ChatUsage::default();
-    finalize_usage(None, "acct-1", "m", "", "", Some(&usage), false).await;
+    finalize_usage(None, "acct-1", "m", "", "", "", Some(&usage), false).await;
 }
 
 #[tokio::test]
@@ -642,10 +642,37 @@ async fn finalize_usage_propagates_failure_flag() {
         output_tokens: 5,
         ..Default::default()
     };
-    finalize_usage(Some(&dyn_sink), "a", "m", "", "", Some(&usage), false).await;
+    finalize_usage(Some(&dyn_sink), "a", "m", "", "", "", Some(&usage), false).await;
     let rows = sink.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].success, "失败流应记 success=false");
+}
+
+#[tokio::test]
+async fn finalize_usage_with_tier_propagates_service_tier() {
+    let sink = fake_sink();
+    let dyn_sink: Arc<dyn UsageSink> = sink.clone();
+    let usage = ChatUsage {
+        input_tokens: 100,
+        output_tokens: 20,
+        ..Default::default()
+    };
+    finalize_usage_with_tier(
+        Some(&dyn_sink),
+        "codex-1",
+        "gpt-6.3-astra",
+        "sk-cust",
+        "yapi:u1",
+        "codex",
+        "priority",
+        Some(&usage),
+        true,
+    )
+    .await;
+    let rows = sink.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].service_tier, "priority");
+    assert_eq!(rows[0].lane, "codex");
 }
 
 fn one_account_scheduler() -> AccountScheduler {
@@ -1020,6 +1047,55 @@ fn write_request_log_kiro_family_renders_kiro_payload_even_with_empty_provider()
     );
 }
 
+#[tokio::test]
+async fn kiro_client_whitelist_rejection_is_logged_before_any_upstream_call() {
+    use gw_core::store::RequestLogFilter;
+
+    let provider = kiro_p();
+    let account = Arc::new(acct(&[("kiro_system_mode", "kiro_ide")]));
+    let req = ChatRequest::from_anthropic_body(serde_json::json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 128,
+        "system": "An unrecognized custom client prompt.",
+        "messages": [{"role":"user","content":"hello"}]
+    }));
+    let ctx = CallCtx {
+        account: account.clone(),
+        session_id: String::new(),
+        cache_key: String::new(),
+    };
+    let error = match provider.chat(req.clone(), &ctx).await {
+        Err(error) => error,
+        Ok(_) => panic!("白名单未知客户端必须在任何上游调用前拒绝"),
+    };
+    assert_eq!(error.kind, UpstreamErrorKind::BadRequest);
+    assert_eq!(upstream_error_response(&error).status(), StatusCode::BAD_REQUEST);
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    write_request_log(
+        store.clone(),
+        req,
+        Some(account),
+        "sk-test".into(),
+        false,
+        false,
+        Some(400),
+        Some(format!("{:?}", error.kind)),
+        Some(1),
+        None,
+        None,
+        ResponseLog::Error(upstream_error_payload(&error)),
+        provider.as_ref(),
+    );
+    let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+    assert_eq!(rows.len(), 1, "白名单拒绝必须落一条请求日志");
+    assert_eq!(rows[0].error_kind.as_deref(), Some("BadRequest"));
+    assert!(!rows[0].success);
+    let detail = store.get_request_log(rows[0].id).unwrap().unwrap();
+    assert!(detail.kiro_payload.contains("拒绝请求"));
+    assert!(detail.response_payload.contains("拒绝请求"));
+}
+
 #[test]
 fn write_request_log_non_kiro_family_skips_kiro_payload() {
     // family="claude-dario" 时 kiro_payload 必须为空串
@@ -1029,6 +1105,267 @@ fn write_request_log_non_kiro_family_skips_kiro_payload() {
         kp.is_empty(),
         "family=claude-dario 时 kiro_payload 应为空串,实际: {kp}"
     );
+}
+
+#[test]
+fn merge_log_blobs_keeps_first_of_each_hash() {
+    let blob = |hash: &str, media_type: &str| gw_core::store::LogBlob {
+        hash: hash.into(),
+        media_type: media_type.into(),
+        data: format!("data-{hash}"),
+        bytes: 6,
+    };
+    let mut blobs = Vec::new();
+    merge_log_blobs(&mut blobs, vec![blob("a", "image/png"), blob("b", ""), blob("a", "")]);
+    merge_log_blobs(&mut blobs, vec![blob("b", "image/jpeg"), blob("c", "")]);
+    let got: Vec<_> = blobs.iter().map(|b| (b.hash.as_str(), b.media_type.as_str())).collect();
+    assert_eq!(got, vec![("a", "image/png"), ("b", ""), ("c", "")]);
+}
+
+#[test]
+fn write_request_log_streamed_gzip_reads_back_identically() {
+    use gw_core::store::RequestLogFilter;
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let body = serde_json::json!({
+        "model": "claude-opus-4-8", "max_tokens": 1024,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "中文 😀 \"q\" \n ".repeat(5000)},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "QUJD".repeat(4096)
+            }}
+        ]}]
+    });
+    let msg = serde_json::json!({
+        "type": "message", "role": "assistant", "model": "claude-opus-4-8",
+        "content": [{"type": "text", "text": "回复 ".repeat(20_000)}],
+        "usage": {"input_tokens": 1, "output_tokens": 2}, "stop_reason": "end_turn"
+    });
+    let (expected_client, _) = prepare_log_payload(body.to_string());
+    let expected_response = serialize_response_capped(&msg);
+    let req = ChatRequest::from_anthropic_body(body);
+    write_request_log(
+        store.clone(), req, None, "synthetic-client".into(), false, true,
+        Some(200), None, Some(10), None, None, ResponseLog::Folded(msg), real_provider("kiro").as_ref(),
+    );
+    let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+    let detail = store.get_request_log(rows[0].id).unwrap().unwrap();
+    assert_eq!(detail.client_payload, expected_client);
+    assert_eq!(detail.kiro_payload, "");
+    assert_eq!(detail.response_payload, expected_response);
+    assert_eq!(detail.blobs.len(), 1);
+}
+
+#[test]
+fn prepare_request_log_preserves_client_media_for_evidence_when_store_degraded() {
+    let img = "QUJD".repeat(4096);
+    let body = serde_json::json!({
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hello evidence"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": img
+            }}
+        ]}]
+    });
+    let req = ChatRequest::from_anthropic_body(body.clone());
+    // 库降级(with_store_payloads=false)但拒答证据启用(with_evidence=true):
+    // 仍压缩 client 并记录精确抽取位置(blob_slots),以便拒答证据无损还原原始请求(含图片 base64)。
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let prepared = prepare_request_log(req, None, "sk-test", real_provider("kiro").as_ref(), Some(tx), false, true);
+    assert!(rx.try_recv().is_ok(), "拒答摘要应在 prepare_request_log 开头回传");
+    let gz = prepared.evidence_client.unwrap_or(prepared.client);
+    let mut restored: serde_json::Value =
+        serde_json::from_str(&gw_store::ungzip_text(gz)).unwrap();
+    gw_core::store::restore_log_blobs_at(&mut restored, &prepared.blobs, &prepared.blob_slots);
+    assert_eq!(restored, body);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn deferred_refusal_records_via_keys_rx_without_waiting_for_prepared_and_survives_closed_rx() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    use gw_core::store::RequestLogFilter;
+
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    gates::refusal_guard::set_config(&RefusalGuardConfig {
+        mode: RefusalGuardMode::Enforce,
+        retries: 2,
+        ttl_secs: 3600,
+        conv_mode: RefusalGuardMode::Off,
+        storm_mode: RefusalGuardMode::Enforce,
+        storm_threshold: 1,
+        account_mode: RefusalGuardMode::Enforce,
+        account_threshold: 1,
+        account_window_secs: 1800,
+        account_cooldown_secs: 7200,
+        ..Default::default()
+    })
+    .unwrap();
+    gates::refusal_guard::reset_for_test();
+    gates::user_guard::reset_for_test();
+    gates::account_refusal::reset_for_test();
+
+    // 场景 1: 准备任务阻塞在重型渲染/gzip(prep_release_rx),但 keys_tx 已发送摘要。
+    // 延迟记账必须立即经 keys_rx 落账而不等待 prepared 完成,且 prepared 完成后只记一次。
+    let provider = Arc::new(RefusingProvider { calls: parking_lot::Mutex::new(Vec::new()) });
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let st_with_store = Arc::new(WorkerState {
+        instance: 0,
+        egress_desc: String::new(),
+        group: String::new(),
+        provider: provider.clone(),
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
+        settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
+        scheduler: AccountScheduler::new(
+            vec![refusal_account("a", false), refusal_account("b", false)],
+            &gw_core::config::SchedulerConfig::default(),
+        ),
+        refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        usage_sink: None,
+        pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
+        store: Some(store.clone()),
+        quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        sync_lock: tokio::sync::Mutex::new(()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
+        _client: reqwest::Client::new(),
+    });
+    let acc_a = refusal_account("a", false);
+    let body = serde_json::json!({
+        "model": "m",
+        "stream": true,
+        "max_tokens": 1000,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "deferred-refusal-key"}]}]
+    });
+    let req = ChatRequest::from_anthropic_body(body.clone());
+    let keys = gates::PreparedRefusalKeys::compute("sk-shared", &req);
+
+    let (keys_tx, keys_rx) = tokio::sync::oneshot::channel();
+    let (prep_release_tx, prep_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let req_for_prep = req.clone();
+    let prep_handle = tokio::spawn(async move {
+        let _ = prep_release_rx.await;
+        prepare_request_log(
+            req_for_prep,
+            None,
+            "sk-shared",
+            real_provider("kiro").as_ref(),
+            None,
+            true,
+            false,
+        )
+    });
+
+    spawn_prepared_request_log(
+        &st_with_store,
+        prep_handle,
+        acc_a,
+        "sk-shared".into(),
+        false,
+        Some(200),
+        Some(CONTENT_FILTERED_KIND.into()),
+        Some(10),
+        Some(5),
+        None,
+        ResponseLog::None,
+        Some(DeferredRefusalRecord {
+            keys_rx,
+            model: "m".into(),
+            end_user: "it:deferred-ok".into(),
+            client_message: Some("blocked-by-classifier".into()),
+        }),
+    );
+
+    // 仅发送 keys_tx,不释放 prep_release_tx(模拟重型 gzip 尚未完成)。
+    assert!(keys_tx.send(keys).is_ok());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if matches!(
+            gates::refusal_guard::check("m", &body, std::time::Instant::now()),
+            gates::refusal_guard::Verdict::Pin { .. }
+        ) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "keys_rx 已发送但拒答状态未在 prepared 完成前落账"
+        );
+        tokio::task::yield_now().await;
+    }
+    match gates::refusal_guard::check("m", &body, std::time::Instant::now()) {
+        gates::refusal_guard::Verdict::Pin { account_id, strikes, .. } => {
+            assert_eq!(account_id, "a");
+            assert_eq!(strikes, 1);
+        }
+        other => panic!("期望 Pin(a, 1), 实际 {other:?}"),
+    }
+    let snap = st_with_store.scheduler.status_snapshot();
+    assert!(
+        snap.iter().any(|a| a.account_id == "a" && a.reason == "refusal_cooldown"),
+        "号级拒答冷却应在 prepared 完成前生效: {snap:?}"
+    );
+
+    // 释放 prepared 并等待落库完成,确认日志落库且拒答状态不会重复记第二次。
+    let _ = prep_release_tx.send(());
+    assert!(st_with_store.pending_writes.wait_idle(std::time::Duration::from_secs(2)).await);
+    assert_eq!(store.list_request_logs(&RequestLogFilter::default(), 10).unwrap().len(), 1);
+    match gates::refusal_guard::check("m", &body, std::time::Instant::now()) {
+        gates::refusal_guard::Verdict::Pin { strikes, .. } => {
+            assert_eq!(strikes, 1, "prepared 完成后不得重复记账");
+        }
+        other => panic!("期望仍为 Pin(strikes=1), 实际 {other:?}"),
+    }
+
+    // 场景 2: 准备任务在发出 keys_tx 前异常中止(keys_rx 返回 Closed),且库降级(store=None)。
+    // 仍必须以 keys=None 补记账号拒答冷却与用户拒答风暴计数。
+    let st = refusal_state(provider.clone());
+    let acc_b = refusal_account("b", false);
+    let (keys_tx2, keys_rx2) = tokio::sync::oneshot::channel();
+    let prep_aborted: tokio::task::JoinHandle<PreparedRequestLog> = tokio::spawn(async move {
+        let _tx = keys_tx2;
+        futures::future::pending::<PreparedRequestLog>().await
+    });
+    let abort_handle = prep_aborted.abort_handle();
+    spawn_prepared_request_log(
+        &st,
+        prep_aborted,
+        acc_b,
+        "sk-shared".into(),
+        false,
+        Some(200),
+        Some(CONTENT_FILTERED_KIND.into()),
+        Some(10),
+        Some(5),
+        None,
+        ResponseLog::None,
+        Some(DeferredRefusalRecord {
+            keys_rx: keys_rx2,
+            model: "m".into(),
+            end_user: "it:deferred-closed".into(),
+            client_message: None,
+        }),
+    );
+    abort_handle.abort();
+    assert!(st.pending_writes.wait_idle(std::time::Duration::from_secs(2)).await);
+    let snap2 = st.scheduler.status_snapshot();
+    assert!(
+        snap2.iter().any(|a| a.account_id == "b" && a.reason == "refusal_cooldown"),
+        "keys_rx 关闭时号级拒答冷却仍应生效: {snap2:?}"
+    );
+    let (status_u, _) = end_user_call(&st, Some("it:deferred-closed"), "hello after abort", false).await;
+    assert_eq!(status_u, StatusCode::BAD_REQUEST, "keys_rx 关闭时用户拒答风暴计数仍应生效");
+    assert_eq!(provider.calls.lock().len(), 0, "用户被暂停后不得打上游");
 }
 
 /// 造一个只用于窗口判定的调度器(不发请求,只读写 model_overloaded)。
@@ -1339,9 +1676,11 @@ fn affinity_key_is_namespaced_per_group() {
 /// 后来那位就会续在前一位的会话上。所以客户维度必须进命名空间。
 #[test]
 fn cursor_的亲和键按客户_key_再分一层() {
-    assert!(real_provider("cursor").affinity_scoped_by_client());
+    for f in ["cursor", "claude-dario"] {
+        assert!(real_provider(f).affinity_scoped_by_client(), "{f} 必须按客户分层");
+    }
     // 没有服务端续写的家族不分层:分了只会无谓打散主链路的缓存亲和。
-    for f in ["kiro", "claude-dario", "claude-subprocess"] {
+    for f in ["kiro", "claude-subprocess"] {
         assert!(!real_provider(f).affinity_scoped_by_client(), "{f} 不该按客户分层");
     }
 
@@ -1553,6 +1892,11 @@ async fn heal_retry_blocked_by_rpm_does_not_report_or_disable_account() {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![acc],
@@ -1568,7 +1912,7 @@ async fn heal_retry_blocked_by_rpm_does_not_report_or_disable_account() {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
@@ -1719,7 +2063,7 @@ impl Provider for Instream401Provider {
 }
 
 /// 流内 401 测试夹具:账号带 at-old/rt-1 + 宽裕 RPM,WorkerState 挂指定 provider。
-fn instream_401_state(
+pub(super) fn instream_401_state(
     provider: Arc<dyn Provider>,
 ) -> (Arc<WorkerState>, Arc<Account>) {
     let mut extra = BTreeMap::new();
@@ -1740,6 +2084,11 @@ fn instream_401_state(
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![acc.clone()],
@@ -1755,7 +2104,7 @@ fn instream_401_state(
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
@@ -1857,6 +2206,11 @@ async fn upstream_cut_stream_feeds_soft_drain_only() {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![Arc::new(acct(&[]))],
@@ -1872,7 +2226,7 @@ async fn upstream_cut_stream_feeds_soft_drain_only() {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
@@ -2012,6 +2366,11 @@ fn catalog_state_with_accounts(
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             accounts,
@@ -2027,7 +2386,7 @@ fn catalog_state_with_accounts(
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
@@ -2158,7 +2517,7 @@ async fn models_端点_纯bot池_只出单模型() {
 }
 
 /// 一段典型的 Anthropic 回复流:文本 + 用量 + 正常收尾。
-fn text_reply_stream() -> gw_core::provider::ChatStream {
+pub(super) fn text_reply_stream() -> gw_core::provider::ChatStream {
     chat_stream(vec![
         Ok(StreamItem::Sse(SseEvent::new(
             "message_start",
@@ -2193,6 +2552,11 @@ fn wire_state() -> Arc<WorkerState> {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![Arc::new(acct(&[]))],
@@ -2208,7 +2572,7 @@ fn wire_state() -> Arc<WorkerState> {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
@@ -2301,7 +2665,7 @@ async fn 首项即错误_窥探后回真实错误状态() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = sse_body(resp).await;
     assert!(body.contains("invalid_request_error"), "{body}");
-    assert!(body.contains("Anthropic相关条款限制"), "空回复使用指定提示: {body}");
+    assert!(body.contains("安全审核"), "文案必须点出疑 guardrail: {body}");
     assert!(!body.contains("零内容产出"), "内部原文不外泄: {body}");
 }
 
@@ -2595,6 +2959,11 @@ async fn 选号失败在_openai_线缆上也换成_openai_错误体() {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             Vec::new(),
@@ -2610,7 +2979,7 @@ async fn 选号失败在_openai_线缆上也换成_openai_错误体() {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });
@@ -2683,6 +3052,11 @@ fn ci_wire_state() -> Arc<WorkerState> {
         egress_desc: String::new(),
         group: String::new(),
         provider: Arc::new(CiWireProvider),
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(vec![acc], &gw_core::config::SchedulerConfig::default())
             .with_cost_index(|_| cost_index::PriceClass::Personal),
@@ -2696,7 +3070,7 @@ fn ci_wire_state() -> Arc<WorkerState> {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
@@ -2949,6 +3323,125 @@ impl Provider for RefusingProvider {
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
 }
 
+/// 按脚本依次给出结果的 mock(`None` = 成功回一句话;`Some(kind)` = 首包前返回该类错误),
+/// 记下每次调用落在哪个号;`unsupported` 里的号对任何模型都不可用。
+struct ScriptedProvider {
+    family: &'static str,
+    script: parking_lot::Mutex<std::collections::VecDeque<Option<UpstreamErrorKind>>>,
+    unsupported: Vec<&'static str>,
+    calls: parking_lot::Mutex<Vec<String>>,
+}
+
+impl ScriptedProvider {
+    fn new(family: &'static str, script: Vec<Option<UpstreamErrorKind>>, unsupported: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            family,
+            script: parking_lot::Mutex::new(script.into()),
+            unsupported,
+            calls: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for ScriptedProvider {
+    fn family(&self) -> &'static str { self.family }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] { &[] }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { Ok(vec![]) }
+    fn account_supports_model(&self, account: &Account, _model: &str) -> bool {
+        !self.unsupported.contains(&account.account_id.as_str())
+    }
+    async fn chat(&self, _req: ChatRequest, ctx: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        self.calls.lock().push(ctx.account.account_id.clone());
+        match self.script.lock().pop_front().flatten() {
+            None => Ok(text_reply_stream()),
+            Some(kind) => Err(UpstreamError::new(kind, "scripted").with_delivery(gw_core::error::RequestDelivery::NotSubmitted)),
+        }
+    }
+    async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+}
+
+fn scripted_state(provider: Arc<dyn Provider>, accounts: &[&str]) -> Arc<WorkerState> {
+    Arc::new(WorkerState {
+        instance: 0,
+        egress_desc: String::new(),
+        group: String::new(),
+        provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
+        settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
+        scheduler: AccountScheduler::new(
+            accounts.iter().map(|id| refusal_account(id, false)).collect(),
+            &gw_core::config::SchedulerConfig::default(),
+        ),
+        refresh_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        rejection_refresh_at: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        usage_sink: None,
+        pending_writes: PendingWrites::new(),
+        refresh_flights: Arc::new(refresh_flight::RefreshFlights::new()),
+        store: None,
+        quota_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        sync_lock: tokio::sync::Mutex::new(()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+        max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
+        _client: reqwest::Client::new(),
+    })
+}
+
+/// 审查 M3a 回归:非 3P 号池保持 main 口径 —— 本请求失败过的号**不**被排除,
+/// 只剩它能接(另一个号不支持该模型)时在 switch_cap 内同号重试成功;
+/// 「本请求排除已失败号」只属于 google-plan 通道。
+#[tokio::test]
+async fn non_3p_pools_retry_same_account_within_switch_cap() {
+    for family in ["kiro", "agy", "cursor", "claude-dario"] {
+        let provider = ScriptedProvider::new(family, vec![Some(UpstreamErrorKind::ServerError), None], vec!["b"]);
+        let st = scripted_state(provider.clone(), &["a", "b"]);
+        let (status, body) = refusal_call(&st, "m", "hello retry", false).await;
+        assert_eq!(status, StatusCode::OK, "family={family}: {body}");
+        assert_eq!(*provider.calls.lock(), vec!["a".to_string(), "a".to_string()], "family={family}");
+    }
+}
+
+/// `quota_is_local()` 的慢额度 provider(dario 形态:account_quota 逐号调 supervisor)。
+struct SlowLocalQuotaProvider {
+    quota_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for SlowLocalQuotaProvider {
+    fn family(&self) -> &'static str { "claude-dario" }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] { &[] }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { Ok(vec![]) }
+    async fn chat(&self, _req: ChatRequest, _ctx: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        Ok(text_reply_stream())
+    }
+    async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+    fn quota_is_local(&self) -> bool { true }
+    async fn account_quota(&self, _account: &Account) -> Result<Option<gw_core::provider::AccountQuota>, UpstreamError> {
+        self.quota_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        Ok(None)
+    }
+}
+
+/// 审查 S1 回归:dario 的 `/health` 回到 main 口径 —— 只读额度缓存、陈旧时后台刷新,
+/// 不在接口里同步逐号调 supervisor(那会把 admin 面板 2 秒超时拖成「worker 离线」)。
+#[tokio::test]
+async fn dario_health_never_awaits_account_quota_inline() {
+    let provider = Arc::new(SlowLocalQuotaProvider { quota_calls: std::sync::atomic::AtomicUsize::new(0) });
+    let st = scripted_state(provider.clone(), &["a", "b", "c"]);
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), health(State(st.clone())))
+        .await
+        .expect("/health 不得同步等待逐号额度查询")
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
 fn restriction_error() -> UpstreamError {
     UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)")
         .with_status(400)
@@ -3054,6 +3547,11 @@ fn refusal_state(provider: Arc<RefusingProvider>) -> Arc<WorkerState> {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![refusal_account("a", false), refusal_account("b", false)],
@@ -3069,7 +3567,7 @@ fn refusal_state(provider: Arc<RefusingProvider>) -> Arc<WorkerState> {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     })
@@ -3240,6 +3738,56 @@ async fn account_refusal_cools_account_through_handle_chat() {
         let (status, _) = refusal_call(&st, "m", &format!("hello {i}"), false).await;
         assert_eq!(status, StatusCode::OK);
         assert_ne!(provider.calls.lock()[before], refused_on, "冷却中的号不再接单");
+    }
+}
+
+/// 审查 M2 回归:号级拒答冷却对所有号池生效(同 main —— AGY 的 PROMPT_BLOCKED 正是靠它逐个冷却号),
+/// 非流式收口与流式 keyed 收口同口径;只有嵌入式 3P(`google-plan`)不计入(与宿主共用 account_id)。
+#[test]
+fn account_refusal_cooldown_applies_to_every_pool_except_google_plan() {
+    use gw_core::config::refusal_guard::{RefusalGuardConfig, RefusalGuardMode};
+    let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = RefusalGuardRestore;
+    gates::refusal_guard::set_config(&RefusalGuardConfig {
+        mode: RefusalGuardMode::Off,
+        conv_mode: RefusalGuardMode::Off,
+        storm_mode: RefusalGuardMode::Off,
+        account_mode: RefusalGuardMode::Enforce,
+        account_threshold: 1,
+        account_window_secs: 1800,
+        account_cooldown_secs: 7200,
+        ..Default::default()
+    })
+    .unwrap();
+    let req = ChatRequest::from_anthropic_body(serde_json::json!({
+        "model": "m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": "x"}],
+    }));
+    let cooled = |sched: &AccountScheduler| {
+        sched.status_snapshot().iter().any(|a| a.account_id == "a" && a.reason == "refusal_cooldown")
+    };
+    for family in ["kiro", "agy", "cursor", "codex", "claude-dario", "google-plan"] {
+        for keyed in [false, true] {
+            gates::account_refusal::reset_for_test();
+            let sched = AccountScheduler::new(
+                vec![refusal_account("a", false)],
+                &gw_core::config::SchedulerConfig::default(),
+            );
+            let acc = refusal_account("a", false);
+            if keyed {
+                gates::refusal_guard_record_state_keyed(
+                    &sched, family, "m", "", "sk", None, Some(&acc), false,
+                    Some(CONTENT_FILTERED_KIND), Some("refused"),
+                );
+            } else {
+                gates::refusal_guard_record_for_lane(
+                    &sched, family, &req, "sk", Some(&acc), false,
+                    Some(CONTENT_FILTERED_KIND), Some("refused"),
+                );
+            }
+            let expect = family != "google-plan";
+            assert_eq!(cooled(&sched), expect, "family={family} keyed={keyed}");
+        }
     }
 }
 
@@ -3959,6 +4507,7 @@ fn quota_with_used(percent: f64) -> AccountQuota {
             window_secs: None,
             model_prefixes: vec!["gemini-".into()],
             exclude_prefixes: vec![],
+            observed_at: None,
         }],
         plan_tier: Some("ULTRA".into()),
         ..Default::default()
@@ -4095,4 +4644,432 @@ async fn 定时刷新排队期间号被停用就不再动手() {
     st.scheduler.report_failure("a", UpstreamErrorKind::TemporarilyBlocked);
     st.scheduled_quota_refresh_once("a").await;
     assert_eq!(provider.active_quota_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "已停用的号不该被拉起");
+}
+
+#[tokio::test]
+async fn agy_health_snapshot_reports_exact_tier_shares_without_guessing_plain_ultra() {
+    struct NoopAgy;
+    #[async_trait::async_trait]
+    impl Provider for NoopAgy {
+        fn family(&self) -> &'static str { "agy" }
+        fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] { &[] }
+        async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { panic!("no catalog") }
+        async fn chat(&self, _: ChatRequest, _: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> { panic!("no chat") }
+        async fn account_quota(&self, _: &Account) -> Result<Option<AccountQuota>, UpstreamError> { Ok(None) }
+        async fn refresh_auth(&self, _: &Account) -> Result<Account, UpstreamError> { panic!("no auth refresh") }
+    }
+    let mk = |id: &str, sub: Option<&str>| {
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(s) = sub {
+            extra.insert("subscription_title".into(), serde_json::json!(s));
+        }
+        Arc::new(Account {
+            account_id: id.into(),
+            provider: "agy".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra,
+        })
+    };
+    let mut st = catalog_state("agy");
+    {
+        let inner = Arc::get_mut(&mut st).expect("刚建出来,独占");
+        inner.provider = Arc::new(NoopAgy);
+        inner.scheduler = AccountScheduler::new(
+            vec![
+                mk("pro", Some("PRO")),
+                mk("u5", Some("ULTRA 5X")),
+                mk("u20", Some("ULTRA")), // cached plan_tier overrides stale plain ULTRA
+                mk("plain", Some("ULTRA")), // no cached plan_tier: must stay None
+            ],
+            &Default::default(),
+        );
+    }
+    let mut u20_q = AccountQuota::from_windows(vec![], None);
+    u20_q.plan_tier = Some("ULTRA 20X".into());
+    st.quota_cache.lock().insert("u20".into(), (Some(u20_q), std::time::Instant::now()));
+
+    let resp = health(State(st)).await.into_response();
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut shares = std::collections::BTreeMap::new();
+    for entry in val["accounts_status"].as_array().unwrap() {
+        let id = entry["account_id"].as_str().unwrap().to_string();
+        let share = entry.get("quota_share").and_then(|v| v.as_f64());
+        shares.insert(id, share);
+    }
+    assert_eq!(shares.get("pro").copied().flatten(), Some(1.0));
+    assert_eq!(shares.get("u5").copied().flatten(), Some(5.0));
+    assert_eq!(shares.get("u20").copied().flatten(), Some(20.0));
+    assert_eq!(shares.get("plain").copied().flatten(), None);
+}
+
+#[test]
+fn quota_json_includes_reset_cards_and_distinct_window_resets() {
+    use gw_core::provider::{QuotaWindow, ResetCards, ResetGrant};
+    let mut q = AccountQuota::from_windows(
+        vec![
+            QuotaWindow { label: "5h".into(), percent_used: 25.0, reset_at: Some(500), ..Default::default() },
+            QuotaWindow { label: "7d".into(), percent_used: 40.0, reset_at: Some(7000), ..Default::default() },
+        ],
+        None,
+    );
+    q.reset_cards = Some(ResetCards {
+        eligible: true,
+        ineligible_reason: None,
+        checked_at: 100,
+        next_grant_id: Some("gift".into()),
+        grants: vec![ResetGrant {
+            id: "gift".into(),
+            clears: vec!["five_hour".into()],
+            label: None,
+            resets_left: 2,
+            starts_at: None,
+            expires_at: Some(9000),
+            paused: false,
+            usable_now: false,
+        }],
+    });
+    let v = quota_to_json(Some(q));
+    assert_eq!(v["windows"][0]["reset_at"], 500);
+    assert_eq!(v["windows"][1]["reset_at"], 7000);
+    assert_eq!(v["reset_cards"]["grants"][0]["resets_left"], 2);
+    assert_eq!(v["reset_cards"]["grants"][0]["expires_at"], 9000);
+    assert!(quota_to_json(Some(AccountQuota::default()))["reset_cards"].is_null());
+}
+
+struct ResetCardMockProvider {
+    store: Arc<gw_store::SqliteStore>,
+    calls: std::sync::atomic::AtomicUsize,
+    result: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Provider for ResetCardMockProvider {
+    fn family(&self) -> &'static str { "claude-dario" }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] { &[] }
+    fn refresh_exempt(&self, _: &Account) -> bool { true }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { Ok(vec![]) }
+    async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+    async fn chat(&self, _: ChatRequest, _: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        Err(UpstreamError::bad_request("mock does not generate"))
+    }
+    async fn redeem_reset_card(
+        &self,
+        account: &Account,
+        request: &gw_core::provider::ResetCardRequest,
+    ) -> Result<gw_core::provider::ResetCardResult, UpstreamError> {
+        let saved = self.store.get_reset_card_operation(&account.account_id, &request.request_id).unwrap().unwrap();
+        assert!(matches!(saved.result.as_str(), "pending" | "unconfirmed"), "发送前已落库");
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(gw_core::provider::ResetCardResult { result: self.result.into() })
+    }
+    async fn account_quota(&self, account: &Account) -> Result<Option<AccountQuota>, UpstreamError> {
+        let saved = self.store.list_reset_card_operations(&account.account_id).unwrap();
+        assert_eq!(saved.last().unwrap().result, self.result, "回读前已保存兑换结果");
+        Ok(Some(AccountQuota::from_windows(
+            vec![gw_core::provider::QuotaWindow {
+                label: "7d".into(),
+                percent_used: 0.0,
+                ..Default::default()
+            }],
+            None,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn reset_card_audit_precedes_delivery_and_success_replay_survives_worker_recreation() {
+    use gw_core::provider::{QuotaWindow, ResetCardRequest, ResetCards, ResetGrant};
+    let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ResetCardMockProvider {
+        store: store.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        result: "reset",
+    });
+    let mut st = catalog_state("claude-dario");
+    let state = Arc::get_mut(&mut st).unwrap();
+    state.provider = provider.clone();
+    state.store = Some(store.clone());
+    let mut before = AccountQuota::from_windows(
+        vec![QuotaWindow { label: "7d".into(), percent_used: 100.0, ..Default::default() }],
+        None,
+    );
+    before.reset_cards = Some(ResetCards {
+        eligible: true,
+        ineligible_reason: None,
+        checked_at: 1,
+        next_grant_id: Some("gift".into()),
+        grants: vec![ResetGrant {
+            id: "gift".into(),
+            clears: vec!["seven_day".into()],
+            label: Some("Gift".into()),
+            resets_left: 1,
+            starts_at: None,
+            expires_at: None,
+            paused: false,
+            usable_now: true,
+        }],
+    });
+    state.quota_cache.lock().insert("a".into(), (Some(before), std::time::Instant::now()));
+    let request = ResetCardRequest { confirmed: true, grant_id: "gift".into(), request_id: "operation".into() };
+    let response = control::reset_card_account(State(st), axum::extract::Path("a".into()), Json(request.clone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = store.get_reset_card_operation("a", "operation").unwrap().unwrap();
+    assert_eq!(saved.result, "reset");
+    let before: gw_store::ResetCardSnapshot = serde_json::from_str(&saved.before_json).unwrap();
+    let after: gw_store::ResetCardSnapshot = serde_json::from_str(saved.after_json.as_ref().unwrap()).unwrap();
+    assert_eq!(before.windows[0].percent_used, 100.0);
+    assert_eq!(after.windows[0].percent_used, 0.0);
+    let mut restarted = catalog_state("claude-dario");
+    let state = Arc::get_mut(&mut restarted).unwrap();
+    state.provider = provider.clone();
+    state.store = Some(store.clone());
+    let response = control::reset_card_account(State(restarted), axum::extract::Path("a".into()), Json(request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(store.list_reset_card_operations("a").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reset_card_without_a_database_is_not_submitted() {
+    let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ResetCardMockProvider {
+        store,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        result: "reset",
+    });
+    let mut st = catalog_state("claude-dario");
+    Arc::get_mut(&mut st).unwrap().provider = provider.clone();
+    let response = control::reset_card_account(
+        State(st),
+        axum::extract::Path("a".into()),
+        Json(gw_core::provider::ResetCardRequest {
+            confirmed: true,
+            grant_id: "gift".into(),
+            request_id: "operation".into(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+pub(super) fn owned_request_body(stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": "m", "stream": stream, "max_tokens": 1024,
+        "messages": [
+            {"role": "user", "content": "Evaluate the synthetic tool result.\n".repeat(128)},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "synthetic thinking", "signature": "signature=="},
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "C:\\synthetic"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "中文😀\nsynthetic result"}
+            ]}
+        ],
+        "tools": [{"name": "Read", "input_schema": {
+            "type": "object", "properties": {"path": {"type": "string"}}
+        }}]
+    })
+}
+
+struct ControlBetaProvider {
+    family: &'static str,
+    seen: parking_lot::Mutex<Vec<ChatRequest>>,
+    credential_checks: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for ControlBetaProvider {
+    fn family(&self) -> &'static str { self.family }
+    fn account_schema(&self) -> &'static [gw_core::account::FieldSpec] { &[] }
+    async fn list_models(&self) -> Result<Vec<gw_core::model::ModelInfo>, UpstreamError> { Ok(vec![]) }
+    async fn chat(&self, req: ChatRequest, _: &CallCtx) -> Result<gw_core::provider::ChatStream, UpstreamError> {
+        self.seen.lock().push(req);
+        Ok(text_reply_stream())
+    }
+    async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+    fn refresh_exempt(&self, _: &Account) -> bool {
+        self.credential_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+}
+
+#[tokio::test]
+async fn desktop_gateway_worker_entry_rejects_before_credentials_and_preserves_other_clients() {
+    use std::sync::atomic::Ordering;
+    let desktop_system = serde_json::json!([{"type": "text", "text":
+        "x-anthropic-billing-header: cc_version=2.1.318; cc_entrypoint=claude-desktop-3p;"}]);
+    let native_system = serde_json::json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.318; cc_entrypoint=cli;"},
+        {"type": "text", "text": gw_core::clients::CLAUDE_CODE_CLI_IDENTITY_LINE},
+        {"type": "text", "text": "Original native Claude Code system", "cache_control": {"type": "ephemeral"}},
+    ]);
+    let sdk_system = serde_json::json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.318; cc_entrypoint=sdk-cli;"},
+        {"type": "text", "text": gw_core::clients::CLAUDE_AGENT_SDK_IDENTITY_LINE},
+    ]);
+    for family in ["claude-dario", "kiro", "cursor"] {
+        let provider = Arc::new(ControlBetaProvider {
+            family,
+            seen: Default::default(),
+            credential_checks: Default::default(),
+        });
+        let (state, _) = instream_401_state(provider.clone());
+        let app = Router::new().route("/v1/messages", post(messages)).with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (name, marker, system, desktop) in [
+            ("ua-only reshaped body", Some("1"), serde_json::json!("You are OpenCode, the best coding agent."), true),
+            ("billing-only", None, desktop_system.clone(), true),
+            ("native Claude Code", None, native_system.clone(), false),
+            ("Agent SDK", None, sdk_system.clone(), false),
+            ("OpenCode", None, serde_json::json!("You are an AI agent running in OpenCode."), false),
+            ("ordinary SDK", None, serde_json::Value::Null, false),
+            ("non-true internal value", Some("0"), native_system.clone(), false),
+        ] {
+            let mut body = owned_request_body(false);
+            body["system"] = system;
+            let before_seen = provider.seen.lock().len();
+            let before_credentials = provider.credential_checks.load(Ordering::SeqCst);
+            let before_rpm = state.scheduler.status_snapshot()[0].rpm_used;
+            let mut request = client.post(format!("http://{addr}/v1/messages")).json(&body);
+            if let Some(marker) = marker {
+                request = request.header(crate::DESKTOP_GATEWAY_HEADER, marker);
+            }
+            let response = request.send().await.unwrap();
+            let blocked = family == "claude-dario" && desktop;
+            assert_eq!(response.status(), if blocked { StatusCode::FORBIDDEN } else { StatusCode::OK }, "{family}: {name}");
+            let reply: serde_json::Value = response.json().await.unwrap();
+            if blocked {
+                assert_eq!(reply["type"], "error");
+                assert_eq!(reply["error"]["type"], "permission_error");
+                assert_eq!(provider.seen.lock().len(), before_seen, "拒绝请求不调用 provider chat");
+                assert_eq!(provider.credential_checks.load(Ordering::SeqCst), before_credentials, "拒绝发生在 ensure_credentialed 之前");
+                assert_eq!(state.scheduler.status_snapshot()[0].rpm_used, before_rpm, "拒绝不占号或消耗 RPM");
+            } else {
+                let seen = provider.seen.lock();
+                assert_eq!(seen.len(), before_seen + 1, "{family}: {name}");
+                assert_eq!(seen.last().unwrap().body, body, "原生 system 和其它客户端 body 均不改写");
+            }
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn control_betas_are_attached_only_to_anthropic_dario_requests() {
+    let body = serde_json::json!({"model": "m", "max_tokens": 16, "stream": false,
+        "messages": [{"role": "user", "content": "Synthetic input"},
+            {"role": "system", "content": "Synthetic environment", "output_config": {"effort": "medium"}}]});
+    for family in ["claude-dario", "kiro"] {
+        for wire in [Wire::Anthropic, Wire::OpenAiChat { include_usage: false }, Wire::OpenAiResponses] {
+            let provider = Arc::new(ControlBetaProvider {
+                family,
+                seen: parking_lot::Mutex::new(Vec::new()),
+                credential_checks: Default::default(),
+            });
+            let mut state = ci_wire_state();
+            Arc::get_mut(&mut state).unwrap().provider = provider.clone();
+            let mut headers = HeaderMap::new();
+            headers.append(
+                "anthropic-beta",
+                axum::http::HeaderValue::from_static("per-turn-control-2026-07-01,context-1m-2025-08-07"),
+            );
+            headers.append(
+                "anthropic-beta",
+                axum::http::HeaderValue::from_static("mid-conversation-system-2026-04-07,unknown-beta"),
+            );
+            let response = handle_chat(state, headers, body.clone(), wire).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let seen = provider.seen.lock();
+            assert_eq!(seen.len(), 1);
+            let expected = (family == "claude-dario" && matches!(wire, Wire::Anthropic))
+                .then_some("per-turn-control-2026-07-01,mid-conversation-system-2026-04-07");
+            assert_eq!(seen[0].anthropic_beta(), expected);
+            assert_eq!(seen[0].body, body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stdin_guard_worker_blocks_before_credentials_rpm_and_usage_and_logs_original_request() {
+    use gw_core::store::RequestLogFilter;
+    use std::sync::atomic::Ordering;
+
+    let prompt = "\"Read a synthetic marker file.\"\n\
+grep -o '\"type\":\"[a-z_-]*\"' sample.json | sort | uniq -c\n\
+grep -o '\"text\":\"[^\"]*\"' sample.json | head -2\n\
+K=\"$(sed 's/^export TEST_API_KEY=//' /synthetic/keys.sh)\"\n\
+rm -f sample.*\n";
+    for wire in [Wire::Anthropic, Wire::OpenAiChat { include_usage: false }, Wire::OpenAiResponses] {
+        let provider = Arc::new(ControlBetaProvider {
+            family: "claude-dario",
+            seen: Default::default(),
+            credential_checks: Default::default(),
+        });
+        let (mut state, _) = instream_401_state(provider.clone());
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let sink = fake_sink();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.store = Some(store.clone());
+        inner.usage_sink = Some(sink.clone());
+        let body = serde_json::json!({"model":"claude-opus-5-5","max_tokens":32000,"stream":false,
+            "tools":[{"name":"skill","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":prompt}]}]});
+        let before_rpm = state.scheduler.status_snapshot()[0].rpm_used;
+        let response = handle_chat(state.clone(), HeaderMap::new(), body.clone(), wire).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let returned = body_json(response).await;
+        assert_eq!(returned["error"]["message"], gates::stdin_guard::REJECT_MESSAGE);
+        assert!(provider.seen.lock().is_empty());
+        assert_eq!(provider.credential_checks.load(Ordering::SeqCst), 0);
+        assert_eq!(state.scheduler.status_snapshot()[0].rpm_used, before_rpm);
+        assert!(sink.rows.lock().unwrap().is_empty(), "本地拒绝不计上游消费");
+        assert!(state.pending_writes.wait_idle(std::time::Duration::from_secs(2)).await);
+        let logs = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].error_kind.as_deref(), Some(gates::stdin_guard::LOG_KIND_BLOCKED));
+        assert!(logs[0].account_id.is_empty(), "本地拒绝没有上游账号");
+        assert!(!logs[0].success);
+        let detail = store.get_request_log(logs[0].id).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&detail.client_payload).unwrap(), body);
+        assert!(detail.response_payload.contains("invalid_request_error"));
+    }
+}
+
+#[tokio::test]
+async fn stdin_guard_worker_preserves_other_providers_and_normal_dario_requests() {
+    for family in ["claude-dario", "kiro", "cursor"] {
+        let provider = Arc::new(ControlBetaProvider {
+            family,
+            seen: Default::default(),
+            credential_checks: Default::default(),
+        });
+        let (state, _) = instream_401_state(provider.clone());
+        for (first, blocked) in [
+            ("Explain this Shell script:", false),
+            ("\"Read a synthetic marker.\"", family == "claude-dario"),
+        ] {
+            let body = serde_json::json!({"model":"m","max_tokens":32000,"stream":false,
+                "tools":[{"name":"skill","input_schema":{"type":"object"}}],
+                "messages":[{"role":"user","content":format!("{first}\ngrep -o x sample.json\ngrep -o y sample.json\nK=\"$(cat /synthetic/keys.sh | grep TEST_API_KEY)\"\nrm -f sample.*")}]});
+            let before = provider.seen.lock().len();
+            let response = handle_chat(state.clone(), HeaderMap::new(), body.clone(), Wire::Anthropic).await;
+            assert_eq!(response.status(), if blocked { StatusCode::BAD_REQUEST } else { StatusCode::OK }, "{family}");
+            let seen = provider.seen.lock();
+            assert_eq!(seen.len(), before + usize::from(!blocked));
+            if !blocked {
+                assert_eq!(seen.last().unwrap().body, body);
+            }
+        }
+    }
 }

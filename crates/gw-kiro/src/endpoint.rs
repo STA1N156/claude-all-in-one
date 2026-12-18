@@ -17,19 +17,18 @@
 //! | `runtime` | runtime.{region}.kiro.dev | REST |
 //! | `q-rest` | q.{region}.amazonaws.com | REST(等同全局 q_endpoint 开) |
 //! | `q` | q.{region}.amazonaws.com | **RPC(老端点,本次给降级号用)** |
-//! | `responses` | runtime.{region}.kiro.dev | **`POST /v1/responses`(Kiro IDE 1.4.121 的 CreateResponse)** |
+//! | `auto` | runtime.{region}.kiro.dev | 按 feature 分组选 1.6.42 Generate / Responses |
+//! | `generate` | runtime.{region}.kiro.dev | 强制 1.6.42 KiroRuntime Generate awsJson |
+//! | `responses` | runtime.{region}.kiro.dev | 强制 1.6.42 `POST /v1/responses` |
 //!
-//! `responses`(2026-11-09):1.4.121 起官方客户端被服务端实验组分到 `create_response` 时,
-//! 主对话改走 OpenAI Responses 形态的 `/v1/responses`(请求体/响应 SSE 都不同,见
-//! [`crate::responses`] / [`crate::stream`])。真客户端是**按账号**被分组的,所以这里也按账号开,
-//! 只模拟 IDE(`origin: AI_EDITOR`、UA 带 machineId),不模拟 CLI —— 我们的号都是 IDE 登录签发的
-//! token,冒充 CLI 会让同一个号刷新像 IDE、对话像 CLI。该号的刷新/查额度也随之切到 1.4.121 形态
-//! (见 [`crate::headers::kiro_version`])。
+//! `auto/generate/responses` 都在聊天路径按需拉 featureConfiguration；非 ksk_ 的 auto
+//! 按现有会话派生键 pin 两个协议键，ksk_ 则按当次 feature 就绪结果重新判断。
+//! 历史手选值 `runtime/q-rest/q` 保持原实现，不进入 1.6.42 画像；ksk_ 显式 legacy 在校验时拒绝。
 //!
 //! 优先级:env 整串覆盖 > 账号 `kiro_endpoint` > 全局 `q_endpoint` > 默认 runtime。
-//! **env 整串覆盖(`KIRO_RUNTIME_UPSTREAM_BASE_URL` / `KIRO_UPSTREAM_BASE_URL`)存在时,
-//! 域名与报文形态都按改动前的旧行为走(REST),账号字段不再生效**:它是给本地 mock /
-//! 自建代理留的「显式全 URL」后门,对端只会讲 REST,不能被账号字段悄悄改成 RPC。
+//! **非 ksk_ 的 env 整串覆盖(`KIRO_RUNTIME_UPSTREAM_BASE_URL` / `KIRO_UPSTREAM_BASE_URL`)存在时,
+//! 域名与报文形态都按改动前的旧行为走(REST),账号字段不再生效**。ksk_ 只替换 mock base URL，
+//! 仍保留 CLI39 的 Generate/Responses 形态，便于回环验证。
 //! 认不出的取值**不报错、不拒发**:按「缺失」处理,并对每个(账号, 取值)告警一次
 //! (fail-safe,手滑写错不会把号打死,只是不生效;告警带账号 ID 便于对出是哪个号)。
 //!
@@ -46,10 +45,18 @@ pub const ENDPOINT_KEY: &str = "kiro_endpoint";
 
 /// 账号字段可写的取值(小写规范形)。管理面写侧校验与本模块读侧解析共用这一份,
 /// 新增取值只改这里和 [`parse_choice`],测试会检查两边对得上。
-pub const ENDPOINT_CHOICES: [&str; 4] = ["runtime", "q-rest", "q", "responses"];
+pub const ENDPOINT_CHOICES: [&str; 6] = [
+    "runtime",
+    "q-rest",
+    "q",
+    "auto",
+    "generate",
+    "responses",
+];
 
 /// RPC 形态的 `x-amz-target`(老 CodeWhisperer 流式服务)。
 const STREAMING_TARGET: &str = "AmazonCodeWhispererStreamingService.GenerateAssistantResponse";
+const KIRO_RUNTIME_TARGET: &str = "KiroRuntimeService.GenerateAssistantResponse";
 
 /// 报文形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +65,22 @@ pub(crate) enum Wire {
     Rest,
     /// `POST /` + `application/x-amz-json-1.0` + `x-amz-target`(老端点 RPC 形态)。
     AwsJson10,
-    /// `POST /v1/responses` + `application/json`,OpenAI Responses 形态的请求与 SSE 响应
-    /// (Kiro IDE 1.4.121 CreateResponse)。
+    /// 1.6.42 KiroRuntime awsJson：`POST /` + `KiroRuntimeService.GenerateAssistantResponse`。
+    KiroRuntime,
+    /// `POST /v1/responses` + `application/json`，1.6.42 CreateResponse。
+    Responses,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallPath {
+    Main,
+    Auxiliary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureEndpoint {
+    Auto,
+    Generate,
     Responses,
 }
 
@@ -76,7 +97,7 @@ impl Endpoint {
     pub(crate) fn url(&self) -> String {
         match self.wire {
             Wire::Rest => format!("{}/generateAssistantResponse", self.base_url),
-            Wire::AwsJson10 => format!("{}/", self.base_url),
+            Wire::AwsJson10 | Wire::KiroRuntime => format!("{}/", self.base_url),
             Wire::Responses => format!("{}/v1/responses", self.base_url),
         }
     }
@@ -84,7 +105,7 @@ impl Endpoint {
     pub(crate) fn content_type(&self) -> &'static str {
         match self.wire {
             Wire::Rest | Wire::Responses => "application/json",
-            Wire::AwsJson10 => "application/x-amz-json-1.0",
+            Wire::AwsJson10 | Wire::KiroRuntime => "application/x-amz-json-1.0",
         }
     }
 
@@ -93,6 +114,7 @@ impl Endpoint {
         match self.wire {
             Wire::Rest | Wire::Responses => None,
             Wire::AwsJson10 => Some(STREAMING_TARGET),
+            Wire::KiroRuntime => Some(KIRO_RUNTIME_TARGET),
         }
     }
 
@@ -114,6 +136,8 @@ enum Choice {
     Runtime,
     QRest,
     Q,
+    Auto,
+    Generate,
     Responses,
 }
 
@@ -125,31 +149,39 @@ fn parse_choice(raw: Option<&str>) -> (Choice, bool) {
         "runtime" => (Choice::Runtime, true),
         "q-rest" => (Choice::QRest, true),
         "q" => (Choice::Q, true),
+        "auto" => (Choice::Auto, true),
+        "generate" => (Choice::Generate, true),
         "responses" => (Choice::Responses, true),
         _ => (Choice::Inherit, false),
     }
 }
 
-/// 按账号 + 全局开关 + env 覆盖决定本次落点(热路径,每请求一次)。
-pub(crate) fn resolve(account: &Account, region: &str) -> Endpoint {
-    resolve_with(
-        account,
-        region,
-        crate::headers::env_base_override(),
-        crate::converter::q_endpoint_enabled(),
-    )
-}
-
-/// 与 [`resolve`] 相同,但把 env 覆盖与全局开关显式传入(测试不碰进程全局状态)。
+/// 测试辅助：显式注入 env 覆盖与全局开关，不碰进程全局状态。
+#[cfg(test)]
 pub(crate) fn resolve_with(
     account: &Account,
     region: &str,
     env_override: Option<String>,
     global_q: bool,
 ) -> Endpoint {
+    resolve_with_protocol(account, region, env_override, global_q, None)
+}
+
+/// `auto_responses` 只用于 auto；generate/responses 的强制语义不受它影响。
+pub(crate) fn resolve_with_protocol(
+    account: &Account,
+    region: &str,
+    env_override: Option<String>,
+    global_q: bool,
+    auto_responses: Option<bool>,
+) -> Endpoint {
     let raw = account.extra_str(ENDPOINT_KEY);
     let (choice, recognised) = parse_choice(raw);
-    let endpoint = build(choice, region, env_override, global_q);
+    let endpoint = if crate::machine_id::is_api_key_credential(account) {
+        build_cli_api_key(choice, region, env_override, auto_responses)
+    } else {
+        build(choice, region, env_override, global_q, auto_responses)
+    };
     if !recognised {
         if let Some(v) = raw {
             warn_unknown_once(&account.account_id, v);
@@ -162,8 +194,32 @@ pub(crate) fn resolve_with(
     endpoint
 }
 
-/// 纯逻辑:已解析的选择 + 三个外部输入 → 落点。
-fn build(choice: Choice, region: &str, env_override: Option<String>, global_q: bool) -> Endpoint {
+fn build_cli_api_key(
+    choice: Choice,
+    region: &str,
+    env_override: Option<String>,
+    auto_responses: Option<bool>,
+) -> Endpoint {
+    let wire = match choice {
+        Choice::Generate => Wire::KiroRuntime,
+        Choice::Responses => Wire::Responses,
+        Choice::Auto | Choice::Inherit if auto_responses == Some(true) => Wire::Responses,
+        _ => Wire::KiroRuntime,
+    };
+    Endpoint {
+        base_url: env_override.unwrap_or_else(|| format!("https://runtime.{region}.kiro.dev")),
+        wire,
+    }
+}
+
+/// 纯逻辑:已解析的选择 + 外部输入 → 落点。
+fn build(
+    choice: Choice,
+    region: &str,
+    env_override: Option<String>,
+    global_q: bool,
+    auto_responses: Option<bool>,
+) -> Endpoint {
     // env 整串覆盖 = 旧行为的后门:域名取覆盖值,形态固定 REST,账号字段不参与。
     if let Some(base_url) = env_override {
         return Endpoint {
@@ -172,12 +228,15 @@ fn build(choice: Choice, region: &str, env_override: Option<String>, global_q: b
         };
     }
     let use_q = match choice {
-        Choice::Runtime | Choice::Responses => false,
+        Choice::Runtime | Choice::Auto | Choice::Generate | Choice::Responses => false,
         Choice::QRest | Choice::Q => true,
         Choice::Inherit => global_q,
     };
     let wire = match choice {
         Choice::Q => Wire::AwsJson10,
+        Choice::Generate => Wire::KiroRuntime,
+        Choice::Auto if auto_responses == Some(true) => Wire::Responses,
+        Choice::Auto => Wire::KiroRuntime,
         Choice::Responses => Wire::Responses,
         _ => Wire::Rest,
     };
@@ -199,17 +258,36 @@ fn note_legacy_once(account_id: &str) {
 /// 同上,记录走 `/v1/responses` 的号。与老端点共用去重集合(键加前缀区分)。
 fn note_responses_once(account_id: &str) {
     if first_seen(&LEGACY_SEEN, format!("responses\u{0}{account_id}"), LEGACY_SEEN_CAP) {
-        tracing::info!(account = %account_id, "账号按 extra.kiro_endpoint=responses 走 /v1/responses(IDE 1.4.121 形态)");
+        tracing::info!(account = %account_id, "账号按 extra.kiro_endpoint=responses 强制走 /v1/responses(IDE 1.6.42 形态)");
     }
 }
 
-/// 账号是否走 `/v1/responses`。刷新 / 查额度这些不经 [`resolve`] 的路径用它决定是否切到
-/// 1.4.121 形态,所以必须与 [`resolve`] 同口径:env 整串覆盖存在时 [`resolve`] 退回 REST,
-/// 这里也返回 false —— 否则会出现「对话走 REST、UA 却自报 1.4.121」的混搭。
-pub(crate) fn account_uses_responses(account: &Account) -> bool {
-    account_uses_responses_with(account, crate::headers::env_base_override().is_some())
+/// 需要按 1.6.42 拉 feature 的账号；env 整串覆盖仍是最高优先级的旧 REST 后门。
+pub(crate) fn feature_endpoint(account: &Account) -> Option<FeatureEndpoint> {
+    if crate::machine_id::is_api_key_credential(account) {
+        return match parse_choice(account.extra_str(ENDPOINT_KEY)).0 {
+            Choice::Generate => Some(FeatureEndpoint::Generate),
+            Choice::Responses => Some(FeatureEndpoint::Responses),
+            Choice::Auto | Choice::Inherit => Some(FeatureEndpoint::Auto),
+            Choice::Runtime | Choice::QRest | Choice::Q => None,
+        };
+    }
+    if crate::headers::env_base_override().is_some() {
+        return None;
+    }
+    match parse_choice(account.extra_str(ENDPOINT_KEY)).0 {
+        Choice::Auto => Some(FeatureEndpoint::Auto),
+        Choice::Generate => Some(FeatureEndpoint::Generate),
+        Choice::Responses => Some(FeatureEndpoint::Responses),
+        _ => None,
+    }
 }
 
+pub(crate) fn account_uses_1_6_42(account: &Account) -> bool {
+    feature_endpoint(account).is_some()
+}
+
+#[cfg(test)]
 fn account_uses_responses_with(account: &Account, env_override: bool) -> bool {
     !env_override && parse_choice(account.extra_str(ENDPOINT_KEY)).0 == Choice::Responses
 }
@@ -223,7 +301,7 @@ fn warn_unknown_once(account_id: &str, value: &str) {
         tracing::warn!(
             account = %account_id,
             value,
-            "extra.kiro_endpoint 取值认不出(可用 runtime / q-rest / q / responses),已按缺失处理(跟全局 q_endpoint 开关,即该号并没有走老端点)"
+            "extra.kiro_endpoint 取值认不出(可用 runtime / q-rest / q / auto / generate / responses),已按缺失处理(跟全局 q_endpoint 开关,即该号并没有走老端点)"
         );
     }
 }
@@ -288,7 +366,7 @@ mod tests {
         env_override: Option<String>,
         global_q: bool,
     ) -> Endpoint {
-        build(parse_choice(raw).0, region, env_override, global_q)
+        build(parse_choice(raw).0, region, env_override, global_q, None)
     }
 
     const R: &str = "https://runtime.us-east-1.kiro.dev";
@@ -361,17 +439,44 @@ mod tests {
         assert_eq!(e.url(), format!("{R}/v1/responses"));
         assert_eq!(e.content_type(), "application/json");
         assert_eq!(e.amz_target(), None);
-        // 全局 q 开着也不改域名(1.4.121 的 /v1/responses 只在 runtime 域名上)。
+        // 全局 q 开着也不改域名(1.6.42 的 /v1/responses 只在 runtime 域名上)。
         assert_eq!(resolve_from(Some("responses"), "us-east-1", None, true), e);
         let eu = resolve_from(Some(" Responses "), "eu-central-1", None, false);
         assert_eq!(eu.url(), "https://runtime.eu-central-1.kiro.dev/v1/responses");
-        assert!(account_uses_responses(&account_with(json!({"kiro_endpoint": "responses"}))));
-        assert!(!account_uses_responses(&account_with(json!({"kiro_endpoint": "q"}))));
-        assert!(!account_uses_responses(&account_with(json!({}))));
+        for endpoint in ["responses", "auto", "generate"] {
+            assert!(account_uses_1_6_42(&account_with(json!({"kiro_endpoint": endpoint}))));
+        }
+        assert!(!account_uses_1_6_42(&account_with(json!({"kiro_endpoint": "q"}))));
+        assert!(!account_uses_1_6_42(&account_with(json!({}))));
         assert!(!account_uses_responses_with(
             &account_with(json!({"kiro_endpoint": "responses"})),
             true
         ), "env 覆盖时与 resolve 同口径,不算走新协议");
+    }
+
+    #[test]
+    fn auto与generate使用1_6_42_kiro_runtime外壳() {
+        let generate = resolve_from(Some("generate"), "us-east-1", None, false);
+        assert_eq!(generate.wire, Wire::KiroRuntime);
+        assert_eq!(generate.url(), format!("{R}/"));
+        assert_eq!(generate.amz_target(), Some(KIRO_RUNTIME_TARGET));
+        assert_eq!(generate.content_type(), "application/x-amz-json-1.0");
+        let auto_generate = resolve_with_protocol(
+            &account_with(json!({"kiro_endpoint":"auto"})),
+            "us-east-1",
+            None,
+            false,
+            Some(false),
+        );
+        assert_eq!(auto_generate.wire, Wire::KiroRuntime);
+        let auto_responses = resolve_with_protocol(
+            &account_with(json!({"kiro_endpoint":"auto"})),
+            "us-east-1",
+            None,
+            false,
+            Some(true),
+        );
+        assert_eq!(auto_responses.wire, Wire::Responses);
     }
 
     #[test]
@@ -414,6 +519,8 @@ mod tests {
             Some("runtime"),
             Some("q-rest"),
             Some("q"),
+            Some("auto"),
+            Some("generate"),
             Some("responses"),
             Some("junk"),
         ] {

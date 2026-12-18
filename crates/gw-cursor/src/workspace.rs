@@ -20,7 +20,8 @@
 use serde_json::Value;
 
 /// 工作目录最长接受多少字节(超了按取不到处理)。
-const CWD_MAX: usize = 1024;
+#[cfg(test)]
+const CWD_MAX: usize = gw_core::workspace::CLIENT_CWD_MAX;
 
 /// 一次 CLI 形态请求在环境块里呈现的路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,65 +97,13 @@ pub(crate) fn home_for(git_user: &str) -> String {
 
 /// 从调用方请求里取客户端报的工作目录;取第一处命中。
 ///
-/// 只认客户端自己写的环境字段,不在对话正文里乱找(正文可能引用别人的环境块):
+/// 判据已上收到 [`gw_core::workspace::client_cwd`](2026-12-17,gw-kiro 也要用),这里只转调,行为不变:
 /// - system 里整行的 `Primary working directory: X`(Claude Code)/ `Working directory: X`(opencode);
 /// - system 或第一条 user 消息里 `<environment_context>` 块内的 `<cwd>X</cwd>`(Codex)。
 ///
 /// 只收 POSIX 绝对路径 —— 我们对上游自称 Linux CLI,Windows 路径与之矛盾。
 pub(crate) fn client_cwd(body: &Value) -> Option<String> {
-    let system = body.get("system").map(texts).unwrap_or_default();
-    if let Some(p) = system.iter().find_map(|t| cwd_line(t)) {
-        return Some(p);
-    }
-    let first_user = body
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|ms| ms.iter().find(|m| m.get("role").and_then(Value::as_str) == Some("user")))
-        .and_then(|m| m.get("content"))
-        .map(texts)
-        .unwrap_or_default();
-    system.iter().chain(first_user.iter()).find_map(|t| codex_cwd(t))
-}
-
-/// 字符串,或内容块数组里 `type=text` 的 `text`。
-fn texts(v: &Value) -> Vec<String> {
-    match v {
-        Value::String(s) => vec![s.clone()],
-        Value::Array(items) => items
-            .iter()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_owned))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// 整行形态:行首(允许缩进与 `- ` 列表符)就是键名。
-fn cwd_line(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let l = line.trim_start();
-        let l = l.strip_prefix("- ").unwrap_or(l);
-        ["Primary working directory:", "Working directory:"]
-            .iter()
-            .find_map(|key| l.strip_prefix(key))
-            .and_then(valid_cwd)
-    })
-}
-
-/// Codex:`<environment_context>` 块内的 `<cwd>`。
-fn codex_cwd(text: &str) -> Option<String> {
-    let block_start = text.find("<environment_context>")?;
-    let block = &text[block_start..];
-    let block = &block[..block.find("</environment_context>")?];
-    let start = block.find("<cwd>")? + "<cwd>".len();
-    let end = block[start..].find("</cwd>")? + start;
-    valid_cwd(&block[start..end])
-}
-
-fn valid_cwd(raw: &str) -> Option<String> {
-    let p = raw.trim();
-    let ok = p.starts_with('/') && p.len() <= CWD_MAX && !p.chars().any(char::is_control);
-    ok.then(|| p.to_string())
+    gw_core::workspace::client_cwd(body)
 }
 
 #[cfg(test)]

@@ -9,11 +9,25 @@
 //! ⚠️ 不在清单里的字段(tool_choice、temperature 之类)是**字母序**,不是客户端原来的顺序 ——
 //! 原顺序在 worker 把请求体解析成 `Value` 时就丢了。要逐字保住得让 worker 保留原始字节,本次不做。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 
 pub(crate) fn to_ordered_bytes(body: &Map<String, Value>, order: &[String]) -> Vec<u8> {
+    write_ordered(|k| body.get(k), body.iter().map(|(k, v)| (k.as_str(), v)), order)
+}
+
+/// 同 [`to_ordered_bytes`],但顺序表之外的字段取自借用视图:顶层覆盖几个字段时不必复制整个
+/// 请求体。视图的键序与未开 `preserve_order` 的 `Map` 相同。
+pub(crate) fn to_ordered_bytes_view(body: &BTreeMap<&str, &Value>, order: &[String]) -> Vec<u8> {
+    write_ordered(|k| body.get(k).copied(), body.iter().map(|(k, v)| (*k, *v)), order)
+}
+
+fn write_ordered<'a>(
+    get: impl Fn(&str) -> Option<&'a Value>,
+    entries: impl Iterator<Item = (&'a str, &'a Value)>,
+    order: &[String],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(4096);
     out.push(b'{');
     let mut first = true;
@@ -22,13 +36,13 @@ pub(crate) fn to_ordered_bytes(body: &Map<String, Value>, order: &[String]) -> V
         if seen.contains(key.as_str()) {
             continue;
         }
-        if let Some(v) = body.get(key) {
+        if let Some(v) = get(key) {
             write_field(&mut out, &mut first, key, v);
             seen.insert(key.as_str());
         }
     }
-    for (key, v) in body {
-        if !seen.contains(key.as_str()) {
+    for (key, v) in entries {
+        if !seen.contains(key) {
             write_field(&mut out, &mut first, key, v);
         }
     }

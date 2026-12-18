@@ -25,6 +25,7 @@ type Session struct {
 	MCPServer string
 	mcp       *mcpc.Client
 	MCPTools  []schema.MCPTool
+	MCPLazy   bool
 
 	mu             sync.Mutex
 	ModelID        string
@@ -32,6 +33,7 @@ type Session struct {
 	Contents       []Content
 	Steps          int // 轨迹 step 数(用户输入、模型回复、每个工具结果各算一步)
 	ModelCalls     int
+	lastUsage      int64
 	lastExecID     string
 	prompts        int
 	titled         bool
@@ -76,6 +78,7 @@ type sessionNewParams struct {
 			SystemPrompt struct {
 				Append string `json:"append"`
 			} `json:"systemPrompt"`
+			EagerMCPServers []string `json:"eagerMcpServers"`
 		} `json:"antigravity"`
 	} `json:"_meta"`
 }
@@ -141,6 +144,9 @@ func (d *Daemon) sessionNew(raw json.RawMessage) (any, error) {
 		ModelID:    cat.DefaultModel,
 	}
 	if p.SessionID != "" {
+		if !validConversationID(p.SessionID) {
+			return nil, fmt.Errorf("sessionId 含非法路径字符")
+		}
 		s.ID = p.SessionID
 	}
 	if len(p.MCPServers) > 0 {
@@ -159,8 +165,14 @@ func (d *Daemon) sessionNew(raw json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("MCP tools/list 失败: %w", err)
 		}
-		s.mcp, s.MCPTools = c, tools
+		s.mcp, s.MCPTools = c, schema.NormalizeMCPTools(tools)
 		s.MCPServer = d.mcpServerName(srv.Name)
+		s.MCPLazy = !mcpServerEager(p.Meta.Antigravity.EagerMCPServers, srv.Name, s.MCPServer)
+		if s.MCPLazy {
+			if err := d.writeLazyMCPToolSchemas(s.MCPServer, s.MCPTools); err != nil {
+				return nil, fmt.Errorf("MCP lazy 工具 schema 落盘失败: %w", err)
+			}
+		}
 	}
 	d.mu.Lock()
 	d.sessions[s.ID] = s
@@ -212,7 +224,7 @@ func (d *Daemon) sessionResult(s *Session, cat *Catalog) map[string]any {
 		"sessionId":     s.ID,
 		"models":        map[string]any{"availableModels": avail, "currentModelId": s.ModelID},
 		"modes":         t.Modes,
-		"configOptions": t.ConfigOptions,
+		"configOptions": cat.configOptions(s.ModelID, t.ConfigOptions),
 	}
 	if cat.PaidTier != nil {
 		res["_meta"] = map[string]any{"antigravity": map[string]any{"tier": map[string]string{
@@ -220,6 +232,22 @@ func (d *Daemon) sessionResult(s *Session, cat *Catalog) map[string]any {
 		}}}
 	}
 	return res
+}
+
+func (d *Daemon) setSessionModel(s *Session, cat *Catalog, requested string) (json.RawMessage, error) {
+	concrete, _, _, model, ok := cat.resolveModel(requested)
+	if !ok {
+		return nil, catalogMissError(requested)
+	}
+	if !Supported(model) {
+		return nil, unsupportedError(requested, model)
+	}
+	s.mu.Lock()
+	s.ModelID = concrete
+	s.mu.Unlock()
+	options := cat.configOptions(concrete, sessionTemplates().ConfigOptions)
+	d.update(s.ID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": options})
+	return options, nil
 }
 
 func (d *Daemon) sessionSetModel(raw json.RawMessage) (any, error) {
@@ -238,15 +266,9 @@ func (d *Daemon) sessionSetModel(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m, ok := cat.Models[p.ModelID]; !ok {
-		return nil, fmt.Errorf("unknown model: %s", p.ModelID)
-	} else if !Supported(m) {
-		return nil, unsupportedError(p.ModelID, m)
+	if _, err := d.setSessionModel(s, cat, p.ModelID); err != nil {
+		return nil, err
 	}
-	s.mu.Lock()
-	s.ModelID = p.ModelID
-	s.mu.Unlock()
-	d.update(s.ID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": sessionTemplates().ConfigOptions})
 	return map[string]any{}, nil
 }
 
@@ -259,10 +281,38 @@ func (d *Daemon) sessionSetConfigOption(raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
-	if _, err := d.session(p.SessionID); err != nil {
+	s, err := d.session(p.SessionID)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"configOptions": sessionTemplates().ConfigOptions}, nil
+	cat, err := d.Catalog(d.ctx)
+	if err != nil {
+		return nil, err
+	}
+	var options json.RawMessage
+	switch p.ConfigID {
+	case "model":
+		options, err = d.setSessionModel(s, cat, p.Value)
+	case "thought_level":
+		s.mu.Lock()
+		current := s.ModelID
+		s.mu.Unlock()
+		family, _ := cat.familyAndLevel(current)
+		group, grouped := cat.Groups[family]
+		if !grouped || !group.hasThinkingSuffix(p.Value) {
+			return nil, fmt.Errorf("unknown thought level: %s", p.Value)
+		}
+		options, err = d.setSessionModel(s, cat, family+"-"+p.Value)
+	default:
+		s.mu.Lock()
+		current := s.ModelID
+		s.mu.Unlock()
+		options = cat.configOptions(current, sessionTemplates().ConfigOptions)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"configOptions": options}, nil
 }
 
 func (d *Daemon) sessionCancel(raw json.RawMessage) {

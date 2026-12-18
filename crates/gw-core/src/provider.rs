@@ -36,7 +36,7 @@ use crate::model::ModelInfo;
 /// `body` 保留客户端原始 Anthropic Messages JSON,**是唯一权威源**;provider
 /// 内部按需转换为上游格式。`model` / `stream` 仅为从 body 解析出的便捷副本,
 /// 出现分歧时以 `body` 为准(切勿在构造后单独改 model/stream 而不改 body)。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     /// 对外模型 id(便捷副本,权威在 `body["model"]`)。
     pub model: String,
@@ -44,9 +44,12 @@ pub struct ChatRequest {
     pub stream: bool,
     /// 原始 Anthropic 请求体(权威源,provider 负责转换为上游格式)。
     pub body: serde_json::Value,
-    /// 网关元数据:下游标注的终端用户(`x-gw-end-user`,已清洗;没带 = 空串)。只给入口策略
-    /// 与请求日志 / 用量落库用,**不进上游报文**,provider 不该读它。
+    /// 客户端明确请求的逐轮/思考绑定控制 beta;不进入 JSON 请求体或会话亲和键。
+    anthropic_beta: Option<String>,
+    /// 网关元数据:下游标注的终端用户(`x-gw-end-user`,已清洗;没带 = 空串)。
     pub end_user: String,
+    /// 已认证客户 key 的命名空间，用于隔离本地会话状态，不进上游报文。
+    pub client_scope: String,
 }
 
 impl ChatRequest {
@@ -64,9 +67,47 @@ impl ChatRequest {
             model,
             stream,
             body,
+            anthropic_beta: None,
             end_user: String::new(),
+            client_scope: String::new(),
         }
     }
+
+    /// 用新请求体构造续轮请求，保留原请求的网关元数据。
+    pub fn with_body(&self, body: serde_json::Value) -> Self {
+        Self {
+            anthropic_beta: self.anthropic_beta.clone(),
+            end_user: self.end_user.clone(),
+            client_scope: self.client_scope.clone(),
+            ..Self::from_anthropic_body(body)
+        }
+    }
+
+    pub fn set_anthropic_beta<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+        self.anthropic_beta = control_beta_header(values);
+    }
+
+    pub fn anthropic_beta(&self) -> Option<&str> {
+        self.anthropic_beta.as_deref()
+    }
+}
+
+/// 只恢复已知的逐轮与思考绑定协议开关,不从客户端引入计费、长上下文或未知 beta。
+/// 缺失时不补;兼容逗号分隔与重复 HTTP 头,保留首次出现顺序。
+pub fn control_beta_header<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut selected = Vec::new();
+    for beta in values.into_iter().flat_map(|v| v.split(',')).map(str::trim) {
+        if matches!(
+            beta,
+            "mid-conversation-system-2026-04-07"
+                | "per-turn-control-2026-07-01"
+                | "thinking-binding-controls-2026-08-01"
+        ) && !selected.contains(&beta)
+        {
+            selected.push(beta);
+        }
+    }
+    (!selected.is_empty()).then(|| selected.join(","))
 }
 
 /// 一个 SSE 事件(Anthropic 流式协议)。
@@ -118,6 +159,29 @@ pub struct ChatUsage {
     pub metering_credit: f64,
 }
 
+/// 单次原生 Responses 请求的静默降智与安全缓冲诊断摘要（Codex 渠道采集）。
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NativeDiagnostics {
+    pub reasoning_output_tokens: Option<u64>,
+    pub safety_buffering: Option<bool>,
+    pub sb_engaged: u32,
+    pub sb_reasons: Option<String>,
+    pub service_tier: Option<String>,
+    pub effort_req: Option<String>,
+    pub effort_resp: Option<String>,
+    pub rerouted: bool,
+    pub tps: Option<f64>,
+    pub incomplete_reason: Option<String>,
+    pub is_user_risk: bool,
+    pub is_zero_reasoning_collapse: bool,
+    /// 本次请求是否拿到了可观测终态或明确降智/缓冲信号（区分“正常无命中”与“断连/取消/无观测数据”）。
+    #[serde(default)]
+    pub observed_terminal: bool,
+    /// 明确的模型拒答信号（来自 `response.refusal.*`、输出块 `type: "refusal"` 或 `incomplete_details.reason == "content_filter"`）。
+    #[serde(default)]
+    pub refusal_reason: Option<String>,
+}
+
 /// 被动读取的额度快照:provider 手里已有的一份额度,连同它**当初从上游拿到的时刻**。
 ///
 /// 见 [`Provider::quota_is_passive`]。`observed_at` 不是「读取时刻」而是「上游查询时刻」——
@@ -148,9 +212,10 @@ pub struct AccountQuota {
     pub currency: Option<String>,
     /// 多窗口利用率(如 Anthropic/Claude OAuth 的 5h / 7d 滚动窗口)。**空 = 基于积分的
     /// provider(Kiro)**,前端走 remaining/limit 显示;非空则前端逐窗口渲染利用率%。
-    /// Anthropic OAuth/Max 没有只读用量接口、也不给积分上限,只在 `/v1/messages` 响应头
-    /// (`anthropic-ratelimit-unified-5h/7d-utilization`)给利用率,故用本字段承载。
+    /// Anthropic 不给积分上限,用 OAuth 用量接口或聊天响应头中的利用率填充。
     pub windows: Vec<QuotaWindow>,
+    /// Claude 重置卡只读快照；None = 未查询到，不等于没有卡。
+    pub reset_cards: Option<ResetCards>,
     /// 超额(on-demand / usage-based)额度快照。`None` = 该 provider 无此概念或未查到。
     /// 与 `used`/`limit`(**套餐内**额度)是两笔独立的账:套餐用尽后才开始吃超额。
     pub on_demand: Option<OnDemandQuota>,
@@ -210,7 +275,7 @@ pub struct OnDemandQuota {
 }
 
 /// 单个用量窗口(5h / 7d 等滚动窗口的利用率快照)。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct QuotaWindow {
     /// 窗口标签,如 `"5h"` / `"7d"`。
     pub label: String,
@@ -220,11 +285,67 @@ pub struct QuotaWindow {
     pub reset_at: Option<i64>,
     /// 窗口长度(秒)。`reset_at - window_secs` = 本窗口起点,admin 据此统计窗口内用量。
     /// `None` = provider 没声明(前端不做窗口折算)。
+    #[serde(default)]
     pub window_secs: Option<i64>,
     /// 本窗口额度管哪些模型(落库模型名前缀,如 `gemini-`)。空 = 未声明。
+    #[serde(default)]
     pub model_prefixes: Vec<String>,
     /// 在 `model_prefixes` 里再排除的前缀(如 Pro 号 Gemini 池不含有独立额度的 argon)。
+    #[serde(default)]
     pub exclude_prefixes: Vec<String>,
+    /// 上游实际观测时间，不是页面读取缓存的时间。
+    #[serde(default)]
+    pub observed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ResetCards {
+    pub eligible: bool,
+    pub ineligible_reason: Option<String>,
+    pub checked_at: i64,
+    #[serde(default)]
+    pub next_grant_id: Option<String>,
+    pub grants: Vec<ResetGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct ResetGrant {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub clears: Vec<String>,
+    pub label: Option<String>,
+    pub resets_left: u32,
+    pub starts_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub paused: bool,
+    pub usable_now: bool,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ResetCardRequest {
+    pub confirmed: bool,
+    pub grant_id: String,
+    pub request_id: String,
+}
+
+impl ResetCardRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if !self.confirmed || !valid(&self.grant_id) || !valid(&self.request_id) {
+            return Err("须确认使用，并提供有效的 grant_id 与 request_id");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ResetCardResult {
+    pub result: String,
 }
 
 impl AccountQuota {
@@ -243,6 +364,7 @@ impl AccountQuota {
             percent_used,
             currency: None,
             windows: Vec::new(),
+            reset_cards: None,
             on_demand: None,
             plan_tier: None,
             reset_credits: None,
@@ -261,6 +383,7 @@ impl AccountQuota {
             percent_used,
             currency: label,
             windows,
+            reset_cards: None,
             on_demand: None,
             plan_tier: None,
             reset_credits: None,
@@ -317,6 +440,8 @@ pub struct NativeRequest {
     pub headers: Vec<(String, String)>,
     pub model: String,
     pub stream: bool,
+    /// 网关内部会话隔离作用域（如 authenticated client + group），仅供内部隔离键使用，严禁写入上游线缆头。
+    pub session_scope: Option<String>,
 }
 
 impl NativeRequest {
@@ -341,7 +466,14 @@ impl NativeRequest {
             headers,
             model,
             stream,
+            session_scope: None,
         })
+    }
+
+    pub fn with_session_scope(mut self, scope: impl Into<String>) -> Self {
+        let scope = scope.into();
+        self.session_scope = (!scope.trim().is_empty()).then_some(scope);
+        self
     }
 }
 
@@ -393,6 +525,22 @@ pub enum CostModelKind {
 /// 自行以专属方法暴露。见 [`crate::model::MachineIdentity`](Kiro-only)。
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// 读取托管管理器已经观察到的账号异常，不发上游探针。
+    async fn account_issue_events(
+        &self,
+        _accounts: &[Arc<Account>],
+    ) -> Vec<(String, crate::error::AccountIssue, i64)> {
+        Vec::new()
+    }
+    /// 仅由管理员确认后调用。不得从聊天或额度轮询路径自动兑换。
+    async fn redeem_reset_card(
+        &self,
+        _account: &Account,
+        _request: &ResetCardRequest,
+    ) -> Result<ResetCardResult, UpstreamError> {
+        Err(UpstreamError::bad_request("此 provider 不支持重置卡"))
+    }
+
     /// 家族标识,如 `"kiro"` / `"claude-subprocess"` / `"claude-dario"`。
     fn family(&self) -> &'static str;
 
@@ -416,6 +564,14 @@ pub trait Provider: Send + Sync {
     /// 已知被接纳则标注 Submitted。gw-app 结合送达事实、输出阶段和预算决定恢复。
     async fn chat(&self, req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError>;
 
+    /// 同 [`Self::chat`],但调用方保留原请求(同号/换号重试、终态原文日志都要它)。
+    ///
+    /// 默认克隆一份交给 [`Self::chat`]。会就地改写报文的 provider 可覆盖为「只在确实要改时
+    /// 才复制」,省掉每次发送的整份请求副本;发往上游的字节必须与 `chat(req.clone())` 一致。
+    async fn chat_ref(&self, req: &ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
+        self.chat(req.clone(), ctx).await
+    }
+
     /// 是否支持原生 Responses 通道。默认不支持，现有 provider 无需修改。
     fn native_responses(&self) -> bool {
         false
@@ -430,6 +586,23 @@ pub trait Provider: Send + Sync {
         Err(UpstreamError::bad_request(
             "该 provider 不支持原生 /v1/responses 通道",
         ))
+    }
+
+    /// 清除本 provider 内置协议守卫的锁存状态（默认 no-op）。
+    /// worker / admin 人工恢复通道时通过该钩子放行，无需 downcast 具体 provider。
+    fn reset_protocol_guard(&self) {}
+
+    /// 按预期世代条件清除协议守卫锁存（默认兼容回退到无条件 `reset_protocol_guard`）。
+    /// 返回 `Ok(seq)` 表示已清除，`Err(actual_seq)` 表示守卫世代已推进，调用方应拒绝对新锁存的覆盖。
+    fn reset_protocol_guard_if_seq(&self, expected_seq: Option<u64>) -> Result<u64, u64> {
+        self.reset_protocol_guard();
+        Ok(expected_seq.unwrap_or(0))
+    }
+
+    /// featureConfiguration 的聚合健康快照；只有实际实现该客户端的 provider 返回。
+    /// 不得包含单号配置、账号标识或任何令牌。
+    fn feature_config_health(&self) -> Option<serde_json::Value> {
+        None
     }
 
     /// 从请求派生**会话亲和键**(worker 据此把同会话钉到组内同一账号)。
@@ -461,7 +634,11 @@ pub trait Provider: Send + Sync {
         true
     }
 
-    /// 账号当前是否可接请求；快速、无副作用的运行状态检查。
+    /// 该账号此刻能不能接请求(与模型无关的运行态,如所在子机离线/被排空)。默认都能。
+    ///
+    /// 与 [`Self::account_supports_model`] 分开:后者全滤空时对外是 400「换模型」,
+    /// 而本钩子全滤空是我方运行态问题,worker 会改报 503。**必须无副作用且快**:
+    /// 调度器在锁内对每个候选账号调用。
     fn account_routable(&self, _account: &Account) -> bool {
         true
     }
@@ -478,6 +655,13 @@ pub trait Provider: Send + Sync {
     /// access_token 到期前主动刷新的提前量；Codex 与官方客户端一致使用 300 秒。
     fn refresh_lead_secs(&self) -> u64 {
         60
+    }
+
+    /// 按账号维度计算 access_token 到期前主动刷新的提前量（秒）。
+    /// 默认委托 [Self::refresh_lead_secs]；支持抖动刷新的 provider（如 `google-plan`）
+    /// 可按 `(account_id, expires_at)` 派生确定性随机提前量（如 120..=900s），消除整池节拍器刷新。
+    fn refresh_lead_secs_for(&self, _account: &Account) -> u64 {
+        self.refresh_lead_secs()
     }
 
     /// 轮询 provider 侧捕获的「外部 token 轮换」,取走上报表(清空语义)。
@@ -541,6 +725,16 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// 是否挂载 `/v1/chat/completions` 入口（默认跟随 [`Self::openai_wire`]）。
+    fn chat_completions_wire(&self) -> bool {
+        self.openai_wire()
+    }
+
+    /// 是否挂载 `/v1/responses` 入口（默认跟随 [`Self::openai_wire`]）。
+    fn responses_wire(&self) -> bool {
+        self.openai_wire()
+    }
+
     /// 会话亲和键是否再按**客户 key** 分一层。有服务端续写的上游(同一键 = 同一份上游
     /// 会话)不分层就是跨客户串话;每轮重传全量历史的上游分层只会无谓打散前缀缓存。
     fn affinity_scoped_by_client(&self) -> bool {
@@ -601,6 +795,22 @@ pub trait Provider: Send + Sync {
         self.render_upstream_payload(&ChatRequest::from_anthropic_body(body), account)
     }
 
+    /// 取出本次原生请求的降级/安全缓冲诊断摘要（取走清空语义；非 Codex provider 默认 `None`）。
+    fn take_native_diagnostics(
+        &self,
+        _req: &NativeRequest,
+        _account: &Account,
+    ) -> Option<NativeDiagnostics> {
+        None
+    }
+
+    /// worker 从 DB 同步当前有效账号列表后回调（默认空操作）。
+    /// Codex provider 据此推进权威配置版本、清扫过期空闲 HTTP/2 连接池并回收已删除账号的传输状态与会话。
+    fn sync_accounts(&self, _accounts: &[Arc<Account>]) {}
+
+    /// 独立周期清扫过期空闲传输连接（如 YAML-only 降级模式下无 DB 同步定时任务时由后台定期调用）。
+    fn sweep_idle_transports(&self) {}
+
     /// `/v1/models` 对外目录按本 worker 持有的账号再裁一次(默认原样)。
     /// 例:cursor 纯 bot 池只出 bot 能接的那一项,免得客户端点到接不了的模型。
     fn models_for_accounts(
@@ -622,6 +832,11 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// 查询账号内存缓存的额度快照（只读、零网络 I/O；默认 `None`）。
+    fn cached_account_quota(&self, _account_id: &str) -> Option<AccountQuota> {
+        None
+    }
+
     /// 查询账号配额(只读;`getUsageLimits` 这类接口)。返回 `Ok(None)` = 该 provider
     /// 不支持配额查询(默认)。**安全契约**:实现只发只读请求(刷新 + GET),绝不触发
     /// 计费/发包动作。account 应已带有效 access_token(调用方先 ensure_credentialed)。
@@ -630,6 +845,12 @@ pub trait Provider: Send + Sync {
         _account: &Account,
     ) -> Result<Option<AccountQuota>, UpstreamError> {
         Ok(None)
+    }
+
+    /// 查询该账号常驻子进程最近一次真实业务活动的 Unix 秒数（不含后台静默配额巡检）。
+    /// 返回 `None` 表示无存活守护进程或该 provider 无常驻子进程概念。
+    fn daemon_last_activity_at(&self, _account: &Account) -> Option<i64> {
+        None
     }
 
     /// 是否支持设置超额(on-demand)额度。默认 `false`。
@@ -704,8 +925,15 @@ pub trait Provider: Send + Sync {
         false
     }
 
-    /// 后台额度轮询与 `/health` 是否读取已保存的快照。
-    /// 手动查询仍调用 [`Self::account_quota`]。
+    /// 后台额度轮询与 `/health` 是否**被动**读取。默认 `false`:照旧走 [`Self::account_quota`]
+    /// (Kiro 等:刷新凭据 + 查上游)。
+    ///
+    /// 返回 `true` 的 provider,worker 的后台轮询与 `/health` 改调
+    /// [`Self::passive_account_quota`],**不刷新凭据、不拉起进程、不打上游**;
+    /// 管理台手动验活等人工动作仍走 `account_quota`。
+    ///
+    /// 2026-12-10 为 agy 引入:官方客户端只在启动时查一次额度,我们每 4~5 分钟对所有号轮询
+    /// (连闲置号、停用号也拉起进程、续期令牌),是号池整批被识别的嫌疑之一。
     fn quota_is_passive(&self) -> bool {
         false
     }
@@ -716,8 +944,12 @@ pub trait Provider: Send + Sync {
         None
     }
 
-    /// 下次定时刷新额度的间隔。返回 `None` 时关闭定时刷新。
-    /// `first` 表示该账号在本进程中的第一次排期。
+    /// 被动额度 provider 的**定时主动刷新**:距下一次刷新还要多久(2026-12-11)。
+    /// `None`(默认)= 不做定时主动刷新。
+    ///
+    /// worker 给每个号**各自**排期、到点单独触发,不按统一节拍成批刷新;间隔由 provider 自己抽
+    /// (agy 用两层对数正态,见 `gw_agy::pace`)。`first` = 本进程里该号的第一次排期
+    /// (重启后尽快把管理台额度填上,同样随机错开)。
     fn quota_refresh_delay(&self, _account_id: &str, _first: bool) -> Option<std::time::Duration> {
         None
     }
@@ -777,6 +1009,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_card_request_requires_confirmation_and_stable_valid_ids() {
+        let mut request = ResetCardRequest { confirmed: false, grant_id: "gift".into(), request_id: "req-1".into() };
+        assert!(request.validate().is_err());
+        request.confirmed = true;
+        assert!(request.validate().is_ok());
+        request.request_id.clear();
+        assert!(request.validate().is_err());
+        request.request_id = "req-2".into();
+        request.grant_id = "../../other".into();
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn control_betas_keep_only_explicit_protocol_flags_in_first_seen_order() {
+        assert_eq!(control_beta_header([
+            "context-1m-2025-08-07, per-turn-control-2026-07-01,unknown-beta",
+            "mid-conversation-system-2026-04-07,per-turn-control-2026-07-01",
+            "thinking-binding-controls-2026-08-01,thinking-binding-controls-2026-08-01",
+            "oauth-2025-04-20,fallback-credit-2026-06-01,extended-cache-ttl-2025-04-11",
+        ]).as_deref(), Some("per-turn-control-2026-07-01,mid-conversation-system-2026-04-07,thinking-binding-controls-2026-08-01"));
+    }
+
+    #[test]
+    fn control_betas_do_not_invent_missing_or_unknown_flags() {
+        for values in [vec![], vec!["", " , "], vec!["PER-TURN-CONTROL-2026-07-01", "unknown-beta"]] {
+            assert!(control_beta_header(values).is_none());
+        }
+        assert_eq!(control_beta_header(["per-turn-control-2026-07-01"]).as_deref(),
+            Some("per-turn-control-2026-07-01"));
+    }
+
+    #[test]
+    fn control_betas_are_request_metadata_not_body_fields() {
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "anthropic_beta": "per-turn-control-2026-07-01"});
+        let mut req = ChatRequest::from_anthropic_body(body.clone());
+        assert!(req.anthropic_beta().is_none(), "JSON cannot supply trusted header metadata");
+        req.set_anthropic_beta(["per-turn-control-2026-07-01,unknown-beta"]);
+        assert_eq!(req.clone().anthropic_beta(), Some("per-turn-control-2026-07-01"));
+        assert_eq!(req.body, body);
+        req.set_anthropic_beta(std::iter::empty());
+        assert!(req.anthropic_beta().is_none());
+    }
+
+    #[test]
     fn chat_request_parses_model_and_stream() {
         let body = serde_json::json!({
             "model": "claude-opus-4-8",
@@ -786,6 +1063,9 @@ mod tests {
         let req = ChatRequest::from_anthropic_body(body);
         assert_eq!(req.model, "claude-opus-4-8");
         assert!(req.stream);
+        let next = req.with_body(serde_json::json!({"model": "other"}));
+        assert_eq!(next.model, "other");
+        assert!(!next.stream);
     }
 
     #[test]

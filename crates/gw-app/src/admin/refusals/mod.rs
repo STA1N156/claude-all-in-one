@@ -377,8 +377,12 @@ async fn review(
     }
 }
 
+/// 串行化 `kept/` 的数量上限检查与文件挪动,防止并发 keep 请求越过 `KEPT_MAX`。
+static KEEP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 在顶层与 `kept/` 之间挪文件。`to_kept` 已在目标处则视为成功(幂等)。
 fn move_file(idx: &EvidenceIndex, name: &str, to_kept: bool) -> Result<(), (StatusCode, String)> {
+    let _guard = KEEP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let kept_dir = idx.kept_dir();
     let (src, dst) = if to_kept {
         (idx.root().join(name), kept_dir.join(name))

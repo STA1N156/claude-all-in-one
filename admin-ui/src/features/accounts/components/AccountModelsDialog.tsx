@@ -40,8 +40,9 @@ export function AccountModelsDialog({ open, row, onClose }: AccountModelsDialogP
   const query = useAccountModelsLocal(open && row ? row.account_id : null)
   const mutation = useUpdateAccount()
 
-  // cursor / agy 接线了逐项勾选白名单调度；其他 provider 保持只读展示。
-  const editable = row?.provider === 'cursor' || row?.provider === 'agy'
+  // cursor / agy / google-plan 接线了逐项勾选白名单调度；其他 provider 保持只读展示。
+  const editable =
+    row?.provider === 'cursor' || row?.provider === 'agy' || row?.provider === 'google-plan'
 
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   /** 打开时刻的勾选基线；null = 还没 seed（数据未到）。用于脏检查。 */
@@ -183,6 +184,13 @@ export function AccountModelsDialog({ open, row, onClose }: AccountModelsDialogP
                         >
                           {t('accounts.models.state.marked')} ·{' '}
                           {formatMarkTtl(m.mark_remaining_secs ?? 0)}
+                        </Badge>
+                      ) : state === 'blocked' ? (
+                        <Badge
+                          variant="warning"
+                          title={t('accounts.models.blockedHint')}
+                        >
+                          {t('accounts.models.state.blocked')}
                         </Badge>
                       ) : (
                         <Badge variant="muted">{t('accounts.models.state.unsupported')}</Badge>

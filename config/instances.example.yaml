@@ -24,3 +24,11 @@ workers:
     # egress:
     #   mode: proxy
     #   url: "socks5://user:pass@host:1080"
+
+  # Google Antigravity(Gemini)通道示例:
+  # 每个账号在 extra.proxy 独立绑定固定美区住宅/机房代理,worker 自身用 direct 即可。
+  # - instance: 5
+  #   listen: "127.0.0.1:9005"
+  #   egress:
+  #     mode: direct
+  #   account_group: "AGY"

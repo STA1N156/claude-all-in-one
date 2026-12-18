@@ -136,9 +136,32 @@ pub(in crate::converter) fn route_system_role_messages(messages: &[Message]) -> 
     })
 }
 
-/// 客户端写的「这里本该有内容」的占位正文(pi / Grok Build 用 `...`)。
+/// 「这里本该有内容」的占位正文:new-api 系网关把 OpenAI 请求转成 Anthropic 时给空 content
+/// 填的 `...`(以前以为是 pi / Grok Build 的习惯,见 `clients` 模块文档的「协议来源」)。
 fn is_placeholder_text(text: &str) -> bool {
     matches!(text.trim(), "..." | "…")
+}
+
+/// 有没有转换器留下的痕迹:某个 assistant 工具回合里带 `...` 文本块。
+///
+/// 只认「`...` 与 tool_use 同在一条 assistant 里」:原生客户端的工具回合要么没有文本、要么是
+/// 真话,不会恰好是三个点;单独一条 `...` 的 assistant 也可能是用户自己打的,不算证据;
+/// 字符串形式的 content 带不了 tool_use,也不算。
+/// 只要有一条命中,整条请求就按转换来源处理(删除时仍逐块精确判定,只删紧挨 tool_use 的 `...`)。
+pub(super) fn has_converter_placeholder(messages: &[Message]) -> bool {
+    messages.iter().filter(|m| m.role == "assistant").any(|m| {
+        let serde_json::Value::Array(blocks) = &m.content else {
+            return false;
+        };
+        let has_tool_use = blocks
+            .iter()
+            .any(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"));
+        has_tool_use
+            && blocks.iter().any(|b| {
+                b.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    && is_placeholder_text(b.get("text").and_then(serde_json::Value::as_str).unwrap_or(""))
+            })
+    })
 }
 
 /// content 只有占位文本、没有任何别的块(图片 / tool_result 等)。

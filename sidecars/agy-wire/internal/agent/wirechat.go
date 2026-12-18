@@ -24,7 +24,8 @@ import (
 //   - 无记录或历史分叉 → 新开 cascade,把客户端历史按 agy 记录轨迹的规则结构化直译一次发完
 //     (用户 2026-11-17 选定);当前轮里缺有效签名的工具调用改成文字,避免谷歌拒收。
 //   - 工具调用不走 MCP:模型调用即返回给网关翻译成客户端 tool_use;结果在下一个请求里写回。
-//     安全监控照 agy 的 pre-tool 顺序:第 1 个调用返回前监控,第 2..n 个在结果回来、写回前依次监控。
+//     安全监控照 agy 的 pre-tool 顺序:第 1 个下发调用返回前监控(它前面的内部 / 对不上的调用先就地执行并记进
+//     轨迹),其后的调用在结果回来、写回前依次监控。
 
 type wireContentItem struct {
 	Type     string `json:"type"`
@@ -59,8 +60,11 @@ type wireTurn struct {
 	Thinking  string                  `json:"thinking"`
 	Signature string                  `json:"signature"`
 	CallMeta  map[string]wireCallMeta `json:"callMeta"`
-	ToolUses  []wireToolUse           `json:"toolUses"`
-	Results   []wireResult            `json:"results"`
+	// EvidenceConflict:网关发现这一轮里拼了两个以上不同的签名包(见 gw-agy wire_chat.rs),签名 / callMeta
+	// 不能当作属于某一份记录的证据。
+	EvidenceConflict bool          `json:"evidenceConflict"`
+	ToolUses         []wireToolUse `json:"toolUses"`
+	Results          []wireResult  `json:"results"`
 }
 
 type wireChatParams struct {
@@ -116,6 +120,9 @@ func (e *wireError) Unwrap() error { return e.err }
 // wireQueueWait 同一段对话的请求最多排队多久,超过就另开通道(见 wireChat)。
 var wireQueueWait = 10 * time.Second
 
+// wireBranchAttempts:拿到分支锁后发现记录已被并发改动时最多重选几次(见 wireChat)。
+const wireBranchAttempts = 3
+
 func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 	var p wireChatParams
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -144,7 +151,7 @@ func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 	d.touchCatalog()
 	model, ok := cat.Models[p.Model]
 	if !ok {
-		return nil, fmt.Errorf("unknown model: %s", p.Model)
+		return nil, catalogMissError(p.Model)
 	}
 	if !Supported(model) {
 		return nil, unsupportedError(p.Model, model)
@@ -153,22 +160,60 @@ func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 	// 同一段对话的上一轮还在跑(常见于上一轮卡在谷歌、客户端超时重发)时最多排队
 	// wireQueueWait;等不到就另开一条新通道,按结构化接手把完整历史发出去,不再干等。
 	// 每个请求都自带完整历史,结果正确;代价只是这一轮少吃一些缓存。
-	n := d.wire.begin(p.Conv)
-	waitStart := time.Now()
-	acqCtx, acqCancel := context.WithTimeout(ctx, wireQueueWait)
-	release, err := d.wire.acquire(acqCtx, p.Conv)
-	acqCancel()
-	detached := false
-	if err != nil {
-		if ctx.Err() != nil {
-			log.Printf("协议模式对话: 排队等同会话上一轮时客户端已取消,放弃 waited_ms=%d", time.Since(waitStart).Milliseconds())
-			return nil, &wireError{err: context.Canceled, attempts: 1}
+	// 同一个会话键下可能有几份分支记录(见 wirebranch.go):先挑出这次落在哪一份(选与预留新分支位在会话键
+	// 粒度上原子完成),之后的锁、读记录、落盘都按这份的键走,两个撞键的会话互不覆盖、互不排队。
+	var (
+		slot      int
+		slotWhy   string
+		keyKnown  bool // 这个会话键下已有记录:另开分支也算重建,不算新会话(统计口径与以前一致)
+		key       string
+		n         uint64
+		st        *wireConv
+		detached  bool
+		noSave    bool // 分支一直被并发改动、重选用完:本轮临时开一份,不落盘,不覆盖别人的记录
+		waitStart time.Time
+	)
+	unreserve := func() {}
+	defer func() { unreserve() }() // 新分支位预留到本轮落盘 / 返回
+	releaseLock := func() {}
+	defer func() { releaseLock() }()
+	for attempt := 1; ; attempt++ {
+		var (
+			exp   wireBranchExpect
+			unres func()
+		)
+		slot, slotWhy, keyKnown, exp, unres = d.wire.pickBranch(p.Conv, &p)
+		unreserve = unres
+		key = wireBranchKey(p.Conv, slot)
+		n = d.wire.begin(key)
+		waitStart = time.Now()
+		acqCtx, acqCancel := context.WithTimeout(ctx, wireQueueWait)
+		release, err := d.wire.acquire(acqCtx, key)
+		acqCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				log.Printf("协议模式对话: 排队等同会话上一轮时客户端已取消,放弃 waited_ms=%d", time.Since(waitStart).Milliseconds())
+				return nil, &wireError{err: context.Canceled, attempts: 1}
+			}
+			detached = true
+			break
 		}
-		detached = true
-	} else {
-		defer release()
 		if w := time.Since(waitStart); w > time.Second {
 			log.Printf("协议模式对话: 等同会话上一轮 waited_ms=%d", w.Milliseconds())
+		}
+		st = d.wire.load(key)
+		if exp.matches(st) {
+			releaseLock = release
+			break
+		}
+		// 等锁期间这份记录被别的请求改了(续写推进 / 被选作淘汰对象后又被续写):放开重选,不在上面续写或覆盖。
+		release()
+		unreserve()
+		unreserve = func() {}
+		if attempt >= wireBranchAttempts {
+			detached, noSave = true, true
+			slotWhy += ",contended"
+			break
 		}
 	}
 
@@ -177,14 +222,32 @@ func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 	why := ""
 	if detached {
 		mode, why = "detached", fmt.Sprintf("queue_busy(waited_ms=%d)", time.Since(waitStart).Milliseconds())
-		cv = d.wireRebuild(&p, model)
+		if noSave {
+			why = "branch_contended"
+		}
+		cv = d.wireRebuild(key, &p, model)
 	} else {
-		if st := d.wire.load(p.Conv); st != nil {
+		// 只有选分支时认定「就是这份」(fits)才在上面续写 / 接续。挤掉旧记录(evict_oldest,尤其是分不清时的
+		// ambiguous_evict_oldest)时,被挤的记录结构上可能也接得上,但它不是这个会话的(或认不出来):一律用
+		// 本次请求的完整历史重建,不能沿用它的 cascade、更不能拿本次的工具结果去解它的挂起调用(Kimi 第五轮高 1)。
+		resumable := strings.HasPrefix(slotWhy, "fits")
+		if st != nil && !resumable {
+			why = "branch_" + slotWhy
+		}
+		if st != nil && resumable {
 			if why = wireContinueBlocker(st, &p); why == "" {
 				cv = st.clone()
 			}
 		}
-		if cv != nil {
+		catchFrom := -1
+		if cv == nil && resumable {
+			if k, ok := wireCatchUpFrom(st, &p, why); ok {
+				if c := st.clone(); c != nil {
+					cv, catchFrom = c, k
+				}
+			}
+		}
+		if cv != nil && catchFrom < 0 {
 			if n := wireRemapToolIDs(cv, &p); n > 0 {
 				why = fmt.Sprintf("tool_ids_remapped(%d)", n)
 			}
@@ -192,15 +255,27 @@ func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 			if err := d.wireApplyContinue(ctx, cv, &p, model); err != nil {
 				return nil, err
 			}
+		} else if cv != nil {
+			// 会话在别的号上答过几轮又回来:接着用本号原来的 cascade,把别处产生的轮次追加上去,
+			// 系统提示与已发过的内容逐字节不变,本号在谷歌那边已缓存的前缀照样命中(见 wireCatchUpFrom)。
+			mode = "catchup"
+			if n := wireRemapToolIDs(cv, &p); n > 0 {
+				why += fmt.Sprintf(",tool_ids_remapped(%d)", n)
+			}
+			d.markMCPRegistered(cv.MCPServer)
+			if err := d.wireApplyTail(ctx, cv, &p, model, p.Turns[len(cv.TurnFPs)+1:catchFrom]); err != nil {
+				return nil, err
+			}
+			d.wireAppendTurns(cv, &p, p.Turns[catchFrom:], model)
 		} else {
 			mode = "rebuild"
-			if d.wire.load(p.Conv) == nil {
+			if st == nil && !keyKnown {
 				mode = "new"
 			}
-			cv = d.wireRebuild(&p, model)
+			cv = d.wireRebuild(key, &p, model)
 		}
 	}
-	log.Printf("协议模式对话: mode=%s turns=%d steps=%d why=%s", mode, len(p.Turns), cv.Steps, why)
+	log.Printf("协议模式对话: mode=%s turns=%d steps=%d why=%s branch=%d(%s)", mode, len(p.Turns), cv.Steps, why, slot, slotWhy)
 
 	res, err := d.wireLoop(ctx, cv, &p, model)
 	if err != nil {
@@ -210,7 +285,9 @@ func (d *Daemon) wireChat(raw json.RawMessage) (any, error) {
 	for i, t := range p.Turns {
 		cv.TurnFPs[i] = t.FP
 	}
-	if !d.wire.saveIfNewest(cv, n) {
+	if noSave {
+		log.Printf("协议模式对话: 分支一直被并发改动,本轮结果不落盘 key_slot=%d", slot)
+	} else if !d.wire.saveIfNewest(cv, n) {
 		log.Printf("协议模式对话: 同会话更晚的一轮已落盘,本轮结果不覆盖 mode=%s", mode)
 	}
 	res["mode"] = mode
@@ -307,6 +384,26 @@ func wireContinueBlocker(st *wireConv, p *wireChatParams) string {
 	return ""
 }
 
+// wireCatchUpFrom:不能续写、但只是因为「会话在别的号上答过几轮又回来」(唯一阻断原因是
+// extra_assistant_turn)时,返回第一个别处产生的助手轮下标 k。
+//
+// 这种情况下本号记录仍是客户端历史的严格前缀,记录之后是「我方上次输出 → 它的结果 → 别处的轮次」。
+// 接着用原 cascade 把别处的轮次追加上去即可,不必重建:重建会新开 cascade(系统提示里带会话 ID),
+// 前缀从第一个字节起就变了,本号在谷歌那边已缓存的前缀全部作废(12-11 线上重建轮次命中 1%,
+// 续写 99%;重建里 607/720 是这个原因)。其它阻断原因(分叉、历史变短、工具变了)仍然重建。
+func wireCatchUpFrom(st *wireConv, p *wireChatParams, why string) (int, bool) {
+	if st == nil || why != "extra_assistant_turn" {
+		return 0, false
+	}
+	m := len(st.TurnFPs)
+	for k := m + 1; k < len(p.Turns); k++ {
+		if p.Turns[k].Kind == "assistant" {
+			return k, true
+		}
+	}
+	return 0, false
+}
+
 func (d *Daemon) markMCPRegistered(server string) {
 	if server == "" {
 		return
@@ -320,7 +417,12 @@ func (d *Daemon) markMCPRegistered(server string) {
 
 // wireApplyContinue 把「待回的工具结果 + 新用户输入」追加到记录上。
 func (d *Daemon) wireApplyContinue(ctx context.Context, cv *wireConv, p *wireChatParams, model ModelInfo) error {
-	tail := p.Turns[len(cv.TurnFPs)+1:]
+	return d.wireApplyTail(ctx, cv, p, model, p.Turns[len(cv.TurnFPs)+1:])
+}
+
+// wireApplyTail 把记录之后、对我方上次输出的回应(工具结果 + 用户输入)追加到记录上。
+// 续写时 tail 是全部剩余轮次;接续(catchup)时只到别处产生的第一个助手轮之前。
+func (d *Daemon) wireApplyTail(ctx context.Context, cv *wireConv, p *wireChatParams, model ModelInfo, tail []wireTurn) error {
 	results := map[string]wireResult{}
 	var userText []string
 	var images []InlineData
@@ -348,35 +450,51 @@ func (d *Daemon) wireApplyContinue(ctx context.Context, cv *wireConv, p *wireCha
 
 // wireResolvePending 按 agy 的顺序处理挂起的调用:第 2..n 个先跑监控,再写回结果。
 func (d *Daemon) wireResolvePending(ctx context.Context, cv *wireConv, model ModelInfo, results map[string]wireResult) {
-	now := time.Now()
 	var parts []Part
 	for i, pc := range cv.Pending {
+		if pc.Resp != nil { // 首轮已执行并记进轨迹
+			parts = append(parts, Part{Resp: pc.Resp})
+			continue
+		}
 		if !pc.Monitored {
-			d.runPreToolMonitors(ctx, cv.Cascade, cv.Traj, model, cv.PendingStep, i, pc.Call)
+			d.runPreToolMonitors(ctx, cv.Cascade, cv.Trajectory, cv.Traj, model, cv.PendingStep, i, pc.Call)
 		}
 		fr := &FunctionResponse{ID: pc.Call.ID, Name: pc.Call.Name}
 		step := cv.Steps
 		switch r, ok := results[pc.ToolUseID]; {
 		case pc.Internal:
-			d.readFile(fr, pc.Call, now)
-			if fr.Output != nil && fr.Parts == nil {
-				out := d.finishToolOutput(cv.Cascade, step, *fr.Output)
-				fr.Output = &out
-			}
+			d.runWireInternal(ctx, cv.Cascade, step, fr, pc.Call)
 		case pc.Reject != "":
 			fr.Error = strp("Encountered error in tool execution: " + pc.Reject)
 		case !ok:
 			fr.Error = strp("Encountered error in tool execution: User denied permission for " + pc.Call.Name + ".")
+		case pc.Builtin && pc.Call.Name == "run_command":
+			if out, errText := runCommandResult(wireJoinText(r.Content), r.IsError); errText != "" {
+				fr.Error = strp("Encountered error in tool execution: " + errText)
+			} else {
+				out = d.finishToolOutput(cv.Cascade, step, out) // 官方对包装后的整段截断(R7)
+				fr.Output = &out
+			}
 		case r.IsError:
 			fr.Error = strp("Encountered error in tool execution: " + wireJoinText(r.Content))
 		default:
-			out := d.finishToolOutput(cv.Cascade, step, "Created At: "+utcStamp(pc.IssuedAt)+"\nCompleted At: "+utcStamp(now)+"\n"+wireJoinText(r.Content))
-			fr.Output = &out
+			output := wireJoinText(r.Content)
+			mediaIndex := 0
 			for _, c := range r.Content {
-				if c.Type == "image" && c.Data != "" {
-					fr.Parts = append(fr.Parts, InlineData{MimeType: c.MimeType, Data: c.Data})
+				if c.Type != "image" || c.Data == "" {
+					continue
+				}
+				inline, uri, offloadErr := d.offloadMCPMedia(cv.Cascade, step, mediaIndex, c.MimeType, c.Data)
+				mediaIndex++
+				fr.Parts = append(fr.Parts, inline)
+				if offloadErr != nil {
+					log.Printf("MCP 媒体落盘失败: %v", offloadErr)
+				} else {
+					output = appendOffloadedOutput(output, uri)
 				}
 			}
+			out := d.finishToolOutput(cv.Cascade, step, output)
+			fr.Output = &out
 		}
 		parts = append(parts, Part{Resp: fr})
 		cv.wireRecord(trajStep{Kind: trajEnv, Call: pc.Call, Output: fr.Output, Error: fr.Error})
@@ -408,12 +526,16 @@ func (d *Daemon) wireUserStep(cv *wireConv, promptText string, images []InlineDa
 	var u strings.Builder
 	u.WriteString("<USER_REQUEST>\n" + promptText + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: " + utcStamp(now) + ".\n")
 	if len(images) > 0 {
-		paths := d.saveUploads(cv.Cascade, images, now)
-		u.WriteString(fmt.Sprintf("\nThe user has uploaded %d image(s):\n", len(images)))
-		for _, pth := range paths {
-			u.WriteString("- " + pth + "\n")
+		paths, err := d.saveUploads(cv.Cascade, images, now)
+		if err != nil {
+			log.Printf("用户上传媒体落盘失败: %v", err)
+		} else {
+			u.WriteString(fmt.Sprintf("\nThe user has uploaded %d image(s):\n", len(images)))
+			for _, pth := range paths {
+				u.WriteString("- " + pth + "\n")
+			}
+			u.WriteString("You can embed this image in an artifact if you need the USER to review it.\n")
 		}
-		u.WriteString("You can embed this image in an artifact if you need the USER to review it.\n")
 	}
 	u.WriteString("</ADDITIONAL_METADATA>")
 	if model.DisplayName != cv.AnnouncedModel {
@@ -424,9 +546,10 @@ func (d *Daemon) wireUserStep(cv *wireConv, promptText string, images []InlineDa
 		u.WriteString("\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from " + from + " to " + model.DisplayName + settingsChangeTail)
 		cv.AnnouncedModel = model.DisplayName
 	}
+	up := uploadImages(images) // 上行用压缩后的(agent 与标题同一份),本地落盘仍是原图
 	parts := []Part{{Text: strp(u.String())}}
-	for i := range images {
-		parts = append(parts, Part{Inline: &images[i]})
+	for i := range up {
+		parts = append(parts, Part{Inline: &up[i]})
 	}
 	cv.Contents = append(cv.Contents, Content{Role: "user", Parts: parts})
 	cv.wireRecord(trajStep{Kind: trajUser, Text: promptText})
@@ -439,7 +562,7 @@ func (d *Daemon) wireUserStep(cv *wireConv, promptText string, images []InlineDa
 	cv.LastExecID = ids.UUID()
 	if !cv.Titled {
 		cv.Titled = true
-		go d.generateTitle(routeID, cv.Cascade, promptText, images)
+		go d.generateTitle(routeID, cv.Cascade, promptText, up)
 	}
 }
 
@@ -466,34 +589,42 @@ func withSummary(input json.RawMessage, summary string) json.RawMessage {
 	return b
 }
 
-// wireRebuild:无记录 / 分叉时新开 cascade,把客户端历史结构化直译。
-func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
-	cv := &wireConv{Key: p.Conv, Cascade: ids.UUID(), Trajectory: ids.UUID(), Cwd: p.Cwd, AppendText: p.Append,
+// wireRebuild:无记录 / 分叉时新开 cascade,把客户端历史结构化直译。key 是这份分支记录的存储键。
+func (d *Daemon) wireRebuild(key string, p *wireChatParams, model ModelInfo) *wireConv {
+	cv := &wireConv{Key: key, Cascade: ids.UUID(), Trajectory: ids.UUID(), Cwd: p.Cwd, AppendText: p.Append,
 		Tools: p.Tools, ToolsFP: p.ToolsFP, Titled: true}
 	if len(p.Tools) > 0 {
 		cv.MCPServer = d.wireMCPServerName("c")
 	}
-	server := cv.MCPServer
+	lastUserText, lastImages := d.wireAppendTurns(cv, p, p.Turns, model)
+	// 新 cascade 起标题(同 agy:对话的第一条输入)
+	if lastUserText != "" || len(lastImages) > 0 {
+		go d.generateTitle(p.RouteID, cv.Cascade, lastUserText, uploadImages(lastImages)) // 与 agent 请求同一份压缩图
+	}
+	return cv
+}
 
+// wireAppendTurns 把一段客户端轮次结构化直译后追加到 cv 上(重建时是全部历史,接续时是别处产生的那段)。
+// 当前轮 = 最后一条用户文字轮之后;其中第一个缺签名的工具步起改成文字。返回最后一条用户输入(起标题用)。
+func (d *Daemon) wireAppendTurns(cv *wireConv, p *wireChatParams, turns []wireTurn, model ModelInfo) (lastUserText string, lastImages []InlineData) {
+	server := cv.MCPServer
 	// 当前轮 = 最后一条用户文字轮之后;其中第一个缺签名的工具步起,改成文字
 	lastUser := -1
-	for i, t := range p.Turns {
+	for i, t := range turns {
 		if t.Kind == "user" {
 			lastUser = i
 		}
 	}
-	flattenFrom := len(p.Turns)
-	for i := lastUser + 1; i < len(p.Turns); i++ {
-		if t := p.Turns[i]; t.Kind == "assistant" && len(t.ToolUses) > 0 && t.Signature == "" {
+	flattenFrom := len(turns)
+	for i := lastUser + 1; i < len(turns); i++ {
+		if t := turns[i]; t.Kind == "assistant" && len(t.ToolUses) > 0 && t.Signature == "" {
 			flattenFrom = i
 			break
 		}
 	}
 
 	callIDs := map[string]FunctionCall{} // tool_use id → 历史里的 functionCall
-	var lastUserText string
-	var lastImages []InlineData
-	for _, t := range p.Turns[:flattenFrom] {
+	for _, t := range turns[:flattenFrom] {
 		switch t.Kind {
 		case "user":
 			d.wireUserStep(cv, t.Text, t.Images, model, p.RouteID)
@@ -501,6 +632,7 @@ func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
 		case "assistant":
 			var parts []Part
 			var calls []FunctionCall
+			sig, genNonGemini := untagSignature(t.Signature)
 			if len(t.ToolUses) > 0 {
 				for j, tu := range t.ToolUses {
 					meta := t.CallMeta[tu.ID]
@@ -508,16 +640,13 @@ func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
 					if gid == "" {
 						gid = randCallID()
 					}
-					name := tu.Name
-					if server != "" && !isBuiltinToolName(name) {
-						name = schema.DeclName(server, tu.Name)
-					}
+					name := rebuildCallName(tu.Name, server, p.Tools)
 					fc := FunctionCall{ID: gid, Name: name, Args: withSummary(tu.Input, meta.Summary)}
 					callIDs[tu.ID] = fc
 					calls = append(calls, fc)
 					pp := Part{Call: &calls[len(calls)-1]}
 					if j == 0 {
-						pp.Signature = t.Signature
+						pp.Signature = sig
 					}
 					parts = append(parts, pp)
 				}
@@ -525,14 +654,19 @@ func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
 				if t.Thinking != "" {
 					parts = append(parts, Part{Text: strp(t.Thinking), Thought: true})
 				}
-				parts = append(parts, Part{Text: strp(t.Text), Signature: t.Signature})
+				parts = append(parts, Part{Text: strp(t.Text), Signature: sig})
 			}
-			cv.Contents = append(cv.Contents, Content{Role: "model", Parts: parts})
+			mc := Content{Role: "model", Parts: parts, GenNonGemini: genNonGemini}
+			if len(t.ToolUses) > 0 && sigFromClaude(t.Signature) {
+				// Claude 工具步思考另存,只在目标是 Claude 时渲染(见 Content.ToolThought);
+				// 与 live 路径 toolThoughtFor 一致:只记确定由 Claude 生成的(GPT-OSS / 旧签名不记)。
+				mc.ToolThought = t.Thinking
+			}
+			cv.Contents = append(cv.Contents, mc)
 			cv.wireRecord(trajStep{Kind: trajModel, Thought: t.Thinking, Text: t.Text, Calls: calls})
 			cv.Steps++
 			cv.ModelCalls++
 		case "results":
-			now := time.Now()
 			var parts []Part
 			for _, r := range t.Results {
 				fc, ok := callIDs[r.ID]
@@ -543,13 +677,23 @@ func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
 				if r.IsError {
 					fr.Error = strp("Encountered error in tool execution: " + wireJoinText(r.Content))
 				} else {
-					out := d.finishToolOutput(cv.Cascade, cv.Steps, "Created At: "+utcStamp(now)+"\nCompleted At: "+utcStamp(now)+"\n"+wireJoinText(r.Content))
-					fr.Output = &out
+					output := wireJoinText(r.Content)
+					mediaIndex := 0
 					for _, c := range r.Content {
-						if c.Type == "image" && c.Data != "" {
-							fr.Parts = append(fr.Parts, InlineData{MimeType: c.MimeType, Data: c.Data})
+						if c.Type != "image" || c.Data == "" {
+							continue
+						}
+						inline, uri, offloadErr := d.offloadMCPMedia(cv.Cascade, cv.Steps, mediaIndex, c.MimeType, c.Data)
+						mediaIndex++
+						fr.Parts = append(fr.Parts, inline)
+						if offloadErr != nil {
+							log.Printf("MCP 媒体落盘失败: %v", offloadErr)
+						} else {
+							output = appendOffloadedOutput(output, uri)
 						}
 					}
+					out := d.finishToolOutput(cv.Cascade, cv.Steps, output)
+					fr.Output = &out
 				}
 				parts = append(parts, Part{Resp: fr})
 				cv.wireRecord(trajStep{Kind: trajEnv, Call: fc, Output: fr.Output, Error: fr.Error})
@@ -560,14 +704,20 @@ func (d *Daemon) wireRebuild(p *wireChatParams, model ModelInfo) *wireConv {
 			}
 		}
 	}
-	if flattenFrom < len(p.Turns) {
-		d.wireUserStep(cv, flattenTurns(p.Turns[flattenFrom:], server), nil, model, p.RouteID)
+	if flattenFrom < len(turns) {
+		d.wireUserStep(cv, flattenTurns(turns[flattenFrom:], server, p.Tools), nil, model, p.RouteID)
 	}
-	// 新 cascade 起标题(同 agy:对话的第一条输入)
-	if lastUserText != "" || len(lastImages) > 0 {
-		go d.generateTitle(p.RouteID, cv.Cascade, lastUserText, lastImages)
+	return lastUserText, lastImages
+}
+
+// rebuildCallName:重建历史时客户端 tool_use 名 → 发往上游的函数名。客户端声明过的工具一律还原成
+// MCP 全名(agy 客户端的 run_command / read_file 等与内置工具同名,按内置名还原会把 MCP 调用错还原成内置调用,
+// 下一轮还会走内置路由、丢掉客户端必填的 toolSummary);没声明的内置名照旧用裸名。
+func rebuildCallName(name, server string, tools []schema.MCPTool) string {
+	if server != "" && (toolDeclared(name, tools) || !isBuiltinToolName(name)) {
+		return schema.DeclName(server, name)
 	}
-	return cv
+	return name
 }
 
 func isBuiltinToolName(name string) bool {
@@ -583,7 +733,7 @@ func isBuiltinToolName(name string) bool {
 // flattenTurns 把缺签名的当前轮工具往返写成文字(格式同网关 ACP 路径的历史折叠)。
 // 工具名写成声明里的全名(`mcp_<server>_<短名>`):2026-11-23 起写短名时,模型照着文字用裸名
 // (如 `run_code`、`read`)调工具,对不上任何声明,调用被丢、本轮静默结束。
-func flattenTurns(turns []wireTurn, server string) string {
+func flattenTurns(turns []wireTurn, server string, tools []schema.MCPTool) string {
 	var b strings.Builder
 	for _, t := range turns {
 		switch t.Kind {
@@ -592,10 +742,7 @@ func flattenTurns(turns []wireTurn, server string) string {
 				b.WriteString(t.Text + "\n")
 			}
 			for _, tu := range t.ToolUses {
-				name := tu.Name
-				if server != "" && !isBuiltinToolName(name) {
-					name = schema.DeclName(server, name)
-				}
+				name := rebuildCallName(tu.Name, server, tools)
 				b.WriteString("[Tool Call: " + name + " (id=" + tu.ID + ") input=" + string(tu.Input) + "]\n")
 			}
 		case "results":
@@ -654,18 +801,24 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 		if res.usage != nil {
 			d.update(p.RouteID, map[string]any{"sessionUpdate": "usage_update", "used": res.usage.TotalTokenCount, "size": model.MaxTokens})
 		}
-		cv.Contents = append(cv.Contents, res.modelContent())
+		mc := res.modelContent()
+		mc.GenNonGemini = model.IsNonGemini()
+		mc.ToolThought = res.toolThoughtFor(model)
+		cv.Contents = append(cv.Contents, mc)
 		modelStep := cv.Steps
 		cv.wireRecord(trajStep{Kind: trajModel, Thought: res.thought, Text: res.text, Calls: res.calls})
+		cv.LastTextFP = wireTextFP(res.text)
+		sig := tagSignature(res.signature, model)
+		cv.LastSigFP = wireTextFP(sig)
 		cv.Steps++
-		out := map[string]any{"usage": usage.acp(), "signature": res.signature, "thought": res.thought != "",
+		out := map[string]any{"usage": usage.acp(), "signature": sig, "thought": res.thought != "",
 			"finishReason": res.finish, "emptyRetries": emptyRetries, "badToolRetries": badRounds}
 		if len(res.calls) == 0 {
 			stop := "end_turn"
 			if res.finish == "MAX_TOKENS" {
 				stop = "max_tokens"
 			}
-			cv.LastStop, cv.LastToolUseIDs, cv.LastToolUseNames, cv.Pending = stop, nil, nil, nil
+			cv.LastStop, cv.LastToolUseIDs, cv.LastToolUseNames, cv.LastCallsFP, cv.Pending = stop, nil, nil, "", nil
 			out["stopReason"] = stop
 			return out, nil
 		}
@@ -692,7 +845,7 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 			for k, fc := range res.calls {
 				if p.DenyTools || routes[k].kind != routeBad {
 					// 对不上的调用不会执行,不跑执行前监控
-					d.runPreToolMonitors(ctx, cv.Cascade, cv.Traj, model, modelStep, k, fc)
+					d.runPreToolMonitors(ctx, cv.Cascade, cv.Trajectory, cv.Traj, model, modelStep, k, fc)
 				}
 				fr := &FunctionResponse{ID: fc.ID, Name: fc.Name}
 				switch {
@@ -701,11 +854,7 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 				case routes[k].kind == routeBad:
 					fr.Error = strp("Encountered error in tool execution: " + routes[k].reject)
 				default:
-					d.readFile(fr, fc, time.Now())
-					if fr.Output != nil && fr.Parts == nil {
-						o := d.finishToolOutput(cv.Cascade, cv.Steps, *fr.Output)
-						fr.Output = &o
-					}
+					d.runWireInternal(ctx, cv.Cascade, cv.Steps, fr, fc)
 				}
 				parts = append(parts, Part{Resp: fr})
 				cv.wireRecord(trajStep{Kind: trajEnv, Call: fc, Output: fr.Output, Error: fr.Error})
@@ -715,7 +864,7 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 			if p.DenyTools {
 				denied++
 				if denied >= wireMaxDeniedRounds {
-					cv.LastStop, cv.LastToolUseIDs, cv.LastToolUseNames = "end_turn", nil, nil
+					cv.LastStop, cv.LastToolUseIDs, cv.LastToolUseNames, cv.LastCallsFP = "end_turn", nil, nil, ""
 					out["stopReason"] = "end_turn"
 					return out, nil
 				}
@@ -726,8 +875,8 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 			continue
 		}
 
-		// 交给客户端:第 1 个**下发给客户端**的调用照 agy 在执行前监控(对不上的调用不执行、不监控;
-		// 读附件的内部调用不占这个名额,续轮执行前照常监控;其余在结果回来后、写回前依次监控)
+		// 交给客户端:第 1 个**下发给客户端**的调用照 agy 在执行前监控(对不上的调用不执行、不监控、首轮写回错误;
+		// 排在它前面的读附件内部调用首轮就地监控并执行;排在它后面的在结果回来后、写回前依次监控)
 		first := -1
 		for k, r := range routes {
 			if r.kind == routeMCP || r.kind == routeBuiltin {
@@ -735,17 +884,28 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 				break
 			}
 		}
+		// 它前面还有内部 / 对不上的调用时,真 agy 逐个「监控 → 执行」:先就地执行它们(读附件 / 写回错误)
+		// 并记进轨迹,再监控下发调用 —— 监控时轨迹里已有前面调用的结果,且仍在交给客户端执行之前。
+		var preResp []*FunctionResponse
+		if first > 0 {
+			preResp = d.wireRunPrefix(ctx, cv, model, modelStep, res.calls[:first], routes[:first])
+		}
 		if first >= 0 {
-			d.runPreToolMonitors(ctx, cv.Cascade, cv.Traj, model, modelStep, first, res.calls[first])
+			d.runPreToolMonitors(ctx, cv.Cascade, cv.Trajectory, cv.Traj, model, modelStep, first, res.calls[first])
 		}
 		now := time.Now()
 		var calls []wireToolCallOut
 		meta := map[string]wireCallMeta{}
-		cv.Pending, cv.LastToolUseIDs, cv.LastToolUseNames = nil, nil, nil
+		cv.Pending, cv.LastToolUseIDs, cv.LastToolUseNames, cv.LastCallsFP = nil, nil, nil, ""
+		var callInputs []json.RawMessage
 		for k, fc := range res.calls {
 			tid := randToolUseID()
 			r := routes[k]
-			pend := wirePending{ToolUseID: tid, Call: fc, Internal: r.kind == routeInternal, IssuedAt: now, Monitored: k == first || r.kind == routeBad}
+			pend := wirePending{ToolUseID: tid, Call: fc, Internal: r.kind == routeInternal, Builtin: r.kind == routeBuiltin,
+				IssuedAt: now, Monitored: k == first || r.kind == routeBad}
+			if k < len(preResp) {
+				pend.Resp, pend.Monitored = preResp[k], true
+			}
 			if r.kind == routeBad {
 				// 不交给客户端;续轮时按 Reject 写回错误(不再让网关丢弃后客户端历史对不上、被迫重建)
 				pend.Reject = r.reject
@@ -754,10 +914,19 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 			if r.kind == routeInternal || r.kind == routeBad {
 				continue
 			}
-			args := argsMap(fc.Args)
+			callArgs := fc.Args
+			if r.args != nil {
+				callArgs = r.args
+			}
+			args := argsMap(callArgs)
 			summary, _ := args["toolSummary"].(string)
 			meta[tid] = wireCallMeta{Summary: summary, GemID: fc.ID}
-			calls = append(calls, wireToolCallOut{ID: tid, Name: r.name, Input: stripToolSummary(fc.Args), Builtin: r.kind == routeBuiltin})
+			input := stripToolSummary(callArgs)
+			if r.kind == routeMCP {
+				input = argsForClientTool(callArgs, r.name, cv.Tools)
+			}
+			calls = append(calls, wireToolCallOut{ID: tid, Name: r.name, Input: input, Builtin: r.kind == routeBuiltin})
+			callInputs = append(callInputs, input)
 			cv.LastToolUseIDs = append(cv.LastToolUseIDs, tid)
 			if r.kind == routeMCP {
 				cv.LastToolUseNames = append(cv.LastToolUseNames, r.name)
@@ -767,6 +936,7 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 			}
 		}
 		cv.PendingStep = modelStep
+		cv.LastCallsFP = wireCallsFP(cv.LastToolUseNames, callInputs)
 		if len(calls) == 0 {
 			// 改正轮数用完仍全是对不上的调用:本轮按 end_turn 交回,这些调用续轮时写回错误。
 			log.Printf("协议模式对话: 改正 %d 轮后仍调对不上的工具 %s,本轮结束", badRounds, badCallNames(res.calls, routes))
@@ -782,10 +952,54 @@ func (d *Daemon) wireLoop(ctx context.Context, cv *wireConv, p *wireChatParams, 
 	}
 }
 
-// wireInternal:内置 read_file 读网关落盘的附件(本号 HOME 所在目录之内)由 agy-wire 自己执行。
+// wireRunPrefix 就地处理排在第一个下发调用前面的调用(只可能是内部调用或对不上的调用):内部调用照 agy
+// 先监控再执行,对不上的直接写回错误(不监控);结果记进轨迹、步号前进,返回各自的 functionResponse。
+func (d *Daemon) wireRunPrefix(ctx context.Context, cv *wireConv, model ModelInfo, modelStep int, calls []FunctionCall, routes []wireCallRoute) []*FunctionResponse {
+	out := make([]*FunctionResponse, len(calls))
+	for k, fc := range calls {
+		fr := &FunctionResponse{ID: fc.ID, Name: fc.Name}
+		if routes[k].kind == routeInternal {
+			d.runPreToolMonitors(ctx, cv.Cascade, cv.Trajectory, cv.Traj, model, modelStep, k, fc)
+			d.runWireInternal(ctx, cv.Cascade, cv.Steps, fr, fc)
+		} else {
+			fr.Error = strp("Encountered error in tool execution: " + routes[k].reject)
+		}
+		cv.wireRecord(trajStep{Kind: trajEnv, Call: fc, Output: fr.Output, Error: fr.Error})
+		cv.Steps++
+		out[k] = fr
+	}
+	return out
+}
+
+// runWireInternal 执行 agy-wire 自己处理的内置工具([`Daemon.wireInternal`] 判定的那些),
+// 结果按官方形态写进 fr(超长的落盘截断)。
+func (d *Daemon) runWireInternal(ctx context.Context, cascade string, step int, fr *FunctionResponse, fc FunctionCall) {
+	if fc.Name == "search_web" {
+		text, err := d.searchWeb(ctx, fc.Args)
+		if err != nil {
+			fr.Error = strp("Encountered error in tool execution: " + err.Error())
+			return
+		}
+		out := d.finishToolOutput(cascade, step, text)
+		fr.Output = &out
+		return
+	}
+	d.readFile(fr, fc, cascade)
+	if fr.Output != nil && fr.Parts == nil {
+		out := d.finishToolOutput(cascade, step, *fr.Output)
+		fr.Output = &out
+	}
+}
+
+// wireInternal:哪些内置调用由 agy-wire 自己执行(不交给网关翻译成客户端工具)。
+//   - read_file 读网关落盘的附件(本号 HOME 所在目录之内);
+//   - update_steps 只更新 agy 本地的步骤面板,没有对应的客户端工具;
+//   - search_web 走官方的 web_search 数据面(2026-12-10 抓包:官方总是自己搜,不问客户端)。
+//     注意:这会用本号额度多发一次 flash-lite 请求,网关侧「把 search_web 翻译成客户端搜索工具」
+//     对 wire2 不再生效。
 func (d *Daemon) wireInternal(fc FunctionCall) bool {
-	if fc.Name == "update_steps" {
-		return true // 1.5.18 新内置工具:只更新 agy 本地的步骤面板,没有对应的客户端工具,自己回成功
+	if fc.Name == "update_steps" || fc.Name == "search_web" {
+		return true
 	}
 	if fc.Name != "read_file" {
 		return false

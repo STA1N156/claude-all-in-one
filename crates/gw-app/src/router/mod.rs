@@ -73,6 +73,127 @@ impl AffinityTable {
     }
 }
 
+/// router 侧按账号组缓存的熔断作用域与独立 `GooglePlan` 熔断状态：
+/// - 避免数据面热路径每个请求在 async handler 中持锁同步查 SQLite；
+/// - 非 `GooglePlan` 组（Kiro/Codex/Cursor/AGY/Dario）及任何查询错误一律直接放行（fail-open），
+///   绝不因数据库瞬时锁争用误拒无关号池；
+/// - 随 admin `/sync` 或熔断重置调用 [`Self::invalidate`] 即时刷新，并有短 TTL 兜底。
+#[derive(Default)]
+pub struct RouterScopeCache {
+    scopes: Mutex<(
+        HashMap<String, crate::worker::pool_breaker::Scope>,
+        Option<Instant>,
+    )>,
+    gp_tripped: Mutex<(bool, Option<Instant>)>,
+}
+
+const ROUTER_GP_BREAKER_TTL: Duration = Duration::from_millis(250);
+
+impl RouterScopeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 主动失效缓存（在 admin 同步账号 `/sync` 或重置 GooglePlan 熔断后调用）。
+    pub fn invalidate(&self) {
+        self.scopes.lock().1 = None;
+        self.gp_tripped.lock().1 = None;
+    }
+
+    /// 预热组作用域缓存（启动时调用一次，失败静默退回按需加载）。
+    pub fn warm(&self, store: &SqliteStore) {
+        if let Ok(map) = store.pool_breaker_scopes_by_owner() {
+            let mut cache = self.scopes.lock();
+            cache.0 = map;
+            cache.1 = Some(Instant::now());
+        }
+    }
+
+    /// 查询某 owner 归属组的熔断作用域（带 TTL 内存缓存；读库经 `spawn_blocking` 且绝不在锁内查库）。
+    /// 读库失败时沿用旧缓存，无旧缓存则回 `None`（由调用方对非 GooglePlan 组直接放行）。
+    async fn owner_scope(
+        &self,
+        store: &Arc<SqliteStore>,
+        owner: &str,
+    ) -> Option<crate::worker::pool_breaker::Scope> {
+        {
+            let cache = self.scopes.lock();
+            if cache
+                .1
+                .is_some_and(|t| Instant::now().duration_since(t) < GROUP_OWNERS_TTL)
+            {
+                return cache.0.get(owner).copied();
+            }
+        }
+        let store_bg = Arc::clone(store);
+        let fetched = tokio::task::spawn_blocking(move || store_bg.pool_breaker_scopes_by_owner())
+            .await
+            .ok()
+            .and_then(|r| match r {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!("router 刷新组熔断作用域缓存失败，沿用旧缓存/默认放行: {e}");
+                    None
+                }
+            });
+        match fetched {
+            Some(map) => {
+                let scope = map.get(owner).copied();
+                let mut cache = self.scopes.lock();
+                cache.0 = map;
+                cache.1 = Some(Instant::now());
+                scope
+            }
+            None => self.scopes.lock().0.get(owner).copied(),
+        }
+    }
+
+    /// 转发前检查目标账号组的熔断状态：
+    /// - 仅对明确识别为独立 `google-plan` 的账号组（`Scope::GooglePlan`）检查熔断；
+    /// - 非 `GooglePlan` 组（Kiro/Codex/Cursor/AGY/Dario）或查询失败直接放行（true），绝不误伤其他号池；
+    /// - 嵌入式 3P 通道由 `worker-agy` 内部独立双轨熔断处理。
+    async fn allows_forward(&self, store: &Arc<SqliteStore>, owner: &str) -> bool {
+        let scope = self.owner_scope(store, owner).await;
+        if scope != Some(crate::worker::pool_breaker::Scope::GooglePlan) {
+            return true;
+        }
+        {
+            let cache = self.gp_tripped.lock();
+            if cache
+                .1
+                .is_some_and(|t| Instant::now().duration_since(t) < ROUTER_GP_BREAKER_TTL)
+            {
+                return !cache.0;
+            }
+        }
+        let store_bg = Arc::clone(store);
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::worker::pool_breaker::load_stored_for(
+                &store_bg,
+                crate::worker::pool_breaker::Scope::GooglePlan,
+            )
+        })
+        .await;
+        match loaded {
+            Ok(Ok(doc)) => {
+                let tripped = doc.is_tripped();
+                let mut cache = self.gp_tripped.lock();
+                cache.0 = tripped;
+                cache.1 = Some(Instant::now());
+                !tripped
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(owner, "router 读取 GooglePlan 熔断状态失败，沿用安全策略拦截本组: {e}");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(owner, "router 后台读取 GooglePlan 熔断任务失败: {e}");
+                false
+            }
+        }
+    }
+}
+
 struct RouterState {
     /// **所有组**的 worker(跨 `instances*.yaml` 聚合):router 按客户 key 的分组在
     /// 同组子集内做亲和/负载,实现一套入口按组派发(G0→kiro / DARIO→dario)。
@@ -85,6 +206,8 @@ struct RouterState {
     store: Option<Arc<SqliteStore>>,
     /// 组名 → 持有其成员的 owner 集合(带取回时刻的 TTL 快照,见 `owners_for`)。
     group_owners: Mutex<(HashMap<String, Vec<String>>, Option<Instant>)>,
+    /// 按组缓存的熔断作用域与独立 GooglePlan 熔断快照（避免热路径每请求同步查库）。
+    scope_cache: Arc<RouterScopeCache>,
     http: reqwest::Client,
 }
 
@@ -228,27 +351,16 @@ fn aggregate_display_workers(
 }
 
 pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> anyhow::Result<()> {
-    let mut instances: InstancesConfig = {
+    let instances: InstancesConfig = {
         let text = std::fs::read_to_string(instances_path)
             .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", instances_path.display()))?;
         serde_yaml::from_str(&text)?
     };
     instances.validate()?; // 拓扑约束:同组多 worker 等违规直接拒绝启动。
-
-    // Zeabur 等平台通过 PORT 指定对外端口。只改 router 监听，worker 拓扑不变。
-    if let Ok(port) = std::env::var("PORT") {
-        let port = port.trim();
-        if !port.is_empty() {
-            let port: u16 = port
-                .parse()
-                .map_err(|_| anyhow::anyhow!("PORT 必须是 1-65535 的端口号: {port}"))?;
-            instances.router.listen = format!("0.0.0.0:{port}");
-        }
-    }
     // 与 worker 同口径:文件缺失 = 用默认值;存在却解析不了 = 拒绝启动。
     // 原先两个 `.ok()` 把「文件读不到」和「YAML 有语法/字段错」压成同一件事,后者静默回落默认值,
     // 于是 router 会带着一套跟 system.yaml 完全无关的配置跑起来(对抗审查 Skeptic#1)。
-    let mut system: SystemConfig = match std::fs::read_to_string(system_path) {
+    let system: SystemConfig = match std::fs::read_to_string(system_path) {
         Ok(text) => serde_yaml::from_str(&text).map_err(|e| {
             anyhow::anyhow!(
                 "{} 解析失败,拒绝以默认配置启动(默认值会静默重置超时/请求体上限等): {e}",
@@ -260,12 +372,6 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
             SystemConfig::default()
         }
     };
-    if let Ok(token) = std::env::var("ADMIN_TOKEN") {
-        let token = token.trim();
-        if !token.is_empty() {
-            system.admin.token = Some(token.to_string());
-        }
-    }
 
     // 数据面 worker 列表 = 跨所有 `instances*.yaml` 聚合(含各自 account_group),
     // 而非仅本 router 自己那批 —— 这样单一入口(38991)即可按 key 的分组派发到对应
@@ -325,20 +431,30 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
         }
     };
 
+    let scope_cache = Arc::new(RouterScopeCache::new());
+    if let Some(s) = &store {
+        scope_cache.warm(s);
+    }
+
     // admin 控制面:仅当配置了非空 admin_token 且控制面库可用时启用。
     let admin_state = match (system.admin.token(), &store) {
-        (Some(token), Some(store)) => Some(AdminState::new(
-            Arc::new(token.to_string()),
-            store.clone(),
-            // 跨 router 并集(与数据面同一份):主面板得以显示 dario worker 等其他
-            // router 的运行态;数据面则在其上按组过滤路由。
-            all_worker_cfgs.clone(),
-            system.clone(),
-        )
-        // 拒答证据与控制面库同级(worker 端 gates::refusal_evidence 同一规则)。
-        .with_evidence_dir(
-            db_path.parent().unwrap_or_else(|| Path::new(".")).join("refusal-evidence"),
-        )),
+        (Some(token), Some(store)) => {
+            let st = AdminState::new(
+                Arc::new(token.to_string()),
+                store.clone(),
+                // 跨 router 并集(与数据面同一份):主面板得以显示 dario worker 等其他
+                // router 的运行态;数据面则在其上按组过滤路由。
+                all_worker_cfgs.clone(),
+                system.clone(),
+            )
+            // 拒答证据与控制面库同级(worker 端 gates::refusal_evidence 同一规则)。
+            .with_evidence_dir(
+                db_path.parent().unwrap_or_else(|| Path::new(".")).join("refusal-evidence"),
+            )
+            .with_router_scope_cache(scope_cache.clone());
+            crate::admin::egress_pool::spawn_background_maintenance(st.clone());
+            Some(st)
+        }
         (Some(_), None) => {
             tracing::warn!("配置了 admin_token 但控制面库不可用,admin 未启用");
             None
@@ -346,10 +462,15 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
         (None, _) => None,
     };
 
-    tracing::info!(listen = %instances.router.listen, workers = workers.len(), "router 就绪");
+    tracing::info!(
+        listen = %instances.router.listen,
+        workers = workers.len(),
+        "router 就绪"
+    );
 
     let state = Arc::new(RouterState {
         group_owners: Mutex::new((HashMap::new(), None)),
+        scope_cache,
         workers,
         default_group,
         affinity: Mutex::new(AffinityTable::new()),
@@ -374,6 +495,10 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
         )
         .route("/v1/models", get(forward_models))
         .route("/health", get(health))
+        // 子机安装包下载:公开口,用安装票据鉴权(不过 admin 中间件)。
+        .route("/node-bundle", get(node_bundle))
+        // 一行安装命令背后的安装脚本(内嵌票据/校验和;票据同上)。
+        .route("/i/{ticket}", get(node_install_script))
         .with_state(state);
 
     // admin 启用时:/admin/api 挂 API(自带鉴权);/admin 挂 SPA 静态资源(更具体的
@@ -436,6 +561,157 @@ pub async fn run(instances_path: &Path, db_path: &Path, system_path: &Path) -> a
 /// 放大面(旧实现每请求最多等 N×3s)。
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({"role": "router", "build_commit": crate::BUILD_COMMIT, "status": "ok"}))
+}
+
+/// `GET /node-bundle?ticket=<下载票据>` —— 子机一键安装包(**公开口,不过 admin 鉴权**)。
+///
+/// 鉴权用**安装票据**(建子机时生成,库里只存 sha256,24h 下载有效;吊销子机时票据一起删):
+/// 它与加入令牌是两把不同的随机数 —— 安装命令的 URL 会在 shell 历史/访问日志里留痕,
+/// 泄了票据只值「24h 内能再下载一次安装包/脚本」。失败一律笼统 403,不区分
+/// 「格式错 / 节点不存在 / 票据不对 / 已过期」。
+///
+/// 文件由 `scripts/build-node-bundle.sh` 产出后放到 [`gw_core::node::bundle_path`]
+/// (默认 `data/node-bundle/caio-node.run`);没放就 404 —— 后台生成安装命令时会先看
+/// 这个文件在不在,不在就退回「先手动传包再执行」的形态,所以这里 404 只影响手动拼 URL。
+async fn node_bundle(
+    State(st): State<Arc<RouterState>>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let forbidden = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"type":"error","error":{"message":"下载票据无效、已过期或已吊销"}})),
+        )
+            .into_response()
+    };
+    let authed = match q.get("ticket") {
+        Some(raw) => bundle_ticket_auth(&st, raw).is_some(),
+        None => false,
+    };
+    if !authed {
+        return forbidden();
+    }
+    let path = gw_core::node::bundle_path();
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("主机上还没有安装包:请先把 scripts/build-node-bundle.sh 产出的 .run 放到 {}", path.display()),
+            )
+                .into_response();
+        }
+    };
+    let size = file.metadata().await.ok().map(|m| m.len());
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/octet-stream"));
+    h.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment; filename=\"caio-node.run\""),
+    );
+    if let Some(n) = size {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&n.to_string()) {
+            h.insert(axum::http::header::CONTENT_LENGTH, v);
+        }
+    }
+    resp
+}
+
+/// `/node-bundle` 与 `/i/` 共用的票据鉴权:通过 → Some(节点 ID)。
+/// 一律不区分失败原因(格式错 / 节点不存在 / 票据不对 / 已过期),调用方统一笼统 403。
+fn bundle_ticket_auth(st: &RouterState, ticket: &str) -> Option<String> {
+    // 票据形态:caiob1.<node_id>.<随机>
+    let rest = ticket.strip_prefix("caiob1.")?;
+    let (node_id, _) = rest.split_once('.')?;
+    if !gw_core::node::valid_node_id(node_id) {
+        return None;
+    }
+    let store = st.store.as_ref()?;
+    // 节点本身必须还在(吊销 = 库行删除)。
+    if !matches!(store.get_node(node_id), Ok(Some(_))) {
+        return None;
+    }
+    match store.get_kv(&crate::admin::nodes::bundle_ticket_key(node_id)) {
+        Ok(Some(v)) if crate::admin::nodes::bundle_ticket_valid(&v, ticket) => Some(node_id.to_string()),
+        _ => None,
+    }
+}
+
+/// `GET /i/{ticket}` —— 一行安装命令真正下载的东西:一段内嵌票据/校验和的 shell 脚本。
+///
+/// 有了它,后台给的安装命令收敛成 `curl -sSL <base>/i/<票据> | sudo bash`(无 sudo 去掉
+/// 即可,安装脚本里自动转用户态)。脚本 `--token` 传的是**票据密钥**而不是加入令牌:
+/// 票据在下载口 24h 封死,泄漏窗口短;装好后票据密钥就是子机的长期密钥(hub 认它,
+/// 见 node_modes)。票据去掉 `caiob1.` 前缀正好就是短令牌形态 `<节点>.<密钥>`。
+///
+/// 所有报错(403/404/409)的响应体也都是合法 shell(echo + exit 1):命令是 `curl | bash`
+/// 形态,这样即使用户自己去掉 -sS 加回 -f 之外的各种意外,看到的也是人话而不是
+/// shell 语法错误。
+async fn node_install_script(
+    State(st): State<Arc<RouterState>>,
+    headers: HeaderMap,
+    axum::extract::Path(ticket): axum::extract::Path<String>,
+) -> axum::response::Response {
+    // 报错但保持可执行:`curl | bash` 的用户能看到原因。
+    fn fail(status: StatusCode, msg: &str) -> axum::response::Response {
+        let body = format!("#!/bin/sh\necho '{}' >&2\nexit 1\n", msg.replace('\'', "'\\''"));
+        (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+            body,
+        )
+            .into_response()
+    }
+    let Some(node_id) = bundle_ticket_auth(&st, &ticket) else {
+        return fail(StatusCode::FORBIDDEN, "安装票据无效、已过期或已吊销(下载口 24h 有效):请在后台重新创建子机获取新命令");
+    };
+    let Some(store) = &st.store else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "控制面库不可用");
+    };
+    // hub 身份(主机地址 + 证书指纹)与安装包缺一不可 —— 缺了说明后台不会给出这行命令,
+    // 打到这里的多半是手拼的 URL,把原因说清楚。
+    let ident = store
+        .get_kv(gw_store::KEY_NODE_HUB_IDENTITY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_default();
+    let master = ident.get("public_addr").and_then(|v| v.as_str()).unwrap_or_default();
+    let spki = ident.get("spki").and_then(|v| v.as_str()).unwrap_or_default();
+    // 两个值都会原样拼进单引号 shell 脚本:收口字符集,防(管理员误配导致的)注入。
+    let ok_chars = |s: &str, extra: &[u8]| s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b));
+    if master.is_empty() || spki.is_empty() {
+        return fail(StatusCode::CONFLICT, "hub 还没启动过(缺主机地址/证书指纹):先起 node-hub,再在后台重建子机");
+    }
+    if !ok_chars(master, b".-:[]") || !ok_chars(spki, b"+/=") {
+        return fail(StatusCode::CONFLICT, "hub 的主机地址/证书指纹含非法字符,请检查 node-hub 的 --public-addr 配置");
+    }
+    let sha = match tokio::task::spawn_blocking(crate::admin::nodes::bundle_sha256).await {
+        Ok(Some(v)) => v,
+        _ => return fail(StatusCode::NOT_FOUND, "主机上还没有安装包(scripts/build-node-bundle.sh 产出的 .run)"),
+    };
+    let Some(base) = crate::admin::nodes::request_base(&headers) else {
+        return fail(StatusCode::CONFLICT, "推导不出对外地址(Host 头缺失或含非法字符)");
+    };
+    let token = ticket.strip_prefix("caiob1.").unwrap_or(&ticket);
+    let script = format!(
+        "#!/bin/sh\n\
+         # caio 子机一键安装(节点 {node_id})。票据 24h 内可重复下载;本脚本内含安装凭证,请勿公开转发。\n\
+         set -e\n\
+         command -v curl >/dev/null 2>&1 || {{ echo '需要 curl' >&2; exit 1; }}\n\
+         f=\"${{TMPDIR:-/tmp}}/caio-node.run.$$\"\n\
+         trap 'rm -f \"$f\"' EXIT\n\
+         curl -fsSL '{base}/node-bundle?ticket={ticket}' -o \"$f\"\n\
+         echo '{sha}  '\"$f\" | sha256sum -c --quiet\n\
+         bash \"$f\" --master '{master}' --fp '{spki}' --token '{token}'\n"
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        script,
+    )
+        .into_response()
 }
 
 /// `POST /v1/messages/count_tokens` —— 本地估算,零上游调用(对齐 kiro.rs 默认路径)。
@@ -539,6 +815,11 @@ async fn forward_to(
     // 已经因「无此协议入口」被排除掉的实例(与连接失败的 `failed_over` 分开计数)。
     let mut tried: Vec<u32> = Vec::new();
     loop {
+        if let Some(store) = &st.store {
+            if !st.scope_cache.allows_forward(store, &target.account_group).await {
+                return wire_unavailable(path, StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
         match send_messages_to_worker(
             &st,
             &target,
@@ -635,24 +916,41 @@ async fn send_messages_to_worker(
     if let Some(ac) = headers.get(axum::http::header::ACCEPT) {
         req = req.header(axum::http::header::ACCEPT, ac);
     }
+    if path == PATH_MESSAGES {
+        if let Some(beta) = gw_core::provider::control_beta_header(
+            headers.get_all("anthropic-beta").iter().filter_map(|v| v.to_str().ok()),
+        ) {
+            req = req.header("anthropic-beta", beta);
+        }
+    }
+    // UA 在本跳后不再透传；先保留 Desktop 来源。客户端伪造的同名内网头不在白名单中。
+    if headers
+        .get_all(axum::http::header::USER_AGENT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(gw_core::clients::is_desktop_gateway_user_agent)
+    {
+        req = req.header(crate::DESKTOP_GATEWAY_HEADER, "1");
+    }
     if path == PATH_OPENAI_RESPONSES {
-        for name in [
-            "session-id",
-            "thread-id",
-            "x-client-request-id",
-            "originator",
-            "version",
-            "user-agent",
-            "openai-beta",
-            "content-encoding",
-        ] {
+        // 严格入站请求头白名单（零黑名单、零 `x-codex-*` 前缀通配）：
+        // `x-oai-attestation`、`x-codex-turn-state` 以及任意未登记头均不进入白名单。
+        for &name in gw_core::openai::ALLOWED_INBOUND_RESPONSES_HEADERS
+            .iter()
+            .chain(gw_core::openai::ALLOWED_ROUTER_EXTRA_RESPONSES_HEADERS.iter())
+        {
             if let Some(value) = headers.get(name) {
                 req = req.header(name, value);
             }
         }
-        for (name, value) in headers {
-            if name.as_str().starts_with("x-codex-") {
-                req = req.header(name, value);
+        // 兼容归一化 `session_id` → `session-id`（仅在未显式携带 `session-id` 时回落）。
+        let has_session_id = headers
+            .get("session-id")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_session_id {
+            if let Some(value) = headers.get("session_id") {
+                req = req.header("session-id", value);
             }
         }
     }
@@ -677,6 +975,7 @@ async fn send_messages_to_worker(
 }
 
 /// worker 响应 → 客户端响应(状态码 + content-type + 流式透传响应体)。
+/// 保持各既有 worker 的 503 响应正文原样透传（3P 自身在 worker 侧直接输出对外中性文案）。
 fn proxy_response(resp: reqwest::Response, path: &str) -> axum::response::Response {
     let status = resp.status();
     let mut builder = axum::response::Response::builder().status(status);
@@ -684,12 +983,9 @@ fn proxy_response(resp: reqwest::Response, path: &str) -> axum::response::Respon
         builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
     }
     if path == PATH_OPENAI_RESPONSES {
+        // 严格下行响应头白名单（零黑名单、零前缀通配）。
         for (name, value) in resp.headers() {
-            let lower = name.as_str();
-            if lower.starts_with("x-codex-")
-                || lower == "x-request-id"
-                || lower.starts_with("openai-")
-            {
+            if gw_core::openai::is_allowed_downstream_responses_header(name.as_str()) {
                 builder = builder.header(name, value);
             }
         }
@@ -1025,7 +1321,7 @@ fn least_loaded_locked(
 /// 从 Anthropic body 提 session_id 作为 worker 亲和键。
 ///
 /// 优先 `metadata.user_id` 里的显式 session_id;缺失时(Claude Code 等常不传)回退到
-/// **与 worker 选号同源**的 conversationId 派生(system 锚点 + 前2条 user 哈希)。这样
+/// **与 worker 选号同源**的 conversationId 派生(v2:system 锚点 + 首条有效 user)。这样
 /// router(选 worker)和 worker(选组内账号)、cache_sim(命中估算)三处用**同一会话键**,
 /// 同会话稳定钉同 worker→同账号→缓存热(审查 #131①:统一身份链)。仍提不到才 None(轮转)。
 /// 从请求体派生会话键。**按路径分派,不靠试解析猜协议。**
@@ -1043,6 +1339,7 @@ fn parse_session_id_with_headers(
     if path == PATH_OPENAI_RESPONSES {
         if let Some(session) = headers
             .get("session-id")
+            .or_else(|| headers.get("session_id"))
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1286,19 +1583,24 @@ mod tests {
     #[tokio::test]
     async fn responses_forwards_native_headers_and_returns_response_headers() {
         let worker = ReplayWorker::start(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-codex-request-id: codex-id\r\nx-request-id: request-id\r\nopenai-processing-ms: 12\r\nx-secret: no\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-codex-plan-type: plus\r\nx-codex-request-id: unknown-must-drop\r\nx-codex-turn-state: secret-turn-state\r\nx-request-id: request-id\r\nopenai-processing-ms: 12\r\nopenai-unknown: must-drop\r\nx-secret: no\r\nConnection: close\r\n\r\n",
         )
         .await;
         let mut state = mk_state(1);
         state.workers[0].base_url = worker.url.clone();
         let body = Bytes::from(r#"{"model":"gpt-test","input":[]}"#);
         let headers = hdr(&[
-            ("session-id", "session"),
+            ("session_id", "session"),
             ("thread-id", "thread"),
             ("x-client-request-id", "client-request"),
-            ("x-codex-test", "codex-header"),
+            ("x-codex-window-id", "win-1"),
+            ("x-codex-test", "unknown-must-drop"),
+            ("x-codex-turn-state", "client-turn-state-must-drop"),
+            ("x-oai-attestation", "attestation-must-drop"),
+            ("x-openai-subagent", "review"),
+            ("x-openai-internal-codex-responses-lite", "1"),
             ("originator", "codex_cli_rs"),
-            ("version", "0.170.0"),
+            ("version", "0.177.3"),
             ("user-agent", "codex-test"),
             ("openai-beta", "responses=v1"),
             ("accept", "text/event-stream"),
@@ -1313,18 +1615,23 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-codex-request-id"], "codex-id");
+        assert_eq!(response.headers()["x-codex-plan-type"], "plus");
+        assert!(!response.headers().contains_key("x-codex-request-id"));
+        assert!(!response.headers().contains_key("x-codex-turn-state"));
         assert_eq!(response.headers()["x-request-id"], "request-id");
         assert_eq!(response.headers()["openai-processing-ms"], "12");
+        assert!(!response.headers().contains_key("openai-unknown"));
         assert!(!response.headers().contains_key("x-secret"));
         let sent = worker.request_text().to_ascii_lowercase();
         for expected in [
             "session-id: session",
             "thread-id: thread",
             "x-client-request-id: client-request",
-            "x-codex-test: codex-header",
+            "x-codex-window-id: win-1",
+            "x-openai-subagent: review",
+            "x-openai-internal-codex-responses-lite: 1",
             "originator: codex_cli_rs",
-            "version: 0.170.0",
+            "version: 0.177.3",
             "user-agent: codex-test",
             "openai-beta: responses=v1",
             "accept: text/event-stream",
@@ -1333,6 +1640,9 @@ mod tests {
             assert!(sent.contains(expected), "缺少请求头 {expected}: {sent}");
         }
         assert!(!sent.contains("authorization:"));
+        assert!(!sent.contains("x-oai-attestation:"));
+        assert!(!sent.contains("x-codex-turn-state:"));
+        assert!(!sent.contains("x-codex-test:"));
         assert!(sent.ends_with(&String::from_utf8_lossy(&body).to_ascii_lowercase()));
     }
 
@@ -1750,6 +2060,7 @@ mod tests {
         let default_group = specs.first().map(|(_, g)| g.clone()).unwrap_or_default();
         RouterState {
             group_owners: Mutex::new((HashMap::new(), None)),
+            scope_cache: Arc::new(RouterScopeCache::new()),
             workers: specs
                 .into_iter()
                 .map(|(i, g)| WorkerTarget {
@@ -1939,5 +2250,438 @@ mod tests {
 
     // ───────── 影子组(低价档)路由 ─────────
 
+    /// `/node-bundle`:下载票据鉴权(公开口);吊销/不存在的节点一律笼统 403。
+    #[tokio::test]
+    async fn node_bundle_serves_only_with_valid_token() {
+        use axum::http::Request;
+        use tower::ServiceExt;
 
+        let _guard = crate::admin::tests_support::BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("caio-bundle-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("caio-node.run");
+        std::fs::write(&bundle, b"run-bytes").unwrap();
+        std::env::set_var("CAIO_NODE_BUNDLE", &bundle);
+
+        let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        let secret = gw_node::join::new_secret();
+        store.create_node("n-b1", "测试", &gw_node::join::secret_hash(&secret)).unwrap();
+        let ticket = format!("caiob1.n-b1.{}", gw_node::join::new_secret());
+        store
+            .upsert_kv(&crate::admin::nodes::bundle_ticket_key("n-b1"), &gw_node::join::secret_hash(&ticket))
+            .unwrap();
+        let mut st = mk_state(1);
+        st.store = Some(store.clone());
+        let app = Router::new().route("/node-bundle", get(node_bundle)).with_state(Arc::new(st));
+        let get = |uri: String| app.clone().oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap());
+
+        // 无票据 / 乱票据 / 正确节点错票据 / 未知节点 / 加入令牌(不是票据):全部 403。
+        for uri in [
+            "/node-bundle".to_string(),
+            "/node-bundle?ticket=garbage".to_string(),
+            format!("/node-bundle?ticket=caiob1.n-b1.{}", gw_node::join::new_secret()),
+            format!("/node-bundle?ticket=caiob1.n-nope.{}", gw_node::join::new_secret()),
+            format!("/node-bundle?token=n-b1.{secret}"),
+        ] {
+            let resp = get(uri).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        // 合法票据:拿到与磁盘一致的字节。
+        let resp = get(format!("/node-bundle?ticket={ticket}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-disposition").unwrap(),
+            "attachment; filename=\"caio-node.run\""
+        );
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"run-bytes");
+        // 吊销(库行删除)后立即 403。
+        store.delete_node("n-b1").unwrap();
+        let resp = get(format!("/node-bundle?ticket={ticket}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        std::env::remove_var("CAIO_NODE_BUNDLE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 主机上还没放安装包:合法票据也只配拿 404(不是 403 —— 便于区分「没权限」与「没放包」)。
+    #[tokio::test]
+    async fn node_bundle_404_when_file_missing() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let _guard = crate::admin::tests_support::BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("CAIO_NODE_BUNDLE", std::env::temp_dir().join("caio-bundle-definitely-missing.run"));
+
+        let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        store.create_node("n-b2", "测试", &gw_node::join::secret_hash(&gw_node::join::new_secret())).unwrap();
+        let ticket = format!("caiob1.n-b2.{}", gw_node::join::new_secret());
+        store
+            .upsert_kv(&crate::admin::nodes::bundle_ticket_key("n-b2"), &gw_node::join::secret_hash(&ticket))
+            .unwrap();
+        let mut st = mk_state(1);
+        st.store = Some(store);
+        let app = Router::new().route("/node-bundle", get(node_bundle)).with_state(Arc::new(st));
+        let resp = app
+            .oneshot(Request::get(format!("/node-bundle?ticket={ticket}")).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        std::env::remove_var("CAIO_NODE_BUNDLE");
+    }
+
+    /// `/i/{ticket}`:一行安装命令背后的脚本 —— 内嵌票据密钥(短令牌形态)、sha256 校验、
+    /// --master/--fp;鉴权失败/过期一律 403,且响应体仍是可执行 shell(报错 + exit 1)。
+    #[tokio::test]
+    async fn install_script_served_with_embedded_ticket() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let _guard = crate::admin::tests_support::BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("caio-bundle-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("caio-node.run");
+        std::fs::write(&bundle, b"run-bytes").unwrap();
+        std::env::set_var("CAIO_NODE_BUNDLE", &bundle);
+
+        let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        store.create_node("n-b3", "测试", &gw_node::join::secret_hash(&gw_node::join::new_secret())).unwrap();
+        let ticket = crate::admin::nodes::issue_bundle_ticket(&store, "n-b3").unwrap();
+        store
+            .upsert_kv(
+                gw_store::KEY_NODE_HUB_IDENTITY,
+                &serde_json::json!({"spki": gw_node::join::spki_b64(&[3u8; 32]), "public_addr": "203.0.113.9:38993"}).to_string(),
+            )
+            .unwrap();
+        let mut st = mk_state(1);
+        st.store = Some(store.clone());
+        let app = Router::new()
+            .route("/node-bundle", get(node_bundle))
+            .route("/i/{ticket}", get(node_install_script))
+            .with_state(Arc::new(st));
+        let get = |uri: String, host: bool| {
+            let req = Request::get(uri).body(axum::body::Body::empty()).unwrap();
+            let req = if host {
+                let (mut parts, body) = req.into_parts();
+                parts.headers.insert("host", "gw.example:38991".parse().unwrap());
+                Request::from_parts(parts, body)
+            } else {
+                req
+            };
+            app.clone().oneshot(req)
+        };
+
+        // 鉴权失败:403;响应体是可执行 shell(echo 原因 + exit 1),不是 JSON。
+        let resp = get("/i/garbage".to_string(), true).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.starts_with("#!/bin/sh\n") && text.contains("exit 1"), "{text}");
+
+        // 合法票据:脚本内嵌短令牌(= 票据去前缀)、下载 URL、sha256 校验、--master/--fp。
+        let resp = get(format!("/i/{ticket}"), true).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let script = String::from_utf8(bytes.to_vec()).unwrap();
+        let short = ticket.strip_prefix("caiob1.").unwrap();
+        assert!(script.contains(&format!("curl -fsSL 'http://gw.example:38991/node-bundle?ticket={ticket}'")), "{script}");
+        assert!(script.contains("sha256sum -c --quiet"), "{script}");
+        assert!(script.contains("--master '203.0.113.9:38993'"), "{script}");
+        assert!(script.contains(&format!("--fp '{}'", gw_node::join::spki_b64(&[3u8; 32]))), "{script}");
+        assert!(script.contains(&format!("--token '{short}'")), "{script}");
+        assert!(!script.contains("caio1."), "脚本里不该出现完整加入令牌: {script}");
+
+        // 过期票据:/i/ 与 /node-bundle 都 403(下载口 24h 封死)。
+        let expired = format!("caiob1.n-b3.{}", gw_node::join::new_ticket_secret());
+        store
+            .upsert_kv(
+                &crate::admin::nodes::bundle_ticket_key("n-b3"),
+                &serde_json::json!({"h": gw_node::join::secret_hash(&expired), "exp": 1}).to_string(),
+            )
+            .unwrap();
+        let resp = get(format!("/i/{expired}"), true).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = get(format!("/node-bundle?ticket={expired}"), false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        std::env::remove_var("CAIO_NODE_BUNDLE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn router_breaker_precheck_caches_scopes_and_fails_open_for_non_google_plan() {
+        use crate::worker::pool_breaker::{Event, EventKind, Scope, StoredState};
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let cache = RouterScopeCache::new();
+        // 独立 Google Plan 组
+        store
+            .create_account(
+                "gp-1",
+                "GPLAN",
+                "google-plan",
+                2,
+                r#"{"refresh_token":"1//gp-rt","dpop_key":"dpop-b64"}"#,
+            )
+            .unwrap();
+        // 组 AGY-3P：有绑定且启用 3P 的 AGY 宿主账号
+        store
+            .create_account(
+                "agy-with-3p",
+                "AGY-3P",
+                "agy",
+                2,
+                r#"{"refresh_token":"1//agy-rt","google_plan_refresh_token":"1//gp-rt","google_plan_dpop_key":"dpop-b64","google_plan_enabled":true}"#,
+            )
+            .unwrap();
+        // 组 AGY-ONLY：纯 AGY 账号
+        store
+            .create_account(
+                "agy-plain",
+                "AGY-ONLY",
+                "agy",
+                2,
+                r#"{"refresh_token":"1//agy-rt"}"#,
+            )
+            .unwrap();
+        // 组 KIRO：非 GooglePlan 组
+        store
+            .create_account("kiro-1", "KIRO", "kiro", 2, r#"{"refresh_token":"1//k-rt"}"#)
+            .unwrap();
+
+        // 1) 未熔断时全部放行（含未知组）
+        assert!(cache.allows_forward(&store, "GPLAN").await);
+        assert!(cache.allows_forward(&store, "AGY-3P").await);
+        assert!(cache.allows_forward(&store, "AGY-ONLY").await);
+        assert!(cache.allows_forward(&store, "KIRO").await);
+        assert!(cache.allows_forward(&store, "UNKNOWN_GROUP").await);
+
+        // 2) Scope::Default（Kiro）熔断不得在 router 层误拦 AGY、KIRO 或独立 Google Plan 组
+        let default_trip = StoredState {
+            tripped_at: Some(1_000),
+            events: vec![Event {
+                account: "kiro-1".into(),
+                kind: EventKind::Suspended,
+                at: 1_000,
+            }],
+            reset_at: None,
+        };
+        store
+            .persist_pool_breaker_state(
+                Scope::Default,
+                &serde_json::to_string(&default_trip).unwrap(),
+            )
+            .unwrap();
+        cache.invalidate();
+        assert!(cache.allows_forward(&store, "GPLAN").await);
+        assert!(cache.allows_forward(&store, "AGY-3P").await);
+        assert!(cache.allows_forward(&store, "AGY-ONLY").await);
+        assert!(cache.allows_forward(&store, "KIRO").await);
+
+        // 3) Scope::GooglePlan 熔断：独立 GPLAN 组在失效刷新后立即拦截；AGY/KIRO 组继续放行
+        let gp_trip = StoredState {
+            tripped_at: Some(2_000),
+            events: vec![Event {
+                account: "gp-1".into(),
+                kind: EventKind::GooglePlanClientDisabled,
+                at: 2_000,
+            }],
+            reset_at: None,
+        };
+        store
+            .persist_pool_breaker_state(
+                Scope::GooglePlan,
+                &serde_json::to_string(&gp_trip).unwrap(),
+            )
+            .unwrap();
+        cache.invalidate();
+        assert!(!cache.allows_forward(&store, "GPLAN").await);
+        assert!(cache.allows_forward(&store, "AGY-3P").await);
+        assert!(cache.allows_forward(&store, "AGY-ONLY").await);
+        assert!(cache.allows_forward(&store, "KIRO").await);
+
+        // 4) 缓存命中期间非 GooglePlan 组完全不触库；即使 GooglePlan 熔断 KV 损坏，
+        //    也仅 fail-closed 拦截独立 GooglePlan 组，非 GooglePlan 组（AGY/KIRO/未知组）必须继续放行。
+        store
+            .upsert_kv(Scope::GooglePlan.state_key(), "{broken-json")
+            .unwrap();
+        cache.invalidate();
+        assert!(!cache.allows_forward(&store, "GPLAN").await);
+        assert!(cache.allows_forward(&store, "AGY-3P").await);
+        assert!(cache.allows_forward(&store, "AGY-ONLY").await);
+        assert!(cache.allows_forward(&store, "KIRO").await);
+
+        let empty_cache = RouterScopeCache::new();
+        assert!(empty_cache.allows_forward(&store, "NON_EXISTENT").await);
+    }
+
+    #[tokio::test]
+    async fn router_preserves_worker_503_body() {
+        let worker = Router::new().route(PATH_MESSAGES, post(|| async {
+            (StatusCode::SERVICE_UNAVAILABLE, "custom worker 503 payload")
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+        let mut state = mk_state(1);
+        state.workers[0].base_url = url;
+        state.http = worker_client().unwrap();
+        let state = Arc::new(state);
+        let body = Bytes::from_static(br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+        let resp = forward_to(state, HeaderMap::new(), body, PATH_MESSAGES).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(text, "custom worker 503 payload", "router 不得改写既有 worker 的 503 文案");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_gateway_marker_is_generated_at_router_entry_not_forwarded_from_client() {
+        async fn capture(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
+            let value = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+            Json(serde_json::json!({
+                "desktop": value(crate::DESKTOP_GATEWAY_HEADER),
+                "ua": value("user-agent"),
+                "desktop_count": headers.get_all(crate::DESKTOP_GATEWAY_HEADER).iter().count(),
+                "body": String::from_utf8(body.to_vec()).unwrap(),
+            }))
+        }
+        let worker_app = Router::new()
+            .route(PATH_MESSAGES, post(capture))
+            .route(PATH_OPENAI_CHAT, post(capture))
+            .route(PATH_OPENAI_RESPONSES, post(capture));
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        let worker_task =
+            tokio::spawn(async move { axum::serve(worker_listener, worker_app).await.unwrap() });
+        let mut state = mk_state(1);
+        state.workers[0].base_url = format!("http://{worker_addr}");
+        state.http = worker_client().unwrap();
+        let router_app = Router::new()
+            .route(PATH_MESSAGES, post(forward))
+            .route(PATH_OPENAI_CHAT, post(forward_openai_chat))
+            .route(PATH_OPENAI_RESPONSES, post(forward_openai_responses))
+            .with_state(Arc::new(state));
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let router_task =
+            tokio::spawn(async move { axum::serve(router_listener, router_app).await.unwrap() });
+        let client = worker_client().unwrap();
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"Synthetic input"}]}"#;
+        for path in [PATH_MESSAGES, PATH_OPENAI_CHAT, PATH_OPENAI_RESPONSES] {
+            for (ua, desktop) in [
+                (None, false),
+                (Some("anthropic-sdk-typescript/0.69.0"), false),
+                (Some("claude-cli/2.1.318 (external, cli)"), false),
+                (Some("opencode/2.2.6"), false),
+                (Some("claude-desktop/1.0"), false),
+                (Some("notclaude-desktop-3p"), false),
+                (Some("claude-desktop-3pro"), false),
+                (Some("claude-desktop-3p/1.0"), true),
+                (Some("Mozilla/5.0 (claude-desktop-3p)"), true),
+                (Some("not-claude-desktop-3p"), false),
+                (Some("claude-desktop-3p-extra"), false),
+                (Some("CLAUDE-DESKTOP-3P"), false),
+            ] {
+                let mut request = client
+                    .post(format!("http://{router_addr}{path}"))
+                    .timeout(Duration::from_secs(5))
+                    .header(crate::DESKTOP_GATEWAY_HEADER, if desktop { "0" } else { "1" })
+                    .header(crate::DESKTOP_GATEWAY_HEADER, "forged-duplicate")
+                    .header("content-type", "application/json")
+                    .body(body);
+                if let Some(ua) = ua {
+                    request = request.header("user-agent", ua);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let captured: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(
+                    captured["desktop"],
+                    if desktop { serde_json::json!("1") } else { serde_json::Value::Null },
+                    "{path}: {ua:?}"
+                );
+                assert_eq!(captured["desktop_count"], usize::from(desktop), "只发送单个自产 true 标记");
+                if path == PATH_OPENAI_RESPONSES {
+                    assert_eq!(
+                        captured["ua"],
+                        ua.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+                        "Codex 原生 Responses 端点透传 UA"
+                    );
+                } else {
+                    assert!(captured["ua"].is_null(), "原始 UA 不作为上游身份透传");
+                }
+                assert_eq!(captured["body"], body, "Router 不改写原始 body");
+            }
+        }
+        router_task.abort();
+        worker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn control_betas_cross_router_only_on_messages_without_auth_spoofing() {
+        async fn capture(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
+            let value = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+            Json(serde_json::json!({
+                "beta": value("anthropic-beta"),
+                "auth": value("authorization"),
+                "api_key": value("x-api-key"),
+                "group": value(GROUP_HEADER),
+                "client_key": value(CLIENT_KEY_HEADER),
+                "body": String::from_utf8(body.to_vec()).unwrap(),
+            }))
+        }
+        let app = Router::new()
+            .route(PATH_MESSAGES, post(capture))
+            .route(PATH_OPENAI_CHAT, post(capture))
+            .route(PATH_OPENAI_RESPONSES, post(capture));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = mk_state(1);
+        state.workers[0].base_url = format!("http://{addr}");
+        state.http = worker_client().unwrap();
+        let mut headers = hdr(&[
+            ("authorization", "Bearer synthetic-client-secret"),
+            ("x-api-key", "synthetic-client-secret"),
+            (GROUP_HEADER, "SPOOFED"),
+            (CLIENT_KEY_HEADER, "SPOOFED"),
+            ("anthropic-beta", "per-turn-control-2026-07-01,context-1m-2025-08-07,unknown-beta"),
+        ]);
+        headers.append(
+            "anthropic-beta",
+            axum::http::HeaderValue::from_static(
+                "mid-conversation-system-2026-04-07,per-turn-control-2026-07-01",
+            ),
+        );
+        let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"synthetic"}]}"#);
+        for path in [PATH_MESSAGES, PATH_OPENAI_CHAT, PATH_OPENAI_RESPONSES] {
+            let response = send_messages_to_worker(
+                &state,
+                &state.workers[0],
+                &headers,
+                &body,
+                Some("trusted-key-id"),
+                Some("DARIO"),
+                path,
+            )
+            .await
+            .unwrap();
+            let value: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(
+                value["beta"],
+                if path == PATH_MESSAGES {
+                    serde_json::json!("per-turn-control-2026-07-01,mid-conversation-system-2026-04-07")
+                } else {
+                    serde_json::Value::Null
+                }
+            );
+            assert!(value["auth"].is_null() && value["api_key"].is_null());
+            assert_eq!(value["group"], "DARIO");
+            assert_eq!(value["client_key"], "trusted-key-id");
+        }
+        server.abort();
+    }
 }

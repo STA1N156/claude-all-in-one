@@ -1,0 +1,26 @@
+[
+  {
+    "type": "function",
+    "name": "tool_call",
+    "description": "Execute (call) a deferred tool that you have ALREADY loaded.\n\nYou MUST load a tool first (by its exact id) before calling it here — calling a tool you have not loaded returns an error. This is the ONLY way to run a deferred tool; do not attempt to call these tools by any other name. Do not pass a query or a list of ids here — this only executes one already-loaded tool.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tool_id": {
+          "type": "string",
+          "description": "Exact resource ID returned when its schema was loaded. Use the same ID here."
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Arguments for the tool, matching the JSON schema returned when you loaded it."
+        }
+      },
+      "required": [
+        "tool_id",
+        "arguments"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

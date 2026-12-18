@@ -60,25 +60,38 @@ const SNAPSHOT_ENTRIES: usize = 30;
 /// 开头内容不足这么多字节就不建键(见模块文档「防误拦」)。
 pub const MIN_KEY_MATERIAL: usize = 200;
 
-/// 本进程的上游是否适用(只 Kiro)。默认开:单测直接用;生产由 [`set_provider`] 按上游设定。
+/// 本进程的上游是否适用(`kiro` / `agy` / `google-plan`)。默认开:单测直接用;生产由 [`set_provider`] 按上游设定。
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// agy worker:判拦一次即暂停(见模块文档)。
-static ONE_STRIKE: AtomicBool = AtomicBool::new(false);
+/// 本进程默认通道名（单通道调用与旧测试入口使用；双通道显式传 `lane` 隔离）。
+static DEFAULT_LANE: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new("kiro".into()));
 
-/// 启动时按上游设定是否启用(`kiro` / `agy` 启用)。证据留存([`super::refusal_evidence`])同开关。
+/// 启动时按上游设定默认通道及是否启用(`kiro` / `agy` / `google-plan` 启用)。证据留存([`super::refusal_evidence`])同开关。
 pub fn set_provider(family: &str) {
-    ENABLED.store(matches!(family, "kiro" | "agy"), Ordering::Relaxed);
-    ONE_STRIKE.store(family == "agy", Ordering::Relaxed);
+    ENABLED.store(matches!(family, "kiro" | "agy" | "google-plan"), Ordering::Relaxed);
+    *DEFAULT_LANE.write().unwrap_or_else(|p| p.into_inner()) = family.to_string();
 }
 
-/// 当前生效配置:agy worker 的阈值按 1 算。
-fn current() -> Config {
+pub(super) fn default_lane() -> String {
+    DEFAULT_LANE.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn enabled_for_lane(lane: &str) -> bool {
+    matches!(lane, "kiro" | "agy" | "google-plan")
+}
+
+/// 按通道计算生效配置：仅 `agy` 通道适用 1-strike 暂停，`google-plan` 与 `kiro` 使用配置阈值（P2-H7）。
+fn config_for_lane(lane: &str) -> Config {
     let mut cfg = *CONFIG.read().unwrap_or_else(|p| p.into_inner());
-    if ONE_STRIKE.load(Ordering::Relaxed) {
+    if lane == "agy" {
         cfg.threshold = 1;
     }
     cfg
+}
+
+/// 当前默认通道的生效配置（快照与旧入口用）。
+fn current() -> Config {
+    config_for_lane(&default_lane())
 }
 
 /// 本进程是否启用会话级拦截与拒答证据留存。
@@ -112,7 +125,8 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<[u8; 32], Entry>,
+    /// 按 `(lane, key)` 隔离（P2-H7），防止嵌入式 3P 拒答污染宿主 AGY 的 1-strike 拦截表。
+    entries: HashMap<(String, [u8; 32]), Entry>,
     recorded_total: u64,
     blocked_total: u64,
 }
@@ -124,7 +138,12 @@ impl State {
         }
         self.entries.retain(|_, e| e.expires_at > now);
         while self.entries.len() >= MAX_ENTRIES {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.expires_at).map(|(k, _)| *k) else {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
                 return;
             };
             self.entries.remove(&oldest);
@@ -187,19 +206,35 @@ pub fn conv_key(client_key: &str, end_user: &str, body: &Value) -> Option<[u8; 3
 /// 伪造签名用的会话键:客户 key ‖ 终端用户 ‖ **Kiro 认定的会话身份**,不看助手消息、不设开头长度下限。
 ///
 /// 会话身份直接复用 gw-kiro 的 [`gw_kiro::converter::affinity_key_from_body`](不加账号盐的
-/// conversationId 派生):有 `metadata.user_id` 会话 UUID 就用它;否则 = 剥掉滚动指纹的
-/// system 前 8192 字节 + 前两条 user 消息。上游认同一会话,本地就认同一会话 —— 换思考、
-/// 改 system 的滚动段或 8192 字节后的内容、带着同一个会话 UUID 换开头,都绕不过去
-/// (审查 12-06 第 2、3 轮)。请求解析不出会话身份(非 Anthropic 形态等)时不建键。
-/// 代价:同 key、同会话身份的别人也会被拦(会话 UUID 不会撞;无 UUID 时需 system 前缀与
-/// 前两条 user 消息逐字相同)。键带独立前缀,与普通键不会互相命中。
+/// conversationId 派生):有 `metadata.user_id` 会话 UUID 就用它 —— 换思考、改 system 的滚动段、
+/// 带着同一个会话 UUID 换开头,都绕不过去(审查 12-06 第 2、3 轮)。请求解析不出会话身份
+/// (非 Anthropic 形态等)时不建键。键带独立前缀,与普通键不会互相命中。
+///
+/// **无会话 UUID 时另并入前两条 user 的内容**(规范化喂入,忽略 `cache_control`)。12-17 起
+/// conversationId 的内容指纹(v2)只看 system 前缀 + 首条有效 user,开场白相同的不同会话会共用
+/// 一个身份;伪造签名是一次即拦,只靠它会把同 key、同终端用户、同开场的旁人一起拦掉。并入前两条
+/// user 后,拦截范围回到 v2 之前「system 前缀与前两条 user 都相同」的口径,且不再随缓存标记挪位漂移。
+/// 伪造签名要有上一轮助手思考可回放,标记时会话至少已有两条 user,之后各轮这两条不变,键稳定。
 pub fn forged_key(client_key: &str, end_user: &str, body: &Value) -> Option<[u8; 32]> {
     let session = gw_kiro::converter::affinity_key_from_body(body)?;
     let mut h = Sha256::new();
-    h.update(b"forged-v2");
+    h.update(b"forged-v3");
     super::refusal_guard::feed_str(&mut h, client_key);
     super::refusal_guard::feed_str(&mut h, end_user);
     super::refusal_guard::feed_str(&mut h, &session);
+    if gw_kiro::converter::session_id_from_body(body).is_none() {
+        h.update(b"u2");
+        let users = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .take(2);
+        for m in users {
+            super::refusal_guard::feed_value(&mut h, m.get("content").unwrap_or(&Value::Null));
+        }
+    }
     Some(h.finalize().into())
 }
 
@@ -231,70 +266,144 @@ fn text_len(v: &Value, cap: usize) -> usize {
     }
 }
 
-/// 入口判定(选号之前)。表空时不做哈希。
+/// 入口判定(选号之前, 默认通道兼容入口)。表空时不做哈希。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn check(client_key: &str, end_user: &str, body: &Value, now: Instant) -> Verdict {
-    let cfg = current();
-    if cfg.mode == RefusalGuardMode::Off || !enabled() {
+    let lane = default_lane();
+    if !enabled() {
         return Verdict::Pass;
     }
-    // 只有「已到阈值且未过期」的记录才可能拦:没有就不做哈希(绝大多数请求走这里)。
-    // 表上限 4096、实际只有最近一小时被拒过的会话,线性扫一遍比哈希一次大请求便宜得多。
+    check_for_lane_inner(&lane, client_key, end_user, body, now, true)
+}
+
+/// 按通道隔离的入口判定（P2-H7）：`agy` 仅查 `agy` 桶（1-strike），`google-plan` 仅查 `google-plan` 桶（`conv_threshold`）。
+pub fn check_for_lane(
+    lane: &str,
+    client_key: &str,
+    end_user: &str,
+    body: &Value,
+    now: Instant,
+) -> Verdict {
+    check_for_lane_inner(lane, client_key, end_user, body, now, true)
+}
+
+/// 只读预检版本（双通道 pass 过滤用）：不递增 `blocked_total`，仅当所有 pass 均被拦截最终回 400 时再调 [`note_blocked`]。
+pub fn check_for_lane_peek(
+    lane: &str,
+    client_key: &str,
+    end_user: &str,
+    body: &Value,
+    now: Instant,
+) -> Verdict {
+    check_for_lane_inner(lane, client_key, end_user, body, now, false)
+}
+
+pub fn note_blocked() {
+    STATE.lock().unwrap_or_else(|p| p.into_inner()).blocked_total += 1;
+}
+
+fn check_for_lane_inner(
+    lane: &str,
+    client_key: &str,
+    end_user: &str,
+    body: &Value,
+    now: Instant,
+    count_block: bool,
+) -> Verdict {
+    let cfg = config_for_lane(lane);
+    if cfg.mode == RefusalGuardMode::Off || !enabled_for_lane(lane) {
+        return Verdict::Pass;
+    }
     let has_forced = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if !st.entries.values().any(|e| e.blocks(cfg.threshold) && e.expires_at > now) {
+        if !st
+            .entries
+            .iter()
+            .any(|((l, _), e)| l == lane && e.blocks(cfg.threshold) && e.expires_at > now)
+        {
             return Verdict::Pass;
         }
-        st.entries.values().any(|e| e.forced && e.expires_at > now)
+        st.entries
+            .iter()
+            .any(|((l, _), e)| l == lane && e.forced && e.expires_at > now)
     };
-    // 哈希放在锁外(system 可能几十 KB)。普通键(到阈值才拦)+ 伪造签名键(forced,一次即拦)。
-    // 伪造签名键要把整个请求体反序列化一遍(多 MB 图片时不便宜):只有表里确有未过期的
-    // forced 记录时才算(审查 12-06 第 4 轮)。
     let forged = if has_forced { forged_key(client_key, end_user, body) } else { None };
     let keys = [conv_key(client_key, end_user, body), forged];
     let enforce = cfg.mode == RefusalGuardMode::Enforce;
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(key) = keys.into_iter().flatten().find(|k| {
-        st.entries.get(k).is_some_and(|e| e.expires_at > now && e.blocks(cfg.threshold))
+        st.entries
+            .get(&(lane.to_string(), *k))
+            .is_some_and(|e| e.expires_at > now && e.blocks(cfg.threshold))
     }) else {
-        // 顺手删掉命中的过期记录(免得过期的 forced 标记被后来的普通拒答续活)。
         for k in keys.into_iter().flatten() {
-            if st.entries.get(&k).is_some_and(|e| e.expires_at <= now) {
-                st.entries.remove(&k);
+            let full_key = (lane.to_string(), k);
+            if st.entries.get(&full_key).is_some_and(|e| e.expires_at <= now) {
+                st.entries.remove(&full_key);
             }
         }
         return Verdict::Pass;
     };
-    let Some(e) = st.entries.get(&key) else {
+    let full_key = (lane.to_string(), key);
+    let Some(e) = st.entries.get(&full_key) else {
         return Verdict::Pass;
     };
     if e.expires_at <= now {
-        st.entries.remove(&key);
+        st.entries.remove(&full_key);
         return Verdict::Pass;
     }
     if !e.blocks(cfg.threshold) {
         return Verdict::Pass;
     }
     let (strikes, remaining_secs) = (e.strikes, e.expires_at.saturating_duration_since(now).as_secs());
-    if enforce {
+    if enforce && count_block {
         st.blocked_total += 1;
     }
     Verdict::Block { strikes, remaining_secs, enforce }
 }
 
-/// 上游拒答一次:该会话 strikes+1,从现在起重新计时。返回累计次数(`off` / 无会话 → `None`)。
+/// 上游拒答一次(默认通道兼容入口)。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn on_refused(client_key: &str, end_user: &str, model: &str, body: &Value, now: Instant) -> Option<u32> {
-    let cfg = current();
-    if cfg.mode == RefusalGuardMode::Off || !enabled() {
+    if !enabled() {
+        return None;
+    }
+    on_refused_for_lane(&default_lane(), client_key, end_user, model, body, now)
+}
+
+/// 按通道记录一次上游拒答（P2-H7）。
+pub fn on_refused_for_lane(
+    lane: &str,
+    client_key: &str,
+    end_user: &str,
+    model: &str,
+    body: &Value,
+    now: Instant,
+) -> Option<u32> {
+    let cfg = config_for_lane(lane);
+    if cfg.mode == RefusalGuardMode::Off || !enabled_for_lane(lane) {
         return None;
     }
     let key = conv_key(client_key, end_user, body)?;
+    on_refused_keyed_for_lane(lane, Some(key), model, now)
+}
+
+/// 按通道记录一次流式预计算会话键的上游拒答（P2-H7）。`key=None`(无会话 / 摘要缺失)→ `None`。
+pub fn on_refused_keyed_for_lane(
+    lane: &str,
+    key: Option<[u8; 32]>,
+    model: &str,
+    now: Instant,
+) -> Option<u32> {
+    let cfg = config_for_lane(lane);
+    if cfg.mode == RefusalGuardMode::Off || !enabled_for_lane(lane) {
+        return None;
+    }
+    let full_key = (lane.to_string(), key?);
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     st.recorded_total += 1;
-    // 顺手清过期(拒答很少,这里扫一遍不心疼),免得表里堆满早该放行的旧账。
-    st.entries.retain(|k, e| e.expires_at > now || *k == key);
-    if let Some(e) = st.entries.get_mut(&key) {
-        // 过期的记录从零数起(到期就该放行,不能把一小时前的旧账算进来);
-        // 过期的伪造签名标记也一并清掉,不能被一次普通拒答续活(审查 12-06 第 2 轮)。
+    st.entries.retain(|k, e| e.expires_at > now || *k == full_key);
+    if let Some(e) = st.entries.get_mut(&full_key) {
         if e.expires_at <= now {
             e.strikes = 1;
             e.forced = false;
@@ -306,23 +415,55 @@ pub fn on_refused(client_key: &str, end_user: &str, model: &str, body: &Value, n
         return Some(e.strikes);
     }
     st.make_room(now);
-    st.entries.insert(key, Entry { strikes: 1, forced: false, last_model: model.to_string(), expires_at: now + cfg.ttl });
+    st.entries.insert(
+        full_key,
+        Entry { strikes: 1, forced: false, last_model: model.to_string(), expires_at: now + cfg.ttl },
+    );
     Some(1)
 }
 
-/// 伪造/篡改的思考签名(上游验签失败)一次:该会话记为 forced —— **不看阈值,一次即拦**,
-/// 键见 [`forged_key`](复用 Kiro 的会话身份,换思考绕不过去)。2026-12-06 用户定「假签名直接报错、拦截会话」。
-/// 返回累计次数(`off` / 无会话 → `None`)。
+/// 伪造/篡改的思考签名(上游验签失败)一次(默认通道兼容入口)。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn on_forged(client_key: &str, end_user: &str, model: &str, body: &Value, now: Instant) -> Option<u32> {
-    let cfg = current();
-    if cfg.mode == RefusalGuardMode::Off || !enabled() {
+    if !enabled() {
+        return None;
+    }
+    on_forged_for_lane(&default_lane(), client_key, end_user, model, body, now)
+}
+
+/// 按通道记录一次伪造思考签名（P2-H7）。
+pub fn on_forged_for_lane(
+    lane: &str,
+    client_key: &str,
+    end_user: &str,
+    model: &str,
+    body: &Value,
+    now: Instant,
+) -> Option<u32> {
+    let cfg = config_for_lane(lane);
+    if cfg.mode == RefusalGuardMode::Off || !enabled_for_lane(lane) {
         return None;
     }
     let key = forged_key(client_key, end_user, body)?;
+    on_forged_keyed_for_lane(lane, Some(key), model, now)
+}
+
+/// 按通道记录一次流式预计算键的伪造思考签名（P2-H7）。`key=None` → `None`。
+pub fn on_forged_keyed_for_lane(
+    lane: &str,
+    key: Option<[u8; 32]>,
+    model: &str,
+    now: Instant,
+) -> Option<u32> {
+    let cfg = config_for_lane(lane);
+    if cfg.mode == RefusalGuardMode::Off || !enabled_for_lane(lane) {
+        return None;
+    }
+    let full_key = (lane.to_string(), key?);
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     st.recorded_total += 1;
-    st.entries.retain(|k, e| e.expires_at > now || *k == key);
-    if let Some(e) = st.entries.get_mut(&key) {
+    st.entries.retain(|k, e| e.expires_at > now || *k == full_key);
+    if let Some(e) = st.entries.get_mut(&full_key) {
         e.strikes = if e.expires_at <= now { 1 } else { e.strikes + 1 };
         e.forced = true;
         e.last_model = model.to_string();
@@ -330,7 +471,10 @@ pub fn on_forged(client_key: &str, end_user: &str, model: &str, body: &Value, no
         return Some(e.strikes);
     }
     st.make_room(now);
-    st.entries.insert(key, Entry { strikes: 1, forced: true, last_model: model.to_string(), expires_at: now + cfg.ttl });
+    st.entries.insert(
+        full_key,
+        Entry { strikes: 1, forced: true, last_model: model.to_string(), expires_at: now + cfg.ttl },
+    );
     Some(1)
 }
 
@@ -355,27 +499,38 @@ pub fn reject_message(strikes: u32, remaining_secs: u64) -> String {
 pub fn snapshot(now: Instant) -> Value {
     let cfg = current();
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut live: Vec<&Entry> = st.entries.values().filter(|e| e.expires_at > now).collect();
-    live.sort_by_key(|e| std::cmp::Reverse(e.strikes));
+    let mut live: Vec<(&str, &Entry)> = st
+        .entries
+        .iter()
+        .filter(|(_, e)| e.expires_at > now)
+        .map(|((l, _), e)| (l.as_str(), e))
+        .collect();
+    live.sort_by_key(|(_, e)| std::cmp::Reverse(e.strikes));
     let top: Vec<Value> = live
         .iter()
         .take(SNAPSHOT_ENTRIES)
-        .map(|e| {
+        .map(|(lane, e)| {
+            let lane_thr = config_for_lane(lane).threshold;
             serde_json::json!({
+                "lane": lane,
                 "strikes": e.strikes,
-                "blocking": e.blocks(cfg.threshold),
+                "blocking": e.blocks(lane_thr),
                 "forged_signature": e.forced,
                 "last_model": e.last_model,
                 "expires_in_secs": e.expires_at.saturating_duration_since(now).as_secs(),
             })
         })
         .collect();
+    let blocking_count = live
+        .iter()
+        .filter(|(lane, e)| e.blocks(config_for_lane(lane).threshold))
+        .count();
     serde_json::json!({
         "mode": gw_core::config::batch_guard::mode_str(cfg.mode),
         "threshold": cfg.threshold,
         "ttl_secs": cfg.ttl.as_secs(),
         "entries": live.len(),
-        "blocking": live.iter().filter(|e| e.blocks(cfg.threshold)).count(),
+        "blocking": blocking_count,
         "recorded_total": st.recorded_total,
         "blocked_total": st.blocked_total,
         "top": top,
@@ -394,6 +549,7 @@ mod tests {
 
     fn setup(mode: RefusalGuardMode, threshold: u32) -> std::sync::MutexGuard<'static, ()> {
         let g = super::super::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        set_provider("kiro");
         apply(&RefusalGuardConfig { conv_mode: mode, conv_threshold: threshold, conv_ttl_secs: 3600, ..Default::default() });
         reset_for_test();
         g
@@ -510,8 +666,15 @@ mod tests {
         assert_eq!(on_refused("k", "", "m", &body("m", 0), now), Some(1));
         assert!(matches!(check("k", "", &body("m2", 0), now), Verdict::Block { strikes: 1, enforce: true, .. }), "换模型也拦");
         assert_eq!(check("k2", "", &body("m", 0), now), Verdict::Pass, "别的客户不受影响");
+        set_provider("google-plan");
+        assert!(enabled(), "google-plan 必须启用会话级拒答拦截(H7)");
+        assert_eq!(check("k", "", &body("m", 0), now), Verdict::Pass, "google-plan 独立通道且按配置阈值 2");
+        assert_eq!(on_refused("k", "", "m", &body("m", 0), now), Some(1));
+        assert_eq!(check("k", "", &body("m2", 0), now), Verdict::Pass, "google-plan 1 次不触发 AGY 的 1-strike");
+        assert_eq!(on_refused("k", "", "m", &body("m", 0), now), Some(2));
+        assert!(matches!(check("k", "", &body("m2", 0), now), Verdict::Block { strikes: 2, enforce: true, .. }));
         set_provider("kiro");
-        assert_eq!(check("k", "", &body("m", 0), now), Verdict::Pass, "kiro 仍按阈值 2");
+        assert_eq!(check("k", "", &body("m", 0), now), Verdict::Pass, "kiro 通道与 agy/google-plan 隔离");
     }
 
     /// 伪造签名的会话:只拿 system + 前两条 user 消息作键 —— 换一段篡改过的思考、助手回复
@@ -561,6 +724,44 @@ mod tests {
         assert_eq!(check("k", "", &req(other, "sys A", "hello"), now), Verdict::Pass, "换了会话 UUID 是新会话");
     }
 
+    /// 无会话 UUID 时,conversationId v2 只看首条有效 user(开场白相同的会话共用身份);
+    /// 伪造签名一次即拦,不能把同 key、同终端用户、同开场的旁人一起拦掉 —— 键另并入前两条 user。
+    /// 同一会话往后的轮次(前两条 user 不变,缓存标记挪位也不变)仍要拦(12-17)。
+    #[test]
+    fn forged_key_without_uuid_does_not_spill_to_same_opener_sessions() {
+        let _g = setup(RefusalGuardMode::Enforce, 3);
+        let now = Instant::now();
+        let session = |second: &str, extra_turn: bool, mark_cache: bool| {
+            // 同一客户端各轮内容格式不变,只有缓存标记在挪
+            let first = if mark_cache {
+                json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}])
+            } else {
+                json!([{"type": "text", "text": "hi"}])
+            };
+            let mut msgs = vec![
+                json!({"role": "user", "content": first}),
+                json!({"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "sig"}, {"type": "text", "text": "a"}]}),
+                json!({"role": "user", "content": second}),
+            ];
+            if extra_turn {
+                msgs.push(json!({"role": "assistant", "content": "b"}));
+                msgs.push(json!({"role": "user", "content": "继续"}));
+            }
+            json!({"model": "m", "max_tokens": 100, "system": "same default system", "messages": msgs})
+        };
+        assert_eq!(on_forged("k", "", "m", &session("任务 A 的细节", false, true), now), Some(1));
+        assert!(
+            matches!(check("k", "", &session("任务 A 的细节", true, false), now), Verdict::Block { .. }),
+            "同一会话下一轮(缓存标记已挪走)仍要拦"
+        );
+        assert_eq!(
+            check("k", "", &session("完全不同的任务 B", false, false), now),
+            Verdict::Pass,
+            "开场白相同、第二条 user 不同的旁人不能被一起拦"
+        );
+    }
+
     /// 过期的伪造签名记录不能被一次普通拒答续活成「一次即拦」(审查 12-06 第 2 轮)。
     #[test]
     fn expired_forced_mark_is_not_revived_by_an_ordinary_refusal() {
@@ -570,11 +771,59 @@ mod tests {
         // 构造同一条记录既是普通键又带 forced:直接在普通键上写一条过期的 forced 记录。
         let key = conv_key("k", "", &b).expect("够长");
         STATE.lock().unwrap().entries.insert(
-            key,
+            (default_lane().to_string(), key),
             Entry { strikes: 1, forced: true, last_model: "m".into(), expires_at: t0 },
         );
         let later = t0 + Duration::from_secs(1);
         assert_eq!(on_refused("k", "", "m", &b, later), Some(1), "过期从 1 数起");
         assert_eq!(check("k", "", &b, later), Verdict::Pass, "阈值 2 下一次普通拒答不拦");
+    }
+
+    /// P2-H7：宿主机设为 `agy`（1-strike）时，嵌入式 `google-plan` 的拒答按自身命名空间与阈值计数，
+    /// 绝不污染同会话的 `agy` 通道，反之亦然。
+    #[test]
+    fn codex_p2_h7_lane_isolated_thresholds_prevent_3p_refusal_contaminating_agy() {
+        let _g = setup(RefusalGuardMode::Enforce, 2);
+        set_provider("agy");
+        let t0 = Instant::now();
+        let b = body("gemini-4-neon", 0);
+
+        // 1) google-plan 记录 1 次拒答：threshold=2，不拦 google-plan，也绝不拦 agy。
+        assert_eq!(on_refused_for_lane("google-plan", "k", "", "gemini-4-neon", &b, t0), Some(1));
+        assert_eq!(
+            check_for_lane_peek("google-plan", "k", "", &b, t0),
+            Verdict::Pass,
+            "3P 在 threshold=2 下 1 次拒答不应被宿主 AGY 的 1-strike 拦住"
+        );
+        assert_eq!(
+            check_for_lane_peek("agy", "k", "", &b, t0),
+            Verdict::Pass,
+            "3P 拒答不得污染 AGY 通道会话拦截表"
+        );
+
+        // 2) google-plan 记录第 2 次拒答：google-plan 达到 threshold=2 被拦，但 AGY 仍放行。
+        assert_eq!(on_refused_for_lane("google-plan", "k", "", "gemini-4-neon", &b, t0), Some(2));
+        assert!(
+            matches!(
+                check_for_lane_peek("google-plan", "k", "", &b, t0),
+                Verdict::Block { strikes: 2, enforce: true, .. }
+            ),
+            "3P 满 2 次应拦截 3P"
+        );
+        assert_eq!(
+            check_for_lane_peek("agy", "k", "", &b, t0),
+            Verdict::Pass,
+            "3P 满阈值后仍不得跨通道污染 AGY"
+        );
+
+        // 3) agy 记录 1 次拒答：agy 为 1-strike 立刻拦截 agy。
+        assert_eq!(on_refused_for_lane("agy", "k", "", "gemini-4-neon", &b, t0), Some(1));
+        assert!(
+            matches!(
+                check_for_lane_peek("agy", "k", "", &b, t0),
+                Verdict::Block { strikes: 1, enforce: true, .. }
+            ),
+            "AGY 保持 1-strike 即拦"
+        );
     }
 }

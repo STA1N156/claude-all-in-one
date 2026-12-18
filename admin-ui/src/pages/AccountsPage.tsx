@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, CheckCircle2, KeyRound, MousePointer2, Upload, Users } from 'lucide-react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Globe2,
+  KeyRound,
+  Loader2,
+  MousePointer2,
+  RefreshCw,
+  Upload,
+  Users,
+} from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -9,6 +19,7 @@ import { AccountsTable } from '@/features/accounts/components/AccountsTable'
 import type { RuntimeQueryState } from '@/features/accounts/components/AccountTableRow'
 import { AccountModelsDialog } from '@/features/accounts/components/AccountModelsDialog'
 import { OnDemandDialog } from '@/features/accounts/components/OnDemandDialog'
+import { ResetCardPopover } from '@/features/accounts/components/ResetCardPopover'
 import { ResetCreditDialog } from '@/features/accounts/components/ResetCreditDialog'
 import { TestChatDialog } from '@/features/accounts/components/TestChatDialog'
 import {
@@ -31,13 +42,13 @@ import {
   useDeleteAccount,
   useRefreshAccount,
   useResetAccount,
+  useResetAccountGooglePlan,
   useUpdateAccount,
 } from '@/features/accounts/hooks'
 import type { RefreshAccountResult } from '@/features/accounts/api'
 import {
   ACCOUNT_SORT_KEYS,
   buildProviderTabs,
-  formatCredits,
   buildTierOptions,
   countAccountHealth,
   matchesAccountHealth,
@@ -52,9 +63,17 @@ import {
   type AccountConcurrencyFilter,
   type AccountSortKey,
 } from '@/features/accounts/lib'
-import type { AccountRow } from '@/features/accounts/types'
+import type { AccountRow, UpdateAccountPayload } from '@/features/accounts/types'
+import {
+  useEgressPoolStatus,
+  useSyncExistingEgressLeases,
+} from '@/features/egress-pool/hooks'
+import type { EgressPoolSyncResult } from '@/features/egress-pool/types'
 import { useGroups } from '@/features/groups/hooks'
-import { planWindowCosts } from '@/features/accounts/window-cost'
+import {
+  planWindowCosts,
+  type WindowCostAccountInput,
+} from '@/features/accounts/window-cost'
 import { useAccountCreditTotals, useWindowCosts } from '@/features/usage/hooks'
 import { useI18n } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
@@ -67,20 +86,27 @@ export default function AccountsPage() {
   // worker 运行态 15s 轮询；失败不致命（状态列降级展示）
   const runtimeQuery = useAccountsRuntime()
   const groupsQuery = useGroups()
+  const egressPoolStatusQuery = useEgressPoolStatus()
+  const syncEgressMutation = useSyncExistingEgressLeases()
+  const [egressSyncOk, setEgressSyncOk] = useState<EgressPoolSyncResult | null>(null)
 
   const updateMutation = useUpdateAccount()
   const deleteMutation = useDeleteAccount()
   const resetMutation = useResetAccount()
+  const resetGooglePlanMutation = useResetAccountGooglePlan()
   const refreshMutation = useRefreshAccount()
 
   const [importOpen, setImportOpen] = useState(false)
   const [oauthOpen, setOauthOpen] = useState(false)
+  const [reauthRow, setReauthRow] = useState<AccountRow | null>(null)
+  const [reauthProvider, setReauthProvider] = useState<'claude-dario' | 'google-plan' | undefined>(undefined)
   const [cursorOpen, setCursorOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   // 「查看模型」弹窗目标（仅 kiro 行有入口；纯本地查询,无需 mutation/反馈条）。
   const [modelsAccountId, setModelsAccountId] = useState<string | null>(null)
   // 超额设置弹窗的目标账号 id（跟随列表数据取行，行被删则自动关闭）。
   const [onDemandId, setOnDemandId] = useState<string | null>(null)
+  const [resetCardTarget, setResetCardTarget] = useState<{ id: string; anchor: HTMLButtonElement } | null>(null)
   const [testChatId, setTestChatId] = useState<string | null>(null)
   const [resetCreditId, setResetCreditId] = useState<string | null>(null)
   // 刷新 token 成功的轻量反馈（无 toast 库）：账号 + 新有效期。本地态而非派生自
@@ -164,30 +190,6 @@ export default function AccountsPage() {
   )
   const showTierFilter = providerRows.length > 0
 
-  const totalQuota = useMemo(() => {
-    let limit = 0, remaining = 0, count = 0, pending = 0
-    for (const row of accountsQuery.data ?? []) {
-      const runtime = runtimeByAccount.get(row.account_id)
-      if (row.provider !== 'kiro' || row.disabled || !runtime?.online || runtime.status.disabled) continue
-      const quota = runtime.status.quota
-      if (!quota || !Number.isFinite(quota.limit) || !Number.isFinite(quota.remaining)) {
-        pending++
-        continue
-      }
-      if (quota.limit <= 0 || quota.remaining <= 0) continue
-      limit += quota.limit
-      remaining += Math.min(quota.limit, quota.remaining)
-      count++
-    }
-    const used = limit - remaining
-    return { limit, remaining, used, count, pending, percent: limit > 0 ? used / limit * 100 : 0 }
-  }, [accountsQuery.data, runtimeByAccount])
-  const quotaReady = accountsQuery.isSuccess && runtimeQuery.isSuccess
-    && (totalQuota.count > 0 || totalQuota.pending === 0)
-
-  const hasKiroAccounts = (accountsQuery.data ?? []).some((row) => row.provider === 'kiro')
-
-  // 当 provider filter 变动后，如果当前 tierFilter 在新 provider 下不再可见，重置
   useEffect(() => {
     if (tierFilter === 'all') return
     const available = tierOptions.some(({ tier }) => (tier ?? UNKNOWN_TIER_FILTER) === tierFilter)
@@ -302,18 +304,35 @@ export default function AccountsPage() {
     [creditTotalsQuery.data],
   )
 
-  // 额度窗口按 API 标准价折算:本页声明了(或能从标签推断出)窗口范围的号(目前是 agy),
-  // 60s 一刷,不跟 15s 运行态轮询。窗口一重置起点就变,查询键随之换。
-  const windowCostPlan = useMemo(() => {
-    const nowSec = Math.floor(Date.now() / 1000)
-    const accounts = pagedRows.flatMap((r) => {
-      const rt = runtimeByAccount.get(r.account_id)
-      const windows = rt?.online ? rt.status.quota?.windows : undefined
-      return windows && windows.length > 0 ? [{ accountId: r.account_id, windows }] : []
-    })
-    return planWindowCosts(accounts, nowSec)
-  }, [pagedRows, runtimeByAccount])
-  const windowCostsQuery = useWindowCosts(windowCostPlan.keys, windowCostPlan.requests)
+  // 额度窗口按 API 标准价折算:本页声明了(或能从 provider、标签推断出)窗口范围的号，
+  // 以及绑定了 3P（google-plan）通道的号（统计近 30 天等效 API 额度）。
+  // 60s 一刷,不跟 15s 运行态轮询；每次发起查询时重算新鲜 `nowSec`（防止页面滞留 >24h 撞 31 天上限）。
+  const windowCostAccounts = useMemo<WindowCostAccountInput[]>(
+    () =>
+      pagedRows.flatMap((r) => {
+        const rt = runtimeByAccount.get(r.account_id)
+        const windows = rt?.online ? (rt.status.quota?.windows ?? []) : []
+        const hasGooglePlan = r.provider === 'google-plan' || Boolean(r.google_plan_bound)
+        return windows.length > 0 || hasGooglePlan
+          ? [{
+            accountId: r.account_id,
+            provider: r.provider,
+            googlePlanBound: Boolean(r.google_plan_bound),
+            windows,
+          }]
+          : []
+      }),
+    [pagedRows, runtimeByAccount],
+  )
+  const windowCostPlan = useMemo(
+    () => planWindowCosts(windowCostAccounts, Math.floor(Date.now() / 1000)),
+    [windowCostAccounts],
+  )
+  const windowCostsQuery = useWindowCosts(
+    windowCostPlan.keys,
+    windowCostPlan.requests,
+    (nowSec) => planWindowCosts(windowCostAccounts, nowSec),
+  )
 
   // 编辑对话框跟随列表数据（refetch 后行被删则自动关闭）
   const editingRow =
@@ -354,26 +373,59 @@ export default function AccountsPage() {
       ? (deleteMutation.variables ?? null)
       : resetMutation.isPending
         ? (resetMutation.variables ?? null)
-        : refreshMutation.isPending
-          ? (refreshMutation.variables ?? null)
-          : null
+        : resetGooglePlanMutation.isPending
+          ? (resetGooglePlanMutation.variables ?? null)
+          : refreshMutation.isPending
+            ? (refreshMutation.variables ?? null)
+            : null
 
   // 每个操作发起即清掉上一次的刷新成功提示（"下次操作自动消失"）。
   const handleToggleDisabled = (row: AccountRow) => {
     setRefreshOk(null)
+    setEgressSyncOk(null)
     updateMutation.mutate({ id: row.account_id, patch: { disabled: !row.disabled } })
   }
   const handleDelete = (id: string) => {
     setRefreshOk(null)
+    setEgressSyncOk(null)
     deleteMutation.mutate(id)
   }
   const handleReset = (id: string) => {
     setRefreshOk(null)
+    setEgressSyncOk(null)
     resetMutation.mutate(id)
   }
   const handleRefresh = (id: string) => {
     setRefreshOk(null)
+    setEgressSyncOk(null)
     refreshMutation.mutate(id, { onSuccess: (data) => setRefreshOk(data) })
+  }
+  const handleSyncExistingEgress = () => {
+    setRefreshOk(null)
+    setEgressSyncOk(null)
+    syncEgressMutation.mutate(undefined, {
+      onSuccess: (data) => setEgressSyncOk(data),
+    })
+  }
+  const handleUpdateGooglePlan = (id: string, patch: UpdateAccountPayload) => {
+    setRefreshOk(null)
+    setEgressSyncOk(null)
+    if (typeof updateMutation.mutateAsync === 'function') {
+      return updateMutation.mutateAsync({ id, patch })
+    }
+    updateMutation.mutate({ id, patch })
+  }
+  const handleResetGooglePlan = (id: string) => {
+    setRefreshOk(null)
+    setEgressSyncOk(null)
+    resetGooglePlanMutation.mutate(id)
+  }
+  const handleBindGooglePlan = (row: AccountRow) => {
+    setRefreshOk(null)
+    setEgressSyncOk(null)
+    setReauthRow(row)
+    setReauthProvider('google-plan')
+    setOauthOpen(true)
   }
 
   const actionError = updateMutation.isError
@@ -382,9 +434,13 @@ export default function AccountsPage() {
       ? deleteMutation.error
       : resetMutation.isError
         ? resetMutation.error
-        : refreshMutation.isError
-          ? refreshMutation.error
-          : null
+        : resetGooglePlanMutation.isError
+          ? resetGooglePlanMutation.error
+          : refreshMutation.isError
+            ? refreshMutation.error
+            : syncEgressMutation.isError
+              ? syncEgressMutation.error
+              : null
 
   const queueInstances = (runtimeQuery.data ?? []).filter((instance) => instance.online && instance.queue)
   const queueWaiting = queueInstances.reduce((sum, item) => sum + (item.queue?.waiting ?? 0), 0)
@@ -404,7 +460,7 @@ export default function AccountsPage() {
           </summary>
           <div className="absolute right-0 top-11 z-40 w-44 rounded-xl border bg-popover p-1.5 shadow-xl" onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>
             <Button variant="ghost" className="w-full justify-start" onClick={() => setImportOpen(true)}><Upload className="h-4 w-4" />{t('accounts.import')}</Button>
-            <Button variant="ghost" className="w-full justify-start" onClick={() => setOauthOpen(true)}><KeyRound className="h-4 w-4" />{t('accounts.oauth')}</Button>
+            <Button variant="ghost" className="w-full justify-start" onClick={() => { setReauthRow(null); setReauthProvider(undefined); setOauthOpen(true) }}><KeyRound className="h-4 w-4" />{t('accounts.oauth')}</Button>
             <Button variant="ghost" className="w-full justify-start" onClick={() => setCursorOpen(true)}><MousePointer2 className="h-4 w-4" />{t('accounts.cursor')}</Button>
           </div>
         </details>
@@ -413,7 +469,7 @@ export default function AccountsPage() {
             <Upload className="h-4 w-4" />
             {t('accounts.import')}
           </Button>
-          <Button variant="outline" onClick={() => setOauthOpen(true)}>
+          <Button variant="outline" onClick={() => { setReauthRow(null); setReauthProvider(undefined); setOauthOpen(true) }}>
             <KeyRound className="h-4 w-4" />
             {t('accounts.oauth')}
           </Button>
@@ -424,34 +480,6 @@ export default function AccountsPage() {
         </div>
       </header>
 
-      {hasKiroAccounts && (providerFilter === 'all' || providerFilter === 'kiro') && (
-        <section className="rounded-2xl border bg-card px-5 py-4">
-          <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-medium">{t('accounts.totalQuota.title')}</h2>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {quotaReady ? t('accounts.totalQuota.used', {
-                  used: formatCredits(totalQuota.used), total: formatCredits(totalQuota.limit),
-                  count: totalQuota.count,
-                }) : '—'}
-              </p>
-            </div>
-            <p className="text-xl font-semibold tabular-nums tracking-tight">
-              {quotaReady ? t('accounts.totalQuota.remaining', { n: formatCredits(totalQuota.remaining) }) : '—'}
-            </p>
-          </div>
-          <div role="progressbar" aria-label={t('accounts.totalQuota.title')}
-            aria-valuemin={0} aria-valuemax={100} aria-valuenow={quotaReady ? totalQuota.percent : undefined}
-            className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className={cn('h-full rounded-full transition-[width] duration-500',
-              totalQuota.percent >= 90 ? 'bg-warning' : 'bg-primary')}
-              style={{ width: `${quotaReady ? totalQuota.percent : 0}%` }} />
-          </div>
-          {totalQuota.pending > 0 && (
-            <p className="mt-2 text-xs text-muted-foreground">{t('accounts.totalQuota.pending', { n: totalQuota.pending })}</p>
-          )}
-        </section>
-      )}
       <AccountsHealthBar
         counts={healthCounts}
         statusValue={statusFilter}
@@ -470,6 +498,104 @@ export default function AccountsPage() {
           {t(runtimeState === 'loading' ? 'accounts.runtimeLoading' : 'accounts.runtimeUnavailable')}
         </p>
       )}
+
+      {/* 外部代理池 (gw-egress) 状态与存量租约一键补登记条（仅配置 egress_service 时展示） */}
+      {egressPoolStatusQuery.data?.configured && (
+        <div
+          data-testid="egress-pool-bar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card/60 px-3 py-2 text-xs md:rounded-2xl md:px-4"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Globe2 className="h-4 w-4 text-primary" />
+            {egressPoolStatusQuery.data.online ? (
+              <>
+                <Badge variant="success">{t('egressPool.online')}</Badge>
+                {egressPoolStatusQuery.data.stats && (
+                  <span className="tabular-nums text-muted-foreground">
+                    {t('egressPool.summary', {
+                      proxies: egressPoolStatusQuery.data.stats.total_proxies,
+                      leases: egressPoolStatusQuery.data.stats.active_leases,
+                    })}
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <Badge variant="warning">{t('egressPool.offline')}</Badge>
+                {egressPoolStatusQuery.data.error && (
+                  <span className="text-muted-foreground">{egressPoolStatusQuery.data.error}</span>
+                )}
+              </>
+            )}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="egress-pool-sync-btn"
+            disabled={!egressPoolStatusQuery.data.online || syncEgressMutation.isPending}
+            onClick={handleSyncExistingEgress}
+          >
+            {syncEgressMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            {syncEgressMutation.isPending
+              ? t('egressPool.syncing')
+              : t('egressPool.syncExisting')}
+          </Button>
+        </div>
+      )}
+
+      {egressSyncOk !== null && actionError === null && (() => {
+        const problemDetails = (egressSyncOk.details ?? []).filter(
+          (d) => d.outcome === 'unmatched' || d.outcome === 'ambiguous' || d.outcome === 'failed',
+        )
+        return (
+          <div data-testid="egress-pool-sync-result" className="space-y-1.5 px-1 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 text-success">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {t('egressPool.syncDone', {
+                  synced: egressSyncOk.synced,
+                  adopted: egressSyncOk.adopted,
+                  already: egressSyncOk.already_synced,
+                  unmatched: egressSyncOk.unmatched,
+                })}
+                {egressSyncOk.ambiguous > 0 &&
+                  t('egressPool.syncAmbiguous', { ambiguous: egressSyncOk.ambiguous })}
+                {egressSyncOk.failed > 0 &&
+                  t('egressPool.syncFailed', { failed: egressSyncOk.failed })}
+              </span>
+            </div>
+            {problemDetails.length > 0 && (
+              <details
+                data-testid="egress-pool-sync-details"
+                className="rounded-xl border border-amber-300/60 bg-amber-50/50 px-3 py-1.5 text-muted-foreground dark:border-amber-500/30 dark:bg-amber-950/30"
+              >
+                <summary className="cursor-pointer font-medium text-foreground">
+                  {t('egressPool.syncDetailsToggle', { n: problemDetails.length })}
+                </summary>
+                <ul className="mt-1.5 space-y-1">
+                  {problemDetails.map((d, idx) => (
+                    <li
+                      key={`${d.account_id}-${d.lane}-${idx}`}
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                    >
+                      <code className="font-mono text-foreground">{d.account_id}</code>
+                      <span className="rounded bg-muted px-1 py-0.5 font-mono text-xs">
+                        {d.outcome}
+                      </span>
+                      {d.reason && <span>{d.reason}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        )
+      })()}
 
       {accountsQuery.isError && <ErrorNote error={accountsQuery.error} />}
       {/* 启停/删除/刷新失败时的提示（下一次操作发起时自动清除） */}
@@ -569,8 +695,13 @@ export default function AccountsPage() {
         onRefresh={handleRefresh}
         onViewModels={(row) => setModelsAccountId(row.account_id)}
         onEditOnDemand={(row) => setOnDemandId(row.account_id)}
+        onUseResetCard={(row, anchor) => setResetCardTarget({ id: row.account_id, anchor })}
         onTestChat={(row) => setTestChatId(row.account_id)}
         onResetCredit={(row) => setResetCreditId(row.account_id)}
+        onReauth={(row) => { setRefreshOk(null); setReauthRow(row); setReauthProvider(undefined); setOauthOpen(true) }}
+        onUpdateGooglePlan={handleUpdateGooglePlan}
+        onResetGooglePlan={handleResetGooglePlan}
+        onBindGooglePlan={handleBindGooglePlan}
       />
 
       {/* 分页控件 */}
@@ -586,7 +717,12 @@ export default function AccountsPage() {
       />
 
       <ImportAccountsDialog open={importOpen} onClose={() => setImportOpen(false)} />
-      <OAuthAccountDialog open={oauthOpen} onClose={() => setOauthOpen(false)} />
+      <OAuthAccountDialog
+        open={oauthOpen}
+        reauthRow={reauthRow}
+        reauthProvider={reauthProvider}
+        onClose={() => { setOauthOpen(false); setReauthRow(null); setReauthProvider(undefined) }}
+      />
       <CursorAccountDialog open={cursorOpen} onClose={() => setCursorOpen(false)} />
       <EditAccountDialog
         open={editingRow !== null}
@@ -604,6 +740,11 @@ export default function AccountsPage() {
         current={onDemandCurrent}
         onClose={() => setOnDemandId(null)}
       />
+      {resetCardTarget !== null && <ResetCardPopover key={resetCardTarget.id} accountId={resetCardTarget.id}
+        anchor={resetCardTarget.anchor}
+        cards={runtimeByAccount.get(resetCardTarget.id)?.online
+          ? runtimeByAccount.get(resetCardTarget.id)?.status.quota?.reset_cards : null}
+        onClose={() => setResetCardTarget(null)} />}
       <TestChatDialog open={testChatRow !== null} row={testChatRow} onClose={() => setTestChatId(null)} />
       <ResetCreditDialog
         open={resetCreditRow !== null}

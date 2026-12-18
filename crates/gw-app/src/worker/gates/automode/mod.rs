@@ -240,6 +240,9 @@ fn body_bytes(body: &serde_json::Value) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -256,7 +259,7 @@ mod tests {
 
     /// 开关是进程级全局,而同一个测试二进制里各测试并行跑 —— 碰全局的测试必须串起来,
     /// 否则互相改掉对方刚设的 mode(典型的偶发失败)。
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TEST_SERIAL as SERIAL;
 
     fn set(mode: AutoModeMode) {
         set_config(&AutoModeConfig { mode, model: DEFAULT_HAIKU_MODEL.into() }).unwrap();

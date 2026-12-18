@@ -1,5 +1,7 @@
-// 来源：openai/codex login/src/auth/manager.rs、login/src/oauth/client.rs，tag rust-v0.170.0。
-// 已修改：刷新请求改为按账号代理调用 gw-codex native-tls HTTP 传输，凭据只通过 Account 回写。
+// 来源：openai/codex login/src/auth/manager.rs、login/src/oauth/client.rs，已对齐 0.177.3。
+// 已修改：刷新请求按账号代理调用 gw-codex HTTP 传输，凭据只通过 Account 增量回写。
+
+use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -37,9 +39,18 @@ pub async fn refresh_account(
     config: &CodexConfig,
     reason: RefreshReason,
 ) -> Result<Account, UpstreamError> {
+    refresh_account_with_guard(account, config, reason, None).await
+}
+
+pub async fn refresh_account_with_guard(
+    account: &Account,
+    config: &CodexConfig,
+    reason: RefreshReason,
+    guard: Option<&crate::guard::ProtocolGuard>,
+) -> Result<Account, UpstreamError> {
     let started_at = std::time::Instant::now();
     tracing::info!(account = %account.account_id, reason = reason.as_str(), "codex 开始刷新令牌");
-    let result = refresh_account_inner(account, config, reason).await;
+    let result = refresh_account_inner(account, config, reason, guard).await;
     match &result {
         Ok(_) => tracing::info!(
             account = %account.account_id,
@@ -62,7 +73,11 @@ async fn refresh_account_inner(
     account: &Account,
     config: &CodexConfig,
     reason: RefreshReason,
+    guard: Option<&crate::guard::ProtocolGuard>,
 ) -> Result<Account, UpstreamError> {
+    if let Some(g) = guard {
+        g.check_lane_before_send()?;
+    }
     let refresh_token = account
         .extra_str("refresh_token")
         .map(str::trim)
@@ -79,11 +94,13 @@ async fn refresh_account_inner(
         "refresh_reason": reason.as_str(),
     })
     .to_string();
+    // 头序对齐官方 Codex reqwest 客户端（content-type -> originator -> user-agent -> accept -> accept-encoding）。
     let headers = vec![
         ("content-type".to_owned(), "application/json".to_owned()),
-        ("accept".to_owned(), "application/json".to_owned()),
         ("originator".to_owned(), identity.originator.clone()),
         ("user-agent".to_owned(), identity.user_agent()),
+        ("accept".to_owned(), "application/json".to_owned()),
+        ("accept-encoding".to_owned(), "zstd,gzip".to_owned()),
     ];
     let response = http::post(
         &format!("{}/oauth/token", config.auth_base_url),
@@ -94,9 +111,25 @@ async fn refresh_account_inner(
     .await
     .map_err(map_transport_error)?;
     let status = response.status;
+    let resp_headers = response.headers.clone();
     let bytes = response.into_bytes().await.map_err(map_transport_error)?;
     if !(200..300).contains(&status) {
-        return Err(classify_refresh_error(status, &bytes));
+        if let Some(g) = guard {
+            match g.inspect_oauth_refresh_error(status, &resp_headers, &bytes, &account.account_id)
+            {
+                crate::guard::DriftInspection::Tripped(err) => return Err(err),
+                crate::guard::DriftInspection::BelowThreshold => {
+                    return Err(UpstreamError::new(
+                        UpstreamErrorKind::TemporarilyBlocked,
+                        format!("OAuth 刷新遇到协议漂移信号（http_{status}，待多号确认）"),
+                    )
+                    .with_status(status)
+                    .with_delivery(gw_core::error::RequestDelivery::NotSubmitted));
+                }
+                crate::guard::DriftInspection::None => {}
+            }
+        }
+        return Err(classify_refresh_error_with_headers(status, &resp_headers, &bytes));
     }
     let payload: Value = serde_json::from_slice(&bytes).map_err(|error| {
         UpstreamError::new(
@@ -104,6 +137,9 @@ async fn refresh_account_inner(
             format!("刷新响应 JSON 无效：{error}"),
         )
     })?;
+    if let Some(g) = guard {
+        g.inspect_oauth_token_type(&payload)?;
+    }
     apply_refresh_response(account, &payload)
 }
 
@@ -114,6 +150,7 @@ pub fn apply_refresh_response(
     let access_token = payload
         .get("access_token")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             UpstreamError::new(UpstreamErrorKind::ServerError, "刷新响应缺少 access_token")
@@ -121,7 +158,14 @@ pub fn apply_refresh_response(
     let refresh_token = payload
         .get("refresh_token")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            account
+                .extra_str("refresh_token")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .ok_or_else(|| {
             UpstreamError::new(UpstreamErrorKind::ServerError, "刷新响应缺少 refresh_token")
         })?;
@@ -134,7 +178,12 @@ pub fn apply_refresh_response(
         "refresh_token".to_owned(),
         Value::String(refresh_token.to_owned()),
     );
-    if let Some(id_token) = payload.get("id_token").and_then(Value::as_str) {
+    if let Some(id_token) = payload
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         updated
             .extra
             .insert("id_token".to_owned(), Value::String(id_token.to_owned()));
@@ -152,6 +201,22 @@ pub fn apply_refresh_response(
     Ok(updated)
 }
 
+/// 从刷新后的 `Account` 仅提取 4 个令牌字段（并裁剪首尾空白），避免整块回写覆盖
+/// `codex_client_version` 或设备画像，且防止带空白填充的凭据绕过唯一性校验。
+pub fn token_extra_fields(updated: &Account) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for key in ["access_token", "refresh_token", "id_token", "expires_at"] {
+        if let Some(value) = updated.extra.get(key) {
+            let normalized = match value {
+                Value::String(s) => Value::String(s.trim().to_owned()),
+                other => other.clone(),
+            };
+            out.insert(key.to_owned(), normalized);
+        }
+    }
+    out
+}
+
 fn error_payload(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
 }
@@ -161,42 +226,67 @@ fn error_code(value: &Value) -> &str {
         .pointer("/error/code")
         .or_else(|| value.pointer("/response/error/code"))
         .or_else(|| value.get("code"))
+        .or_else(|| value.get("error").filter(|v| v.is_string()))
         .and_then(Value::as_str)
         .unwrap_or("")
 }
 
+fn has_cf_mitigated_challenge(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cf-mitigated")
+            && value.to_ascii_lowercase().contains("challenge")
+    })
+}
+
 fn is_cloudflare_challenge(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
-    text.contains("cf-ray")
+    text.contains("cf-mitigated")
+        || text.contains("cf-ray")
         || text.contains("just a moment")
         || text.contains("cloudflare")
         || text.contains("<html")
 }
 
 pub fn classify_refresh_error(status: u16, body: &[u8]) -> UpstreamError {
+    classify_refresh_error_with_headers(status, &[], body)
+}
+
+pub fn classify_refresh_error_with_headers(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> UpstreamError {
     let text = String::from_utf8_lossy(body);
+    if has_cf_mitigated_challenge(headers) || (status == 403 && is_cloudflare_challenge(body)) {
+        return UpstreamError::new(
+            UpstreamErrorKind::TemporarilyBlocked,
+            format!("OAuth 刷新遇到 Cloudflare 挑战：{text}"),
+        )
+        .with_status(status);
+    }
     let payload = error_payload(body);
     let code = error_code(&payload);
     if matches!(
         code,
-        "refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated"
+        "refresh_token_expired"
+            | "refresh_token_reused"
+            | "refresh_token_invalidated"
+            | "invalid_grant"
     ) {
         return UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
             format!("Codex refresh token 永久失效（{code}）：{text}"),
-        );
+        )
+        .with_status(status)
+        .as_non_refreshable();
     }
     match status {
-        403 if is_cloudflare_challenge(body) => UpstreamError::new(
-            UpstreamErrorKind::TemporarilyBlocked,
-            format!("OAuth 刷新遇到 Cloudflare 挑战：{text}"),
-        )
-        .with_status(status),
         401 | 403 => UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
             format!("OAuth 刷新鉴权失败：{text}"),
         )
-        .with_status(status),
+        .with_status(status)
+        .as_non_refreshable(),
         429 => UpstreamError::new(UpstreamErrorKind::RateLimited, text).with_status(status),
         status if status >= 500 => {
             UpstreamError::new(UpstreamErrorKind::ServerError, text).with_status(status)
@@ -229,16 +319,160 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_permanent_account_rejection_code(code: &str) -> bool {
+    matches!(
+        code,
+        "deactivated_workspace"
+            | "workspace_deactivated"
+            | "workspace_suspended"
+            | "account_deactivated"
+            | "account_suspended"
+            | "account_disabled"
+            | "organization_suspended"
+    )
+}
+
+fn error_type_str(payload: &Value) -> &str {
+    payload
+        .pointer("/error/type")
+        .or_else(|| value_type(payload))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn error_message_str(payload: &Value) -> &str {
+    payload
+        .pointer("/error/message")
+        .or_else(|| payload.pointer("/response/error/message"))
+        .or_else(|| payload.get("message"))
+        .or_else(|| payload.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn is_content_policy_refusal_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "content_policy_violation"
+            | "content_filter"
+            | "policy_violation"
+            | "safety_refusal"
+            | "content_policy"
+    )
+}
+
+fn is_content_policy_refusal(code: &str, error_type: &str, payload: &Value) -> bool {
+    if is_content_policy_refusal_tag(code) || is_content_policy_refusal_tag(error_type) {
+        return true;
+    }
+    if code.eq_ignore_ascii_case("invalid_prompt") {
+        let lower = error_message_str(payload).to_ascii_lowercase();
+        return [
+            "usage policy",
+            "policy",
+            "safety",
+            "violat",
+            "content filter",
+            "disallowed",
+            "harmful",
+            "refus",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    }
+    false
+}
+
+fn is_explicit_pre_generation_rejection_tag(tag: &str) -> bool {
+    is_permanent_account_rejection_code(tag)
+        || is_content_policy_refusal_tag(tag)
+        || matches!(
+            tag,
+            "usage_limit_reached"
+                | "rate_limit_exceeded"
+                | "insufficient_quota"
+                | "token_expired"
+                | "invalid_api_key"
+                | "authentication_error"
+                | "billing_not_active"
+                | "payment_required"
+                | "context_length_exceeded"
+                | "model_not_found"
+                | "previous_response_not_found"
+                | "websocket_connection_limit_reached"
+        )
+}
+
+fn is_incomplete_content_filter(payload: &Value) -> bool {
+    payload.get("type").and_then(Value::as_str) == Some("response.incomplete")
+        && payload
+            .pointer("/response/incomplete_details/reason")
+            .or_else(|| payload.pointer("/incomplete_details/reason"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
+}
+
+/// 判断流式/WS 错误事件 JSON 是否属于确定性上游拒绝（认证/计费/配额/限流/内容安全拒答/非传输类 400），
+/// 一旦命中必须跳过 HTTP 回退并直接交回 worker 处理（绝不通过 HTTP 重放掩盖拒答或触发二次计费）。
+/// 注意：`previous_response_not_found` 与 `websocket_connection_limit_reached` 属传输层状态恢复，返回 `false`。
+pub fn is_definitive_upstream_rejection_event(status: Option<u16>, event_json: &str) -> bool {
+    const TRANSPORT_RECOVERY_CODES: &[&str] = &[
+        "websocket_connection_limit_reached",
+        "previous_response_not_found",
+    ];
+    let effective_status =
+        status.or_else(|| crate::transport::stream::structured_error_status(event_json));
+    if matches!(effective_status, Some(401 | 402 | 403 | 429)) {
+        return true;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(event_json) else {
+        return false;
+    };
+    if is_incomplete_content_filter(&payload) {
+        return true;
+    }
+    let code = error_code(&payload);
+    let error_type = error_type_str(&payload);
+    if TRANSPORT_RECOVERY_CODES.contains(&code) || TRANSPORT_RECOVERY_CODES.contains(&error_type) {
+        return false;
+    }
+    if is_explicit_pre_generation_rejection_tag(code)
+        || is_explicit_pre_generation_rejection_tag(error_type)
+        || is_content_policy_refusal(code, error_type, &payload)
+    {
+        return true;
+    }
+    effective_status == Some(400) && error_type == "invalid_request_error"
+}
+
+/// 判断流式/WS 错误事件 JSON 是否属于明确发生在推理生成前的结构化拒绝。
+///
+/// 与 [`classify_inference_error`] 共享口径：同时检查 `error.code` 与无 HTTP status 的
+/// `error.type`（如 `usage_limit_reached`、`rate_limit_exceeded`、`insufficient_quota`、
+/// `authentication_error`、`deactivated_workspace` 等），以及事件内显式 4xx 结构化状态码；
+/// 模糊或 5xx 故障一律返回 `false`（交给调用方判 `RequestDelivery::Unknown` 禁止重放）。
+pub fn is_explicit_pre_generation_rejection_json(event_json: &str) -> bool {
+    if crate::transport::stream::structured_error_status(event_json)
+        .is_some_and(|status| (400..500).contains(&status))
+    {
+        return true;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(event_json) else {
+        return false;
+    };
+    let code = error_code(&payload);
+    let error_type = error_type_str(&payload);
+    is_explicit_pre_generation_rejection_tag(code)
+        || is_explicit_pre_generation_rejection_tag(error_type)
+        || is_content_policy_refusal(code, error_type, &payload)
+}
+
 pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamError {
     let text = String::from_utf8_lossy(body).into_owned();
     let status = status.or_else(|| crate::transport::stream::structured_error_status(&text));
     let payload = error_payload(body);
     let code = error_code(&payload);
-    let error_type = payload
-        .pointer("/error/type")
-        .or_else(|| value_type(&payload))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let error_type = error_type_str(&payload);
     if code == "usage_limit_reached" || error_type == "usage_limit_reached" {
         let reset_at = usage_limit_reset_at(&payload, now_unix());
         let error = UpstreamError::new(
@@ -264,22 +498,50 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
     if code == "server_is_overloaded" || error_type == "service_unavailable_error" {
         return UpstreamError::new(UpstreamErrorKind::Overloaded, text);
     }
+    if is_incomplete_content_filter(&payload) || is_content_policy_refusal(code, error_type, &payload)
+    {
+        let tag = if is_incomplete_content_filter(&payload) {
+            "content_filter"
+        } else if !code.is_empty() {
+            code
+        } else if !error_type.is_empty() {
+            error_type
+        } else {
+            "content_policy_violation"
+        };
+        let mut error = UpstreamError::new(
+            UpstreamErrorKind::ContentFiltered,
+            format!("上游内容安全拒答（{tag}）：{text}"),
+        );
+        if let Some(status_code) = status {
+            error = error.with_status(status_code);
+        }
+        return error;
+    }
     match status {
         Some(401) => UpstreamError::new(UpstreamErrorKind::TokenInvalid, text).with_status(401),
         // 2026-11-26:工作区停用实际回的是 402 Payment Required(`deactivated_workspace`),
         // 原先只认 403,402 落到下面的兜底被判 Network —— 不禁号,6 个死号 18 小时里每号
-        // 白失败 140 多次。按错误码判,402/403 都算永久不可用。
+        // 白失败 140 多次。按错误码判,402/403 都算永久不可用；且标记 `non_refreshable`,
+        // 避免 worker 对永久停用/欠费工作区无意义触发 `/oauth/token` 刷新。
         Some(status @ (402 | 403))
-            if matches!(
-                code,
-                "deactivated_workspace" | "account_deactivated" | "account_suspended"
-            ) =>
+            if !is_cloudflare_challenge(body) && is_permanent_account_rejection_code(code) =>
         {
             UpstreamError::new(
                 UpstreamErrorKind::TokenInvalid,
                 format!("Codex 账号或工作区永久不可用（{code}）：{text}"),
             )
             .with_status(status)
+            .as_non_refreshable()
+        }
+        Some(402) => {
+            let reason = if code.is_empty() { "payment_required" } else { code };
+            UpstreamError::new(
+                UpstreamErrorKind::TokenInvalid,
+                format!("Codex 账号或工作区账单/付费受限（{reason}）：{text}"),
+            )
+            .with_status(402)
+            .as_non_refreshable()
         }
         Some(403) => UpstreamError::new(
             UpstreamErrorKind::TemporarilyBlocked,
@@ -290,6 +552,31 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
             },
         )
         .with_status(403),
+        None if is_permanent_account_rejection_code(code)
+            || is_permanent_account_rejection_code(error_type) =>
+        {
+            let tag = if is_permanent_account_rejection_code(code) {
+                code
+            } else {
+                error_type
+            };
+            UpstreamError::new(
+                UpstreamErrorKind::TokenInvalid,
+                format!("Codex 账号或工作区永久不可用（{tag}）：{text}"),
+            )
+            .as_non_refreshable()
+        }
+        None if matches!(code, "token_expired" | "invalid_api_key")
+            || error_type == "authentication_error" =>
+        {
+            UpstreamError::new(UpstreamErrorKind::TokenInvalid, text)
+        }
+        None if matches!(code, "rate_limit_exceeded") || error_type == "rate_limit_exceeded" => {
+            UpstreamError::new(UpstreamErrorKind::RateLimited, text)
+        }
+        None if code == "insufficient_quota" || error_type == "insufficient_quota" => {
+            UpstreamError::new(UpstreamErrorKind::QuotaExhausted, text)
+        }
         Some(400) => {
             let visible = format!("上游请求无效：{}", brief_upstream_reason(&payload, error_type));
             // 对外只给清洗过的原因;内部诊断(日志/admin)留上游原文,否则被清洗成「请检查请求参数」的
@@ -378,6 +665,10 @@ pub fn map_transport_error(error: crate::transport::TransportError) -> UpstreamE
         TransportError::UpstreamEvent { status, body } => {
             classify_inference_error(status, body.as_bytes())
         }
+        TransportError::LocalSchema(message) => {
+            UpstreamError::new(UpstreamErrorKind::BadRequest, message)
+                .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+        }
         TransportError::Json(error) => {
             UpstreamError::new(UpstreamErrorKind::BadRequest, error.to_string())
         }
@@ -400,6 +691,66 @@ pub fn map_transport_error(error: crate::transport::TransportError) -> UpstreamE
     }
 }
 
+pub fn classify_inference_error_with_guard(
+    status: Option<u16>,
+    body: &[u8],
+    delivery: gw_core::error::RequestDelivery,
+    guard: Option<&crate::guard::ProtocolGuard>,
+    account_id: &str,
+    request_key: &str,
+) -> UpstreamError {
+    let text = String::from_utf8_lossy(body);
+    let effective_status = status.or_else(|| crate::transport::stream::structured_error_status(&text));
+    if let (Some(g), Some(st)) = (guard, effective_status) {
+        match g.inspect_http_error_for_request(st, body, delivery, account_id, request_key) {
+            crate::guard::DriftInspection::Tripped(err) => return err,
+            crate::guard::DriftInspection::BelowThreshold if matches!(st, 404 | 405 | 410 | 426) => {
+                return UpstreamError::new(
+                    UpstreamErrorKind::TemporarilyBlocked,
+                    format!("上游协议/端点漂移信号（http_{st}，待多号确认）"),
+                )
+                .with_status(st)
+                .with_delivery(delivery);
+            }
+            crate::guard::DriftInspection::BelowThreshold | crate::guard::DriftInspection::None => {}
+        }
+    }
+    classify_inference_error(status, body).with_delivery(delivery)
+}
+
+pub fn map_transport_error_with_guard(
+    error: crate::transport::TransportError,
+    delivery: gw_core::error::RequestDelivery,
+    guard: Option<&crate::guard::ProtocolGuard>,
+    account_id: &str,
+    request_key: &str,
+) -> UpstreamError {
+    use crate::transport::TransportError;
+    match error {
+        TransportError::RequestWritten(inner) => {
+            map_transport_error_with_guard(*inner, delivery, guard, account_id, request_key)
+        }
+        TransportError::UpstreamStatus { status, message } => classify_inference_error_with_guard(
+            Some(status),
+            message.as_bytes(),
+            delivery,
+            guard,
+            account_id,
+            request_key,
+        ),
+        TransportError::UpstreamEvent { status, body } => classify_inference_error_with_guard(
+            status,
+            body.as_bytes(),
+            delivery,
+            guard,
+            account_id,
+            request_key,
+        ),
+        other @ TransportError::LocalSchema(_) => map_transport_error(other),
+        other => map_transport_error(other).with_delivery(delivery),
+    }
+}
+
 pub fn jwt_expires_at(token: &str) -> Option<String> {
     let claims = jwt_claims(token)?;
     let exp = claims.get("exp")?.as_i64()?;
@@ -413,6 +764,38 @@ pub fn jwt_email(token: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// 校验并规范化 ChatGPT `plan_type` 字符串（仅允许 1..=64 字符的 ASCII 字母数字 / `_` / `-`）。
+pub(crate) fn normalize_plan_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// 从 OpenAI `id_token` / `access_token` JWT 的 `https://api.openai.com/auth.chatgpt_plan_type` 提取订阅套餐。
+pub fn jwt_plan_type(token: &str) -> Option<String> {
+    jwt_claims(token)?
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)?
+        .get("chatgpt_plan_type")
+        .and_then(Value::as_str)
+        .and_then(normalize_plan_type)
+}
+
+/// 优先从账号 `id_token`，回退 `access_token` 提取 JWT 订阅套餐。
+pub fn account_jwt_plan_type(account: &Account) -> Option<String> {
+    account
+        .extra_str("id_token")
+        .and_then(jwt_plan_type)
+        .or_else(|| account.extra_str("access_token").and_then(jwt_plan_type))
+}
+
 fn jwt_claims(token: &str) -> Option<Map<String, Value>> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
@@ -420,8 +803,8 @@ fn jwt_claims(token: &str) -> Option<Map<String, Value>> {
 }
 
 fn identity_for(account: &Account) -> CodexIdentity {
-    CodexIdentity::from_extra(&account.extra.clone().into_iter().collect())
-        .unwrap_or_else(|_| CodexIdentity::generate(&account.account_id))
+    let extra_map = account.extra.clone().into_iter().collect();
+    CodexIdentity::resolve_preserving(&extra_map, &account.account_id).0
 }
 
 pub fn format_unix_utc(timestamp: i64) -> String {
@@ -645,5 +1028,218 @@ mod tests {
                 UpstreamErrorKind::TokenInvalid
             );
         }
+        // RFC 6749 顶层字符串 error=invalid_grant 同样是永久失效。
+        let rfc = br#"{"error":"invalid_grant","error_description":"The refresh token is invalid"}"#;
+        let err = classify_refresh_error(400, rfc);
+        assert_eq!(err.kind, UpstreamErrorKind::TokenInvalid);
+        assert_eq!(err.status_code, Some(400));
+
+        // cf-mitigated: challenge 头无论 body 是不是 HTML 都应判 TemporarilyBlocked。
+        let cf_headers = vec![("cf-mitigated".to_owned(), "challenge".to_owned())];
+        let cf_err = classify_refresh_error_with_headers(403, &cf_headers, br#"{"error":"access_denied"}"#);
+        assert_eq!(cf_err.kind, UpstreamErrorKind::TemporarilyBlocked);
+        assert_eq!(cf_err.status_code, Some(403));
+    }
+
+    #[test]
+    fn permanent_402_403_workspace_rejections_are_non_refreshable_unlike_401() {
+        let expired = classify_inference_error(
+            Some(401),
+            br#"{"error":{"code":"token_expired","message":"access token expired"}}"#,
+        );
+        assert_eq!(expired.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(!expired.non_refreshable);
+        assert!(expired.is_refreshable_token_error());
+
+        for (status, body) in [
+            (
+                Some(402),
+                &br#"{"error":{"message":"Payment Required","code":"deactivated_workspace"},"status":402}"#[..],
+            ),
+            (
+                Some(402),
+                &br#"{"error":{"message":"Billing inactive","code":"billing_not_active"}}"#[..],
+            ),
+            (Some(402), &br#"Payment Required"#[..]),
+            (
+                Some(403),
+                &br#"{"error":{"code":"deactivated_workspace"}}"#[..],
+            ),
+            (
+                Some(403),
+                &br#"{"error":{"code":"account_deactivated"}}"#[..],
+            ),
+            (
+                Some(403),
+                &br#"{"error":{"code":"account_suspended"}}"#[..],
+            ),
+            (
+                None,
+                &br#"{"type":"error","error":{"code":"deactivated_workspace"}}"#[..],
+            ),
+        ] {
+            let err = classify_inference_error(status, body);
+            assert_eq!(err.kind, UpstreamErrorKind::TokenInvalid, "status={status:?}");
+            assert!(err.non_refreshable, "status={status:?} should be non_refreshable");
+            assert!(
+                !err.is_refreshable_token_error(),
+                "status={status:?} must not trigger token refresh"
+            );
+        }
+
+        // 403 + Cloudflare HTML 即使正巧不含或含其他字样，仍是 TemporarilyBlocked。
+        let cf = classify_inference_error(Some(403), b"<html>Just a moment cf-ray</html>");
+        assert_eq!(cf.kind, UpstreamErrorKind::TemporarilyBlocked);
+        assert!(!cf.is_refreshable_token_error());
+    }
+
+    #[test]
+    fn refresh_and_token_extra_fields_trim_padded_credentials() {
+        let mut account = Account {
+            account_id: "codex-padded".to_owned(),
+            provider: "codex".to_owned(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: Default::default(),
+        };
+        let raw_access = token(1_763_424_000);
+        let updated = apply_refresh_response(
+            &account,
+            &serde_json::json!({
+                "access_token": format!("  {raw_access}\n"),
+                "refresh_token": "  rt-rotated  ",
+                "id_token": "\tid-rotated\r\n"
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated.extra_str("access_token"), Some(raw_access.as_str()));
+        assert_eq!(updated.extra_str("refresh_token"), Some("rt-rotated"));
+        assert_eq!(updated.extra_str("id_token"), Some("id-rotated"));
+
+        // 即使 Account.extra 里已有带空白的旧值，token_extra_fields 也会统一裁剪。
+        account
+            .extra
+            .insert("refresh_token".to_owned(), Value::String("  rt-old \t".to_owned()));
+        account
+            .extra
+            .insert("access_token".to_owned(), Value::String(format!(" {raw_access} ")));
+        let fields = token_extra_fields(&account);
+        assert_eq!(fields["refresh_token"], Value::String("rt-old".to_owned()));
+        assert_eq!(fields["access_token"], Value::String(raw_access));
+    }
+
+    #[test]
+    fn explicit_pre_generation_rejection_covers_statusless_error_types_and_preserves_unknown() {
+        // 无 status 且仅有 error.type = usage_limit_reached 必须被识别为明确预生成拒绝，
+        // 同时 classify_inference_error 判 QuotaExhausted。
+        let statusless_quota =
+            r#"{"type":"error","error":{"type":"usage_limit_reached","message":"limit reached"}}"#;
+        assert!(is_explicit_pre_generation_rejection_json(statusless_quota));
+        assert_eq!(
+            classify_inference_error(None, statusless_quota.as_bytes()).kind,
+            UpstreamErrorKind::QuotaExhausted
+        );
+
+        for body in [
+            r#"{"type":"error","error":{"type":"rate_limit_exceeded","message":"slow down"}}"#,
+            r#"{"type":"error","error":{"type":"insufficient_quota","message":"quota"}}"#,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"expired"}}"#,
+            r#"{"type":"error","error":{"code":"token_expired","message":"expired"}}"#,
+            r#"{"type":"error","error":{"code":"invalid_api_key","message":"bad key"}}"#,
+            r#"{"type":"error","error":{"code":"deactivated_workspace","message":"off"}}"#,
+            r#"{"type":"error","error":{"type":"account_deactivated","message":"off"}}"#,
+            r#"{"type":"error","status":401,"error":{"message":"unauthorized"}}"#,
+        ] {
+            assert!(
+                is_explicit_pre_generation_rejection_json(body),
+                "should classify as explicit pre-generation rejection: {body}"
+            );
+        }
+
+        // 模糊错误或 5xx 必须返回 false，保持 RequestDelivery::Unknown 禁止重放。
+        for ambiguous in [
+            r#"{"type":"error","error":{"type":"server_error","message":"internal"}}"#,
+            r#"{"type":"error","status":502,"error":{"message":"bad gateway"}}"#,
+            r#"{"type":"error","error":{"message":"stream interrupted"}}"#,
+            "not-json",
+        ] {
+            assert!(
+                !is_explicit_pre_generation_rejection_json(ambiguous),
+                "must remain ambiguous/Unknown: {ambiguous}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_policy_refusal_classifies_as_content_filtered_and_local_schema_is_bad_request() {
+        for refusal_body in [
+            r#"{"type":"error","error":{"code":"content_policy_violation","message":"blocked"}}"#,
+            r#"{"type":"error","error":{"code":"content_filter","message":"filtered"}}"#,
+            r#"{"type":"error","error":{"type":"policy_violation","message":"violates policy"}}"#,
+            r#"{"type":"error","error":{"code":"safety_refusal","message":"refused"}}"#,
+            r#"{"type":"error","error":{"code":"invalid_prompt","message":"Your prompt was flagged as potentially violating our usage policy."}}"#,
+        ] {
+            let err = classify_inference_error(Some(400), refusal_body.as_bytes());
+            assert_eq!(
+                err.kind,
+                UpstreamErrorKind::ContentFiltered,
+                "应归类为 ContentFiltered: {refusal_body}"
+            );
+            assert!(
+                is_explicit_pre_generation_rejection_json(refusal_body),
+                "内容拒答事件应视为明确生成前拒绝: {refusal_body}"
+            );
+        }
+
+        // 普通 invalid_prompt（不含 policy/safety 拒答语境）保持 BadRequest，不误判为拒答
+        let syntax_invalid_prompt =
+            r#"{"type":"error","error":{"code":"invalid_prompt","message":"missing required parameter"}}"#;
+        let err = classify_inference_error(Some(400), syntax_invalid_prompt.as_bytes());
+        assert_eq!(err.kind, UpstreamErrorKind::BadRequest);
+
+        // LocalSchema 必须映射为 BadRequest + NotSubmitted（不扣健康分、不换号）
+        let schema_err = map_transport_error(crate::transport::TransportError::LocalSchema(
+            "bad field".to_owned(),
+        ));
+        assert_eq!(schema_err.kind, UpstreamErrorKind::BadRequest);
+        assert_eq!(schema_err.delivery, gw_core::error::RequestDelivery::NotSubmitted);
+
+        // 确定性拒绝事件（含无状态码与嵌套 response.failed）必须返回 true，传输恢复码返回 false
+        assert!(is_definitive_upstream_rejection_event(
+            None,
+            r#"{"type":"error","error":{"code":"content_policy_violation","message":"blocked"}}"#
+        ));
+        assert!(is_definitive_upstream_rejection_event(
+            None,
+            r#"{"type":"response.failed","response":{"error":{"code":"content_policy_violation","message":"blocked"}}}"#
+        ));
+        assert!(is_definitive_upstream_rejection_event(
+            None,
+            r#"{"type":"response.failed","response":{"error":{"code":"invalid_prompt","message":"flagged for violating usage policy"}}}"#
+        ));
+        // Round-6 P1-2：authentication_error 作为 code、billing_not_active 作为 type、以及 response.incomplete content_filter
+        assert!(is_definitive_upstream_rejection_event(
+            None,
+            r#"{"type":"response.failed","response":{"error":{"code":"authentication_error","message":"Invalid authentication"}}}"#
+        ));
+        assert!(is_definitive_upstream_rejection_event(
+            None,
+            r#"{"type":"error","error":{"type":"billing_not_active","message":"inactive"}}"#
+        ));
+        let incomplete_cf = r#"{"type":"response.incomplete","response":{"id":"resp_1","incomplete_details":{"reason":"content_filter"}}}"#;
+        assert!(is_definitive_upstream_rejection_event(None, incomplete_cf));
+        assert_eq!(
+            classify_inference_error(None, incomplete_cf.as_bytes()).kind,
+            UpstreamErrorKind::ContentFiltered
+        );
+        assert!(!is_definitive_upstream_rejection_event(
+            Some(400),
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"websocket_connection_limit_reached"}}"#
+        ));
+        assert!(!is_definitive_upstream_rejection_event(
+            Some(400),
+            r#"{"type":"error","error":{"type":"invalid_request_error","code":"previous_response_not_found"}}"#
+        ));
     }
 }

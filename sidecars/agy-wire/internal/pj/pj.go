@@ -5,7 +5,9 @@
 //   - 控制字符:\b \f \n \r \t 用短形式,其余 <0x20 用 \u00xx(小写十六进制);
 //   - int64/uint64 输出为带引号的字符串,int32/double 输出为数字;
 //   - double 用 ES6 风格:1e-6 ≤ |x| < 1e21 时定点,否则指数形式;
-//   - 紧凑输出,无空格;对象字段按 proto 声明顺序(由调用方保证),map 按键排序。
+//   - 单行输出;对象字段按 proto 声明顺序(由调用方保证),map 按键排序;
+//   - 逗号后是否带一个空格由 protojson 的 detrand 决定:它按**二进制文件哈希**伪随机选定,同一个 agy 版本恒定、
+//     换版本可能翻转(1.5.22 无空格,1.5.23 有,见 CommaSpace)。冒号后从不加空格。
 package pj
 
 import (
@@ -14,6 +16,10 @@ import (
 	"strconv"
 	"unicode/utf8"
 )
+
+// CommaSpace:逗号后是否加空格。对齐 agy 1.5.23(2026-12-05 真机抓包:38 条生成请求 8791/8791 个逗号后都带
+// 一个 ASCII 空格)。升级对齐版本时必须按新版真机报文重新核对,不能沿用。
+const CommaSpace = true
 
 // Buf 是一个追加式 JSON 写出器。调用方负责结构正确,逗号由 Buf 自动处理。
 type Buf struct {
@@ -39,7 +45,7 @@ func (w *Buf) sep() {
 		return
 	}
 	if w.nonEmpty[n-1] {
-		w.b = append(w.b, ',')
+		w.b = appendComma(w.b)
 	}
 	w.nonEmpty[n-1] = true
 }
@@ -120,11 +126,43 @@ func (w *Buf) Double(v float64) *Buf {
 	return w
 }
 
-// Raw 原样写一段已编码好的 JSON 值。
+func appendComma(b []byte) []byte {
+	if CommaSpace {
+		return append(b, ',', ' ')
+	}
+	return append(b, ',')
+}
+
+// Raw 写一段已编码好的紧凑 JSON(内嵌资产等):字符串之外的逗号按 CommaSpace 规则改写,
+// 与 Buf 自己写出的部分保持同一分隔风格;字符串内部原样不动。输入须是紧凑 JSON(结构空白会原样保留)。
 func (w *Buf) Raw(raw []byte) *Buf {
 	w.sep()
-	w.b = append(w.b, raw...)
+	w.b = AppendRawSpaced(w.b, raw)
 	return w
+}
+
+// AppendRawSpaced 把紧凑 JSON 追加到 out,字符串之外的每个逗号按 CommaSpace 规则补空格。
+func AppendRawSpaced(out, raw []byte) []byte {
+	if !CommaSpace {
+		return append(out, raw...)
+	}
+	inStr, esc := false, false
+	for _, c := range raw {
+		out = append(out, c)
+		switch {
+		case inStr && esc:
+			esc = false
+		case inStr && c == '\\':
+			esc = true
+		case inStr && c == '"':
+			inStr = false
+		case !inStr && c == '"':
+			inStr = true
+		case !inStr && c == ',':
+			out = append(out, ' ')
+		}
+	}
+	return out
 }
 
 // SortedKeys 返回 map 键的升序列表(protojson 对 map 字段按键排序输出)。

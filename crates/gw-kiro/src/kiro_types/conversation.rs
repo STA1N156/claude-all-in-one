@@ -128,10 +128,10 @@ pub struct UserInputMessage {
     /// 消息来源（通常为 "AI_EDITOR"）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    /// 缓存标记点（翻译自 Anthropic cache_control，告诉 Kiro 后端这之前的内容必须缓存）
+    /// 历史协议的缓存标记点；1.6.42 Generate 视图不序列化，内部 cache_sim 仍可读。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_point: Option<CachePoint>,
-    /// 客户端缓存配置（与 cache_point 配套使用）
+    /// 历史协议的客户端缓存配置；1.6.42 Generate 视图不序列化。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_cache_config: Option<ClientCacheConfig>,
 }
@@ -188,6 +188,9 @@ pub struct UserInputMessageContext {
     /// 可用工具列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
+    /// 客户端是否显式提供了 tools；仅供 1.6.42 Generate 区分缺失与 `tools: []`。
+    #[serde(skip)]
+    pub tools_present: bool,
 }
 
 impl UserInputMessageContext {
@@ -199,6 +202,7 @@ impl UserInputMessageContext {
     /// 设置工具列表
     pub fn with_tools(mut self, tools: Vec<Tool>) -> Self {
         self.tools = tools;
+        self.tools_present = true;
         self
     }
 

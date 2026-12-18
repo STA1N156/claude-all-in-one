@@ -1,5 +1,5 @@
 // Package agent 是「agy 替身」的核心:一个进程对应一个账号,对网关说 ACP,对 Google 说和
-// agy 1.5.9 逐字节一致的 CCPA 协议。
+// agy 1.6.0 逐字节一致的 CCPA 协议。
 package agent
 
 import (
@@ -57,6 +57,11 @@ type Daemon struct {
 	testGenRetry func(body []byte) (*genResult, error)
 	testBackoff  func(attempt int) time.Duration
 
+	// testCtrl 仅供测试:替换控制面请求(controlCall / anonGet),记录发了什么、按顺序回假数据。
+	testCtrl func(method, url string, body []byte) ([]byte, int, error)
+	// pace 控制面各步之间停多久(nil = defaultPace;测试换成 0 跑得快)。
+	pace func(paceStep) time.Duration
+
 	// monitorSend 仅供测试替换;nil = 走真实的 callMonitor。
 	monitorSend func(ctx context.Context, body []byte, timeout time.Duration) monitorResult
 }
@@ -74,6 +79,7 @@ func NewDaemon(ctx context.Context, out io.Writer) *Daemon {
 		sessions:   map[string]*Session{},
 		mcpServers: map[string]int{},
 		wire:       newWireStore(home),
+		ctrl:       ctrlState{ready: make(chan struct{})},
 	}
 }
 
@@ -93,6 +99,11 @@ func (d *Daemon) client() (*http.Client, error) {
 
 // anonGet 发不带凭据、不设 UA 的 GET(头像图片,同 agy)。
 func (d *Daemon) anonGet(ctx context.Context, url string) ([]byte, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlCallTimeout)
+	defer cancel()
+	if d.testCtrl != nil {
+		return d.testCtrl("GET", url, nil)
+	}
 	c, err := d.client()
 	if err != nil {
 		return nil, 0, err
@@ -110,9 +121,9 @@ func (d *Daemon) anonGet(ctx context.Context, url string) ([]byte, int, error) {
 	return b, resp.StatusCode, err
 }
 
-// Run 读 stdin 上的 ACP 请求直到 EOF。控制面在启动时立刻开始(与 agy 一致)。
+// Run 读 stdin 上的 ACP 请求直到 EOF。控制面等收到 initialize 才开始(1.5.27:进程起来后、
+// initialize 之前一个请求都不发;1.5.23 及以前的 agy-wire 在进程启动时就发)。
 func (d *Daemon) Run(in io.Reader) error {
-	d.startControlPlane(d.ctx)
 	return d.conn.Serve(in, d.dispatch)
 }
 
@@ -121,6 +132,7 @@ func (d *Daemon) dispatch(req acp.Request) {
 	var err error
 	switch req.Method {
 	case "initialize":
+		d.startControlPlane(d.ctx)
 		result = json.RawMessage(initializeResult)
 	case "session/new":
 		result, err = d.sessionNew(req.Params)

@@ -85,6 +85,11 @@ pub struct Meta<'a> {
     pub forged_signature: bool,
 }
 
+/// 当前进程是否同时满足「上游启用会话拦截」且「证据目录已初始化」。
+pub fn is_active() -> bool {
+    super::conv_refusal::enabled() && DIR.get().is_some()
+}
+
 /// 记一条拒答证据。异步落盘,永不失败(失败只打日志)。
 pub fn save(meta: Meta<'_>, body: &Value) {
     if !super::conv_refusal::enabled() {
@@ -96,19 +101,49 @@ pub fn save(meta: Meta<'_>, body: &Value) {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let name = evidence_name(now_ms, meta.model, meta.account_id);
     // 请求体的深拷贝躲不掉(要带进线程池);哈希与组装 JSON 都挪到线程池里做。
-    let owned = OwnedMeta {
-        model: meta.model.to_string(),
-        account_id: meta.account_id.to_string(),
-        end_user: meta.end_user.to_string(),
-        client_key: meta.client_key.to_string(),
-        client_message: meta.client_message.map(str::to_string),
-        forged_signature: meta.forged_signature,
-    };
+    let owned = OwnedMeta::from_meta(&meta);
     let body = body.clone();
     let job = move || {
         let record = build_record(now_ms as u64, &owned, body);
         write_and_purge(&dir, &name, &record);
     };
+    spawn_evidence_job(job);
+}
+
+/// 同 [`save`],用于流式收尾(已不再持有原始 `Value`,改从提前算好的会话键 + 压缩客户报文 +
+/// 实际被抽取过的媒体位置精确还原原始请求)。
+pub fn save_keyed(
+    meta: Meta<'_>,
+    conv_key: Option<[u8; 32]>,
+    client_gz: Vec<u8>,
+    blobs: Vec<gw_core::store::LogBlob>,
+    blob_slots: Vec<(String, String)>,
+) {
+    if !super::conv_refusal::enabled() {
+        return;
+    }
+    let Some(dir) = DIR.get().cloned() else {
+        return;
+    };
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = evidence_name(now_ms, meta.model, meta.account_id);
+    let owned = OwnedMeta::from_meta(&meta);
+    let job = move || {
+        let mut body = if client_gz.is_empty() {
+            Value::Null
+        } else {
+            let text = gw_store::ungzip_text(client_gz);
+            serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
+        };
+        gw_core::store::restore_log_blobs_at(&mut body, &blobs, &blob_slots);
+        let conv = conv_key.map(|k| hex_prefix(&k, 8));
+        let record = build_record_with_key(now_ms as u64, &owned, conv, body);
+        write_and_purge(&dir, &name, &record);
+    };
+    spawn_evidence_job(job);
+}
+
+fn spawn_evidence_job(job: impl FnOnce() + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
         Ok(h) => {
             h.spawn_blocking(job);
@@ -117,14 +152,13 @@ pub fn save(meta: Meta<'_>, body: &Value) {
     }
 }
 
-/// 证据文件名:`<毫秒>-<模型>-<号>-<进程号>-<序号>.json.gz`。序号进程内单调递增,加进程号
-/// 后多个 worker 共用证据目录也不撞:同一毫秒同号同模型的多条(批量探测)不会撞名、不会共用
-/// 临时文件(审查 12-06 第 3、4 轮)。
+/// 证据文件名:`<毫秒>-<模型>-<号>-<序号>-<完整UUID>.json.gz`。进程内序号叠加 UUID
+/// 后缀后即使多容器 worker 共用同一证据目录且 PID/序号相同也不会撞名或共用临时文件。
 fn evidence_name(now_ms: u128, model: &str, account_id: &str) -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
-    let pid = std::process::id();
-    format!("{now_ms}-{}-{}-{pid}-{seq}.json.gz", sanitize(model, 40), sanitize(account_id, 24))
+    let uid = uuid::Uuid::new_v4().simple();
+    format!("{now_ms}-{}-{}-{seq}-{uid}.json.gz", sanitize(model, 40), sanitize(account_id, 24))
 }
 
 struct OwnedMeta {
@@ -136,15 +170,32 @@ struct OwnedMeta {
     forged_signature: bool,
 }
 
+impl OwnedMeta {
+    fn from_meta(meta: &Meta<'_>) -> Self {
+        Self {
+            model: meta.model.to_string(),
+            account_id: meta.account_id.to_string(),
+            end_user: meta.end_user.to_string(),
+            client_key: meta.client_key.to_string(),
+            client_message: meta.client_message.map(str::to_string),
+            forged_signature: meta.forged_signature,
+        }
+    }
+}
+
 /// 证据记录。伪造签名的 `conv_key` 用伪造签名键(与拦截键同口径),普通拒答用普通会话键。
 fn build_record(ts_ms: u64, m: &OwnedMeta, body: Value) -> Value {
-    let key_sha = hex_prefix(&Sha256::digest(m.client_key.as_bytes()), 6);
     let conv = if m.forged_signature {
         super::conv_refusal::forged_key(&m.client_key, &m.end_user, &body)
     } else {
         super::conv_refusal::conv_key(&m.client_key, &m.end_user, &body)
     }
     .map(|k| hex_prefix(&k, 8));
+    build_record_with_key(ts_ms, m, conv, body)
+}
+
+fn build_record_with_key(ts_ms: u64, m: &OwnedMeta, conv: Option<String>, body: Value) -> Value {
+    let key_sha = key_log_tag(&m.client_key);
     serde_json::json!({
         "ts_ms": ts_ms,
         "model": m.model,
@@ -188,8 +239,18 @@ fn write_one(dir: &Path, name: &str, record: &Value) -> std::io::Result<()> {
     let text = serde_json::to_string(record).map_err(std::io::Error::other)?;
     let gz = gw_store::gzip_text(&text);
     let tmp = dir.join(format!(".{name}.tmp"));
-    write_private_file(&tmp, &gz)?;
-    std::fs::rename(&tmp, dir.join(name))
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+    let written = file.write_all(&gz);
+    drop(file);
+    // 同目录硬链接原子发布完整文件;目标已存在时返回 AlreadyExists,保留原证据。
+    let published = written.and_then(|()| std::fs::hard_link(&tmp, dir.join(name)));
+    let cleanup = std::fs::remove_file(&tmp);
+    published.and(cleanup)
 }
 
 #[cfg(unix)]
@@ -204,19 +265,6 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
-}
-
-#[cfg(unix)]
-fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(data)
-}
-
-#[cfg(not(unix))]
-fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, data)
 }
 
 /// 删过期文件,再按总量 / 个数从最旧的删起。只碰本模块写的 `*.json.gz`。
@@ -274,6 +322,12 @@ fn purge_limits(hours: u64, max_mb: u64) -> (Duration, u64, usize) {
     let max_mb = max_mb.max(1);
     let files = (FILES_PER_300MB.saturating_mul(max_mb) / 300).max(FILES_PER_300MB);
     (Duration::from_secs(hours * 3600), max_mb.saturating_mul(1024 * 1024), usize::try_from(files).unwrap_or(usize::MAX))
+}
+
+/// 客户端 key 的日志指纹:sha256 前 6 字节(12 位十六进制)。日志、证据只记它,**不记明文 key**
+/// (明文 key 进 docker 日志等于泄密,2026-12-14 发现 worker 多处 `client_key = %client_key`)。
+pub fn key_log_tag(client_key: &str) -> String {
+    hex_prefix(&Sha256::digest(client_key.as_bytes()), 6)
 }
 
 fn hex_prefix(bytes: &[u8], n: usize) -> String {
@@ -368,6 +422,22 @@ mod tests {
         let b = evidence_name(1, "m", "acc");
         assert_ne!(a, b);
         assert!(a.starts_with("1-m-acc-") && a.ends_with(".json.gz"), "{a}");
+        let uid = a.trim_end_matches(".json.gz").rsplit('-').next().unwrap();
+        assert_eq!(uid.len(), 32);
+        assert!(uuid::Uuid::parse_str(uid).is_ok());
+    }
+
+    #[test]
+    fn existing_evidence_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("refev-collision-{}", uuid::Uuid::new_v4()));
+        let name = "collision.json.gz";
+        write_one(&dir, name, &json!("first")).unwrap();
+        let original = std::fs::read(dir.join(name)).unwrap();
+        let error = write_one(&dir, name, &json!("second")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

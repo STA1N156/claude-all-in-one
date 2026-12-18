@@ -83,6 +83,14 @@ pub fn short_hash(parts: &[&str]) -> String {
     hex_encode(&digest[..16])
 }
 
+/// 客户身份命名空间。JSON 元组转义 NUL，避免原始 key/scope 的分隔歧义。
+pub fn client_namespace(key_id: &str, delegated_scope: Option<&str>) -> String {
+    short_hash(&[
+        "caio-client-v1",
+        &serde_json::to_string(&(key_id, delegated_scope)).unwrap(),
+    ])
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -129,5 +137,26 @@ mod tests {
     fn short_hash_separator_prevents_collision() {
         // ["ab","c"] 与 ["a","bc"] 不应碰撞
         assert_ne!(short_hash(&["ab", "c"]), short_hash(&["a", "bc"]));
+    }
+
+    #[test]
+    fn namespace_encodes_raw_separators_and_identity_domains() {
+        assert_ne!(
+            client_namespace("a\0b", Some("c")),
+            client_namespace("a", Some("b\0c"))
+        );
+        assert_ne!(
+            client_namespace("portal", Some("user")),
+            client_namespace("user", Some("portal"))
+        );
+        assert_ne!(
+            client_namespace("portal", None),
+            client_namespace("portal", Some(""))
+        );
+        assert_eq!(
+            client_namespace("portal", Some("用户")),
+            client_namespace("portal", Some("用户"))
+        );
+        assert_eq!(client_namespace("portal", None).len(), 32);
     }
 }

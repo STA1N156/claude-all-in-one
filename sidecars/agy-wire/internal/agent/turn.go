@@ -11,11 +11,13 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"agywire/internal/ids"
 	"agywire/internal/mcpc"
+	"agywire/internal/schema"
 	"agywire/internal/upsse"
 )
 
@@ -25,6 +27,16 @@ import (
 //     (真 agy 每个工具调用都会发 agent_monitoring,发错或缺了都是明显异常)。
 func Supported(m ModelInfo) bool {
 	return !m.TemplateOverride && (!m.NeedsMonitors || m.Monitors != nil)
+}
+
+// catalogMissMark 标出「本号此刻的模型目录里没有这个模型」(目录按节拍刷新,某一拍可能短暂不全)。
+// 网关(gw-agy CATALOG_MISS_MARK)认这个标记,只把 (号,模型) 短停几分钟,而不是按「号没有该模型」停 6 小时。
+// 不在这里临时补拉目录:那会多发官方客户端不会发的 fetchAvailableModels,破坏节拍对齐。
+const catalogMissMark = "not in account catalog"
+
+// catalogMissError 保留 "unknown model" 前缀(网关据此判 ModelNotAvailable、换号)。
+func catalogMissError(id string) error {
+	return fmt.Errorf("unknown model: %s (%s)", id, catalogMissMark)
 }
 
 // unsupportedError 是 Supported 为假时给网关的报错:保留 "unknown model" 前缀(网关据此判
@@ -45,6 +57,11 @@ type promptBlock struct {
 	Text     string `json:"text"`
 	MimeType string `json:"mimeType"`
 	Data     string `json:"data"`
+	Resource *struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType"`
+		Blob     string `json:"blob"`
+	} `json:"resource"`
 }
 
 type turnUsage struct {
@@ -64,7 +81,10 @@ func (u *turnUsage) add(m *upsse.Usage) {
 	}
 	u.Input += m.PromptTokenCount - m.CachedContentTokenCount
 	u.CachedRead += m.CachedContentTokenCount
-	u.Output += m.CandidatesTokenCount + m.ThoughtsTokenCount
+	// outputTokens 与 ACP 收尾同口径:只含正文(candidates),思考另报 thoughtTokens。
+	// 网关结算是 outputTokens + thoughtTokens;这里再把思考并进来就会算两遍
+	// (12-11 线上对账:谷歌 total − 输入 恰等于旧 outputTokens,计费输出多出 52%)。
+	u.Output += m.CandidatesTokenCount
 	u.Thought += m.ThoughtsTokenCount
 	u.Total += m.TotalTokenCount
 }
@@ -98,39 +118,67 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 	defer func() { cancel(); s.setCancel(nil) }()
 
 	model, ok := cat.Models[s.ModelID]
-	if !ok || !Supported(model) {
+	if !ok {
+		// 目录此刻没有这个模型(可能是某拍刷新不全):带短停标记,网关只停几分钟
+		return nil, catalogMissError(s.ModelID)
+	}
+	if !Supported(model) {
 		// 网关把 "unknown model" 判为 ModelNotAvailable、NotSubmitted → 换号,绝不发未对齐的报文
 		return nil, fmt.Errorf("unknown model: %s (agy-wire 第一期不支持)", s.ModelID)
 	}
 
-	// 1) 回显用户输入块
+	if len(p.Prompt) == 1 && p.Prompt[0].Type == "text" && strings.TrimSpace(p.Prompt[0].Text) == "/usage" {
+		d.update(s.ID, map[string]any{"sessionUpdate": "usage_update", "used": s.lastUsage, "size": d.contextSize(cat, s.ModelID)})
+		return map[string]any{"stopReason": "end_turn", "usage": (turnUsage{}).acp()}, nil
+	}
+
+	// 1) 回显用户输入块并收集图片、resource/PDF 附件
 	var text strings.Builder
-	var images []InlineData
+	var mediaItems []InlineData
 	for _, b := range p.Prompt {
 		switch b.Type {
 		case "text":
 			text.WriteString(b.Text)
 			d.update(s.ID, map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": b.Text}})
 		case "image":
-			images = append(images, InlineData{MimeType: b.MimeType, Data: b.Data})
+			mediaItems = append(mediaItems, InlineData{MimeType: b.MimeType, Data: b.Data, UserUpload: true})
+		case "resource":
+			if b.Resource != nil && b.Resource.Blob != "" && strings.EqualFold(b.Resource.MimeType, "application/pdf") {
+				mediaItems = append(mediaItems, InlineData{MimeType: b.Resource.MimeType, Data: b.Resource.Blob,
+					Name: attachmentName(b.Resource.URI), UserUpload: true})
+			}
 		}
 	}
 	promptText := text.String()
 	now := time.Now()
+	paths, err := d.saveUploads(s.ID, mediaItems, now)
+	if err != nil {
+		return nil, err
+	}
+	var imagePaths []string
+	for i := range mediaItems {
+		mediaItems[i].Path = paths[i]
+		if mediaItems[i].Name == "" {
+			mediaItems[i].Name = filepath.Base(paths[i])
+		}
+		if strings.HasPrefix(mediaItems[i].MimeType, "image/") {
+			imagePaths = append(imagePaths, paths[i])
+		}
+	}
+	up := uploadMedia(mediaItems) // 本地落盘保留原件;agent 与标题共用压缩后的图片和原始 PDF
 
 	// 2) 新对话先起标题(与第一轮生成并发,同 agy)
 	if !s.titled {
 		s.titled = true
-		go d.generateTitle(s.ID, s.ID, promptText, images)
+		go d.generateTitle(s.ID, s.ID, promptText, up)
 	}
 
 	// 3) 拼 agy 的用户输入
 	var u strings.Builder
 	u.WriteString("<USER_REQUEST>\n" + promptText + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: " + utcStamp(now) + ".\n")
-	if len(images) > 0 {
-		paths := d.saveUploads(s.ID, images, now)
-		u.WriteString(fmt.Sprintf("\nThe user has uploaded %d image(s):\n", len(images)))
-		for _, pth := range paths {
+	if len(imagePaths) > 0 {
+		u.WriteString(fmt.Sprintf("\nThe user has uploaded %d image(s):\n", len(imagePaths)))
+		for _, pth := range imagePaths {
 			u.WriteString("- " + pth + "\n")
 		}
 		u.WriteString("You can embed this image in an artifact if you need the USER to review it.\n")
@@ -145,10 +193,11 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 		s.announcedModel = model.DisplayName
 	}
 	userParts := []Part{{Text: strp(u.String())}}
-	for i := range images {
-		userParts = append(userParts, Part{Inline: &images[i]})
+	for i := range up {
+		userParts = append(userParts, Part{Inline: &up[i]})
 	}
 	s.Contents = append(s.Contents, Content{Role: "user", Parts: userParts})
+	enforceUserMediaBudget(s.Contents)
 	s.recordStep(trajStep{Kind: trajUser, Text: promptText})
 	s.Steps++
 	lastExec := ""
@@ -159,7 +208,7 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 	s.lastExecID = ids.UUID()
 
 	var usage turnUsage
-	system := RenderSystemPrompt(d.home, s.Cwd, s.ID, s.MCPServer, s.MCPTools, s.AppendText, model.Guidelines)
+	system := RenderSystemPromptMode(d.home, s.Cwd, s.ID, s.MCPServer, s.MCPTools, s.AppendText, model.Guidelines, s.MCPLazy)
 	for {
 		if ctx.Err() != nil {
 			return map[string]any{"stopReason": "cancelled", "usage": usage.acp()}, nil
@@ -167,7 +216,7 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 		body, err := RenderAgent(AgentRequest{
 			Cascade: s.ID, Trajectory: s.Trajectory, UnixMilli: time.Now().UnixMilli(),
 			StepIndex: s.Steps, ModelCalls: s.ModelCalls, LastExecutionID: lastExec,
-			Model: model, System: system, MCPServer: s.MCPServer, MCPTools: s.MCPTools, Contents: s.Contents,
+			Model: model, System: system, MCPServer: s.MCPServer, MCPTools: s.MCPTools, MCPLazy: s.MCPLazy, Contents: s.Contents,
 			ResourceTools: d.mcpEverRegistered(), Used: s.used.With(model),
 		})
 		if err != nil {
@@ -197,9 +246,13 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 		}
 		usage.add(res.usage)
 		if res.usage != nil {
+			s.lastUsage = res.usage.TotalTokenCount
 			d.update(s.ID, map[string]any{"sessionUpdate": "usage_update", "used": res.usage.TotalTokenCount, "size": model.MaxTokens})
 		}
-		s.Contents = append(s.Contents, res.modelContent())
+		mc := res.modelContent()
+		mc.GenNonGemini = model.IsNonGemini()
+		mc.ToolThought = res.toolThoughtFor(model)
+		s.Contents = append(s.Contents, mc)
 		modelStep := s.Steps
 		s.recordStep(trajStep{Kind: trajModel, Thought: res.thought, Text: res.text, Calls: res.calls})
 		s.Steps++
@@ -213,7 +266,7 @@ func (d *Daemon) sessionPrompt(raw json.RawMessage) (any, error) {
 		var respParts []Part
 		for k, fc := range res.calls {
 			// agy 的 pre-tool hook:先跑安全监控(目录要求时),再请求权限、执行
-			d.runPreToolMonitors(ctx, s.ID, s.traj, model, modelStep, k, fc)
+			d.runPreToolMonitors(ctx, s.ID, s.Trajectory, s.traj, model, modelStep, k, fc)
 			fr := d.runTool(ctx, s, fc, s.Steps)
 			respParts = append(respParts, Part{Resp: fr})
 			s.recordStep(trajStep{Kind: trajEnv, Call: fc, Output: fr.Output, Error: fr.Error})
@@ -242,7 +295,7 @@ type genResult struct {
 }
 
 // modelContent 按 agy 规则写回历史:工具步只保留 functionCall(签名挂第一个);
-// 文本步保留非空思考文本 + 带签名的正文。
+// 文本步保留非空思考文本 + 带签名的正文。工具步的思考文本另存 Content.ToolThought(见 toolThoughtFor)。
 func (r *genResult) modelContent() Content {
 	var parts []Part
 	if len(r.calls) > 0 {
@@ -260,6 +313,14 @@ func (r *genResult) modelContent() Content {
 	}
 	parts = append(parts, Part{Text: strp(r.text), Signature: r.signature})
 	return Content{Role: "model", Parts: parts}
+}
+
+// toolThoughtFor:Claude 生成的工具步的思考文本(存进 Content.ToolThought);其它情况为空。
+func (r *genResult) toolThoughtFor(m ModelInfo) string {
+	if len(r.calls) == 0 || !m.IsClaude() {
+		return ""
+	}
+	return r.thought
 }
 
 func (d *Daemon) generateWithRetry(ctx context.Context, sessionID string, body []byte) (*genResult, error) {
@@ -409,7 +470,7 @@ func (d *Daemon) generateTitle(sessionID, cascade, promptText string, images []I
 	if d.testGen != nil {
 		return
 	}
-	body := RenderTitle(cascade, promptText, images)
+	body := RenderTitle(cascade, promptText, titleMediaWithinBudget(images))
 	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
 	defer cancel()
 	rd, closer, err := d.streamGenerate(ctx, body)
@@ -434,9 +495,22 @@ func (d *Daemon) generateTitle(sessionID, cascade, promptText string, images []I
 	}
 }
 
-func (d *Daemon) saveUploads(conv string, images []InlineData, now time.Time) []string {
+func validPathComponent(s string) bool {
+	return s != "" && !strings.ContainsAny(s, "/\\") && !strings.Contains(s, "..")
+}
+
+func validConversationID(conv string) bool {
+	return validPathComponent(conv)
+}
+
+func (d *Daemon) saveUploads(conv string, images []InlineData, now time.Time) ([]string, error) {
+	if !validConversationID(conv) {
+		return nil, fmt.Errorf("会话 ID 含非法路径字符")
+	}
 	dir := filepath.Join(d.home, ".gemini", "antigravity-cli", "brain", conv, ".user_uploaded")
-	_ = os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
 	var paths []string
 	for i, img := range images {
 		ext := ".png"
@@ -446,14 +520,14 @@ func (d *Daemon) saveUploads(conv string, images []InlineData, now time.Time) []
 				ext = ".jpg"
 			}
 		}
-		name := fmt.Sprintf("uploaded_media_%d%s", now.UnixMilli()+int64(i), ext)
+		name := fmt.Sprintf("uploaded_media_%d_%d%s", i, now.UnixMilli(), ext)
 		pth := filepath.Join(dir, name)
 		if raw, err := base64.StdEncoding.DecodeString(img.Data); err == nil {
 			_ = os.WriteFile(pth, raw, 0o600)
 		}
 		paths = append(paths, pth)
 	}
-	return paths
+	return paths, nil
 }
 
 // ---- 工具执行 ----
@@ -491,6 +565,19 @@ func (d *Daemon) requestPermission(ctx context.Context, sessionID string, fc Fun
 	return r.Outcome.OptionID == "allow"
 }
 
+// argsForClientTool:交给客户端 MCP 工具的参数。toolSummary 是 agy 注入的,默认剥掉;
+// 客户端工具自己声明了 toolSummary 时保留(对齐 agy 1.5.2「Fixed MCP tools that declare their own
+// explanation, toolSummary, toolAction, or waitForPreviousTools parameter receiving calls without
+// that argument」;否则 agy 客户端的 run_command 等必填 toolSummary 的工具会报 missing property)。
+func argsForClientTool(args json.RawMessage, short string, tools []schema.MCPTool) json.RawMessage {
+	for _, t := range tools {
+		if t.Name == short && schema.DeclaresProperty(t, "toolSummary") {
+			return args
+		}
+	}
+	return stripToolSummary(args)
+}
+
 func stripToolSummary(args json.RawMessage) json.RawMessage {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(args, &m) != nil {
@@ -507,7 +594,8 @@ func (d *Daemon) runTool(ctx context.Context, s *Session, fc FunctionCall, step 
 	d.update(s.ID, d.toolCallUpdate(s.ID, "tool_call_update", fc, "pending"))
 	fr := &FunctionResponse{ID: fc.ID, Name: fc.Name}
 	prefix := "mcp_" + s.MCPServer + "_"
-	isMCP := s.mcp != nil && strings.HasPrefix(fc.Name, prefix)
+	lazyMCP := s.mcp != nil && s.MCPLazy && fc.Name == "call_mcp_tool"
+	isMCP := s.mcp != nil && (strings.HasPrefix(fc.Name, prefix) || lazyMCP)
 
 	if isMCP || !isReadOnlyBuiltin(fc.Name) {
 		if !d.requestPermission(ctx, s.ID, fc) {
@@ -518,13 +606,27 @@ func (d *Daemon) runTool(ctx context.Context, s *Session, fc FunctionCall, step 
 		}
 	}
 	d.update(s.ID, d.toolCallUpdate(s.ID, "tool_call_update", fc, "in_progress"))
-	start := time.Now()
 
 	switch {
 	case isMCP:
 		name := strings.TrimPrefix(fc.Name, prefix)
-		res, err := s.mcp.CallTool(ctx, name, stripToolSummary(fc.Args))
-		end := time.Now()
+		args := argsForClientTool(fc.Args, name, s.MCPTools)
+		if lazyMCP {
+			var parseErr error
+			name, args, parseErr = parseLazyMCPCall(fc.Args, s.MCPServer, s.MCPTools)
+			if parseErr != nil {
+				fr.Error = strp("Encountered error in tool execution: " + parseErr.Error())
+				break
+			}
+			args = argsForClientTool(args, name, s.MCPTools)
+		}
+		meta := mcpc.CallMetadata{
+			ArtifactsDir:       filepath.Join(d.home, ".gemini", "antigravity-cli", "brain", s.ID),
+			ConversationID:     s.ID,
+			RootConversationID: s.ID,
+			ProgressToken:      s.Trajectory + ":" + strconv.Itoa(step),
+		}
+		res, err := s.mcp.CallTool(ctx, name, args, meta)
 		switch {
 		case err != nil && errors.Is(err, context.DeadlineExceeded):
 			fr.Error = strp(fmt.Sprintf("Encountered error in tool execution: MCP tool call to server %q timed out after %s: context deadline exceeded", s.MCPServer, mcpc.CallTimeout))
@@ -533,18 +635,38 @@ func (d *Daemon) runTool(ctx context.Context, s *Session, fc FunctionCall, step 
 		case res.IsError:
 			fr.Error = strp("Encountered error in tool execution: " + joinText(res.Content))
 		default:
-			out := d.finishToolOutput(s.ID, step, "Created At: "+utcStamp(start)+"\nCompleted At: "+utcStamp(end)+"\n"+joinText(res.Content))
-			fr.Output = &out
+			// MCP 结果只有工具原文和 artifact URI,不带时间戳或结果 _meta。
+			output := joinText(res.Content)
+			mediaIndex := 0
 			for _, c := range res.Content {
-				if c.Type == "image" && c.Data != "" {
-					fr.Parts = append(fr.Parts, InlineData{MimeType: c.MimeType, Data: c.Data})
+				if c.Type != "image" || c.Data == "" {
+					continue
+				}
+				inline, uri, offloadErr := d.offloadMCPMedia(s.ID, step, mediaIndex, c.MimeType, c.Data)
+				mediaIndex++
+				fr.Parts = append(fr.Parts, inline)
+				if offloadErr != nil {
+					log.Printf("MCP 媒体落盘失败: %v", offloadErr)
+				} else {
+					output = appendOffloadedOutput(output, uri)
 				}
 			}
+			out := d.finishToolOutput(s.ID, step, output)
+			fr.Output = &out
 		}
-	case fc.Name == "read_file":
-		d.readFile(fr, fc, start)
+	case fc.Name == "read_file", fc.Name == "update_steps":
+		d.readFile(fr, fc, s.ID)
 		if fr.Output != nil && fr.Parts == nil {
 			out := d.finishToolOutput(s.ID, step, *fr.Output)
+			fr.Output = &out
+		}
+	case fc.Name == "search_web":
+		// 官方自己发一次 web_search 数据面请求(用本号额度),把 grounding 折成带引用的文本。
+		text, err := d.searchWeb(ctx, fc.Args)
+		if err != nil {
+			fr.Error = strp("Encountered error in tool execution: " + err.Error())
+		} else {
+			out := d.finishToolOutput(s.ID, step, text)
 			fr.Output = &out
 		}
 	default:
@@ -558,8 +680,15 @@ func (d *Daemon) runTool(ctx context.Context, s *Session, fc FunctionCall, step 
 	return fr
 }
 
+// isReadOnlyBuiltin:不向客户端请权限的内置工具。依据 2026-12-10 官方 1.5.28 抓包的权限请求记录:
+// 20 次请求里只有 call_mcp_tool / run_command / write_file,同一批会话里的 read_file(2 次)、
+// search_web(3 次)、update_steps(多次)都没有请求过权限。
 func isReadOnlyBuiltin(name string) bool {
-	return name == "read_file"
+	switch name {
+	case "read_file", "search_web", "update_steps":
+		return true
+	}
+	return false
 }
 
 func joinText(cs []mcpc.Content) string {
@@ -570,43 +699,4 @@ func joinText(cs []mcpc.Content) string {
 		}
 	}
 	return b.String()
-}
-
-// readFile 照 agy 读附件:二进制文件(PDF / 图片)回 "Showing binary file of type <mime>" + inlineData。
-// 只允许读本账号 HOME 下的文件(网关落盘的附件都在这里),其余路径拒绝。
-func (d *Daemon) readFile(fr *FunctionResponse, fc FunctionCall, start time.Time) {
-	if fc.Name == "update_steps" {
-		// TODO(2026-11-26):真 agy 的回包原文还没抓到(实验里模型没调用过),先回简短成功。
-		out := "Steps updated."
-		fr.Output = &out
-		return
-	}
-	var a struct {
-		Path string `json:"Path"`
-	}
-	_ = json.Unmarshal(fc.Args, &a)
-	root := filepath.Dir(d.home)
-	clean := filepath.Clean(a.Path)
-	if a.Path == "" || !strings.HasPrefix(clean, root+string(os.PathSeparator)) {
-		fr.Error = strp("Encountered error in tool execution: file " + a.Path + " is outside the allowed workspace")
-		return
-	}
-	raw, err := os.ReadFile(clean)
-	end := time.Now()
-	if err != nil {
-		fr.Error = strp("Encountered error in tool execution: " + err.Error())
-		return
-	}
-	mt := mime.TypeByExtension(filepath.Ext(clean))
-	if i := strings.IndexByte(mt, ';'); i > 0 {
-		mt = mt[:i]
-	}
-	if mt == "" || strings.HasPrefix(mt, "text/") {
-		out := "Created At: " + utcStamp(start) + "\nCompleted At: " + utcStamp(end) + "\n" + string(raw)
-		fr.Output = &out
-		return
-	}
-	out := "Created At: " + utcStamp(start) + "\nCompleted At: " + utcStamp(end) + "\nShowing binary file of type " + mt
-	fr.Output = &out
-	fr.Parts = []InlineData{{MimeType: mt, Data: base64.StdEncoding.EncodeToString(raw)}}
 }

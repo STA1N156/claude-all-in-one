@@ -89,9 +89,9 @@ pub fn current() -> RefusalGuardConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    /// 同一条请求被拒过 `strikes` 次、还没超次数:只许用 `account_id`。
+    /// 同一条请求被拒过 `strikes` 次、还没超次数:只许用 `(account_id, lane)`。
     /// `message` = 上次的拒答原文(钉的号用不了时调用方拿它本地回拒答)。
-    Pin { account_id: String, strikes: u32, message: String, enforce: bool },
+    Pin { account_id: String, lane: String, strikes: u32, message: String, enforce: bool },
     /// 超次数:本地回拒答。
     Block { strikes: u32, message: String, enforce: bool },
 }
@@ -100,8 +100,9 @@ pub enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome<'a> {
     /// 上游拒答:零产出拒答,或答到一半被分类器拦下(stop_reason=refusal)。
-    /// `account_id` = 落在哪个号上;`message` = 客户收到的拒答原文(答到一半的没有,用兜底文案)。
-    Refused { account_id: &'a str, message: Option<&'a str> },
+    /// `account_id` = 落在哪个号上;`lane` = 通道/provider 家族(隔离 3P 与 AGY,防跨通道外溢);
+    /// `message` = 客户收到的拒答原文(答到一半的没有,用兜底文案)。
+    Refused { account_id: &'a str, lane: &'a str, message: Option<&'a str> },
     /// 拿到了完整回复。
     Answered,
     /// 其它失败(限流、断流、本地拦截……):不改变记录。
@@ -111,6 +112,7 @@ pub enum Outcome<'a> {
 #[derive(Debug, Clone)]
 struct Entry {
     account_id: String,
+    lane: String,
     strikes: u32,
     message: String,
     model: String,
@@ -199,7 +201,8 @@ pub fn check(model: &str, body: &Value, now: Instant) -> Verdict {
         st.remove(&fp);
         return Verdict::Pass;
     }
-    let (strikes, message, account_id) = (e.strikes, e.message.clone(), e.account_id.clone());
+    let (strikes, message, account_id, lane) =
+        (e.strikes, e.message.clone(), e.account_id.clone(), e.lane.clone());
     if strikes > cfg.retries {
         if enforce {
             st.blocked_total += 1;
@@ -209,31 +212,84 @@ pub fn check(model: &str, body: &Value, now: Instant) -> Verdict {
         if enforce {
             st.pinned_total += 1;
         }
-        Verdict::Pin { account_id, strikes, message, enforce }
+        Verdict::Pin { account_id, lane, strikes, message, enforce }
     }
+}
+
+/// 收尾记账要用的请求摘要。流式请求首包后就交出请求树,摘要要在那之前算好。
+#[derive(Clone)]
+pub struct RequestKey {
+    n_msgs: usize,
+    fp: [u8; 32],
+}
+
+/// 该模型下当前是否存在任何未清除的拒答记录(流式收尾快判:无记录时无需等后台摘要)。
+pub fn has_candidate_for_model(model: &str) -> bool {
+    if current().mode == RefusalGuardMode::Off {
+        return false;
+    }
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .index
+        .keys()
+        .any(|(m, _)| m == model)
+}
+
+/// 关闭或请求没有 messages 时返回 None,这类请求收尾时本来也不记账。
+pub fn request_key(model: &str, body: &Value) -> Option<RequestKey> {
+    if current().mode == RefusalGuardMode::Off {
+        return None;
+    }
+    let n_msgs = messages_len(body)?;
+    Some(RequestKey { n_msgs, fp: fingerprint(model, body) })
 }
 
 /// 请求收尾时记账。返回本次是否改动了记录(便于调用方打日志)。
 pub fn on_outcome(model: &str, body: &Value, outcome: Outcome<'_>, now: Instant) -> Option<RecordChange> {
-    let cfg = current();
-    if cfg.mode == RefusalGuardMode::Off {
+    if current().mode == RefusalGuardMode::Off {
         return None;
     }
     let n = messages_len(body)?;
+    record_outcome(model, n, || fingerprint(model, body), outcome, now)
+}
+
+/// 同 [`on_outcome`],用提前算好的 [`RequestKey`]。
+pub fn on_outcome_keyed(
+    model: &str,
+    key: Option<&RequestKey>,
+    outcome: Outcome<'_>,
+    now: Instant,
+) -> Option<RecordChange> {
+    if current().mode == RefusalGuardMode::Off {
+        return None;
+    }
+    let key = key?;
+    record_outcome(model, key.n_msgs, || key.fp, outcome, now)
+}
+
+fn record_outcome(
+    model: &str,
+    n: usize,
+    fp_of: impl FnOnce() -> [u8; 32],
+    outcome: Outcome<'_>,
+    now: Instant,
+) -> Option<RecordChange> {
+    let cfg = current();
     match outcome {
         Outcome::Other => None,
         Outcome::Answered => {
             if !STATE.lock().unwrap_or_else(|p| p.into_inner()).has_candidate(model, n) {
                 return None;
             }
-            let fp = fingerprint(model, body);
+            let fp = fp_of();
             let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
             let e = st.remove(&fp)?;
             st.cleared_total += 1;
             Some(RecordChange::Cleared { account_id: e.account_id, strikes: e.strikes })
         }
-        Outcome::Refused { account_id, message } => {
-            let fp = fingerprint(model, body);
+        Outcome::Refused { account_id, lane, message } => {
+            let fp = fp_of();
             let ttl = Duration::from_secs(cfg.ttl_secs);
             let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
             st.recorded_total += 1;
@@ -250,6 +306,7 @@ pub fn on_outcome(model: &str, body: &Value, outcome: Outcome<'_>, now: Instant)
                 fp,
                 Entry {
                     account_id: account_id.to_string(),
+                    lane: lane.to_string(),
                     strikes: 1,
                     message: message.unwrap_or(FALLBACK_MESSAGE).to_string(),
                     model: model.to_string(),
@@ -294,6 +351,7 @@ pub fn snapshot(now: Instant) -> Value {
         .map(|e| {
             serde_json::json!({
                 "account": e.account_id,
+                "lane": e.lane,
                 "strikes": e.strikes,
                 "model": e.model,
                 "messages": e.n_msgs,
@@ -431,7 +489,16 @@ mod tests {
     const M: &str = "claude-opus-5-5";
 
     fn refuse(b: &Value, acc: &str, now: Instant) -> Option<RecordChange> {
-        on_outcome(M, b, Outcome::Refused { account_id: acc, message: Some("请求被拒绝(类别:CYBER)") }, now)
+        on_outcome(
+            M,
+            b,
+            Outcome::Refused {
+                account_id: acc,
+                lane: "kiro",
+                message: Some("请求被拒绝(类别:CYBER)"),
+            },
+            now,
+        )
     }
 
     #[test]
@@ -468,8 +535,8 @@ mod tests {
         assert_eq!(check(M, &b, now), Verdict::Pass, "没记录照常选号");
         assert_eq!(refuse(&b, "acc-a", now), Some(RecordChange::Struck { account_id: "acc-a".into(), strikes: 1 }));
         match check(M, &b, now) {
-            Verdict::Pin { account_id, strikes, enforce, .. } => {
-                assert_eq!((account_id.as_str(), strikes, enforce), ("acc-a", 1, true));
+            Verdict::Pin { account_id, lane, strikes, enforce, .. } => {
+                assert_eq!((account_id.as_str(), lane.as_str(), strikes, enforce), ("acc-a", "kiro", 1, true));
             }
             v => panic!("应钉回原号: {v:?}"),
         }

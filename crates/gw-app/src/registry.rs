@@ -37,6 +37,7 @@ impl Registry {
         reg.register("claude-dario", gw_dario::DarioProvider::from_config);
         reg.register("cursor", gw_cursor::CursorProvider::from_config);
         reg.register("agy", gw_agy::AgyProvider::from_config);
+        reg.register("google-plan", gw_google_plan::GooglePlanProvider::from_config);
         #[cfg(feature = "codex")]
         reg.register("codex", |cfg, _| {
             Ok(Arc::new(gw_codex::provider::CodexProvider::from_config(cfg)?))
@@ -107,6 +108,34 @@ mod tests {
             .build("agy", &serde_json::Value::Null, reqwest::Client::new())
             .unwrap();
         assert_eq!(p.family(), "agy");
+    }
+
+    #[test]
+    fn builtins_include_google_plan() {
+        let reg = Registry::with_builtins();
+        assert!(reg.families().contains(&"google-plan"));
+        let p = reg
+            .build("google-plan", &serde_json::Value::Null, reqwest::Client::new())
+            .unwrap();
+        assert_eq!(p.family(), "google-plan");
+    }
+
+    #[test]
+    fn build_google_plan_accepts_worker_egress_metadata() {
+        let reg = Registry::with_builtins();
+        for cfg in [
+            serde_json::json!({"worker_egress": "direct"}),
+            serde_json::json!({"worker_local_ip": "127.0.0.1"}),
+            serde_json::json!({"worker_proxy": "socks5h://127.0.0.1:1080"}),
+        ] {
+            let p = reg
+                .build("google-plan", &cfg, reqwest::Client::new())
+                .unwrap();
+            assert_eq!(p.family(), "google-plan");
+
+            let agy = reg.build("agy", &cfg, reqwest::Client::new()).unwrap();
+            assert_eq!(agy.family(), "agy");
+        }
     }
 
     #[test]

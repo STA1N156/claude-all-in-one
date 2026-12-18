@@ -64,19 +64,52 @@ export async function fetchUsageByAccount(filter: UsageFilter): Promise<AccountU
   return response.data
 }
 
+/** 后端 `GET /usage/by-account?ids=...` 的单次上限（与 `usage.rs::MAX_ACCOUNT_IDS` 对齐）。 */
+export const ACCOUNT_IDS_CHUNK_SIZE = 200
+
+/** 后端 `POST /usage/window-cost` 的单批上限为 600；按 500 分片留出余量，防止大分页触发 400。 */
+export const WINDOW_COST_CHUNK_SIZE = 500
+
 /**
  * Lifetime logged credits for just these accounts (accounts page reconciliation).
  * The backend restricts the scan to `ids` (indexed), so this stays cheap per page.
+ * Chunks at `ACCOUNT_IDS_CHUNK_SIZE` so large pages never trip the backend cap.
  */
 export async function fetchAccountCreditTotals(ids: string[]): Promise<AccountUsage[]> {
-  const response = await api.get<AccountUsage[]>('/usage/by-account', {
-    params: { all: 'true', ids: ids.join(',') },
-  })
-  return response.data
+  if (ids.length === 0) return []
+  if (ids.length <= ACCOUNT_IDS_CHUNK_SIZE) {
+    const response = await api.get<AccountUsage[]>('/usage/by-account', {
+      params: { all: 'true', ids: ids.join(',') },
+    })
+    return response.data
+  }
+  const out: AccountUsage[] = []
+  for (let i = 0; i < ids.length; i += ACCOUNT_IDS_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + ACCOUNT_IDS_CHUNK_SIZE)
+    const response = await api.get<AccountUsage[]>('/usage/by-account', {
+      params: { all: 'true', ids: chunk.join(',') },
+    })
+    out.push(...response.data)
+  }
+  return out
 }
 
-/** Quota windows priced at official API list price (accounts page, agy rows). Same order as `items`. */
+/**
+ * Quota windows priced at official API list price (accounts page, agy/3p rows).
+ * Chunks requests at `WINDOW_COST_CHUNK_SIZE` (500 <= backend MAX_WINDOW_ITEMS=600)
+ * and concatenates results in exact `items` order.
+ */
 export async function fetchWindowCosts(items: WindowCostRequest[]): Promise<WindowCost[]> {
-  const response = await api.post<WindowCost[]>('/usage/window-cost', items)
-  return response.data
+  if (items.length === 0) return []
+  if (items.length <= WINDOW_COST_CHUNK_SIZE) {
+    const response = await api.post<WindowCost[]>('/usage/window-cost', items)
+    return response.data
+  }
+  const out: WindowCost[] = []
+  for (let i = 0; i < items.length; i += WINDOW_COST_CHUNK_SIZE) {
+    const chunk = items.slice(i, i + WINDOW_COST_CHUNK_SIZE)
+    const response = await api.post<WindowCost[]>('/usage/window-cost', chunk)
+    out.push(...response.data)
+  }
+  return out
 }

@@ -23,9 +23,6 @@ use serde_json::Value;
 
 use crate::raw_json::{raw_array, RawObject};
 
-/// lite 请求顶层 `tools` 里上游接受的类型。`tool_search` 另需 `execution != "server"`。
-const LITE_TOOL_TYPES: &[&str] = &["function", "custom", "tool_search"];
-
 /// 本次整形做了哪些改动,供调用方记日志。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NativeBodyFixes {
@@ -43,89 +40,120 @@ impl NativeBodyFixes {
 
 /// 字段顺序同真 Codex 的 `ResponseItem::Message` / `ContentItem::InputText`。
 #[derive(Serialize)]
-struct UserMessage<'a> {
+struct UserMessage {
     r#type: &'static str,
     role: &'static str,
-    content: [InputText<'a>; 1],
+    content: [InputText; 1],
 }
 
 #[derive(Serialize)]
-struct InputText<'a> {
+struct InputText {
     r#type: &'static str,
-    text: &'a str,
+    text: String,
 }
 
-/// 整形原生请求体。解析失败或不是 object 时原样返回(交给下游按原逻辑报错)。
+/// lite 请求顶层 `tools` 严格正向白名单校验（fail-closed：解析失败或非白名单类型一律拒绝）。
+fn lite_accepts(tool: &RawValue) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(tool.get()) else {
+        return false;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("function" | "custom") => true,
+        Some("tool_search") => matches!(
+            value.get("execution").and_then(Value::as_str),
+            None | Some("client")
+        ),
+        _ => false,
+    }
+}
+
+/// 整形原生请求体：按白名单条件重建新对象，零原地 `.remove()` 黑名单删改。
 pub fn normalize_native_body(body: &str) -> (Cow<'_, str>, NativeBodyFixes) {
-    let Ok(mut object) = RawObject::parse(body) else {
+    let Ok(input_obj) = RawObject::parse(body) else {
         return (Cow::Borrowed(body), NativeBodyFixes::default());
     };
+    let wrapped_input = input_obj.get_str("input").map(|text| {
+        [UserMessage {
+            r#type: "message",
+            role: "user",
+            content: [InputText {
+                r#type: "input_text",
+                text,
+            }],
+        }]
+    });
+    let (filtered_tools, dropped_lite_tools) = filter_lite_tools(&input_obj);
     let fixes = NativeBodyFixes {
-        wrapped_string_input: wrap_string_input(&mut object),
-        dropped_lite_tools: drop_unsupported_lite_tools(&mut object),
+        wrapped_string_input: wrapped_input.is_some(),
+        dropped_lite_tools,
     };
     if fixes.is_empty() {
         return (Cow::Borrowed(body), fixes);
     }
-    (Cow::Owned(object.to_json()), fixes)
+    let mut rebuilt = RawObject::new();
+    for (key, raw_val) in input_obj.iter() {
+        match key {
+            "input" => {
+                if let Some(ref messages) = wrapped_input {
+                    if rebuilt.set("input", messages).is_err() {
+                        return (Cow::Borrowed(body), NativeBodyFixes::default());
+                    }
+                } else {
+                    rebuilt.set_raw("input", raw_val.to_owned());
+                }
+            }
+            "tools" => {
+                if let Some(ref kept) = filtered_tools {
+                    if !kept.is_empty() && rebuilt.set("tools", kept).is_err() {
+                        return (Cow::Borrowed(body), NativeBodyFixes::default());
+                    }
+                } else {
+                    rebuilt.set_raw("tools", raw_val.to_owned());
+                }
+            }
+            other => rebuilt.set_raw(other, raw_val.to_owned()),
+        }
+    }
+    (Cow::Owned(rebuilt.to_json()), fixes)
 }
 
-fn wrap_string_input(object: &mut RawObject) -> bool {
-    let Some(text) = object.get_str("input") else {
-        return false;
+fn filter_lite_tools(object: &RawObject) -> (Option<Vec<Box<RawValue>>>, Vec<String>) {
+    if !is_lite(object) {
+        return (None, Vec::new());
+    }
+    let Some(tools) = object.get("tools").and_then(|raw| raw_array(raw).ok()) else {
+        return (None, Vec::new());
     };
-    let message = [UserMessage {
-        r#type: "message",
-        role: "user",
-        content: [InputText {
-            r#type: "input_text",
-            text: &text,
-        }],
-    }];
-    object.set("input", &message).is_ok()
+    let (kept, dropped): (Vec<Box<RawValue>>, Vec<Box<RawValue>>) =
+        tools.into_iter().partition(|tool| lite_accepts(tool));
+    if dropped.is_empty() {
+        return (None, Vec::new());
+    }
+    let dropped_names = dropped
+        .iter()
+        .map(|tool| item_type(tool).unwrap_or_else(|| "?".to_owned()))
+        .collect();
+    (Some(kept), dropped_names)
 }
 
 fn is_lite(object: &RawObject) -> bool {
-    object
+    let has_additional_tools = object
         .get("input")
         .and_then(|raw| raw_array(raw).ok())
-        .is_some_and(|items| items.iter().any(|item| item_type(item).as_deref() == Some("additional_tools")))
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item_type(item).as_deref() == Some("additional_tools"))
+        });
+    has_additional_tools
+        || object
+            .get_str("model")
+            .is_some_and(|model| crate::translator::model_uses_responses_lite(&model))
 }
 
 fn item_type(item: &RawValue) -> Option<String> {
     let value: Value = serde_json::from_str(item.get()).ok()?;
     value["type"].as_str().map(str::to_owned)
-}
-
-fn lite_accepts(tool: &RawValue) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(tool.get()) else {
-        return true;
-    };
-    let kind = value["type"].as_str().unwrap_or_default();
-    LITE_TOOL_TYPES.contains(&kind) && !(kind == "tool_search" && value["execution"] == "server")
-}
-
-fn drop_unsupported_lite_tools(object: &mut RawObject) -> Vec<String> {
-    if !is_lite(object) {
-        return Vec::new();
-    }
-    let Some(tools) = object.get("tools").and_then(|raw| raw_array(raw).ok()) else {
-        return Vec::new();
-    };
-    let (kept, dropped): (Vec<Box<RawValue>>, Vec<Box<RawValue>>) =
-        tools.into_iter().partition(|tool| lite_accepts(tool));
-    if dropped.is_empty() {
-        return Vec::new();
-    }
-    if kept.is_empty() {
-        object.remove("tools");
-    } else if object.set("tools", &kept).is_err() {
-        return Vec::new();
-    }
-    dropped
-        .iter()
-        .map(|tool| item_type(tool).unwrap_or_else(|| "?".to_owned()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -205,5 +233,16 @@ mod tests {
         let (out, fixes) = normalize_native_body("not json");
         assert!(fixes.is_empty());
         assert_eq!(out, "not json");
+    }
+
+    #[test]
+    fn lite_tool_whitelist_is_fail_closed_on_malformed_or_unknown_tools() {
+        let body = r#"{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[]}],"tools":["not_an_object",{"type":"function","name":"ok"},{"type":"tool_search","execution":"unknown"}]}"#;
+        let (out, fixes) = normalize_native_body(body);
+        assert_eq!(fixes.dropped_lite_tools, vec!["?".to_owned(), "tool_search".to_owned()]);
+        let parsed = parse(&out);
+        let tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "ok");
     }
 }

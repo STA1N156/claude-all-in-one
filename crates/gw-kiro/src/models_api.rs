@@ -5,16 +5,17 @@
 //!    haiku 0.4、qwen3-coder-next 0.05)。它会随上游调整,写死在代码里迟早对不上账。
 //! 2. **思考档位**:`additionalModelRequestFieldsSchema` 里的 `effort.enum` **逐模型不同**
 //!    (4.6 系没有 `xhigh`)。发一个该模型 enum 里没有的档位既可能 400,也是形态差异。
+//! 3. **1.6.42 缺省 reasoning**:聊天路径由 `model_catalog` 按需缓存，`catalog_reasoning`
+//!    使用 schema 默认 effort 与 thinking 开关；目录不可用时才回退静态表。
 //!
 //! 与配额查询同为只读控制面调用,不发推理包、不触发计费,可安全用于验号
 //! (见 memory:no-chat-test-on-real-accounts)。
 //!
-//! 线缆形态逐字对齐拆包 Kiro 1.0.212(`extensions/kiro.kiro-agent/dist/extension.js`):
-//! - 域名解析器 `bi2` `:217247` → `https://management.{region}.kiro.dev`;
-//! - 操作 schema `:218526` → `{ http: ["GET", "/List-Available-Models", 200] }`
-//!   (连字符大驼峰路径,不是 `/ListAvailableModels`);
-//! - 调用点 `:223705-223750`:bearer token + `{origin, profileArn, nextToken}`,
-//!   翻页上限 `ne11 = 10`(`:223703`),超限**丢弃后续页并告警**——这里逐条照搬。
+//! 线缆形态以 1.6.42 IdC 真机（report12b §8.7）为准：
+//! - `POST https://management.{region}.kiro.dev/`；
+//! - `x-amz-target: KiroControlPlaneBearerService.ListAvailableModels`，awsJson 1.0；
+//! - body 成员序 `origin,nextToken?,profileArn?`，翻页上限 10，超限丢弃后续页并告警。
+//! 历史手选 `runtime/q-rest/q` 仍走原来的 `GET /List-Available-Models`，不随本次升级。
 
 use gw_core::account::Account;
 use gw_core::error::{UpstreamError, UpstreamErrorKind};
@@ -22,7 +23,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::headers;
 use crate::machine_id;
-use crate::usage_limits;
 
 const DEFAULT_REGION: &str = "us-east-1";
 
@@ -55,6 +55,16 @@ pub struct UpstreamModel {
     pub effort_schema_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_status: Option<String>,
+    #[serde(default)]
+    pub refusal_fallback_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_toggleable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_enabled: Option<bool>,
 }
 
 /// 一次抓取的完整目录。落库就存它的 JSON。
@@ -70,10 +80,14 @@ pub struct ModelCatalog {
 }
 
 /// 拉取模型目录。account 须已带有效 access_token(调用方先 ensure_credentialed)。
-pub async fn list_available_models(
+pub(crate) async fn list_available_models(
     client: &reqwest::Client,
     account: &Account,
+    feature: &crate::feature_config::FeatureConfig,
 ) -> Result<ModelCatalog, UpstreamError> {
+    if machine_id::is_api_key_credential(account) {
+        return list_available_models_cli39(client, account).await;
+    }
     let access_token = headers::bearer_token(account).ok_or_else(|| {
         UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
@@ -86,48 +100,61 @@ pub async fn list_available_models(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_REGION);
     let host = format!("management.{region}.kiro.dev");
-    // 注意:本调用**不随** `KIRO_LEGACY_WIRE` 回退域名 —— ListAvailableModels 是 1.0.212
-    // 时代才有的操作,旧 `q.*` 域上没有对应物;且它只由 admin 手动触发(账号页"拉取模型"),
-    // 不在逐请求热路径上,不构成形态指纹。回退旧形态时这里是有意保留的例外(见 wire_profile)。
+    let base_url = format!("https://{host}");
     let machine = machine_id::generate_from_account(account);
-    let version = headers::kiro_version(account);
-    // 与 getUsageLimits 同一个 control-plane client(同 serviceId / 同包版本)。
-    let (x_amz_ua, ua) = usage_limits::control_plane_user_agents(&version, &machine);
     let profile_arn = headers::resolve_profile_arn(account);
+    let modern = crate::endpoint::account_uses_1_6_42(account);
+    let legacy_version = headers::kiro_version(account);
+    let (legacy_x_amz, legacy_ua) =
+        crate::usage_limits::control_plane_user_agents(&legacy_version, &machine);
 
     let mut models: Vec<UpstreamModel> = Vec::new();
     let mut default_model: Option<String> = None;
     let mut next_token: Option<String> = None;
 
     for page in 0..MAX_PAGES {
-        let mut url = reqwest::Url::parse(&format!("https://{host}/List-Available-Models"))
-            .map_err(|e| UpstreamError::network(format!("模型目录 URL 构造失败: {e}")))?;
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("origin", "AI_EDITOR");
-            if let Some(arn) = &profile_arn {
-                q.append_pair("profileArn", arn);
-            }
-            if let Some(t) = &next_token {
-                q.append_pair("nextToken", t);
-            }
-        }
-
-        let rb = client
-            .get(url)
-            .header("x-amz-user-agent", &x_amz_ua)
-            .header("user-agent", &ua)
-            .header("host", &host)
-            .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
-            .header("authorization", format!("Bearer {access_token}"))
-            .header("connection", "close");
-        // 与配额查询同款条件头:external_idp / API Key 号缺了会 403 或被当 OAuth 处理。
-        let rb = headers::apply_external_idp_token_type(rb, account);
-        let rb = if machine_id::is_api_key_credential(account) {
-            rb.header("TokenType", "API_KEY")
+        let rb = if modern {
+            let body = list_models_request_body(next_token.as_deref(), profile_arn.as_deref())
+                .map_err(|e| UpstreamError::network(format!("模型目录请求体序列化失败: {e}")))?;
+            crate::wire_1642::apply_aws_json_headers(
+                client.post(format!("{base_url}/")),
+                account,
+                &base_url,
+                access_token,
+                &machine,
+                body.len(),
+                crate::wire_1642::AwsJsonOperation::ListAvailableModels,
+                feature.ua_group(),
+            )
+            .body(body)
         } else {
-            rb
+            let mut url = reqwest::Url::parse(&format!("{base_url}/List-Available-Models"))
+                .map_err(|e| UpstreamError::network(format!("模型目录 URL 构造失败: {e}")))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("origin", "AI_EDITOR");
+                if let Some(arn) = &profile_arn {
+                    query.append_pair("profileArn", arn);
+                }
+                if let Some(token) = &next_token {
+                    query.append_pair("nextToken", token);
+                }
+            }
+            let rb = client
+                .get(url)
+                .header("x-amz-user-agent", &legacy_x_amz)
+                .header("user-agent", &legacy_ua)
+                .header("host", &host)
+                .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+                .header("amz-sdk-request", "attempt=1; max=1")
+                .header("authorization", format!("Bearer {access_token}"))
+                .header("connection", "close");
+            let rb = headers::apply_external_idp_token_type(rb, account);
+            if machine_id::is_api_key_credential(account) {
+                rb.header("TokenType", "API_KEY")
+            } else {
+                rb
+            }
         };
 
         let resp = rb
@@ -184,11 +211,107 @@ pub async fn list_available_models(
     })
 }
 
+async fn list_available_models_cli39(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<ModelCatalog, UpstreamError> {
+    let api_key = account.extra_str("kiro_api_key").ok_or_else(|| {
+        UpstreamError::new(UpstreamErrorKind::TokenInvalid, "CLI39 模型目录缺少 API Key")
+    })?;
+    let region = crate::cli_api_key::region::runtime_region(account);
+    crate::cli_api_key::region::spawn_discovery(client, account);
+    let base_url = crate::headers::env_base_override()
+        .unwrap_or_else(|| format!("https://management.{region}.kiro.dev"));
+    let mut models = Vec::new();
+    let mut default_model = None;
+    let mut next_token = None;
+    for page in 0..MAX_PAGES {
+        let body = cli39_list_models_request_body(next_token.as_deref())
+            .map_err(|error| UpstreamError::network(format!("CLI39 模型目录序列化失败: {error}")))?;
+        let response = crate::cli_api_key::wire::apply_aws_json_headers(
+            client.post(format!("{base_url}/")),
+            &base_url,
+            api_key,
+            body.len(),
+            crate::cli_api_key::wire::AwsJsonOperation::ListAvailableModels,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| UpstreamError::network(format!("CLI39 模型目录请求失败: {error}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            // 只读控制面:401/403 不判 TokenInvalid(ksk_ 无 refresh_token,永久禁用理由不成立)。
+            let _ = response.text().await.unwrap_or_default();
+            let kind = crate::cli_api_key::control_plane_error_kind(status.as_u16());
+            return Err(UpstreamError::new(kind, format!("CLI39 模型目录查询失败: HTTP {}", status.as_u16())).with_status(status.as_u16()));
+        }
+        let data: ListModelsResponse = response
+            .json()
+            .await
+            .map_err(|error| UpstreamError::network(format!("CLI39 模型目录响应解析失败: {error}")))?;
+        models.extend(data.models.into_iter().filter_map(|model| model.into_upstream()));
+        if default_model.is_none() {
+            default_model = data.default_model.and_then(|model| model.model_id);
+        }
+        next_token = data.next_token.filter(|token| !token.is_empty());
+        if next_token.is_none() {
+            break;
+        }
+        if page + 1 >= MAX_PAGES {
+            tracing::warn!(pages = MAX_PAGES, "CLI39 模型目录翻页达上限，后续页已丢弃");
+        }
+    }
+    Ok(ModelCatalog {
+        models,
+        default_model,
+        fetched_at: now_unix(),
+        fetched_by: account.account_id.clone(),
+    })
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Cli39ListModelsRequestBody<'a> {
+    origin: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_token: Option<&'a str>,
+}
+
+fn cli39_list_models_request_body(next_token: Option<&str>) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&Cli39ListModelsRequestBody {
+        origin: crate::cli_api_key::ORIGIN,
+        next_token,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListModelsRequestBody<'a> {
+    origin: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_arn: Option<&'a str>,
+}
+
+fn list_models_request_body(
+    next_token: Option<&str>,
+    profile_arn: Option<&str>,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&ListModelsRequestBody {
+        origin: "AI_EDITOR",
+        next_token,
+        profile_arn,
+    })
 }
 
 // ===== 响应模型 =====
@@ -228,6 +351,24 @@ struct RawModel {
     token_limits: Option<RawTokenLimits>,
     #[serde(default)]
     additional_model_request_fields_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    consent_status: Option<String>,
+    #[serde(default)]
+    refusal_fallback_models: Vec<RawModelRef>,
+    #[serde(default)]
+    default_effort_level: Option<String>,
+    #[serde(default)]
+    thinking_toggleable: Option<bool>,
+    #[serde(default)]
+    default_thinking_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawModelRef {
+    model_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,7 +402,16 @@ impl RawModel {
             max_output_tokens: self.token_limits.as_ref().and_then(|t| t.max_output_tokens),
             effort_levels: levels,
             effort_schema_path: path,
-            default_effort_level: default,
+            default_effort_level: self.default_effort_level.or(default),
+            status: self.status,
+            consent_status: self.consent_status,
+            refusal_fallback_models: self
+                .refusal_fallback_models
+                .into_iter()
+                .map(|model| model.model_id)
+                .collect(),
+            thinking_toggleable: self.thinking_toggleable,
+            default_thinking_enabled: self.default_thinking_enabled,
         })
     }
 }
@@ -421,6 +571,51 @@ mod tests {
         let blank: RawModel =
             serde_json::from_value(serde_json::json!({"modelId": "   "})).unwrap();
         assert!(blank.into_upstream().is_none(), "空白 id 也要丢");
+    }
+
+    #[test]
+    fn 真机_1_6_42_list_body成员序与翻页() {
+        assert_eq!(
+            list_models_request_body(None, Some("<redacted>")).unwrap(),
+            r#"{"origin":"AI_EDITOR","profileArn":"<redacted>"}"#
+        );
+        assert_eq!(
+            list_models_request_body(Some("next-placeholder"), Some("arn:placeholder")).unwrap(),
+            r#"{"origin":"AI_EDITOR","nextToken":"next-placeholder","profileArn":"arn:placeholder"}"#
+        );
+    }
+
+    #[test]
+    fn cli39_list_body无profile且翻页成员序保持origin_next_token() {
+        assert_eq!(
+            cli39_list_models_request_body(None).unwrap(),
+            r#"{"origin":"KIRO_CLI"}"#
+        );
+        assert_eq!(
+            cli39_list_models_request_body(Some("next-placeholder")).unwrap(),
+            r#"{"origin":"KIRO_CLI","nextToken":"next-placeholder"}"#
+        );
+    }
+
+    #[test]
+    fn 目录保留下半reasoning与fallback所需字段() {
+        let raw: RawModel = serde_json::from_value(serde_json::json!({
+            "modelId": "claude-sonnet-5.5",
+            "status": "AVAILABLE",
+            "consentStatus": "CONSENTED",
+            "refusalFallbackModels": [{"modelId":"claude-sonnet-5"}],
+            "defaultEffortLevel": "high",
+            "thinkingToggleable": true,
+            "defaultThinkingEnabled": true
+        }))
+        .unwrap();
+        let model = raw.into_upstream().unwrap();
+        assert_eq!(model.status.as_deref(), Some("AVAILABLE"));
+        assert_eq!(model.consent_status.as_deref(), Some("CONSENTED"));
+        assert_eq!(model.refusal_fallback_models, ["claude-sonnet-5"]);
+        assert_eq!(model.default_effort_level.as_deref(), Some("high"));
+        assert_eq!(model.thinking_toggleable, Some(true));
+        assert_eq!(model.default_thinking_enabled, Some(true));
     }
 
     #[test]

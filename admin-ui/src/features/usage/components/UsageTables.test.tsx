@@ -27,6 +27,7 @@ const key: KeyUsage = {
 const model: ModelUsage = {
   model: 'claude-test', requests: 3, input_tokens: 100, output_tokens: 30,
   cache_read_tokens: 40, cache_creation_tokens: 10, real_cache_read_tokens: 35,
+  billed_input_tokens: 100, real_input_tokens: 100, anthropic_requests: 3,
   metering_credit: 1.25, cost_billed_usd: 0.5, cost_real_usd: 0.4, priced: true,
 }
 

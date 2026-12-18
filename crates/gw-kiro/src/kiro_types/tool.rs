@@ -30,11 +30,30 @@ pub struct ToolSpecification {
 
 /// 输入模式
 ///
-/// 包装 JSON Schema 定义
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 包装 JSON Schema 定义。当 `raw_json` 存在时（R23 原生工具档案），序列化直接写出原始
+/// JSON 片段以严格保留抓包键序；反序列化或 legacy 路径下 `raw_json` 为 `None`，行为不变。
+#[derive(Debug, Clone, Deserialize)]
 pub struct InputSchema {
     /// JSON Schema 定义
     pub json: serde_json::Value,
+    /// 可选保序原文（合法 JSON 对象字符串），仅用于保序序列化。
+    #[serde(skip)]
+    pub raw_json: Option<String>,
+}
+
+impl Serialize for InputSchema {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("InputSchema", 1)?;
+        if let Some(raw) = &self.raw_json {
+            if let Ok(raw_value) = serde_json::value::RawValue::from_string(raw.clone()) {
+                state.serialize_field("json", &raw_value)?;
+                return state.end();
+            }
+        }
+        state.serialize_field("json", &self.json)?;
+        state.end()
+    }
 }
 
 impl Default for InputSchema {
@@ -44,6 +63,7 @@ impl Default for InputSchema {
                 "type": "object",
                 "properties": {}
             }),
+            raw_json: None,
         }
     }
 }
@@ -51,7 +71,18 @@ impl Default for InputSchema {
 impl InputSchema {
     /// 从 JSON 值创建
     pub fn from_json(json: serde_json::Value) -> Self {
-        Self { json }
+        Self {
+            json,
+            raw_json: None,
+        }
+    }
+
+    /// 从抓包保序原文与解析值共同创建，序列化时严格保持原始键序。
+    pub fn from_raw_and_json(raw_json: String, json: serde_json::Value) -> Self {
+        Self {
+            json,
+            raw_json: Some(raw_json),
+        }
     }
 }
 

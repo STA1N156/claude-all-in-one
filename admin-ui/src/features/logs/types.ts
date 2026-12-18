@@ -4,6 +4,7 @@ export type LogsTimeRange = 7 | 30 | 'all'
 export interface LogsFilter {
   success: LogsSuccessFilter
   timeRange: LogsTimeRange
+  lane?: string
   account?: string
   model?: string
 }
@@ -25,6 +26,10 @@ export interface RequestLogRow {
   client_key_id: string
   /** 下游标注的终端用户(`x-gw-end-user`,如 `yapi:u123`;旧日志 / 没带 = 空串,老后端没有这个字段)。 */
   end_user?: string
+  /** 实际转发通道/上游 lane(如 `google-plan`、`agy`、`kiro`、`claude-dario`;旧日志可能为空串或缺失)。 */
+  lane?: string
+  /** 实际生效的服务档位(如 Codex `priority` / `flex` / `default`;旧日志为空串或缺失)。 */
+  service_tier?: string
   account_id: string
   model: string
   stream: boolean
@@ -49,20 +54,32 @@ export interface RequestLogRow {
   credit_hit_ratio?: number | null
 }
 
-/** 从报文抽出的去重媒体(图片/文档)。报文里以 `blob:<hash>` 引用。 */
+/** 从报文抽出的去重媒体(图片/文档)。报文里以 `blob:<hash>` 引用;正文按 hash 单独取(`fetchLogBlob`)。 */
 export interface LogBlob {
   hash: string
   media_type: string
-  /** base64 原文。 */
-  data: string
+  /** base64 文本字节数。 */
   bytes: number
+  /** 兼容旧后端:旧版详情接口会直接在 blobs 里内联返回 base64 正文。 */
+  data?: string
 }
 
+/** 一份报文的类型(对应 `GET /logs/{id}/payload/{kind}`)。 */
+export type LogPayloadKind = 'client' | 'kiro' | 'response'
+
+/** 一份报文的体积。 */
+export interface LogPayloadSize {
+  /** 解压后字节数;0 = 空报文。 */
+  bytes: number
+  /** 库内压缩后字节数。 */
+  stored_bytes: number
+}
+
+/** 详情:元数据 + 各报文体积 + 引用媒体的 hash/大小;报文与媒体正文按需另取。 */
 export interface RequestLogDetail extends RequestLogRow {
-  client_payload: string
-  kiro_payload: string
-  /** 模型回复(折叠后的 Anthropic Messages 响应 JSON;旧日志/失败请求为空串)。 */
-  response_payload: string
+  payloads: Record<LogPayloadKind, LogPayloadSize>
   /** 本条日志报文引用到的去重媒体 blob。 */
   blobs: LogBlob[]
+  /** 兼容旧后端:未实现 `?meta=true` 时详情直接携带的明文正文,避免静默隐藏或请求 404 的新端点。 */
+  inlinePayloads?: Partial<Record<LogPayloadKind, string>>
 }

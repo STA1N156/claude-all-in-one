@@ -40,7 +40,7 @@ function ProviderSettingsForm({ id }: { id: string }) {
   }, [original, fields])
   const result = useMemo(() => original ? buildSettingPatch(fields, draft, original) : { patch: {}, errors: {}, warnings: {} }, [original, fields, draft])
 
-  if (!provider) return <Navigate to="/settings/general" replace />
+  if (!provider || provider.embedded) return <Navigate to="/settings/general" replace />
   const change = (key: string, value: string | boolean) => {
     setSaved(false)
     setDirty(true)

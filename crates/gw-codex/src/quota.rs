@@ -1,5 +1,7 @@
-// 来源：openai/codex backend-client/src/client.rs，tag rust-v0.170.0。
-// 已修改：只保留 wham/usage 和流量窗口到 caio AccountQuota 的映射，网络按账号代理执行。
+// 来源：openai/codex backend-client/src/client.rs，已对齐 rust-v0.177.3。
+// 已修改：只保留 wham/usage 和流量窗口到 caio AccountQuota 的映射，网络按账号代理与隔离连接池执行。
+
+use std::sync::Arc;
 
 use gw_core::account::Account;
 use gw_core::error::UpstreamError;
@@ -11,12 +13,25 @@ use crate::config::CodexConfig;
 use crate::identity::CodexIdentity;
 use crate::transport::http;
 use crate::transport::stream::RateLimitSnapshot;
+use crate::transport::AccountTransportPool;
 
 pub async fn fetch_account_quota(
     account: &Account,
     config: &CodexConfig,
 ) -> Result<AccountQuota, UpstreamError> {
-    let transport = config.transport_for_account(account)?;
+    fetch_account_quota_with_pool(account, config, None).await
+}
+
+pub async fn fetch_account_quota_with_pool(
+    account: &Account,
+    config: &CodexConfig,
+    pool: Option<Arc<AccountTransportPool>>,
+) -> Result<AccountQuota, UpstreamError> {
+    let mut transport = config.transport_for_account(account)?;
+    transport.account_id = Some(account.account_id.clone());
+    if let Some(pool) = pool {
+        transport.pool = Some(pool);
+    }
     let headers = backend_headers(account)?;
     let response = http::get(
         &format!("{}wham/usage", config.chatgpt_base_url),
@@ -65,6 +80,7 @@ pub(crate) fn backend_headers(account: &Account) -> Result<Vec<(String, String)>
         ("originator".to_owned(), identity.originator.clone()),
         ("user-agent".to_owned(), identity.user_agent()),
         ("accept".to_owned(), "*/*".to_owned()),
+        ("accept-encoding".to_owned(), "zstd,gzip".to_owned()),
     ])
 }
 
@@ -113,13 +129,13 @@ pub fn quota_from_usage_payload(payload: &Value) -> Result<AccountQuota, Upstrea
 }
 
 /// wham/usage 的 `plan_type` → 套餐显示名,照抄官方 Codex CLI 的叫法
-/// (codex-rs/protocol/src/auth.rs `KnownPlan::display_name`,rust-v0.170.0),
+/// (codex-rs/protocol/src/auth.rs `KnownPlan::display_name`,rust-v0.178.0),
 /// 免得我们自己起名和用户在 Codex `/status` 里看到的对不上。
 ///
 /// 注意官方叫法里 `prolite` 才叫「Pro」,`pro` 叫「Pro (More)」。
 /// `free` 写成全大写 `FREE`:worker 回填档位、前端红色徽章都按 `FREE` 判免费号。
 /// 不认识的新套餐原样返回,至少能看到是什么。
-fn plan_display_name(plan_type: &str) -> String {
+pub(crate) fn plan_display_name(plan_type: &str) -> String {
     let name = match plan_type.to_ascii_lowercase().as_str() {
         "free" => "FREE",
         "go" => "Go",
@@ -131,7 +147,7 @@ fn plan_display_name(plan_type: &str) -> String {
         "self_serve_business_prolite" => "Self Serve Business ProLite",
         "self_serve_business_usage_based" => "Self Serve Business Usage Based",
         "business" => "Business",
-        "ent26" | "enterprise" => "Enterprise",
+        "ent26" | "enterprise" | "hc" | "hc_consumption" | "law" | "finserv" => "Enterprise",
         "enterprise_cbp_automation" => "Enterprise (Automation)",
         "enterprise_cbp_usage_based" => "Enterprise CBP Usage Based",
         "edu" | "education" => "Edu",
@@ -144,14 +160,38 @@ fn plan_display_name(plan_type: &str) -> String {
     name.to_owned()
 }
 
+/// 为每个窗口填上观测时间戳（秒），供 worker `merge_cached_and_live_quota` 单调合并。
+pub(crate) fn stamp_windows_observed_at(
+    quota: &mut AccountQuota,
+    observed_at: std::time::SystemTime,
+) {
+    let Some(obs_unix) = observed_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+    else {
+        return;
+    };
+    for window in &mut quota.windows {
+        if window.observed_at.is_none() {
+            window.observed_at = Some(obs_unix);
+        }
+    }
+}
+
 /// Codex 额度窗口所管的模型(落库模型名前缀)。
 const CODEX_WINDOW_MODEL_PREFIXES: &[&str] = &["gpt-", "codex"];
 
 pub fn windows_from_snapshots(snapshots: &[RateLimitSnapshot]) -> Vec<QuotaWindow> {
+    let has_window = |snapshot: &&RateLimitSnapshot| {
+        snapshot.primary.is_some() || snapshot.secondary.is_some()
+    };
+    // 优先取最新一条有效 codex 快照（后到的流内事件覆盖握手头旧快照），避免陈旧快照覆盖新值。
     let Some(snapshot) = snapshots
         .iter()
-        .find(|snapshot| snapshot.limit_id == "codex")
-        .or_else(|| snapshots.first())
+        .rev()
+        .find(|snapshot| snapshot.limit_id == "codex" && has_window(snapshot))
+        .or_else(|| snapshots.iter().rev().find(has_window))
     else {
         return Vec::new();
     };
@@ -172,6 +212,7 @@ pub fn windows_from_snapshots(snapshots: &[RateLimitSnapshot]) -> Vec<QuotaWindo
             window_secs: window.window_minutes.filter(|m| *m > 0).map(|m| m * 60),
             model_prefixes: CODEX_WINDOW_MODEL_PREFIXES.iter().map(|p| (*p).to_owned()).collect(),
             exclude_prefixes: Vec::new(),
+            ..Default::default()
         });
     }
     windows
@@ -202,8 +243,8 @@ fn window_label(minutes: i64) -> String {
 }
 
 fn identity_for(account: &Account) -> CodexIdentity {
-    CodexIdentity::from_extra(&account.extra.clone().into_iter().collect())
-        .unwrap_or_else(|_| CodexIdentity::generate(&account.account_id))
+    let extra_map = account.extra.clone().into_iter().collect();
+    CodexIdentity::resolve_preserving(&extra_map, &account.account_id).0
 }
 
 #[cfg(test)]
@@ -279,5 +320,36 @@ mod tests {
         let quota = quota_from_usage_payload(&serde_json::json!({"rate_limit": null})).unwrap();
         assert_eq!(quota.plan_tier, None);
         assert_eq!(quota.currency, None);
+    }
+
+    #[test]
+    fn windows_from_snapshots_prefers_latest_valid_codex_snapshot() {
+        let older = RateLimitSnapshot {
+            limit_id: "codex".into(),
+            primary: Some(crate::transport::stream::RateLimitWindow {
+                used_percent: 12.0,
+                window_minutes: Some(300),
+                reset_at: Some(100),
+            }),
+            secondary: None,
+        };
+        let newer = RateLimitSnapshot {
+            limit_id: "codex".into(),
+            primary: Some(crate::transport::stream::RateLimitWindow {
+                used_percent: 98.0,
+                window_minutes: Some(300),
+                reset_at: Some(200),
+            }),
+            secondary: None,
+        };
+        let empty_trailing = RateLimitSnapshot {
+            limit_id: "codex".into(),
+            primary: None,
+            secondary: None,
+        };
+        let windows = windows_from_snapshots(&[older, newer, empty_trailing]);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].percent_used, 98.0);
+        assert_eq!(windows[0].reset_at, Some(200));
     }
 }

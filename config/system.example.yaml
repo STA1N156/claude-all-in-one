@@ -109,9 +109,19 @@ image:
 # Git 用户名换成按号固定的标准人设;平台/Shell/工作目录/日期保持真实。[热调] 各字段可在面板改。
 # 开关某条线路的瞬间,该线路进行中的会话会有一次缓存失效。时区优先取号的 extra.timezone。
 # env_normalize:
-#   providers: ["claude-dario"]   # 可选 kiro / claude-dario / cursor
+#   providers: ["claude-dario"]   # 可选 kiro / claude-dario / cursor / agy
 #   timezone: "Asia/Singapore"     # 应与出口 IP 所在地一致
 #   locale: "en-US"
+
+# Google Antigravity(gw-agy,Gemini 反代通道,可选,全部顶层字段,老镜像安全忽略):
+# 基于常驻官方 `agy acp` 子进程 + 无头 D-Bus Secret Service 钥匙串桩 + 本机回环 MCP 桥 +
+# 挂流续跑(HeldTurns)与上下文增量翻译。
+# agy_binary_path: "/usr/local/bin/agy"   # 空 = 自动探测 AGY_BINARY_PATH / /usr/local/bin/agy / ~/.local/bin/agy
+# agy_extra_models: []                    # [热调] 额外暴露的模型名(默认自动合并内置 3.8 Flash 与账号实时 availableModels)
+# agy_web_search: true                    # [热调] 是否放行 agy 原生 search_web 联网搜索
+# agy_hold_tool_streams: true             # [热调] 工具调用挂流续跑(挂起回环 POST /mcp,下一轮带 tool_result 原地唤醒,零历史重传)
+# agy_tool_guard: ""                      # [热调] 自定义工具引导词覆盖(空 = 内置 DEFAULT_TOOL_GUARD)
+# agy_tool_loop_nudge: ""                 # [热调] 工具回路折叠提醒覆盖(空 = 内置 DEFAULT_TOOL_LOOP_NUDGE)
 
 # Claude OAuth 号(claude-dario)经 dario 直连 Anthropic(可选,只有 dario 通道的 worker 读取)。
 # sidecar_url 指向 dario-supervisor(每号一个原版 dario 进程,见 sidecars/dario-supervisor);

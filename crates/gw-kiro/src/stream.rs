@@ -1,13 +1,13 @@
 //! 上游响应流归一:把两种传输都变成同一种「事件帧」流,供 chat 的 Anthropic 状态机复用。
 //!
 //! - 旧协议(GenerateAssistantResponse):AWS eventstream 二进制帧,原样解码([`aws_events`])。
-//! - `/v1/responses`(Kiro IDE 1.4.121 CreateResponse):OpenAI Responses 形态的 SSE,
+//! - `/v1/responses`(Kiro IDE 1.6.42 CreateResponse):OpenAI Responses 形态的 SSE,
 //!   逐行翻译成旧协议的同名事件([`responses_events`])。
 //!
 //! 翻译表逐条对齐客户端 `GUs`(extension.js@5717439,2026-11-08 解包),客户端自己也是把
 //! SSE 翻成 `assistantResponseEvent` / `reasoningContentEvent` / `toolUseEvent` /
-//! `metadataEvent` / `contextUsageEvent` / `meteringEvent` 再交给旧的处理流程,所以下游
-//! 状态机一行不用改:
+//! `metadataEvent` / `contextUsageEvent` / `meteringEvent` 再交给旧的处理流程；下游复用
+//! 同一状态机，另将 `MAX_TOKENS` 映射为 Anthropic `max_tokens`:
 //!
 //! | SSE | 翻成 |
 //! |---|---|
@@ -31,7 +31,7 @@ use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
 use gw_core::error::{UpstreamError, UpstreamErrorKind};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::parser::decoder::EventStreamDecoder;
 
@@ -48,11 +48,6 @@ pub struct EventFrame {
     error_code: Option<String>,
     payload: Vec<u8>,
 }
-
-/// 新协议里没有对应旧事件的 SSE(created / in_progress / content_part.* 等)统一用这个名字,
-/// 只用来标记「见过上游真实数据」;刻意不沿用原名,免得含 `error` 字样的事件名被状态机
-/// 的「异常事件名兜底」误判成上游异常。
-pub(crate) const PASSTHROUGH_EVENT: &str = "responsesPassthrough";
 
 /// 新协议上游保活(`kiro:keep_alive`)归一后的事件名。chat.rs 见到它只向 worker 报
 /// `StreamItem::UpstreamKeepAlive`(刷新上游空闲计时),不当成内容、也不算「见过上游真实数据」。
@@ -77,6 +72,11 @@ impl EventFrame {
             error_code: None,
             payload: serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_event(name: &str, payload: Value) -> Self {
+        Self::event(name, payload)
     }
 
     pub fn message_type(&self) -> Option<&str> {
@@ -146,7 +146,10 @@ pub fn aws_events(
                     if state.decoder.feed(&bytes).is_err() {
                         state.done = true;
                         return Some((
-                            Err(UpstreamError::new(UpstreamErrorKind::Other, "eventstream 缓冲溢出")),
+                            Err(UpstreamError::new(
+                                UpstreamErrorKind::Other,
+                                "eventstream 缓冲溢出",
+                            )),
                             state,
                         ));
                     }
@@ -195,6 +198,11 @@ impl ResponsesDecoder {
         let mut out = Vec::new();
         while let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') {
             let pos = self.scanned + offset;
+            if pos > MAX_LINE_BYTES {
+                let error =
+                    UpstreamError::new(UpstreamErrorKind::Other, "/v1/responses SSE 单行超过 4MiB");
+                return (out, Some(error));
+            }
             let line: Vec<u8> = self.buffer.drain(..=pos).collect();
             self.scanned = 0;
             if let Err(error) = self.handle_line(&line, &mut out) {
@@ -203,7 +211,8 @@ impl ResponsesDecoder {
         }
         self.scanned = self.buffer.len();
         if self.buffer.len() > MAX_LINE_BYTES {
-            let error = UpstreamError::new(UpstreamErrorKind::Other, "/v1/responses SSE 单行超过 4MiB");
+            let error =
+                UpstreamError::new(UpstreamErrorKind::Other, "/v1/responses SSE 单行超过 4MiB");
             return (out, Some(error));
         }
         (out, None)
@@ -244,28 +253,41 @@ impl ResponsesDecoder {
     fn map_event(&mut self, v: &Value, out: &mut Vec<EventFrame>) -> Result<(), UpstreamError> {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         let delta = v.get("delta").and_then(Value::as_str);
+        crate::upstream_watch::observe_sse(kind, v);
         match kind {
             "kiro:keep_alive" => out.push(EventFrame::event(KEEPALIVE_EVENT, json!({}))),
             "response.output_text.delta" => {
                 if let Some(d) = delta {
-                    out.push(EventFrame::event("assistantResponseEvent", json!({"content": d})));
+                    out.push(EventFrame::event(
+                        "assistantResponseEvent",
+                        json!({"content": d}),
+                    ));
                 }
             }
             "response.reasoning_text.delta" | "response.reasoning.delta" => {
                 if let Some(d) = delta {
-                    out.push(EventFrame::event("reasoningContentEvent", json!({"text": d})));
+                    out.push(EventFrame::event(
+                        "reasoningContentEvent",
+                        json!({"text": d}),
+                    ));
                 }
             }
             "response.refusal.delta" => {
                 if let Some(d) = delta {
                     self.refusal_delta_seen = true;
-                    out.push(EventFrame::event("assistantResponseEvent", json!({"content": d})));
+                    out.push(EventFrame::event(
+                        "assistantResponseEvent",
+                        json!({"content": d}),
+                    ));
                 }
             }
             "response.refusal.done" => {
                 if !self.refusal_delta_seen {
                     if let Some(text) = v.get("refusal").and_then(Value::as_str) {
-                        out.push(EventFrame::event("assistantResponseEvent", json!({"content": text})));
+                        out.push(EventFrame::event(
+                            "assistantResponseEvent",
+                            json!({"content": text}),
+                        ));
                     }
                 }
             }
@@ -279,7 +301,7 @@ impl ResponsesDecoder {
                     json!({
                         "toolUseId": id,
                         "name": item.get("name").and_then(Value::as_str).unwrap_or(""),
-                        "input": "",
+                        "input": item.get("arguments").and_then(Value::as_str).unwrap_or(""),
                         "stop": false,
                     }),
                 ));
@@ -296,17 +318,11 @@ impl ResponsesDecoder {
             "response.function_call_arguments.done" => {
                 if let Some(id) = self.current_call.take() {
                     if self.open_calls.remove(&id) {
-                        // 客户端在这里只发 stop;若一个增量都没收到,它会发出空参数的调用。
-                        // 我们多做一步:用本事件自带的完整 arguments 补上(只影响下行,不改上游报文)。
-                        if !self.calls_with_delta.remove(&id) {
-                            if let Some(args) = v.get("arguments").and_then(Value::as_str).filter(|a| !a.is_empty()) {
-                                out.push(EventFrame::event(
-                                    "toolUseEvent",
-                                    json!({"toolUseId": id, "input": args, "stop": false}),
-                                ));
-                            }
-                        }
-                        out.push(EventFrame::event("toolUseEvent", json!({"toolUseId": id, "stop": true})));
+                        self.calls_with_delta.remove(&id);
+                        out.push(EventFrame::event(
+                            "toolUseEvent",
+                            json!({"toolUseId": id, "stop": true}),
+                        ));
                     }
                 }
             }
@@ -336,14 +352,12 @@ impl ResponsesDecoder {
             }
             "response.completed" | "response.incomplete" => self.terminal(kind, v, out),
             "error" | "response.failed" => {
-                // 客户端只读 `error` / `response.error`;标准 Responses 的 `error` 事件把 code/message
-                // 放在顶层,找不到嵌套对象时用整个事件兜底,免得额度/封号码丢失后被当成普通 5xx 换号扩散。
-                let nested = if kind == "error" {
+                // 客户端只读 `error` / `response.error`，不把整个事件当错误对象兜底。
+                let error = if kind == "error" {
                     v.get("error")
                 } else {
                     v.pointer("/response/error")
                 };
-                let error = nested.filter(|e| e.is_object()).or(Some(v));
                 self.open_calls.clear();
                 self.held_stops.clear();
                 self.current_call = None;
@@ -351,7 +365,7 @@ impl ResponsesDecoder {
                     error.unwrap_or(&Value::Null),
                 ));
             }
-            _ => out.push(EventFrame::event(PASSTHROUGH_EVENT, json!({"type": kind}))),
+            _ => {}
         }
         Ok(())
     }
@@ -370,7 +384,10 @@ impl ResponsesDecoder {
             let mut seen = HashSet::new();
             for id in held.into_iter().chain(open) {
                 if seen.insert(id.clone()) {
-                    out.push(EventFrame::event("toolUseEvent", json!({"toolUseId": id, "stop": true})));
+                    out.push(EventFrame::event(
+                        "toolUseEvent",
+                        json!({"toolUseId": id, "stop": true}),
+                    ));
                 }
             }
         }
@@ -378,14 +395,7 @@ impl ResponsesDecoder {
             .pointer("/incomplete_details/reason")
             .and_then(Value::as_str);
         let stop_reason = match (incomplete, reason) {
-            (true, Some("max_output_tokens")) => {
-                // 旧协议的「到输出上限」是 ContentLengthExceededException,状态机据此收成 max_tokens。
-                out.push(EventFrame::exception(
-                    "ContentLengthExceededException",
-                    json!({"message": "max_output_tokens"}),
-                ));
-                "MAX_TOKENS"
-            }
+            (true, Some("max_output_tokens")) => "MAX_TOKENS",
             (true, Some("content_filter")) => "CONTENT_FILTERED",
             (true, Some("compaction_required_for_model_handoff")) => {
                 "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF"
@@ -396,25 +406,36 @@ impl ResponsesDecoder {
             }
             (false, _) => "END_TURN",
         };
-        out.push(EventFrame::event("metadataEvent", json!({"stopReason": stop_reason})));
+        out.push(EventFrame::event(
+            "metadataEvent",
+            json!({"stopReason": stop_reason}),
+        ));
         let usage = response.get("usage");
         if let Some(pct) = usage
             .and_then(|u| u.get("kiro:context_usage_percentage"))
             .and_then(Value::as_f64)
             .filter(|p| p.is_finite())
         {
-            out.push(EventFrame::event("contextUsageEvent", json!({"contextUsagePercentage": pct})));
+            out.push(EventFrame::event(
+                "contextUsageEvent",
+                json!({"contextUsagePercentage": pct}),
+            ));
         }
         if let Some(credits) = usage.and_then(|u| u.get("kiro:credits")) {
-            if let Some(value) = credits.get("value").and_then(Value::as_f64).filter(|x| x.is_finite()) {
-                out.push(EventFrame::event(
-                    "meteringEvent",
-                    json!({
-                        "usage": value,
-                        "unit": credits.get("unit"),
-                        "unitPlural": credits.get("unit_plural"),
-                    }),
-                ));
+            if let Some(value) = credits
+                .get("value")
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite())
+            {
+                let mut metering = serde_json::Map::new();
+                metering.insert("usage".into(), json!(value));
+                if let Some(unit) = credits.get("unit").and_then(Value::as_str) {
+                    metering.insert("unit".into(), json!(unit));
+                }
+                if let Some(unit_plural) = credits.get("unit_plural").and_then(Value::as_str) {
+                    metering.insert("unitPlural".into(), json!(unit_plural));
+                }
+                out.push(EventFrame::event("meteringEvent", Value::Object(metering)));
             }
         }
     }
@@ -450,7 +471,9 @@ fn reasoning_envelope(item: &Value) -> Option<EventFrame> {
     let signature = envelope
         .pointer("/reasoningText/signature")
         .and_then(Value::as_str)?;
-    envelope.pointer("/reasoningText/text").and_then(Value::as_str)?;
+    envelope
+        .pointer("/reasoningText/text")
+        .and_then(Value::as_str)?;
     Some(EventFrame::event(
         "reasoningContentEvent",
         json!({"text": "", "signature": signature}),
@@ -516,6 +539,9 @@ pub fn responses_events(
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -524,7 +550,9 @@ mod tests {
             .into_iter()
             .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
             .collect();
-        responses_events(futures::stream::iter(chunks)).collect().await
+        responses_events(futures::stream::iter(chunks))
+            .collect()
+            .await
     }
 
     fn ok(items: Vec<Result<EventFrame, UpstreamError>>) -> Vec<EventFrame> {
@@ -562,13 +590,24 @@ mod tests {
         let text: String = frames
             .iter()
             .filter(|f| f.event_type() == Some("assistantResponseEvent"))
-            .map(|f| f.payload_as_json::<Value>().unwrap()["content"].as_str().unwrap().to_string())
+            .map(|f| {
+                f.payload_as_json::<Value>().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_eq!(text, "KIRO_你好");
         let n = names(&frames);
         let tail = &n[n.len() - 3..];
-        assert_eq!(tail, ["metadataEvent", "contextUsageEvent", "meteringEvent"]);
-        assert!(!n.contains(&"response.output_item.added"), "非工具事件不得沿用原名: {n:?}");
+        assert_eq!(
+            tail,
+            ["metadataEvent", "contextUsageEvent", "meteringEvent"]
+        );
+        assert!(
+            !n.contains(&"responsesPassthrough"),
+            "未识别标准外壳事件应忽略: {n:?}"
+        );
         let meter = frames.last().unwrap().payload_as_json::<Value>().unwrap();
         assert_eq!(meter["usage"], 0.322349);
         let meta = frames[frames.len() - 3].payload_as_json::<Value>().unwrap();
@@ -589,7 +628,11 @@ mod tests {
             .filter(|f| f.event_type() == Some("toolUseEvent"))
             .map(|f| f.payload_as_json().unwrap())
             .collect();
-        assert_eq!(tools.len(), 4, "开始 + 两段增量 + completed 时的 stop(不用完整参数重放)");
+        assert_eq!(
+            tools.len(),
+            4,
+            "开始 + 两段增量 + completed 时的 stop(不用完整参数重放)"
+        );
         assert_eq!(tools[0]["name"], "read_file");
         assert_eq!(tools[1]["input"], "{\"p\":");
         assert_eq!(tools[3], json!({"toolUseId":"c1","stop":true}));
@@ -619,9 +662,23 @@ mod tests {
             b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"a\\\"\"}\n\n",
             b"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
         ]).await);
-        assert!(!frames.iter().any(|f| f.event_type() == Some("toolUseEvent")
-            && f.payload_as_json::<Value>().unwrap()["stop"] == true));
-        assert!(frames.iter().any(|f| f.exception_type() == Some("ContentLengthExceededException")));
+        assert!(
+            !frames.iter().any(|f| f.event_type() == Some("toolUseEvent")
+                && f.payload_as_json::<Value>().unwrap()["stop"] == true)
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.exception_type() == Some("ContentLengthExceededException"))
+        );
+        let max = frames
+            .iter()
+            .find(|f| f.event_type() == Some("metadataEvent"))
+            .unwrap();
+        assert_eq!(
+            max.payload_as_json::<Value>().unwrap()["stopReason"],
+            "MAX_TOKENS"
+        );
         let filtered = ok(collect(vec![
             b"data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
         ]).await);
@@ -659,12 +716,19 @@ mod tests {
         let with_delta = ok(collect(vec![
             b"data: {\"type\":\"response.refusal.delta\",\"delta\":\"no\"}\n\n",
             b"data: {\"type\":\"response.refusal.done\",\"refusal\":\"no\"}\n\n",
-        ]).await);
+        ])
+        .await);
         assert_eq!(
-            with_delta.iter().filter(|f| f.event_type() == Some("assistantResponseEvent")).count(),
+            with_delta
+                .iter()
+                .filter(|f| f.event_type() == Some("assistantResponseEvent"))
+                .count(),
             1
         );
-        let only_done = ok(collect(vec![b"data: {\"type\":\"response.refusal.done\",\"refusal\":\"no\"}\n\n"]).await);
+        let only_done = ok(collect(vec![
+            b"data: {\"type\":\"response.refusal.done\",\"refusal\":\"no\"}\n\n",
+        ])
+        .await);
         assert_eq!(only_done.len(), 1);
     }
 
@@ -678,16 +742,22 @@ mod tests {
         .await;
         assert_eq!(items.len(), 2);
         assert!(items[0].is_ok());
-        assert_eq!(items[1].as_ref().unwrap_err().kind, UpstreamErrorKind::RateLimited);
+        assert_eq!(
+            items[1].as_ref().unwrap_err().kind,
+            UpstreamErrorKind::RateLimited
+        );
         let failed = collect(vec![
             b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"insufficient_quota\",\"code\":\"credit_balance_exhausted\"}}}\n\n",
         ])
         .await;
-        assert_eq!(failed[0].as_ref().unwrap_err().kind, UpstreamErrorKind::QuotaExhausted);
+        assert_eq!(
+            failed[0].as_ref().unwrap_err().kind,
+            UpstreamErrorKind::QuotaExhausted
+        );
     }
 
     #[tokio::test]
-    async fn arguments_done_without_deltas_carries_full_arguments() {
+    async fn arguments_done只发stop不补全量arguments() {
         let frames = ok(collect(vec![
             b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"read\"}}\n\n",
             b"data: {\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\n",
@@ -699,30 +769,47 @@ mod tests {
             .filter(|f| f.event_type() == Some("toolUseEvent"))
             .map(|f| f.payload_as_json().unwrap())
             .collect();
-        assert_eq!(tools.len(), 3, "{tools:?}");
-        assert_eq!(tools[1]["input"], "{\"path\":\"a.rs\"}");
-        assert_eq!(tools[2]["stop"], true);
+        assert_eq!(tools.len(), 2, "{tools:?}");
+        assert_eq!(tools[1], json!({"toolUseId":"c9","stop":true}));
+        assert!(tools.iter().all(|tool| {
+            tool.get("input")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        }));
     }
 
     #[tokio::test]
-    async fn top_level_error_fields_are_classified() {
+    async fn error缺nested对象时不拿整个事件兜底() {
         let items = collect(vec![b"data: {\"type\":\"error\",\"code\":\"credit_balance_exhausted\",\"message\":\"empty\"}\n\n"]).await;
-        assert_eq!(items[0].as_ref().unwrap_err().kind, UpstreamErrorKind::QuotaExhausted);
+        let error = items[0].as_ref().unwrap_err();
+        assert_ne!(error.kind, UpstreamErrorKind::QuotaExhausted);
+        assert!(!error.message.contains("credit_balance_exhausted"));
     }
 
     #[tokio::test]
     async fn long_line_split_into_many_chunks_is_reassembled() {
         let text = "x".repeat(200_000);
-        let raw = format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n");
+        let raw =
+            format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n");
         let chunks: Vec<&[u8]> = raw.as_bytes().chunks(1000).collect();
         let frames = ok(collect(chunks).await);
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].payload_as_json::<Value>().unwrap()["content"].as_str().unwrap().len(), 200_000);
+        assert_eq!(
+            frames[0].payload_as_json::<Value>().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            200_000
+        );
     }
 
     #[tokio::test]
     async fn trailing_line_without_newline_is_still_parsed() {
-        let frames = ok(collect(vec![b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"z\"}"]).await);
+        let frames = ok(collect(vec![
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"z\"}",
+        ])
+        .await);
         assert_eq!(names(&frames), ["assistantResponseEvent"]);
     }
 }

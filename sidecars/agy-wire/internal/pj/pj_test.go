@@ -5,8 +5,18 @@ import "testing"
 func TestNestedCommas(t *testing.T) {
 	var w Buf
 	w.ObjStart().Key("a").Str("x").Key("b").ArrStart().Int32(1).ObjStart().Key("c").Int64(2).ObjEnd().ArrEnd().Key("d").ObjStart().ObjEnd().ObjEnd()
-	if got := w.String(); got != `{"a":"x","b":[1,{"c":"2"}],"d":{}}` {
+	if got := w.String(); got != `{"a":"x", "b":[1, {"c":"2"}], "d":{}}` {
 		t.Fatal(got)
+	}
+}
+
+// agy 1.5.23 的 protojson:逗号后一个空格、冒号后无空格;Raw 资产里字符串内的逗号、转义引号不受影响。
+func TestRawSpacesCommasOutsideStrings(t *testing.T) {
+	var w Buf
+	w.ObjStart().Key("t").Raw([]byte(`{"a":"x,y","b":["q\",z",1],"c":{"d":"\\","e":2}}`)).Key("n").Int32(3).ObjEnd()
+	want := `{"t":{"a":"x,y", "b":["q\",z", 1], "c":{"d":"\\", "e":2}}, "n":3}`
+	if got := w.String(); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
 

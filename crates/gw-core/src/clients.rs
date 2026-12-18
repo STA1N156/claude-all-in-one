@@ -19,12 +19,17 @@
 //! [`CHAIN`] 从头往后问,第一个认出来的算数;都认不出来是 [`ClientKind::Fallback`]。
 //! 顺序有讲究:特征最明确的在前。
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
 
 /// Claude Code CLI 的身份行(system 里单独成行)。
-pub const CLAUDE_CODE_CLI_IDENTITY_LINE: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+pub const CLAUDE_CODE_CLI_IDENTITY_LINE: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
 /// Claude Agent SDK 的身份行。
-pub const CLAUDE_AGENT_SDK_IDENTITY_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+pub const CLAUDE_AGENT_SDK_IDENTITY_LINE: &str =
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
 /// CC 每个请求 system 第一行带的计费头(只看开头这么多字节)。
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
@@ -33,15 +38,22 @@ const BILLING_HEADER_SCAN_BYTES: usize = 512;
 const SYSTEM_SCAN_BYTES: usize = 512;
 
 /// Grok Build 主 agent 与子 agent 都带的工具(子 agent 没有 spawn_subagent),命中两个以上即认。
-const GROK_SIGNATURE_TOOLS: [&str; 3] =
-    ["spawn_subagent", "get_command_or_subagent_output", "kill_command_or_subagent"];
+const GROK_SIGNATURE_TOOLS: [&str; 3] = [
+    "spawn_subagent",
+    "get_command_or_subagent_output",
+    "kill_command_or_subagent",
+];
 const GROK_SIGNATURE_TOOLS_MIN: usize = 2;
 
 /// 10-29 线上见到的 OpenCode 开头(「You are OpenCode, …」两种 + 「running in OpenCode」一种)。
-const OPENCODE_PREFIXES: [&str; 2] = ["You are OpenCode", "You are an AI agent running in OpenCode"];
+const OPENCODE_PREFIXES: [&str; 2] = [
+    "You are OpenCode",
+    "You are an AI agent running in OpenCode",
+];
 const DEEPSEEK_HARNESS_PREFIX: &str = "You are an AI agent powered by DeepSeek Harness";
 /// VS Code Copilot Chat(agent 模式),10-30 线上 11/11 条一致。
-const COPILOT_PREFIX: &str = "You are an expert AI programming assistant, working with a user in the VS Code editor";
+const COPILOT_PREFIX: &str =
+    "You are an expert AI programming assistant, working with a user in the VS Code editor";
 
 /// 认出来的客户端。日志 / 统计用它分口径。会继续加新客户端,外部别穷举匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,14 +119,26 @@ impl<'a> ClientSignals<'a> {
         let tool_names = body
             .get("tools")
             .and_then(Value::as_array)
-            .map(|ts| ts.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect())
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str))
+                    .collect()
+            })
             .unwrap_or_default();
         let developer_before_first_assistant = body
             .get("messages")
             .and_then(Value::as_array)
-            .map(|ms| ms.iter().take_while(|m| role_of(m) != "assistant").any(|m| role_of(m) == "developer"))
+            .map(|ms| {
+                ms.iter()
+                    .take_while(|m| role_of(m) != "assistant")
+                    .any(|m| role_of(m) == "developer")
+            })
             .unwrap_or(false);
-        Self { system_text, tool_names, developer_before_first_assistant }
+        Self {
+            system_text,
+            tool_names,
+            developer_before_first_assistant,
+        }
     }
 }
 
@@ -135,14 +159,77 @@ static CHAIN: &[(ClientKind, Recognizer)] = &[
 ];
 
 pub fn recognize(s: &ClientSignals) -> ClientKind {
-    CHAIN.iter().find(|(_, is)| is(s)).map(|(kind, _)| *kind).unwrap_or(ClientKind::Fallback)
+    CHAIN
+        .iter()
+        .find(|(_, is)| is(s))
+        .map(|(kind, _)| *kind)
+        .unwrap_or(ClientKind::Fallback)
+}
+
+/// 原始 UA 的 Desktop 第三方网关标记；与 Dario 一样排除单词和连字符前后缀。
+pub fn is_desktop_gateway_user_agent(user_agent: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9_-])claude-desktop-3p(?:$|[^A-Za-z0-9_-])").expect("re")
+    });
+    RE.is_match(user_agent)
+}
+
+/// 只认原始 system 第一块里的 billing entrypoint，不扫描用户提示或后续块。
+pub fn is_desktop_gateway_body(body: &Value) -> bool {
+    let Some(first) = body.get("system").and_then(Value::as_array).and_then(|blocks| blocks.first()) else {
+        return false;
+    };
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"cc_entrypoint=claude-desktop-3p(?:$|[^A-Za-z0-9_-])").expect("re")
+    });
+    first.get("text").and_then(Value::as_str)
+        .is_some_and(|text| text.contains(BILLING_HEADER) && RE.is_match(text))
+}
+
+/// 账号 extra 里的应急开关:客户端系统提示怎么处理(管理接口 PATCH 账号 extra,30 秒热同步,不用重启)。
+/// 值为 `keep` 时一律保留(回到 12-11 之前的行为);缺省或其它值 = [`ClientSystemPolicy::DropUnknown`]。
+pub const CLIENT_SYSTEM_POLICY_KEY: &str = "client_system_policy";
+
+/// 客户端系统提示的去留(2026-12-11 用户定)。
+///
+/// 网关从不把客户端系统提示放在上游的系统提示位置:agy 包成 `<client_system_instructions>` 放进第一条
+/// 用户输入,Kiro 折成历史最前面的一对 user/assistant。这里决定的是**放不放进去**:认得出的客户端
+/// (识别链里的几家)保留,认不出的一律丢弃。认不出的客户端各写各的系统提示,有的每轮在末尾追加状态块,
+/// 发到上游既是一眼能认出的反代特征,又让第一条输入每轮都变、缓存全丢(12-11 agy 线上 45 次整段重建)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientSystemPolicy {
+    /// 认得出的客户端保留,认不出的([`ClientKind::Fallback`])丢弃。
+    #[default]
+    DropUnknown,
+    /// 一律保留(应急回退)。
+    KeepAll,
+}
+
+impl ClientSystemPolicy {
+    /// 按账号 extra 的 [`CLIENT_SYSTEM_POLICY_KEY`] 取值。
+    pub fn from_extra(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("keep") => ClientSystemPolicy::KeepAll,
+            _ => ClientSystemPolicy::DropUnknown,
+        }
+    }
+
+    pub fn for_account(account: &crate::Account) -> Self {
+        Self::from_extra(account.extra_str(CLIENT_SYSTEM_POLICY_KEY))
+    }
+
+    /// 这家客户端的系统提示要不要发给上游。
+    pub fn keeps(self, kind: ClientKind) -> bool {
+        self == ClientSystemPolicy::KeepAll || kind != ClientKind::Fallback
+    }
 }
 
 fn is_claude_code(s: &ClientSignals) -> bool {
     safe_prefix(&s.system_text, BILLING_HEADER_SCAN_BYTES).contains(BILLING_HEADER)
-        || s.system_text.lines().map(str::trim_start).any(|l| {
-            l == CLAUDE_CODE_CLI_IDENTITY_LINE || l == CLAUDE_AGENT_SDK_IDENTITY_LINE
-        })
+        || s.system_text
+            .lines()
+            .map(str::trim_start)
+            .any(|l| l == CLAUDE_CODE_CLI_IDENTITY_LINE || l == CLAUDE_AGENT_SDK_IDENTITY_LINE)
 }
 
 /// 无 top-level system,且第一条 assistant 之前有 developer。
@@ -152,7 +239,10 @@ fn is_developer_role(s: &ClientSignals) -> bool {
 
 fn is_grok_build(s: &ClientSignals) -> bool {
     // 按不同的工具名计数:同一个工具重复定义两次不能算命中两个。
-    let hits = GROK_SIGNATURE_TOOLS.iter().filter(|sig| s.tool_names.iter().any(|n| n == *sig)).count();
+    let hits = GROK_SIGNATURE_TOOLS
+        .iter()
+        .filter(|sig| s.tool_names.iter().any(|n| n == *sig))
+        .count();
     if hits >= GROK_SIGNATURE_TOOLS_MIN {
         return true;
     }
@@ -166,7 +256,9 @@ fn is_opencode(s: &ClientSignals) -> bool {
 }
 
 fn is_deepseek_harness(s: &ClientSignals) -> bool {
-    s.system_text.trim_start().starts_with(DEEPSEEK_HARNESS_PREFIX)
+    s.system_text
+        .trim_start()
+        .starts_with(DEEPSEEK_HARNESS_PREFIX)
 }
 
 fn is_copilot(s: &ClientSignals) -> bool {
@@ -205,6 +297,41 @@ mod tests {
     }
 
     #[test]
+    fn desktop_gateway_user_agent_uses_word_boundaries() {
+        for ua in ["claude-desktop-3p", "claude-desktop-3p/1.0", "Mozilla/5.0 (claude-desktop-3p)"] {
+            assert!(is_desktop_gateway_user_agent(ua), "{ua}");
+        }
+        for ua in ["", "desktop", "claude-desktop/1.0", "claude-cli/2.1.318 (external, cli)",
+            "anthropic-sdk-typescript/0.69.0", "opencode/2.2.6", "notclaude-desktop-3p",
+            "claude-desktop-3pro", "_claude-desktop-3p", "claude-desktop-3p_suffix",
+            "not-claude-desktop-3p", "claude-desktop-3p-extra", "CLAUDE-DESKTOP-3P"] {
+            assert!(!is_desktop_gateway_user_agent(ua), "{ua}");
+        }
+    }
+
+    #[test]
+    fn desktop_gateway_body_requires_first_text_billing_entrypoint() {
+        let billing = "x-anthropic-billing-header: cc_version=2.1.318; cc_entrypoint=claude-desktop-3p;";
+        assert!(is_desktop_gateway_body(&json!({"system": [{"type": "text", "text": billing}]})));
+        assert!(is_desktop_gateway_body(&json!({"system": [{"type": "text",
+            "text": "x-anthropic-billing-header: cc_entrypoint=claude-desktop-3p"}]})));
+        assert!(is_desktop_gateway_body(&json!({"system": [{"text": format!("prefix {billing}")}]})));
+        for body in [
+            json!({}), json!({"system": []}), json!({"system": billing}),
+            json!({"system": [{"type": "image"}]}),
+            json!({"system": [{"type": "text", "text": "Ordinary prompt"}, {"type": "text", "text": billing}]}),
+            json!({"system": [{"type": "text", "text": billing.replace("claude-desktop-3p", "cli")}]}),
+            json!({"system": [{"type": "text", "text": billing.replace("claude-desktop-3p", "sdk-cli")}]}),
+            json!({"system": [{"type": "text", "text": billing.replace("claude-desktop-3p", "claude-desktop-3pro")}]}),
+            json!({"system": [{"text": billing.replace("claude-desktop-3p", "claude-desktop-3p-extra")}]}),
+            json!({"system": [{"text": billing.replace("claude-desktop-3p", "claude-desktop-3p_suffix")}]}),
+            json!({"system": [{"type": "text", "text": "cc_entrypoint=claude-desktop-3p"}]}),
+        ] {
+            assert!(!is_desktop_gateway_body(&body), "{body}");
+        }
+    }
+
+    #[test]
     fn claude_code_by_billing_header_or_identity_line() {
         let billing = json!({"system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1;"},
                                         {"type": "text", "text": "随便什么"}], "messages": []});
@@ -223,8 +350,13 @@ mod tests {
         assert_eq!(kind(pi), ClientKind::DeveloperRole);
         let late = json!({"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
                                         {"role": "developer", "content": "插话"}]});
-        assert_eq!(kind(late), ClientKind::Fallback, "assistant 之后的 developer 不是系统提示");
-        let with_sys = json!({"system": "有 system", "messages": [{"role": "developer", "content": "x"}]});
+        assert_eq!(
+            kind(late),
+            ClientKind::Fallback,
+            "assistant 之后的 developer 不是系统提示"
+        );
+        let with_sys =
+            json!({"system": "有 system", "messages": [{"role": "developer", "content": "x"}]});
         assert_eq!(kind(with_sys), ClientKind::Fallback);
     }
 
@@ -236,24 +368,54 @@ mod tests {
         // 同一个特征工具定义两次只算一个。
         let dup = json!({"tools": [{"name": "spawn_subagent"}, {"name": "spawn_subagent"}], "messages": []});
         assert_eq!(kind(dup), ClientKind::Fallback);
-        assert_eq!(kind(json!({"system": "You are Grok released by xAI", "messages": []})), ClientKind::GrokBuild);
-        assert_eq!(kind(json!({"system": "You are Grokking the code", "messages": []})), ClientKind::Fallback);
+        assert_eq!(
+            kind(json!({"system": "You are Grok released by xAI", "messages": []})),
+            ClientKind::GrokBuild
+        );
+        assert_eq!(
+            kind(json!({"system": "You are Grokking the code", "messages": []})),
+            ClientKind::Fallback
+        );
     }
 
     #[test]
     fn opencode_deepseek_copilot_by_system_prefix() {
-        assert_eq!(kind(json!({"system": "You are OpenCode, the best", "messages": []})), ClientKind::OpenCode);
         assert_eq!(
-            kind(json!({"system": [{"type": "text", "text": "You are an AI agent running in OpenCode."}], "messages": []})),
+            kind(json!({"system": "You are OpenCode, the best", "messages": []})),
             ClientKind::OpenCode
         );
         assert_eq!(
-            kind(json!({"system": "You are an AI agent powered by DeepSeek Harness.", "messages": []})),
+            kind(
+                json!({"system": [{"type": "text", "text": "You are an AI agent running in OpenCode."}], "messages": []})
+            ),
+            ClientKind::OpenCode
+        );
+        assert_eq!(
+            kind(
+                json!({"system": "You are an AI agent powered by DeepSeek Harness.", "messages": []})
+            ),
             ClientKind::DeepSeekHarness
         );
         let copilot = "You are an expert AI programming assistant, working with a user in the VS Code editor.\nWhen asked for your name, you must respond with \"GitHub Copilot\".";
-        assert_eq!(kind(json!({"system": [{"type": "text", "text": copilot}], "messages": []})), ClientKind::Copilot);
-        assert_eq!(kind(json!({"system": "You are a helpful assistant.", "messages": []})), ClientKind::Fallback);
+        assert_eq!(
+            kind(json!({"system": [{"type": "text", "text": copilot}], "messages": []})),
+            ClientKind::Copilot
+        );
+        assert_eq!(
+            kind(json!({"system": "You are a helpful assistant.", "messages": []})),
+            ClientKind::Fallback
+        );
+    }
+
+    #[test]
+    fn chatbox_signals_remain_fallback_in_common_chain() {
+        for body in [
+            json!({"system":"You are Chatbox agent, running inside the Chatbox client.","messages":[]}),
+            json!({"system":"out-of-band runtime metadata from Chatbox","messages":[]}),
+            json!({"tools":[{"name":"knowledge_base"},{"name":"parse_link"}],"messages":[]}),
+        ] {
+            assert_eq!(kind(body), ClientKind::Fallback);
+        }
     }
 
     #[test]
@@ -269,5 +431,43 @@ mod tests {
         let s = "中文字符串";
         assert_eq!(safe_prefix(s, 4), "中");
         assert_eq!(safe_prefix(s, 100), s);
+    }
+
+    #[test]
+    fn client_system_policy_drops_only_unknown_clients_by_default() {
+        let p = ClientSystemPolicy::default();
+        assert_eq!(p, ClientSystemPolicy::DropUnknown);
+        for k in [
+            ClientKind::ClaudeCode,
+            ClientKind::DeveloperRole,
+            ClientKind::GrokBuild,
+            ClientKind::OpenCode,
+            ClientKind::DeepSeekHarness,
+            ClientKind::Copilot,
+        ] {
+            assert!(p.keeps(k), "认得出的 {k:?} 要保留");
+        }
+        assert!(!p.keeps(ClientKind::Fallback), "认不出的要丢");
+        assert!(ClientSystemPolicy::KeepAll.keeps(ClientKind::Fallback));
+    }
+
+    #[test]
+    fn client_system_policy_from_account_extra() {
+        assert_eq!(
+            ClientSystemPolicy::from_extra(None),
+            ClientSystemPolicy::DropUnknown
+        );
+        assert_eq!(
+            ClientSystemPolicy::from_extra(Some(" Keep ")),
+            ClientSystemPolicy::KeepAll
+        );
+        assert_eq!(
+            ClientSystemPolicy::from_extra(Some("drop")),
+            ClientSystemPolicy::DropUnknown
+        );
+        assert_eq!(
+            ClientSystemPolicy::from_extra(Some("")),
+            ClientSystemPolicy::DropUnknown
+        );
     }
 }

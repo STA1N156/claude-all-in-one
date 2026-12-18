@@ -41,18 +41,31 @@ export const queryKeys = {
   poolBreaker: {
     /** 号池熔断域根 key;恢复后整域 invalidate。 */
     root: ['pool-breaker'] as const,
-    status: () => ['pool-breaker', 'status'] as const,
+    status: (scope = 'default') => ['pool-breaker', 'status', scope] as const,
+  },
+  nodes: {
+    /** 子机域根 key;吊销/排空后整域 invalidate。 */
+    root: ['nodes'] as const,
+    list: () => ['nodes', 'list'] as const,
   },
   logs: {
     /** 请求日志域根 key。 */
     root: ['logs'] as const,
     list: (filter: LogsFilter, page: number) => ['logs', 'list', filter, page] as const,
     detail: (id: number) => ['logs', 'detail', id] as const,
+    payload: (id: number, kind: string) => ['logs', 'payload', id, kind] as const,
+    blob: (id: number, hash: string) => ['logs', 'blob', id, hash] as const,
   },
   refusals: {
     /** 拦截审核域根 key;下结论/保留/禁用 key 后整域 invalidate。 */
     root: ['refusals'] as const,
     list: (filter: RefusalsFilter, page: number) => ['refusals', 'list', filter, page] as const,
     detail: (name: string) => ['refusals', 'detail', name] as const,
+  },
+  egressPool: {
+    /** 外部代理池 (gw-egress) 控制面域根 key。 */
+    root: ['egress-pool'] as const,
+    status: () => ['egress-pool', 'status'] as const,
+    proxies: () => ['egress-pool', 'proxies'] as const,
   },
 } as const

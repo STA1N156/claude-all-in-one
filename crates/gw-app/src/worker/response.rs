@@ -11,7 +11,7 @@ pub(super) async fn finish_web_search_response(
     st: Arc<WorkerState>,
     lease: scheduler::AccountLease,
     first_stream: gw_core::provider::ChatStream,
-    req: &ChatRequest,
+    req: ChatRequest,
     client_key: &str,
     ctx: CallCtx,
     spec: crate::websearch::WebSearchSpec,
@@ -22,24 +22,79 @@ pub(super) async fn finish_web_search_response(
 ) -> axum::response::Response {
     let account = ctx.account.clone();
     let account_id = account.account_id.clone();
-    // 定频准入回调:web search 的每一次续轮上游调用都要过该号的有效 RPM 闸
-    // (含暖机),达限即停发、优雅降级收尾。
+    let suspend_gen = lease.suspend_gen;
+    let cred_gen = lease.credential_gen;
+    let at_gen = lease.at_gen;
+    // 定频与租约有效准入回调(P2-M4):web search 的每一次续轮上游调用必须先校验原 lease
+    // 仍有效（未停用/未关通道/根凭据与代理未轮换）且嵌入式 3P 未热关，再过有效 RPM/节奏闸；
+    // 任一不满足即停发、优雅降级收尾。
     let st_for_rpm = st.clone();
     let acct_for_rpm = account_id.clone();
-    let on_call = move || st_for_rpm.scheduler.note_upstream_call(&acct_for_rpm, view.as_ref());
-    match crate::websearch::run_loop(
+    let on_call = move || {
+        st_for_rpm.scheduler.is_lease_still_valid(&acct_for_rpm, cred_gen)
+            && !is_embedded_tp_disabled_by_policy(&st_for_rpm, None)
+            && st_for_rpm.scheduler.note_upstream_call(&acct_for_rpm, view.as_ref())
+    };
+    let st_for_err = st.clone();
+    let acct_for_err = ctx.account.clone();
+    // P2-M6：记录 round > 1 是否发生过严重上游故障，供合成降级响应收尾时抑制
+    // report_success_observed（避免刚记下的 guard_blocked/冷却被合成 200 瞬间擦除）。
+    let had_round_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let had_round_error_cb = had_round_error.clone();
+    let on_round_error = move |e: &UpstreamError| {
+        had_round_error_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        // P2-M5：round > 1 续轮未走过同号 AT 刷新流程；对可刷新账号的裸 TokenInvalid
+        // 不得直接按 RT 失效永久禁用，仅记告警并优雅降级（保留无 refresh 能力的 API Key 语义）。
+        let unrefreshed_token_invalid = e.kind == UpstreamErrorKind::TokenInvalid
+            && e.account_issue.is_none()
+            && !st_for_err.provider.refresh_exempt(&acct_for_err);
+        if unrefreshed_token_invalid {
+            tracing::warn!(
+                account = %acct_for_err.account_id,
+                "web search 续轮遇未刷新 TokenInvalid，降级收尾且不永久禁用账号: {e}"
+            );
+            return;
+        }
+        if should_report_inference_failure(st_for_err.provider.as_ref(), &acct_for_err, e) {
+            st_for_err.scheduler.report_upstream_failure_for_gens(
+                &acct_for_err.account_id,
+                e,
+                suspend_gen,
+                cred_gen,
+                at_gen,
+            );
+        }
+        if e.kind == UpstreamErrorKind::GuardBlocked {
+            record_guard_blocked(&st_for_err, &acct_for_err.account_id, e);
+        }
+    };
+    match crate::websearch::run_loop_with_round_error(
         st.provider.clone(),
         &ctx,
-        req,
+        &req,
         spec,
         first_stream,
         &on_call,
+        Some(&on_round_error),
     )
     .await
     {
         Ok((events, usage)) => {
             let synth = crate::websearch::synth_stream(events, usage);
-            finish_response(st, lease, synth, req, client_key, ctx, started_at, wire).await
+            let suppress_success_report =
+                had_round_error.load(std::sync::atomic::Ordering::Relaxed);
+            finish_response_with_options(
+                st,
+                lease,
+                synth,
+                req,
+                client_key,
+                ctx,
+                started_at,
+                wire,
+                suppress_success_report,
+            )
+            .await
         }
         Err(e) => {
             tracing::warn!(account = %account_id, kind = ?e.kind, "web search 回环失败: {e}");
@@ -47,7 +102,7 @@ pub(super) async fn finish_web_search_response(
             // + 释放 lease + 对外错误响应(2026-08-24 codex 审查 major#3)。
             // websearch 的零产出**已烧过上游搜索回环**,按失败上报(report=true)——
             // 与普通流的零事件窥探分支(report=false)不同是有意的:那条没烧上游。
-            fail_pre_first_byte(&st, lease, req, client_key, &account, started_at, wire, &e, None, true)
+            fail_pre_first_byte(&st, lease, &req, client_key, &account, started_at, wire, &e, None, true)
         }
     }
 }
@@ -70,7 +125,7 @@ pub(super) async fn retry_on_fresh_conn(
         return None;
     }
     tracing::warn!(account = %account_id, kind = ?e.kind, "连接卡死,同号新连接透明重试: {e}");
-    let r = st.provider.chat(req.clone(), ctx).await;
+    let r = st.provider.chat_ref(req, ctx).await;
     if let Err(e2) = &r {
         tracing::warn!(account = %account_id, kind = ?e2.kind, "透明重试仍失败: {e2}");
     }
@@ -82,36 +137,64 @@ pub(super) async fn finish_response(
     st: Arc<WorkerState>,
     lease: scheduler::AccountLease,
     stream: gw_core::provider::ChatStream,
-    req: &ChatRequest,
+    req: ChatRequest,
     client_key: &str,
     ctx: CallCtx,
     started_at: std::time::Instant,
     wire: Wire,
 ) -> axum::response::Response {
+    finish_response_with_options(
+        st,
+        lease,
+        stream,
+        req,
+        client_key,
+        ctx,
+        started_at,
+        wire,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_response_with_options(
+    st: Arc<WorkerState>,
+    lease: scheduler::AccountLease,
+    stream: gw_core::provider::ChatStream,
+    req: ChatRequest,
+    client_key: &str,
+    ctx: CallCtx,
+    started_at: std::time::Instant,
+    wire: Wire,
+    suppress_success_report: bool,
+) -> axum::response::Response {
     if req.stream {
         // 流式:首项窥探后返回 SSE 响应,收尾走 StreamCtx::Drop(同步上报 + detach 落库 usage+请求日志)。
-        stream_response(
+        stream_response_inner(
             st,
             lease,
             stream,
-            req.clone(),
+            req,
             client_key.to_string(),
             ctx,
             started_at,
             wire,
             false,
+            false,
+            suppress_success_report,
         )
         .await
     } else {
         // 非流式:此处即时抽干流、折叠成单个 Messages JSON。
-        collect_response(
+        collect_response_inner(
             &st.scheduler,
             st.usage_sink.as_ref(),
             st.store.clone(),
             Some(st.pending_writes.clone()),
             lease,
             stream,
-            req.clone(),
+            req,
             client_key.to_string(),
             ctx.account.clone(),
             started_at,
@@ -119,6 +202,8 @@ pub(super) async fn finish_response(
             wire,
             Some((&st, &ctx)),
             false,
+            false,
+            suppress_success_report,
         )
         .await
     }
@@ -134,6 +219,7 @@ pub(super) async fn finish_response(
 /// `retry` 是流内 TokenInvalid「同号刷新重试」所需的 worker 全态 + 原 CallCtx;
 /// 测试传 None = 不重试(旧行为)。`token_retried` 防递归重试。
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn collect_response(
     scheduler: &AccountScheduler,
     usage_sink: Option<&Arc<dyn UsageSink>>,
@@ -152,7 +238,7 @@ pub(super) async fn collect_response(
 ) -> axum::response::Response {
     collect_response_inner(
         scheduler, usage_sink, store, pending_writes, lease, stream, req, client_key, account,
-        started_at, provider, wire, retry, token_retried, false,
+        started_at, provider, wire, retry, token_retried, false, false,
     )
     .await
 }
@@ -164,7 +250,7 @@ async fn collect_response_inner(
     usage_sink: Option<&Arc<dyn UsageSink>>,
     store: Option<Arc<SqliteStore>>,
     pending_writes: Option<Arc<PendingWrites>>,
-    lease: scheduler::AccountLease,
+    mut lease: scheduler::AccountLease,
     mut stream: gw_core::provider::ChatStream,
     req: ChatRequest,
     client_key: String,
@@ -175,6 +261,7 @@ async fn collect_response_inner(
     retry: Option<(&Arc<WorkerState>, &CallCtx)>,
     token_retried: bool,
     conn_retried: bool,
+    suppress_success_report: bool,
 ) -> axum::response::Response {
     /// 非流式抽干的事件数上限(OOM 粗护栏:正常响应 < 数万事件,远低于此;
     /// 超出视为异常上游,回受控错误而非无界吃内存。审查 #3)。
@@ -182,9 +269,10 @@ async fn collect_response_inner(
 
     let account_id = lease.account_id().to_string();
     // 出站换形状要的两样东西(`req` 稍后被 move 进落库任务,先取):兜底模型名,
-    // 以及 Responses 对象要回显的请求参数。
+    // 以及 Responses 对象要回显的请求参数(只有该线缆用得到,其余不在抽干期间持有)。
     let req_model = req.model.clone();
-    let req_echo = gw_core::openai::resp_out::RequestEcho::from_anthropic(&req.body);
+    let req_echo = matches!(wire, Wire::OpenAiResponses)
+        .then(|| gw_core::openai::resp_out::RequestEcho::from_anthropic(&req.body));
     let mut events: Vec<SseEvent> = Vec::new();
     let mut last_usage: Option<ChatUsage> = None;
     let mut hard_err: Option<UpstreamError> = None;
@@ -249,26 +337,65 @@ async fn collect_response_inner(
             {
                 let rejected = ctx.account.extra_str("access_token").map(|s| s.to_string());
                 match st
-                    .refresh_after_rejection(ctx.account.clone(), rejected.as_deref())
+                    .refresh_after_rejection_with_gens(
+                        ctx.account.clone(),
+                        rejected.as_deref(),
+                        lease.credential_gen,
+                    )
                     .await
                 {
-                    Ok(refreshed) => {
-                        if !st.scheduler.note_upstream_call(&refreshed.account_id, None) {
-                            // 被 RPM 拦住 ≠ 修复失败(号刚证明健康):按 Overloaded 走下方
+                    Ok((refreshed, new_cred_gen, new_at_gen)) => {
+                        lease.credential_gen = new_cred_gen;
+                        lease.at_gen = new_at_gen;
+                        let tp_disabled = is_embedded_tp_disabled_by_policy(st, None);
+                        if tp_disabled
+                            || !st
+                                .scheduler
+                                .is_lease_still_valid(&refreshed.account_id, new_cred_gen)
+                        {
+                            tracing::info!(account = %account_id, tp_disabled,
+                                "非流式 401 刷新后账号已解绑、停用、轮换凭据或 3P 通道关闭，放弃重试");
+                            hard_err = Some(
+                                gw_core::error::UpstreamError::new(
+                                    UpstreamErrorKind::Other,
+                                    "账号或通道已在重试期间被停用、解绑或轮换凭据",
+                                )
+                                .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+                                .as_collateral_failure(),
+                            );
+                        } else if !st
+                            .scheduler
+                            .note_upstream_call_paced(&refreshed.account_id, None, None)
+                            .await
+                        {
+                            // 被 RPM/节奏拦住 ≠ 修复失败(号刚证明健康):按 Overloaded 走下方
                             // 统一失败路径 —— 该 kind 不伤账号健康,客户端拿 529 自行重试。
                             tracing::info!(account = %account_id,
-                                "非流式 401 刷新成功,重试被 RPM 准入拦住(不上报失败)");
+                                "非流式 401 刷新成功,重试被 RPM/节奏准入拦住(不上报失败)");
                             hard_err = Some(gw_core::error::UpstreamError::new(
                                 UpstreamErrorKind::Overloaded,
                                 "刷新后重试被 RPM 准入拦截",
                             ));
+                        } else if is_embedded_tp_disabled_by_policy(st, None)
+                            || !st
+                                .scheduler
+                                .is_lease_still_valid(&refreshed.account_id, new_cred_gen)
+                        {
+                            hard_err = Some(
+                                gw_core::error::UpstreamError::new(
+                                    UpstreamErrorKind::Other,
+                                    "账号或通道已在节奏等待期间被停用、解绑或轮换凭据",
+                                )
+                                .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+                                .as_collateral_failure(),
+                            );
                         } else {
                             let retry_ctx = CallCtx {
                                 account: refreshed,
                                 session_id: ctx.session_id.clone(),
                                 cache_key: ctx.cache_key.clone(),
                             };
-                            match st.provider.chat(req.clone(), &retry_ctx).await {
+                            match st.provider.chat_ref(&req, &retry_ctx).await {
                                 Ok(new_stream) => {
                                     tracing::info!(account = %account_id,
                                         "非流式 401 同号刷新成功,透明重试");
@@ -288,6 +415,7 @@ async fn collect_response_inner(
                                         Some((st, &retry_ctx)),
                                         true,
                                         conn_retried,
+                                        suppress_success_report,
                                     ))
                                     .await;
                                 }
@@ -350,8 +478,11 @@ async fn collect_response_inner(
         Outcome::Bad(_) => (Some(502), Some("bad_gateway".to_string())),
     };
     if success {
-        // 非流式折叠成功 = 完整成功(消息体已收齐),可清 suspend 退避进度。
-        scheduler.report_success_observed(&account_id, lease.suspend_gen, true);
+        if !suppress_success_report {
+            // 非流式折叠成功 = 完整成功(消息体已收齐),可清 suspend 退避进度。
+            // web search round > 1 触发严重上游故障后的合成降级响应用于保 usage，不得擦除故障标记(P2-M6)。
+            scheduler.report_success_observed(&account_id, lease.suspend_gen, true);
+        }
         // 成功出过完整响应:该线程在这个号上变热,并记下实测输入量(最优控制调度器用)。
         scheduler.note_thread_usage(&lease, last_usage.as_ref().map(|u| u.input_tokens), true);
     } else {
@@ -363,7 +494,13 @@ async fn collect_response_inner(
             // 带上额度重置时刻:窗口额度用完的号到点自动恢复(见 Scheduler::report_upstream_failure)。
             Outcome::Upstream(e) => {
                 if should_report_inference_failure(provider.as_ref(), &account, e) {
-                    scheduler.report_upstream_failure(&account_id, e, lease.suspend_gen);
+                    scheduler.report_upstream_failure_for_gens(
+                        &account_id,
+                        e,
+                        lease.suspend_gen,
+                        lease.credential_gen,
+                        lease.at_gen,
+                    );
                 }
             }
             _ => scheduler.report_failure_with_detail(&account_id, kind, lease.suspend_gen, ""),
@@ -371,10 +508,21 @@ async fn collect_response_inner(
         // 防御:理论上 INVALID_MODEL_ID 是首包前 400 走主循环,但若上游 mid-stream 冒出
         // 也在此记 (号,模型) 不可用,与主循环口径一致(不禁号 + 后续选号跳过该号)。
         // (`kind` 只有来自上游报错时才会是 ModelNotAvailable;带着报错登记,重置时刻 / 额度池范围
-        // 一并交给调度器,见 note_model_unavailable。)
+        // 一并交给调度器,见 note_model_unavailable;同时校验根凭据世代防旧世代污染新凭据。)
         if let Outcome::Upstream(e) = &outcome {
             if e.kind == UpstreamErrorKind::ModelNotAvailable {
-                scheduler.note_model_unavailable(&account_id, &req.model, e);
+                let cred_gen_ok = lease.credential_gen == 0
+                    || scheduler.credential_gen(&account_id) == Some(lease.credential_gen);
+                if cred_gen_ok {
+                    scheduler.note_model_unavailable(&account_id, &req.model, e);
+                }
+            }
+            if e.kind == UpstreamErrorKind::GuardBlocked {
+                if let Some((st, _)) = retry {
+                    record_guard_blocked(st, &account_id, e);
+                } else {
+                    scheduler.mark_guard_blocked(&account_id, &e.message);
+                }
             }
         }
     }
@@ -384,6 +532,7 @@ async fn collect_response_inner(
         &req.model,
         &client_key,
         &req.end_user,
+        provider.family(),
         last_usage.as_ref(),
         success,
     )
@@ -396,8 +545,53 @@ async fn collect_response_inner(
             Outcome::Upstream(e) => Some(e.client_message()),
             _ => None,
         };
-        refusal_guard_record(scheduler, &req, &client_key, Some(&*account), success, error_kind.as_deref(), client_message.as_deref());
+        gates::refusal_guard_record_for_lane(
+            scheduler,
+            provider.family(),
+            &req,
+            &client_key,
+            Some(&*account),
+            success,
+            error_kind.as_deref(),
+            client_message.as_deref(),
+        );
     }
+    // 先把下发客户端的响应序列化好(只借用折叠结果),折叠体本身再按值交给落库任务。
+    let client_response = match &outcome {
+        // 成功体按线缆换形状。**入库的仍是 Anthropic 那份**(下方的 ResponseLog::Folded),
+        // 与流式路径同口径 —— 日志/语料链路只认一种形状。
+        Outcome::Ok(msg) => match wire {
+            Wire::Anthropic => (StatusCode::OK, Json(msg)).into_response(),
+            Wire::OpenAiChat { .. } => (
+                StatusCode::OK,
+                Json(gw_core::openai::chat_out::fold_completion(msg, &req_model)),
+            )
+                .into_response(),
+            Wire::OpenAiResponses => (
+                StatusCode::OK,
+                Json(gw_core::openai::resp_out::fold_response(
+                    msg,
+                    &req_model,
+                    &req_echo.unwrap_or_default(),
+                )),
+            )
+                .into_response(),
+        },
+        Outcome::Upstream(e) => upstream_error_response_wire(wire, e),
+        // 折叠失败体有两个来源:我方的折叠诊断,以及 `fold_sse_to_message` 对上游 error
+        // 事件的**原样回传**(fold.rs:49)。后者是上游报文,不能直发客户 —— 与流式路径
+        // 同一个闸门,原文落日志。
+        Outcome::Bad(data) => {
+            tracing::warn!(account = %account_id, "非流式折叠失败,回中性错误: {data}");
+            let neutral = sanitize_upstream_error_payload(data);
+            let body = if wire.is_openai() {
+                gw_core::openai::error::from_anthropic_error(&neutral, 502)
+            } else {
+                neutral
+            };
+            (StatusCode::BAD_GATEWAY, Json(body)).into_response()
+        }
+    };
     // 请求日志落库:detach 到 blocking 线程池(序列化两份报文 + 写库),不延迟非流式响应、
     // 不占用 async worker 线程。store/pending_writes 缺失(测试/降级)→ 跳过。
     if let (Some(store), Some(pw), Ok(handle)) = (
@@ -407,13 +601,13 @@ async fn collect_response_inner(
     ) {
         let guard = pw.enter();
         let duration_ms = Some(started_at.elapsed().as_millis() as i64);
-        // 非流式:复用上面已折叠、即将下发客户端的同一份响应体(成功才有),不二次折叠——
+        // 非流式:入库的就是上面已序列化下发客户端的同一份折叠结果(成功才有),不二次折叠——
         // 保证入库的 response_payload 与客户端实际收到的响应严格一致。失败 → 下发客户端的错误体。
-        let response = match &outcome {
-            Outcome::Ok(msg) => ResponseLog::Folded(msg.clone()),
-            Outcome::Upstream(e) => ResponseLog::Error(upstream_error_payload(e)),
-            // 与下方下发同一闸门:客户收到的是中性化后的错误体(原文已在 warn 日志里)。
-            Outcome::Bad(body) => ResponseLog::Error(sanitize_upstream_error_payload(body)),
+        let response = match outcome {
+            Outcome::Ok(msg) => ResponseLog::Folded(msg),
+            Outcome::Upstream(e) => ResponseLog::Error(upstream_error_payload(&e)),
+            // 与下发同一闸门:客户收到的是中性化后的错误体(原文已在 warn 日志里)。
+            Outcome::Bad(body) => ResponseLog::Error(sanitize_upstream_error_payload(&body)),
         };
         let log_provider = provider.clone();
         handle.spawn_blocking(move || {
@@ -436,38 +630,7 @@ async fn collect_response_inner(
         });
     }
 
-    match outcome {
-        // 成功体按线缆换形状。**入库的仍是 Anthropic 那份**(上面的 ResponseLog::Folded),
-        // 与流式路径同口径 —— 日志/语料链路只认一种形状。
-        Outcome::Ok(msg) => {
-            let body = match wire {
-                Wire::Anthropic => msg,
-                Wire::OpenAiChat { .. } => {
-                    gw_core::openai::chat_out::fold_completion(&msg, &req_model)
-                }
-                Wire::OpenAiResponses => gw_core::openai::resp_out::fold_response(
-                    &msg,
-                    &req_model,
-                    &req_echo,
-                ),
-            };
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Outcome::Upstream(e) => upstream_error_response_wire(wire, &e),
-        // 折叠失败体有两个来源:我方的折叠诊断,以及 `fold_sse_to_message` 对上游 error
-        // 事件的**原样回传**(fold.rs:49)。后者是上游报文,不能直发客户 —— 与流式路径
-        // 同一个闸门,原文落日志。
-        Outcome::Bad(data) => {
-            tracing::warn!(account = %account_id, "非流式折叠失败,回中性错误: {data}");
-            let neutral = sanitize_upstream_error_payload(&data);
-            let body = if wire.is_openai() {
-                gw_core::openai::error::from_anthropic_error(&neutral, 502)
-            } else {
-                neutral
-            };
-            (StatusCode::BAD_GATEWAY, Json(body)).into_response()
-        }
-    }
+    client_response
 }
 
 /// 把 provider 的 StreamItem 流转成 axum SSE 响应,并在流结束时按结果上报账号生命周期
@@ -638,6 +801,7 @@ pub(super) fn wire_event(f: WireFrame) -> Event {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn stream_response(
     st: Arc<WorkerState>,
     lease: scheduler::AccountLease,
@@ -651,7 +815,7 @@ pub(super) async fn stream_response(
     token_retried: bool,
 ) -> axum::response::Response {
     stream_response_inner(
-        st, lease, stream, req, client_key, ctx, started_at, wire, token_retried, false,
+        st, lease, stream, req, client_key, ctx, started_at, wire, token_retried, false, false,
     )
     .await
 }
@@ -661,7 +825,7 @@ pub(super) async fn stream_response(
 #[allow(clippy::too_many_arguments)]
 async fn stream_response_inner(
     st: Arc<WorkerState>,
-    lease: scheduler::AccountLease,
+    mut lease: scheduler::AccountLease,
     mut stream: gw_core::provider::ChatStream,
     req: ChatRequest,
     client_key: String,
@@ -670,6 +834,7 @@ async fn stream_response_inner(
     wire: Wire,
     token_retried: bool,
     conn_retried: bool,
+    suppress_success_report: bool,
 ) -> axum::response::Response {
     // ctx 只在「流内 401 刷新重试」分支需要(session/cache 亲和键原样带进重试);
     // 其余路径沿用解构出的 account,行为与旧签名一致。
@@ -757,6 +922,7 @@ async fn stream_response_inner(
         }
         break v;
     };
+    let has_buffered_sse = buffered.iter().any(|it| matches!(it, Ok(StreamItem::Sse(_))));
     let stream: gw_core::provider::ChatStream = match verdict {
         Verdict::Commit => Box::pin(futures::stream::iter(buffered).chain(stream)),
         Verdict::Fail(e) => {
@@ -772,18 +938,45 @@ async fn stream_response_inner(
             {
                 let rejected = account.extra_str("access_token").map(|s| s.to_string());
                 match st
-                    .refresh_after_rejection(account.clone(), rejected.as_deref())
+                    .refresh_after_rejection_with_gens(
+                        account.clone(),
+                        rejected.as_deref(),
+                        lease.credential_gen,
+                    )
                     .await
                 {
-                    Ok(refreshed) => {
-                        // 定频准入:这是同一 lease 上的第二次上游调用(口径同同步分支);
+                    Ok((refreshed, new_cred_gen, new_at_gen)) => {
+                        lease.credential_gen = new_cred_gen;
+                        lease.at_gen = new_at_gen;
+                        let tp_disabled = is_embedded_tp_disabled_by_policy(&st, None);
+                        if tp_disabled
+                            || !st
+                                .scheduler
+                                .is_lease_still_valid(&refreshed.account_id, new_cred_gen)
+                        {
+                            tracing::info!(account = %lease.account_id(), tp_disabled,
+                                "流内 401 刷新后账号已解绑、停用、轮换凭据或 3P 通道关闭，放弃重试");
+                            let aborted = gw_core::error::UpstreamError::new(
+                                UpstreamErrorKind::Other,
+                                "账号或通道已在重试期间被停用、解绑或轮换凭据",
+                            )
+                            .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+                            .as_collateral_failure();
+                            let usage = buffered_usage(&buffered);
+                            return fail_pre_first_byte(
+                                &st, lease, &req, &client_key, &account, started_at, wire,
+                                &aborted, usage, false,
+                            );
+                        }
+                        // 定频与节奏准入(P2-M9):这是同一 lease 上的第二次上游调用(口径同同步分支);
                         // 被拦 ≠ 修复失败 —— 号刚证明健康,绝不上报失败,回 529 让客户重试。
                         if !st
                             .scheduler
-                            .note_upstream_call(&refreshed.account_id, None)
+                            .note_upstream_call_paced(&refreshed.account_id, None, None)
+                            .await
                         {
                             tracing::info!(account = %lease.account_id(),
-                                "流内 401 刷新成功,但重试被 RPM 准入拦住(不上报失败)");
+                                "流内 401 刷新成功,但重试被 RPM/节奏准入拦住(不上报失败)");
                             let gate = gw_core::error::UpstreamError::new(
                                 UpstreamErrorKind::Overloaded,
                                 "刷新后重试被 RPM 准入拦截",
@@ -794,18 +987,35 @@ async fn stream_response_inner(
                                 &gate, usage, false,
                             );
                         }
+                        if is_embedded_tp_disabled_by_policy(&st, None)
+                            || !st
+                                .scheduler
+                                .is_lease_still_valid(&refreshed.account_id, new_cred_gen)
+                        {
+                            let aborted = gw_core::error::UpstreamError::new(
+                                UpstreamErrorKind::Other,
+                                "账号或通道已在节奏等待期间被停用、解绑或轮换凭据",
+                            )
+                            .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+                            .as_collateral_failure();
+                            let usage = buffered_usage(&buffered);
+                            return fail_pre_first_byte(
+                                &st, lease, &req, &client_key, &account, started_at, wire,
+                                &aborted, usage, false,
+                            );
+                        }
                         let retry_ctx = CallCtx {
                             account: refreshed,
                             session_id,
                             cache_key,
                         };
-                        match st.provider.chat(req.clone(), &retry_ctx).await {
+                        match st.provider.chat_ref(&req, &retry_ctx).await {
                             Ok(new_stream) => {
                                 tracing::info!(account = %lease.account_id(),
                                     "流内 401 同号刷新成功,透明重试");
                                 return Box::pin(stream_response_inner(
                                     st, lease, new_stream, req, client_key, retry_ctx,
-                                    started_at, wire, true, conn_retried,
+                                    started_at, wire, true, conn_retried, suppress_success_report,
                                 ))
                                 .await;
                             }
@@ -873,22 +1083,69 @@ async fn stream_response_inner(
         }
     };
 
+    /// 流式请求侧的日志状态:已拿到首包(或不再允许连接透明重试)后立即把 `ChatRequest`
+    /// 交给 blocking 任务计算拒答摘要 + 序列化压缩,首帧转发的 async 线程零哈希开销;
+    /// 仅在窥探超时且仍可能触发 `retry_on_fresh_conn` 的短暂窗口内暂留原请求。
+    enum StreamReqLog {
+        Raw(ChatRequest),
+        Prepared {
+            keys_rx: Option<tokio::sync::oneshot::Receiver<gates::PreparedRefusalKeys>>,
+            prepared_keys: Option<gates::PreparedRefusalKeys>,
+            handle: tokio::task::JoinHandle<PreparedRequestLog>,
+        },
+        Taken,
+    }
+
+    fn spawn_stream_log_prep(
+        st: &Arc<WorkerState>,
+        req: ChatRequest,
+        account: &Arc<Account>,
+        client_key: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<gates::PreparedRefusalKeys>,
+        tokio::task::JoinHandle<PreparedRequestLog>,
+    ) {
+        // 拒答/会话摘要放到 blocking 任务最开头计算并立刻经 oneshot 回传:
+        // 既不在首帧转发前阻塞 async worker 线程,也允许在流异步收尾阶段非阻塞等待。
+        let (keys_tx, keys_rx) = tokio::sync::oneshot::channel();
+        let provider = st.provider.clone();
+        let account = account.clone();
+        let client_key = client_key.to_string();
+        let with_store_payloads = st.store.is_some();
+        let with_evidence = gates::refusal_evidence::is_active();
+        let handle = tokio::task::spawn_blocking(move || {
+            prepare_request_log(
+                req,
+                Some(&account),
+                &client_key,
+                provider.as_ref(),
+                Some(keys_tx),
+                with_store_payloads,
+                with_evidence,
+            )
+        });
+        (keys_rx, handle)
+    }
+
     /// unfold 累积态:lease 持有到流结束;reported 防重复上报;last_usage 缓存终结用量。
     struct StreamCtx {
         st: Arc<WorkerState>,
         account_id: String,
         model: String,
         client_key: String,
+        end_user: String,
         /// 选号时的 suspend 世代快照(见 `_lease`);Drop 上报时原样带回。
         suspend_gen: u64,
+        credential_gen: u64,
+        at_gen: u64,
         _lease: scheduler::AccountLease,
         inner: gw_core::provider::ChatStream,
         saw_error: bool,
         reported: bool,
         last_usage: Option<ChatUsage>,
-        // 请求日志(#③)采集态(client_payload 在 detach 的 blocking 任务里从 req.body 序列化,
-        // 不在此持有,避免热路径成本):
-        req: ChatRequest,
+        // 请求日志(#③)的请求侧正文:首包提交后请求就交给 blocking 任务序列化压缩,
+        // 长流期间不再持有完整请求树;Drop 时取结果。
+        req_log: StreamReqLog,
         account: Arc<Account>,
         started_at: std::time::Instant,
         first_byte_at: Option<std::time::Instant>,
@@ -942,6 +1199,8 @@ async fn stream_response_inner(
         retry_ctx: CallCtx,
         /// 连接级故障的透明重试做过没有(窥探期做过的也算;每个请求最多一次)。
         conn_retried: bool,
+        /// web search round > 1 发生过严重上游故障后的降级合成流：抑制 `report_success_observed`（P2-M6）。
+        suppress_success_report: bool,
     }
 
     // 收尾(账号生命周期上报 + usage 落库)统一放 Drop:无论流跑到 None 正常结束,
@@ -950,6 +1209,51 @@ async fn stream_response_inner(
     // 生命周期上报是同步的(parking_lot,Drop 内直接做);usage 落库是 async,detach 到运行时
     // 异步执行——既不阻塞 SSE 收尾 poll(审查 Skeptic#2),又不依赖流被读到 EOF。
     impl StreamCtx {
+        /// 确认不再需要 `retry_on_fresh_conn` 后,把原请求移交给 blocking 任务压缩准备。
+        /// 仅在仍为 `Raw` 时转换;已处于 `Prepared` 状态必须原样保留,绝不覆盖句柄。
+        fn start_log_prep(&mut self) {
+            if !matches!(self.req_log, StreamReqLog::Raw(_)) {
+                return;
+            }
+            if let StreamReqLog::Raw(req) = std::mem::replace(&mut self.req_log, StreamReqLog::Taken) {
+                let (keys_rx, handle) = spawn_stream_log_prep(
+                    &self.st,
+                    req,
+                    &self.account,
+                    &self.client_key,
+                );
+                self.req_log = StreamReqLog::Prepared {
+                    keys_rx: Some(keys_rx),
+                    prepared_keys: None,
+                    handle,
+                };
+            }
+        }
+
+        /// 在流正常结束的异步阶段预取拒答摘要(不阻塞 Tokio 工作线程),
+        /// 保证 `StreamCtx::drop` 能立即无阻塞完成同步拒答记账。
+        async fn prefetch_refusal_keys(&mut self) {
+            let needs = matches!(
+                self.error_kind.as_deref(),
+                Some(CONTENT_FILTERED_KIND) | Some(SIGNATURE_INVALID_KIND)
+            ) || (!self.saw_error
+                && self.saw_message_stop
+                && !self.idle_aborted
+                && !self.upstream_cut
+                && gates::refusal_guard::has_candidate_for_model(&self.model));
+            if !needs {
+                return;
+            }
+            if let StreamReqLog::Prepared { keys_rx, prepared_keys, .. } = &mut self.req_log {
+                if prepared_keys.is_none() {
+                    if let Some(rx) = keys_rx.as_mut() {
+                        *prepared_keys = rx.await.ok();
+                        *keys_rx = None;
+                    }
+                }
+            }
+        }
+
         /// 给下游补保活帧,排进 `pending`(主循环开头统一交出),并刷新下游静默计时。
         ///
         /// 保活帧**不**进 resp_events:它不是模型回复内容,且对折叠是 no-op,
@@ -997,13 +1301,15 @@ async fn stream_response_inner(
                         .scheduler
                         .report_upstream_cut(&self.account_id, self.cut_epoch);
                 } else if account_ok {
-                    // suspend 退避清零只认「同世代 + 流走到 message_stop」的完整成功;
-                    // 客户端断开/上游静默中止的半流仍清 429 连击等既有口径(方法内分层)。
-                    self.st.scheduler.report_success_observed(
-                        &self.account_id,
-                        self.suspend_gen,
-                        self.saw_message_stop,
-                    );
+                    if !self.suppress_success_report {
+                        // suspend 退避清零只认「同世代 + 流走到 message_stop」的完整成功;
+                        // 客户端断开/上游静默中止的半流仍清 429 连击等既有口径(方法内分层)。
+                        self.st.scheduler.report_success_observed(
+                            &self.account_id,
+                            self.suspend_gen,
+                            self.saw_message_stop,
+                        );
+                    }
                     // 真的出过数据(拿到用量或走到 message_stop)才算把上游缓存填热了;
                     // 只有完整结束才喂耗时估计(半截流的时长不代表请求耗时)。
                     if self.last_usage.is_some() || self.saw_message_stop {
@@ -1073,7 +1379,8 @@ async fn stream_response_inner(
                     let account_id = self.account_id.clone();
                     let model = self.model.clone();
                     let client_key = self.client_key.clone();
-                    let end_user = self.req.end_user.clone();
+                    let end_user = self.end_user.clone();
+                    let lane = self.st.provider.family();
                     handle.spawn(async move {
                         let _guard = guard;
                         finalize_usage(
@@ -1082,6 +1389,7 @@ async fn stream_response_inner(
                             &model,
                             &client_key,
                             &end_user,
+                            lane,
                             Some(&u),
                             // 计量口径**不动**:仍用 account_ok 而非更严的 success。
                             // 流没收完但上游已产出的 token 该计还得计,把它改成失败会
@@ -1092,30 +1400,103 @@ async fn stream_response_inner(
                     });
                 }
             }
-            // 请求日志落库(#③):detach 到 blocking 线程池(序列化两份报文 + 写库)。失败请求也记,
-            // 故不门控 usage/sink;client_payload 在 blocking 任务里从 req.body 序列化(离开热路径)。
-            spawn_request_log_blocking(
-                &self.st,
-                self.req.clone(),
-                Some(self.account.clone()),
-                self.client_key.clone(),
-                true,
-                success,
-                status_code,
-                error_kind,
-                duration_ms,
-                ttfb_ms,
-                usage,
-                match self.client_error.take() {
-                    Some(body) => ResponseLog::Error(body),
-                    None => ResponseLog::Events(std::mem::take(&mut self.resp_events)),
-                },
-            );
+            // 请求日志落库(#③):请求侧正文已在首包后备好,这里只序列化回复并写库。失败请求也记,
+            // 故不门控 usage/sink。若在首包前异常 Drop(仍持原请求),退回整包落库路径。
+            let response = match self.client_error.take() {
+                Some(body) => ResponseLog::Error(body),
+                None => ResponseLog::Events(std::mem::take(&mut self.resp_events)),
+            };
+            match std::mem::replace(&mut self.req_log, StreamReqLog::Taken) {
+                StreamReqLog::Prepared { mut keys_rx, mut prepared_keys, handle } => {
+                    let needs_sync_record = matches!(
+                        error_kind.as_deref(),
+                        Some(CONTENT_FILTERED_KIND) | Some(SIGNATURE_INVALID_KIND)
+                    ) || (success && gates::refusal_guard::has_candidate_for_model(&self.model));
+                    let mut deferred_refusal: Option<DeferredRefusalRecord> = None;
+                    if needs_sync_record {
+                        // 仅非阻塞取键(正常收尾已在异步阶段预取完毕;绝不在 Drop 中阻塞 Tokio 工作线程)。
+                        // 若极少数早退丢流时后台尚未算完摘要,把 keys_rx 交给独立异步任务立即等待(不等待后续 gzip)。
+                        if prepared_keys.is_none() {
+                            if let Some(mut rx) = keys_rx.take() {
+                                match rx.try_recv() {
+                                    Ok(keys) => prepared_keys = Some(keys),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                                        let client_message = match &response {
+                                            ResponseLog::Error(v) => v
+                                                .pointer("/error/message")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::to_string),
+                                            _ => None,
+                                        };
+                                        deferred_refusal = Some(DeferredRefusalRecord {
+                                            keys_rx: rx,
+                                            model: self.model.clone(),
+                                            end_user: self.end_user.clone(),
+                                            client_message,
+                                        });
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+                                }
+                            }
+                        }
+                        if deferred_refusal.is_none() {
+                            let client_message = match &response {
+                                ResponseLog::Error(v) => {
+                                    v.pointer("/error/message").and_then(serde_json::Value::as_str)
+                                }
+                                _ => None,
+                            };
+                            refusal_guard_record_state_keyed(
+                                &self.st.scheduler,
+                                self.st.provider.family(),
+                                &self.model,
+                                &self.end_user,
+                                &self.client_key,
+                                prepared_keys.as_ref(),
+                                Some(&self.account),
+                                success,
+                                error_kind.as_deref(),
+                                client_message,
+                            );
+                        }
+                    }
+                    spawn_prepared_request_log(
+                        &self.st,
+                        handle,
+                        self.account.clone(),
+                        self.client_key.clone(),
+                        success,
+                        status_code,
+                        error_kind,
+                        duration_ms,
+                        ttfb_ms,
+                        usage,
+                        response,
+                        deferred_refusal,
+                    );
+                }
+                StreamReqLog::Raw(req) => spawn_request_log_blocking(
+                    &self.st,
+                    req,
+                    Some(self.account.clone()),
+                    self.client_key.clone(),
+                    true,
+                    success,
+                    status_code,
+                    error_kind,
+                    duration_ms,
+                    ttfb_ms,
+                    usage,
+                    response,
+                ),
+                StreamReqLog::Taken => {}
+            }
         }
     }
 
     let account_id = lease.account_id().to_string();
     let model = req.model.clone();
+    let end_user = req.end_user.clone();
     let retry_ctx = CallCtx {
         account: account.clone(),
         session_id,
@@ -1123,19 +1504,32 @@ async fn stream_response_inner(
     };
     // 转换器建好再交给结构体:`req` 会在字段列表中途被 move,而字段按书写顺序求值。
     let conv = OutConv::for_wire(wire, &req.model, &req.body);
+    let req_log = if has_buffered_sse || conn_retried {
+        let (keys_rx, handle) = spawn_stream_log_prep(&st, req, &account, &client_key);
+        StreamReqLog::Prepared {
+            keys_rx: Some(keys_rx),
+            prepared_keys: None,
+            handle,
+        }
+    } else {
+        StreamReqLog::Raw(req)
+    };
     let init = StreamCtx {
         st,
         account_id,
         model,
         client_key,
+        end_user,
         suspend_gen: lease.suspend_gen,
+        credential_gen: lease.credential_gen,
+        at_gen: lease.at_gen,
         cut_epoch: lease.cut_epoch,
         _lease: lease,
         inner: stream,
         saw_error: false,
         reported: false,
         last_usage: None,
-        req,
+        req_log,
         account,
         started_at,
         first_byte_at: None,
@@ -1154,6 +1548,7 @@ async fn stream_response_inner(
         drained: false,
         retry_ctx,
         conn_retried,
+        suppress_success_report,
     };
 
     let sse = futures::stream::unfold(init, |mut ctx| async move {
@@ -1163,13 +1558,15 @@ async fn stream_response_inner(
             if let Some(ev) = ctx.pending.pop_front() {
                 return Some((Ok::<Event, std::convert::Infallible>(ev), ctx));
             }
-            // 终止序列已排空 → 真结束(返回 None 会 drop ctx,收尾走 StreamCtx::drop)。
+            // 终止序列已排空 → 真结束(返回 None 前异步预取拒答摘要,收尾走 StreamCtx::drop 无阻塞记账)。
             if ctx.drained {
+                ctx.prefetch_refusal_keys().await;
                 return None;
             }
             // 上一轮已因静默撞上硬上限并发过错误事件 → 结束流。返回 None 会 drop ctx,
             // 连带 drop `inner` 从而真正切断上游连接(不留悬挂请求)。
             if ctx.idle_aborted {
+                ctx.prefetch_refusal_keys().await;
                 return None;
             }
             // 取上游事件带空闲超时:静默超过 [`STREAM_IDLE_KEEPALIVE`] 就先给客户端补一个
@@ -1250,9 +1647,10 @@ async fn stream_response_inner(
                     continue;
                 }
                 Some(Ok(StreamItem::Sse(mut ev))) => {
-                    // 首个转发事件时刻 = TTFB(请求日志 #③)。
+                    // 首个转发事件时刻 = TTFB(请求日志 #③);同时已不可能再走连接重试,立即释放原请求树。
                     if ctx.first_byte_at.is_none() {
                         ctx.first_byte_at = Some(std::time::Instant::now());
+                        ctx.start_log_prep();
                     }
                     if ev.event == "error" {
                         ctx.saw_error = true;
@@ -1336,11 +1734,18 @@ async fn stream_response_inner(
                     // 透明重试一次,新流接着往下转发(见 retry_on_fresh_conn)。
                     let e = if e.fresh_conn_retry && !ctx.conn_retried && ctx.first_byte_at.is_none() {
                         ctx.conn_retried = true;
-                        match retry_on_fresh_conn(&ctx.st, &ctx.retry_ctx, &ctx.req, &e).await {
+                        let retried = match &ctx.req_log {
+                            StreamReqLog::Raw(req) => {
+                                retry_on_fresh_conn(&ctx.st, &ctx.retry_ctx, req, &e).await
+                            }
+                            _ => None,
+                        };
+                        match retried {
                             Some(Ok(new_stream)) => {
                                 ctx.inner = new_stream;
                                 ctx.last_usage = None;
                                 ctx.last_event_at = tokio::time::Instant::now();
+                                ctx.start_log_prep();
                                 continue;
                             }
                             // 200 已提交,这里没有 401 同号刷新那一套(窥探期 / 非流式才有):重试的
@@ -1367,10 +1772,30 @@ async fn stream_response_inner(
                     if !ctx.reported {
                         ctx.reported = true;
                         if should_report_inference_failure(ctx.st.provider.as_ref(), &ctx.account, &e) {
-                          ctx.st.scheduler.report_upstream_failure(&ctx.account_id, &e, ctx.suspend_gen);
+                            ctx.st.scheduler.report_upstream_failure_for_gens(
+                                &ctx.account_id,
+                                &e,
+                                ctx.suspend_gen,
+                                ctx.credential_gen,
+                                ctx.at_gen,
+                            );
                         }
-                        // 流中才冒出「模型不可用」:登记,后续请求不再撞这个号(其它报错是空操作)。
-                        ctx.st.scheduler.note_model_unavailable(&ctx.account_id, &ctx.model, &e);
+                        // 流中才冒出「模型不可用」:校验根凭据世代后登记,后续请求不再撞这个号(其它报错是空操作)。
+                        if e.kind == UpstreamErrorKind::ModelNotAvailable {
+                            let cred_gen_ok = ctx.credential_gen == 0
+                                || ctx.st.scheduler.credential_gen(&ctx.account_id)
+                                    == Some(ctx.credential_gen);
+                            if cred_gen_ok {
+                                ctx.st.scheduler.note_model_unavailable(
+                                    &ctx.account_id,
+                                    &ctx.model,
+                                    &e,
+                                );
+                            }
+                        }
+                        if e.kind == UpstreamErrorKind::GuardBlocked {
+                            record_guard_blocked(&ctx.st, &ctx.account_id, &e);
+                        }
                     }
                     if let Some(conv) = ctx.conv.as_mut() {
                         for f in conv.fail(&sse_error_payload(&e)) {
@@ -1398,6 +1823,7 @@ async fn stream_response_inner(
                             continue;
                         }
                     }
+                    ctx.prefetch_refusal_keys().await;
                     return None;
                 }
             }

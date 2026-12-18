@@ -5,6 +5,7 @@ pub mod auth;
 pub mod companion;
 pub mod config;
 pub mod diag;
+pub mod guard;
 pub mod identity;
 pub mod import;
 mod json_patch;
@@ -14,8 +15,9 @@ pub mod quota;
 pub mod reset_credit;
 mod raw_json;
 pub mod rewrite;
+pub mod translator;
 pub mod transport;
 pub mod vendor;
 
-pub use identity::CodexIdentity;
+pub use identity::{CodexClientMode, CodexIdentity};
 pub use rewrite::{encode_http_body, rewrite, RewrittenRequest, TargetTransport};

@@ -24,9 +24,7 @@ export function CostStatsCard({ data, loading, basis, onBasisChange }: CostStats
   const cost = data ? (basis === 'billed' ? data.cost_billed_usd : data.cost_real_usd) : 0
   const credit = data?.metering_credit ?? 0
   const cacheRead = data ? (basis === 'billed' ? data.cache_read_tokens : data.real_cache_read_tokens) : 0
-  // input_tokens 是总上下文(含缓存命中子集);按 Anthropic 口径展示"未命中输入" = 总 - 命中,
-  // 与缓存读分列、与成本折算口径一致(真实口径命中为 0 时 ≈ 全部算新鲜输入)。
-  const uncachedInput = data ? Math.max(0, data.input_tokens - cacheRead) : 0
+  const uncachedInput = data ? (basis === 'billed' ? data.billed_input_tokens : data.real_input_tokens) : 0
 
   const row1: { label: string; value: string; title?: string }[] = [
     { label: t('cost.totalCost'), value: data ? formatUsd(cost) : '—' },
@@ -55,12 +53,13 @@ export function CostStatsCard({ data, loading, basis, onBasisChange }: CostStats
       title: data ? formatInt(cacheRead) : undefined,
     },
     {
-      label: t('cost.perCreditInOut'),
+      label: credit > 0 ? t('cost.perCreditInOut') : t('stats.cacheWrite'),
       value: data
         ? credit > 0
           ? `${formatCompact(uncachedInput / credit)} / ${formatCompact(data.output_tokens / credit)}`
-          : '—'
+          : formatMillions(data.cache_creation_tokens)
         : '—',
+      title: data && credit === 0 ? formatInt(data.cache_creation_tokens) : undefined,
     },
   ]
 

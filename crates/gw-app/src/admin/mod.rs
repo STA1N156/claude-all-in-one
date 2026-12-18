@@ -4,6 +4,7 @@
 //! 鉴权与对外客户 apikey 完全分离:单一管理密钥,经 `x-api-key` 或 `Authorization: Bearer`
 //! 传入,与 admin_token **常量时间**比较。SPA 静态资源由 router 在 `/admin` 提供。
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -16,9 +17,12 @@ use gw_store::SqliteStore;
 
 pub(crate) mod accounts;
 mod account_ops;
+pub(crate) mod egress_pool;
+mod google_plan;
 mod groups;
 mod keys;
 mod logs;
+pub(crate) mod nodes;
 mod pool_breaker;
 mod refusals;
 mod settings;
@@ -38,6 +42,12 @@ pub struct AdminState {
     pub yaml_config: Arc<gw_core::config::SystemConfig>,
     /// 拒答证据目录索引(拦截审核用);`None` = 未配置,列表为空。
     pub evidence: Option<Arc<refusals::EvidenceIndex>>,
+    /// 外部独立代理池 (`gw-egress`) 控制面客户端；`None` = 未配置（保持本地 `egress_pool` 行为）。
+    pub egress_pool: Option<Arc<egress_pool::EgressPoolClient>>,
+    /// `sync-existing` 实例级单飞锁（挂在 AdminState 上而非进程全局 static，避免并行测试互相误报 409）。
+    pub egress_sync_in_flight: Arc<AtomicBool>,
+    /// router 侧按组熔断作用域缓存（与 router 进程共享，`/sync` 与熔断重置时主动失效刷新）。
+    pub router_scope_cache: Option<Arc<crate::router::RouterScopeCache>>,
 }
 
 impl AdminState {
@@ -48,9 +58,13 @@ impl AdminState {
         yaml_config: gw_core::config::SystemConfig,
     ) -> Self {
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(2))
             .build()
             .expect("reqwest client 构造失败");
+        let egress_client = egress_pool::EgressPoolClient::from_config(&yaml_config.egress_service)
+            .map(Arc::new);
         Self {
             token,
             store,
@@ -58,13 +72,39 @@ impl AdminState {
             http,
             yaml_config: Arc::new(yaml_config),
             evidence: None,
+            egress_pool: egress_client,
+            egress_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            router_scope_cache: None,
         }
+    }
+
+    /// 注入自定义 `gw-egress` 客户端（离线 mock 集成测试用；传 `None` 可显式禁用且隔离宿主环境变量）。
+    #[cfg(test)]
+    pub fn with_egress_pool(mut self, client: Option<egress_pool::EgressPoolClient>) -> Self {
+        self.egress_pool = client.map(Arc::new);
+        self
     }
 
     /// 指定拒答证据目录(控制面库同级的 `refusal-evidence/`,与 worker 端同一规则)。
     pub fn with_evidence_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.evidence = Some(Arc::new(refusals::EvidenceIndex::new(dir)));
         self
+    }
+
+    /// 绑定 router 的组作用域缓存句柄，便于账号变更 `/sync` 或熔断重置后即时刷新。
+    pub fn with_router_scope_cache(
+        mut self,
+        cache: Arc<crate::router::RouterScopeCache>,
+    ) -> Self {
+        self.router_scope_cache = Some(cache);
+        self
+    }
+
+    /// 主动失效 router 侧组作用域与 GooglePlan 熔断快照缓存。
+    pub fn invalidate_router_scopes(&self) {
+        if let Some(cache) = &self.router_scope_cache {
+            cache.invalidate();
+        }
     }
 }
 
@@ -76,8 +116,10 @@ pub fn admin_api_router(state: AdminState) -> Router {
         .merge(keys::router())
         .merge(groups::router())
         .merge(accounts::router())
+        .merge(egress_pool::router())
         .merge(settings::router())
         .merge(logs::router())
+        .merge(nodes::router())
         .merge(pool_breaker::router())
         .merge(refusals::router())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
@@ -95,6 +137,18 @@ pub(crate) fn internal_error(e: impl std::fmt::Display) -> axum::response::Respo
         .into_response()
 }
 
+/// 在阻塞线程池上跑同步的 SQLite 读(全历史聚合、大报文读取不占 async worker)。
+/// 任务 panic 转成 `Err`,由调用方走 [`internal_error`]。
+pub(crate) async fn run_blocking<T, F>(f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow::anyhow!("阻塞任务失败: {e}"))?
+}
+
 /// 校验出口代理 URL(写入边界 fail-closed,审查 Skeptic#2/Architect#2):trim 后用
 /// `reqwest::Proxy` 解析;非法或含掩码占位 `***` → `Err(消息)`。空串=清除,调用方先判空跳过。
 /// 返回 trim 后的合法 URL。在写库前校验,避免"配了代理却静默回退裸 IP"的防封语义破坏。
@@ -106,29 +160,49 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, &'static str> {
     if s.contains("***") {
         return Err("代理含掩码占位 ***,请输入完整 URL 或留空清除");
     }
+    // 带 scheme 时额外校验协议与主机(#3);不带 scheme 的 `host:port` / `user:pass@host:port`
+    // 保持 main 口径交给 reqwest 按 http 解析 —— 线上 egress_pool 里存着这类条目,
+    // 收紧会让重新保存设置直接失败(审查 S4)。
+    if s.contains("://") {
+        let lower = s.to_ascii_lowercase();
+        if !["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        {
+            return Err("代理 URL 非法(支持 socks5:// / http:// / https://)");
+        }
+        if reqwest::Url::parse(s)
+            .ok()
+            .and_then(|u| u.host_str().filter(|h| !h.is_empty()).map(|_| ()))
+            .is_none()
+        {
+            return Err("代理 URL 非法(支持 socks5:// / http:// / https://)");
+        }
+    }
     reqwest::Proxy::all(s)
         .map_err(|_| "代理 URL 非法(支持 socks5:// / http:// / https://)")?;
     Ok(s.to_string())
 }
 
-/// 掩码代理 URL 的密码段(`scheme://user:pass@host` → `scheme://user:***@host`),
-/// 保留 scheme/user/host/port 供识别。无 userinfo 原样返回。GET 响应用,防 user:pass@
-/// 明文经接口/日志泄漏(审查 Architect#3)。真实值仍存库,resolver 用真实值。
+/// 脱敏代理 URL 中的全部凭据（委托 `gw_google_plan::resolver::redact_proxy_url`，S6）：
+/// - `scheme://user:pass@host` → `scheme://user:***@host`
+/// - 单令牌无冒号 `scheme://<token>@host` → `scheme://***@host`
+/// - query 参数 `?auth=secret&k=v` → `?auth=***&k=***`（并剥除 `#fragment`）
+///
+/// 保留 scheme/host/port 供识别；真实值仍存库，resolver 用真实值发包。
 pub(crate) fn redact_proxy_url(s: &str) -> String {
-    let Some(scheme_end) = s.find("://") else {
-        return s.to_string();
-    };
-    let after = &s[scheme_end + 3..];
-    let Some(at) = after.find('@') else {
-        return s.to_string();
-    };
-    let userinfo = &after[..at];
-    let rest = &after[at..]; // 含 '@' 起的 host:port[/path]
-    let masked = match userinfo.find(':') {
-        Some(colon) => format!("{}:***", &userinfo[..colon]),
-        None => userinfo.to_string(), // 只有 user 无 password,无需掩码
-    };
-    format!("{}{}{}", &s[..scheme_end + 3], masked, rest)
+    let redacted = gw_google_plan::resolver::redact_proxy_url(s);
+    // `reqwest::Url::to_string` 会给无路径的 http(s) URL 补上末尾 `/`，若原始输入
+    // 在 `://` 之后没有路径分隔符则去掉该合成斜杠，保持与原 URL 形态一致。
+    if let Some(stripped) = redacted.strip_suffix('/') {
+        let orig_no_query_frag = s.trim().split(['?', '#']).next().unwrap_or("");
+        if let Some((_, after_scheme)) = orig_no_query_frag.split_once("://") {
+            if !after_scheme.contains('/') {
+                return stripped.to_string();
+            }
+        }
+    }
+    redacted
 }
 
 /// 连通性探针(需鉴权)。前端登录时用它校验 admin_token 是否正确。
@@ -176,7 +250,7 @@ fn extract_admin_key(headers: &HeaderMap) -> Option<String> {
 
 /// 常量时间比较两个字节串是否相等(避免 token 比较的时序侧信道)。
 /// 长度不等直接 false(长度本身非敏感);等长则全程异或累积,不短路。
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -239,6 +313,9 @@ pub(crate) mod tests_support {
         }
     }
 
+    /// CAIO_NODE_BUNDLE 是进程级环境变量:凡是要动它的测试都先抢这把锁
+    /// (admin::nodes 与 router 的安装包测试在同一个测试进程里跑)。
+    pub static BUNDLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
 #[cfg(test)]
@@ -309,12 +386,47 @@ mod tests {
         assert!(validate_proxy_url("socks5://u:***@h:1080").is_err());
     }
 
+    /// 审查 S4 回归:main 接受的写法(不带 scheme 的 `host:port` / `user:pass@host:port`,
+    /// reqwest 支持的 socks4)仍然接受 —— 线上 egress_pool 里有这类条目,收紧会让重新保存设置失败;
+    /// 带 scheme 时仍拒绝不支持的协议与缺主机的 URL。
     #[test]
-    fn redact_proxy_url_masks_only_password() {
+    fn validate_proxy_url_still_accepts_main_era_schemeless_entries() {
+        assert_eq!(validate_proxy_url(" 1.2.3.4:8080 ").unwrap(), "1.2.3.4:8080");
+        assert!(validate_proxy_url("user:pass@1.2.3.4:8080").is_ok());
+        assert!(validate_proxy_url("socks4://1.2.3.4:1080").is_ok());
+        assert!(validate_proxy_url("ftp://1.2.3.4:21").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+        assert!(validate_proxy_url("1.2.3.4:***").is_err());
+    }
+
+    #[test]
+    fn redact_proxy_url_masks_userinfo_and_query_credentials() {
         assert_eq!(redact_proxy_url("socks5://user:secret@host:1080"), "socks5://user:***@host:1080");
-        // 无 password(只有 user)不掩。
-        assert_eq!(redact_proxy_url("socks5://user@host:1080"), "socks5://user@host:1080");
-        // 无 userinfo 原样返回。
+        // 密码里含 '@' 时按最后一个 '@' 切分，不泄漏密码后半段。
+        assert_eq!(
+            redact_proxy_url("socks5://user:p@ss@word@host:1080"),
+            "socks5://user:***@host:1080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://user:p@ss@host:8080/path@1"),
+            "http://user:***@host:8080/path@1"
+        );
+        assert_eq!(
+            redact_proxy_url("http://host:8080/path@1"),
+            "http://host:8080/path@1"
+        );
+        // S6: 单令牌无冒号形态（socks5://<token>@host）同样必须脱敏。
+        assert_eq!(redact_proxy_url("socks5://secret-token@host:1080"), "socks5://***@host:1080");
+        // S6: query 凭据参数脱敏并剥离 fragment。
+        assert_eq!(
+            redact_proxy_url("socks5://host:1080?auth=mysecret&k=v#frag"),
+            "socks5://host:1080?auth=***&k=***"
+        );
+        assert_eq!(
+            redact_proxy_url("http://user:pw@host:8080#frag"),
+            "http://user:***@host:8080"
+        );
+        // 无 userinfo 原样返回（不凭空补尾斜杠）。
         assert_eq!(redact_proxy_url("http://host:8888"), "http://host:8888");
         assert_eq!(redact_proxy_url("socks5://1.2.3.4:1080"), "socks5://1.2.3.4:1080");
     }

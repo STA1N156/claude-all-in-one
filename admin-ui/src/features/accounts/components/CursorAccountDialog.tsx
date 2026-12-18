@@ -5,6 +5,12 @@ import { Button } from '@/components/ui/button'
 import { Modal } from '@/components/ui/modal'
 import { Segment } from '@/components/ui/segment'
 import { Select } from '@/components/ui/select'
+import {
+  EgressPoolSidePanel,
+  EgressPoolTriggerCard,
+} from '@/features/egress-pool/components/EgressPoolPicker'
+import { useEgressPoolStatus } from '@/features/egress-pool/hooks'
+import { deriveEgressPoolMode } from '@/features/egress-pool/mode'
 import { useGroups } from '@/features/groups/hooks'
 import { useSettings } from '@/features/settings/hooks'
 import { extractErrorMessage, getErrorStatus } from '@/lib/api'
@@ -58,6 +64,8 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
   const { t } = useI18n()
   const groupsQuery = useGroups()
   const settingsQuery = useSettings()
+  const egressPoolStatus = useEgressPoolStatus()
+  const egressPoolMode = deriveEgressPoolMode(egressPoolStatus)
   const gateways = settingsQuery.data?.egress_pool ?? []
   const createMutation = useCreateAccount()
   const startMutation = useCursorLoginStart()
@@ -68,6 +76,7 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
   const [concurrency, setConcurrency] = useState('1')
   const [priorityTier, setPriorityTier] = useState<PriorityTier>('low')
   const [egress, setEgress] = useState('auto')
+  const [poolPanelOpen, setPoolPanelOpen] = useState(false)
   // 步骤2 状态：start 成功后填入登录链接与轮询参数。
   const [loginUrl, setLoginUrl] = useState('')
   const [flowId, setFlowId] = useState('')
@@ -97,6 +106,8 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
     pollAsyncRef.current = pollMutation.mutateAsync
   }, [pollMutation.mutateAsync])
 
+  // 关窗/重开代际令牌：拦截慢响应串台到新会话。
+  const reqIdRef = useRef(0)
   // 关窗后置保护:start/copy 的异步回调在弹窗已关闭时不再 setState(复审低危)。
   const openRef = useRef(open)
   useEffect(() => {
@@ -110,12 +121,14 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
   useEffect(() => () => window.clearTimeout(copyTimerRef.current), [])
 
   useEffect(() => {
+    reqIdRef.current += 1
     if (open) {
       setAccountId('')
       setGroup('')
       setConcurrency('1')
       setPriorityTier('low')
-      setEgress('auto')
+      setEgress(egressPoolMode === 'unconfigured' ? 'auto' : '')
+      setPoolPanelOpen(false)
       setLoginUrl('')
       setFlowId('')
       setPollIntervalMs(2000)
@@ -132,7 +145,23 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
       setTimezone('')
       setProxy('')
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    if (egressPoolMode === 'unconfigured') {
+      if (egress === '') setEgress('auto')
+    } else if (egressPoolMode === 'online') {
+      if (egress !== '' && egress !== 'direct' && !egress.startsWith('pool:')) {
+        setEgress('')
+      }
+    } else if (egressPoolMode === 'loading') {
+      if (egress !== '') setEgress('')
+    } else if (egress !== '' && egress !== 'direct') {
+      setEgress('')
+    }
+  }, [open, egressPoolMode, egress])
 
   const step = flowId === '' ? 'form' : 'waiting'
 
@@ -212,9 +241,18 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
   }
 
   const handleStartLogin = () => {
-    if (startMutation.isPending) return
+    if (startMutation.isPending || egressPoolMode === 'loading') return
     const validated = validateForm()
     if (validated === null) return
+    if (egressPoolMode === 'online' && egress !== 'direct' && !egress.startsWith('pool:')) {
+      setError(t('egressPool.pickRequired'))
+      return
+    }
+    if ((egressPoolMode === 'offline' || egressPoolMode === 'error') && egress !== 'direct') {
+      setError(t('egressPool.offlinePickRequired'))
+      return
+    }
+    const reqId = ++reqIdRef.current
     setError(null)
     startMutation.mutate(
       {
@@ -226,14 +264,14 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
       },
       {
         onSuccess: (res) => {
-          if (!openRef.current) return
+          if (!openRef.current || reqId !== reqIdRef.current) return
           setLoginUrl(res.login_url)
           setFlowId(res.flow_id)
           setPollIntervalMs(Math.max(1, res.poll_interval_sec) * 1000)
           setExpiresAt(Date.now() + Math.max(1, res.expires_in_sec) * 1000)
         },
         onError: (err) => {
-          if (!openRef.current) return
+          if (!openRef.current || reqId !== reqIdRef.current) return
           const status = getErrorStatus(err)
           if (status === 409) setError(t('accounts.error.duplicate'))
           else setError(extractErrorMessage(err))
@@ -265,12 +303,25 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
 
   const handleManualSubmit = () => {
     if (createMutation.isPending) return
+    const hasManualProxy = proxy.trim() !== ''
+    if (!hasManualProxy && egressPoolMode === 'loading') return
     const validated = validateForm()
     if (validated === null) return
+    if (!hasManualProxy) {
+      if (egressPoolMode === 'online' && egress !== 'direct' && !egress.startsWith('pool:')) {
+        setError(t('egressPool.pickRequired'))
+        return
+      }
+      if ((egressPoolMode === 'offline' || egressPoolMode === 'error') && egress !== 'direct') {
+        setError(t('egressPool.offlinePickRequired'))
+        return
+      }
+    }
     if (accessToken.trim() === '') {
       setError(t('accounts.cursor.error.tokenRequired'))
       return
     }
+    const reqId = ++reqIdRef.current
     setError(null)
 
     // extra 按后端 CURSOR_ACCOUNT_SCHEMA 组：空字符串一律不传（留空 = 后端派生/自动分配）。
@@ -291,12 +342,17 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
         group: group !== '' ? group : undefined,
         max_concurrency: validated.concurrency,
         priority: tierToPriority(priorityTier),
-        egress,
+        // 手动填写了 proxy 时不叠加发送 egress（互斥）。
+        egress: hasManualProxy ? undefined : egress,
         extra,
       },
       {
-        onSuccess: onClose,
+        onSuccess: () => {
+          if (!openRef.current || reqId !== reqIdRef.current) return
+          onCloseRef.current()
+        },
         onError: (err) => {
+          if (!openRef.current || reqId !== reqIdRef.current) return
           const status = getErrorStatus(err)
           if (status === 409) setError(t('accounts.error.duplicate'))
           else setError(extractErrorMessage(err))
@@ -305,8 +361,33 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
     )
   }
 
+  const sidePanel =
+    step === 'form' && egressPoolMode === 'online' && poolPanelOpen ? (
+      <EgressPoolSidePanel
+        title={t('egressPool.panelTitle')}
+        selectedProxyId={proxy.trim() === '' && egress.startsWith('pool:') ? egress.slice(5) : null}
+        directSelected={proxy.trim() === '' && egress === 'direct'}
+        testIdPrefix="cursor-egress"
+        onClose={() => setPoolPanelOpen(false)}
+        onSelectProxy={(proxyId) => {
+          setEgress('pool:' + proxyId)
+          setProxy('')
+        }}
+        onSelectDirect={() => {
+          setEgress('direct')
+          setProxy('')
+        }}
+      />
+    ) : null
+
   return (
-    <Modal open={open} onClose={onClose} title={t('accounts.cursor.title')}>
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t('accounts.cursor.title')}
+      sidePanel={sidePanel}
+      onCloseSidePanel={() => setPoolPanelOpen(false)}
+    >
       <div className="mt-4 space-y-4">
         <p className="flex items-start gap-1.5 rounded-2xl border border-dashed border-primary/30 bg-primary/5 p-3 text-xs text-muted-foreground">
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
@@ -389,22 +470,71 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
 
             <div className="space-y-1.5">
               <label htmlFor="cursor-egress" className="text-xs font-medium text-muted-foreground">
-                {t('accounts.field.egress')}
+                {egressPoolMode !== 'unconfigured' ? t('egressPool.title') : t('accounts.field.egress')}
               </label>
-              <Select
-                id="cursor-egress"
-                value={egress}
-                onChange={(event) => setEgress(event.target.value)}
-                className="w-full"
-              >
-                <option value="auto">{t('accounts.egress.auto')}</option>
-                <option value="direct">{t('accounts.egress.direct')}</option>
-                {gateways.map((url, i) => (
-                  <option key={i} value={String(i)}>
-                    {gatewayLabel(url, i)}
-                  </option>
-                ))}
-              </Select>
+              {egressPoolMode === 'online' ? (
+                <EgressPoolTriggerCard
+                  selectedProxyId={proxy.trim() === '' && egress.startsWith('pool:') ? egress.slice(5) : null}
+                  directSelected={proxy.trim() === '' && egress === 'direct'}
+                  panelOpen={poolPanelOpen}
+                  testIdPrefix="cursor-egress"
+                  onTogglePanel={() => setPoolPanelOpen((prev) => !prev)}
+                  onSelectDirect={() => {
+                    setEgress('direct')
+                    setProxy('')
+                  }}
+                />
+              ) : egressPoolMode === 'loading' ? (
+                <div
+                  data-testid="cursor-egress-loading"
+                  className="flex items-center gap-2 rounded-2xl border p-3 text-xs text-muted-foreground"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  {t('egressPool.statusLoading')}
+                </div>
+              ) : egressPoolMode === 'offline' || egressPoolMode === 'error' ? (
+                <div
+                  data-testid="cursor-egress-offline"
+                  className="space-y-2 rounded-2xl border border-amber-300/80 bg-amber-50/70 p-3 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-100"
+                >
+                  <p>{t('egressPool.offlineManualHint')}</p>
+                  <button
+                    type="button"
+                    data-testid="cursor-egress-direct"
+                    aria-pressed={proxy.trim() === '' && egress === 'direct'}
+                    onClick={() => {
+                      setEgress('direct')
+                      setProxy('')
+                    }}
+                    className={cn(
+                      'flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors',
+                      proxy.trim() === '' && egress === 'direct'
+                        ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
+                        : 'border-border bg-background/70 text-foreground hover:bg-muted/70',
+                    )}
+                  >
+                    <span>{t('egressPool.directOption')}</span>
+                    {proxy.trim() === '' && egress === 'direct' && (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <Select
+                  id="cursor-egress"
+                  value={egress}
+                  onChange={(event) => setEgress(event.target.value)}
+                  className="w-full"
+                >
+                  <option value="auto">{t('accounts.egress.auto')}</option>
+                  <option value="direct">{t('accounts.egress.direct')}</option>
+                  {gateways.map((url, i) => (
+                    <option key={i} value={String(i)}>
+                      {gatewayLabel(url, i)}
+                    </option>
+                  ))}
+                </Select>
+              )}
               <p className="text-xs text-muted-foreground">{t('accounts.cursor.egressHint')}</p>
             </div>
 
@@ -573,7 +703,13 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
                           <input
                             id="cursor-proxy"
                             value={proxy}
-                            onChange={(event) => setProxy(event.target.value)}
+                            onChange={(event) => {
+                              const next = event.target.value
+                              setProxy(next)
+                              if (next.trim() !== '' && egressPoolMode !== 'unconfigured') {
+                                setEgress('')
+                              }
+                            }}
                             placeholder={t('accounts.field.proxyPlaceholder')}
                             spellCheck={false}
                             autoComplete="off"
@@ -591,7 +727,7 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
                     <Button
                       variant="outline"
                       onClick={handleManualSubmit}
-                      disabled={createMutation.isPending}
+                      disabled={createMutation.isPending || (proxy.trim() === '' && egressPoolMode === 'loading')}
                     >
                       {createMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                       {createMutation.isPending
@@ -609,7 +745,7 @@ export function CursorAccountDialog({ open, onClose }: CursorAccountDialogProps)
               <Button variant="ghost" onClick={onClose}>
                 {t('common.cancel')}
               </Button>
-              <Button onClick={handleStartLogin} disabled={startMutation.isPending}>
+              <Button onClick={handleStartLogin} disabled={startMutation.isPending || egressPoolMode === 'loading'}>
                 {startMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 {startMutation.isPending
                   ? t('accounts.cursor.login.starting')

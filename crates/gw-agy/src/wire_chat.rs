@@ -55,9 +55,14 @@ async fn vet_auth_error(pool: &AgyDaemonPool, account: &Account, e: UpstreamErro
     if verdict == RtVerdict::Dead {
         return e;
     }
+    // 只有核实时真刷出了新令牌(Alive)才说「已换新令牌」;Unknown 是刷新本身没结论(网络 / 限流 / 刷新器异常)
+    let detail = match verdict {
+        RtVerdict::Alive => "RT 有效,已换新令牌",
+        _ => "RT 核实未定,令牌未更新",
+    };
     UpstreamError::new(
         UpstreamErrorKind::ServerError,
-        format!("agy 协议模式偶发未认证(RT 核实结论 {verdict:?},已换新令牌),换号重试 (account={})", account.account_id),
+        format!("agy 协议模式偶发未认证({detail}),换号重试 (account={})", account.account_id),
     )
     .with_status(502)
     .with_delivery(RequestDelivery::NotSubmitted)
@@ -100,6 +105,11 @@ struct WireTurn {
     signature: String,
     #[serde(rename = "callMeta", skip_serializing_if = "BTreeMap::is_empty")]
     call_meta: BTreeMap<String, wire_sig::CallMeta>,
+    /// 同一个助手轮里出现了两个以上不同的签名包(客户端 / 中转把不同输出拼进了一轮):签名只留最后一个、
+    /// callMeta 是合并的,不能再当「就是某一份记录的输出」的证据,sidecar 选分支时按证据冲突处理。
+    /// 为 false 时不序列化,不改变正常轮次的指纹。
+    #[serde(rename = "evidenceConflict", skip_serializing_if = "std::ops::Not::not")]
+    evidence_conflict: bool,
     #[serde(rename = "toolUses", skip_serializing_if = "Vec::is_empty")]
     tool_uses: Vec<WireToolUse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -187,9 +197,21 @@ fn build_turns(
     turns.into_iter().map(WireTurn::seal).collect()
 }
 
+/// 同一助手轮里两个有效签名包是否可能来自**不同**输出:两边都有签名且签名不同,或同一个调用 id
+/// 对应的调用元信息不同。同签名下一个带 calls、一个不带(同一次输出的完整包与精简回传)、完全相同的
+/// 重复包都不算冲突(Kimi 第七轮中 1:整包比较会把它们误判成冲突,让会话反复重建)。
+fn packages_conflict(seen: &wire_sig::Payload, p: &wire_sig::Payload) -> bool {
+    if !seen.sig.is_empty() && !p.sig.is_empty() && seen.sig != p.sig {
+        return true;
+    }
+    p.calls.iter().any(|(k, v)| seen.calls.get(k).is_some_and(|w| w != v))
+}
+
 fn assistant_turn(group: &[Value], orig_to_mcp: &HashMap<String, String>, sig_key: &[u8; 32]) -> WireTurn {
     let mut t = WireTurn { kind: "assistant", ..Default::default() };
     let mut texts = Vec::new();
+    // 本轮已见签名包的合并视图(见 [`packages_conflict`])。
+    let mut seen_pkg: Option<wire_sig::Payload> = None;
     for m in group {
         let blocks = match m.get("content") {
             Some(Value::String(s)) => {
@@ -209,6 +231,20 @@ fn assistant_turn(group: &[Value], orig_to_mcp: &HashMap<String, String>, sig_ke
                 "thinking" => {
                     let sig = b.get("signature").and_then(Value::as_str).unwrap_or("");
                     if let Some(p) = wire_sig::unwrap(sig_key, sig) {
+                        match &mut seen_pkg {
+                            None => seen_pkg = Some(p.clone()),
+                            Some(m) => {
+                                if packages_conflict(m, &p) {
+                                    t.evidence_conflict = true;
+                                }
+                                if m.sig.is_empty() {
+                                    m.sig = p.sig.clone();
+                                }
+                                for (k, v) in &p.calls {
+                                    m.calls.entry(k.clone()).or_insert_with(|| v.clone());
+                                }
+                            }
+                        }
                         if !p.sig.is_empty() {
                             t.signature = p.sig;
                         }
@@ -256,7 +292,9 @@ pub(crate) fn build_wire_params(
 ) -> Result<WireParams, UpstreamError> {
     let refresh_token = account.extra.get("refresh_token").and_then(Value::as_str).unwrap_or("");
     let sig_key = wire_sig::key_for_refresh_token(refresh_token);
-    let client_system = crate::context::client_system_for_upstream(body, policies);
+    // 认不出的客户端不发系统提示(账号 extra `client_system_policy=keep` 可应急恢复,见 ClientSystemPolicy)
+    let system_policy = gw_core::clients::ClientSystemPolicy::for_account(account);
+    let client_system = crate::context::client_system_for_upstream(body, policies, system_policy);
     let client_tools: Vec<Value> = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
     let (specs, mcp_to_orig) = build_mcp_tools(&client_tools);
     let orig_to_mcp: HashMap<String, String> = mcp_to_orig.iter().map(|(m, o)| (o.clone(), m.clone())).collect();
@@ -672,6 +710,7 @@ impl WirePump {
         let acp_usage: AcpTurnUsage = val.get("usage").cloned().and_then(|u| serde_json::from_value(u).ok()).unwrap_or_default();
         let est_out = ((emitted_chars as u64) / 4).max(1);
         let up = finished_upstream(Some(&acp_usage), 0, step_used, est_out, usage_events);
+        // 直连谷歌:上游数字精确,缓存 0 就是没命中,不再按本地模拟补(见 `settle_usage_exact`)。
         let usage = crate::cache_sim::settle_usage_exact(up, self.sim, est_out);
         // 记下本轮「本地估算 → 谷歌实际」,下一轮按真实比例拦超长(见 `ctx_calib`)。
         crate::ctx_calib::observe(&self.conv, &self.model, self.sim.total_tokens, usage.input_tokens);
@@ -778,6 +817,65 @@ mod tests {
     }
 
     #[test]
+    fn 同一助手轮里两个不同签名包标记证据冲突() {
+        let k = key();
+        let a = wire_sig::wrap(&k, &wire_sig::Payload { sig: "SIG-A".into(), ..Default::default() });
+        let b = wire_sig::wrap(&k, &wire_sig::Payload { sig: "SIG-B".into(), ..Default::default() });
+        let map: HashMap<String, String> = HashMap::new();
+        let turn = |blocks: Vec<Value>| {
+            let msgs = vec![
+                json!({"role": "user", "content": "q"}),
+                json!({"role": "assistant", "content": blocks}),
+                json!({"role": "user", "content": "next"}),
+            ];
+            build_turns(&msgs, "", &map, &k).remove(1)
+        };
+        let one = turn(vec![json!({"type": "thinking", "thinking": "t", "signature": a.clone()}), json!({"type": "text", "text": "A"})]);
+        assert!(!one.evidence_conflict);
+        let dup = turn(vec![
+            json!({"type": "thinking", "thinking": "t", "signature": a.clone()}),
+            json!({"type": "thinking", "thinking": "", "signature": a.clone()}),
+        ]);
+        assert!(!dup.evidence_conflict, "同一个包重复出现不算冲突");
+        let mixed = turn(vec![
+            json!({"type": "thinking", "thinking": "t", "signature": a.clone()}),
+            json!({"type": "text", "text": "A"}),
+            json!({"type": "thinking", "thinking": "", "signature": b}),
+        ]);
+        assert!(mixed.evidence_conflict, "两个不同输出的签名包拼在一轮里要标冲突");
+        // 同一签名:一个带 calls、一个不带(完整包 + 精简回传)不算冲突,分在两条消息里也一样
+        let mut full = wire_sig::Payload { sig: "SIG-A".into(), ..Default::default() };
+        full.calls.insert("toolu_1".into(), wire_sig::CallMeta { summary: "S".into(), gem_id: "g1".into() });
+        let full_w = wire_sig::wrap(&k, &full);
+        let compat = turn(vec![
+            json!({"type": "thinking", "thinking": "t", "signature": a.clone()}),
+            json!({"type": "thinking", "thinking": "", "signature": full_w.clone()}),
+        ]);
+        assert!(!compat.evidence_conflict, "同签名完整包 + 精简包不算冲突");
+        assert_eq!(compat.call_meta["toolu_1"].gem_id, "g1");
+        let msgs2 = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": full_w}]}),
+            json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": a.clone()}, {"type": "text", "text": "A"}]}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        assert!(!build_turns(&msgs2, "", &map, &k).remove(1).evidence_conflict, "分在两条连续 assistant 消息里也不算冲突");
+        // 同一个调用 id 的元信息不同:来自不同输出,算冲突
+        let mut other = wire_sig::Payload { sig: "SIG-A".into(), ..Default::default() };
+        other.calls.insert("toolu_1".into(), wire_sig::CallMeta { summary: "S".into(), gem_id: "g2".into() });
+        let clash = turn(vec![
+            json!({"type": "thinking", "thinking": "t", "signature": wire_sig::wrap(&k, &full)}),
+            json!({"type": "thinking", "thinking": "", "signature": wire_sig::wrap(&k, &other)}),
+        ]);
+        assert!(clash.evidence_conflict, "同一调用 id 元信息不同要标冲突");
+        assert_eq!(mixed.signature, "SIG-B");
+        // 没有冲突时不序列化这个字段,正常轮次的指纹与改动前一致
+        let v = serde_json::to_value(&one).unwrap();
+        assert!(v.get("evidenceConflict").is_none());
+        assert_eq!(serde_json::to_value(&mixed).unwrap()["evidenceConflict"], true);
+    }
+
+    #[test]
     fn 别的号或别家签名不回收() {
         let other = wire_sig::wrap(&wire_sig::key_for_refresh_token("rt-other"), &wire_sig::Payload { sig: "X".into(), ..Default::default() });
         let msgs = vec![
@@ -834,10 +932,12 @@ mod tests {
     }
 
     /// 2026-11-22:Codex 桌面版身份句让 gemini-4-carbon 一律 429,协议模式首条输入里要换成中性说法。
+    /// 12-11 起 Codex(认不出的客户端)默认不发系统提示;这里开应急开关 keep,验证改写本身仍然生效。
     #[test]
     fn 协议模式首条输入里的客户端身份句被固定替换() {
         let account: Account = serde_json::from_value(json!({
-            "account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test"
+            "account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test",
+            "client_system_policy": "keep"
         }))
         .unwrap();
         let build = |extra_turns: bool| {
@@ -858,6 +958,53 @@ mod tests {
         assert!(first.starts_with("<client_system_instructions>\nYou are a coding agent. Work carefully."), "{first}");
         assert!(!first.contains("Codex"), "{first}");
         assert_eq!(build(true), first, "续轮时首条输入逐字节不变,缓存前缀稳定");
+    }
+
+    fn first_turn_text(body: Value, extra: Value) -> String {
+        let mut acc = json!({"account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test"});
+        acc.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let account: Account = serde_json::from_value(acc).unwrap();
+        let mut body = body;
+        let built = build_wire_params(&mut body, &account, "conv-k", "gemini-4-neon-high", false,
+            &crate::context::ContextPolicies::default(), "/w", "route-1").unwrap();
+        built.params["turns"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// 12-11 用户定:认不出的客户端系统提示一律不发上游(既是反代特征,又让首条输入每轮变、缓存全丢)。
+    #[test]
+    fn 认不出的客户端系统提示不进首条输入() {
+        let body = || json!({
+            "system": [{"type": "text", "text": "You are a helpful translator. Status: 3 files open."}],
+            "messages": [{"role": "user", "content": "翻译这段话"}]
+        });
+        let t = first_turn_text(body(), json!({}));
+        assert_eq!(t, "翻译这段话", "认不出的客户端:首条输入只有用户原话");
+        let kept = first_turn_text(body(), json!({"client_system_policy": "keep"}));
+        assert!(kept.starts_with("<client_system_instructions>\nYou are a helpful translator."), "{kept}");
+        assert!(kept.ends_with("翻译这段话"), "{kept}");
+    }
+
+    #[test]
+    fn 认得出的客户端照旧保留系统提示() {
+        let dsh = first_turn_text(json!({
+            "system": "You are an AI agent powered by DeepSeek Harness. Be concise.",
+            "messages": [{"role": "user", "content": "看看项目"}]
+        }), json!({}));
+        // 保留(产品身份句照旧被改写规则换成中性说法)
+        assert!(dsh.starts_with("<client_system_instructions>\nYou are an AI agent") && dsh.contains("Be concise."), "{dsh}");
+        // pi:没有 top-level system,系统提示在第一条 assistant 之前的 developer 消息里
+        let pi = first_turn_text(json!({
+            "messages": [{"role": "user", "content": "..."}, {"role": "developer", "content": "PI-RULES"},
+                         {"role": "user", "content": "首句"}]
+        }), json!({}));
+        // pi 的 developer 排在 `...` 占位之后,按既有归一化并进首条输入的 [System note](仍在用户输入里)
+        assert!(pi.contains("PI-RULES"), "{pi}");
+        let cc = first_turn_text(json!({
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1;"},
+                       {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.\nCC-RULES"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }), json!({}));
+        assert!(cc.contains("CC-RULES"), "{cc}");
     }
 
     #[test]

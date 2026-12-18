@@ -37,7 +37,6 @@ use gw_core::account::Account;
 use gw_core::config::{GroupWarmupPolicy, SchedulerAlgorithm, SchedulerConfig};
 use gw_core::error::UpstreamErrorKind;
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::cost_index::{self as ci, CiParams, PriceClass};
 
@@ -59,6 +58,8 @@ struct Tuning {
     overload_steer: Duration,
     /// 429 限流冷却时长(到期自愈)。
     rate_limit_cooldown: Duration,
+    /// Dario 账号普通 429 限流冷却时长(默认 60s)。
+    dario_rate_limit_cooldown: Duration,
     /// 账号被上游临时封禁的**基准**冷却时长(默认 1h,比限流长——别频繁重戳封禁号)。
     /// 实际冷却按连续 suspend 次数指数退避,见 [`Self::suspended_backoff_cap`]。
     suspended_cooldown: Duration,
@@ -100,11 +101,19 @@ struct Tuning {
     algorithm: SchedulerAlgorithm,
     /// 最优控制调度器参数(已钳位)。
     ci: CiParams,
+    /// Codex 单号活跃会话上限（0 = 不限；热配置 `codex_max_active_threads`）。
+    codex_max_active_threads: usize,
+    /// Codex 同号请求最小启动间隔基准（0 = 关；±20% 抖动；热配置 `codex_start_spacing_ms`）。
+    codex_start_spacing: Duration,
+    /// Codex 未显式配置并发时的默认并发上限（默认 1；热配置 `codex_default_max_concurrency`）。
+    codex_default_max_concurrency: usize,
+    /// Codex 在全局 `affinity_hold_ms=0` 时的默认会话粘性等待时长（默认 20s）。
+    codex_default_affinity_hold: Duration,
 }
 
 /// 低优先新号暖机参数(由 [`SchedulerConfig`] 的 `warmup_*` 字段注入,随 update_tuning 热更)。
 ///
-/// 背景(2026-08-10 ha7477062):新导入的账号一上线就被鲸客流量瞬时灌满,
+/// 背景(2026-08-10 ha7477062):restock 补货的新号一上线就被鲸客流量瞬时灌满,
 /// 几分钟打到封号 —— 上游对新号的节奏容忍远低于老号。于是低优先号(调度 rank >=
 /// [`WARMUP_MIN_RANK`])按号龄分两期限速:适应期(0 ~ phase1_hours)RPM = phase1_rpm,
 /// 爬坡期(phase1_hours ~ phase2_hours)RPM = phase2_rpm,之后毕业恢复账号自身配置。
@@ -115,9 +124,9 @@ struct Tuning {
 /// queue_probe / queue_stats / 状态快照)统一走它,口径不分叉。
 ///
 /// `group_policies`(2026-08-11 加):按分组覆盖全局两期暖机 —— 全局那套是为 kiro
-/// 新账号设计的,但按 rank 一刀切会把 cursor 订阅号也限到 2 RPM(CUR 组 503 事故)。
+/// 补货新号设计的,但按 rank 一刀切会把 cursor 订阅号也限到 2 RPM(CUR 组 503 事故)。
 /// 命中策略的组完全由策略接管(含 `hours=0` 显式关闭);未列出的组走全局,kiro 的
-/// 新账号保护不变。`Arc` 让热更克隆是 O(1)。
+/// 补货保护不变。`Arc` 让热更克隆是 O(1)。
 #[derive(Clone)]
 struct WarmupTuning {
     /// 总开关(false = 与本功能引入前逐字节等价)。
@@ -128,6 +137,8 @@ struct WarmupTuning {
     phase2_rpm: u32,
     /// 分组名 → 单期策略;命中即**替代**全局两期(见结构体文档)。
     group_policies: Arc<BTreeMap<String, GroupWarmupPolicy>>,
+    /// Google Plan (3P) 拟人节律与调度配置（Phase 3，经 `update_google_plan_config` 热更）。
+    gp: gw_core::config::GooglePlanSchedulerConfig,
 }
 
 /// 暖机只作用于**低优先**号:调度 rank ≥ 本值才限速。高优号(rank < 100,
@@ -135,10 +146,36 @@ struct WarmupTuning {
 /// 限了反而砸自己的服务质量。
 const WARMUP_MIN_RANK: i64 = 100;
 
-/// cursor / agy / codex 号的 provider 名(暖机豁免用,见 `CredentialState::warmup_cap`)。
+/// 原子租约尝试结果（Codex 单元测试 `try_lease_selected` 使用）。
+#[cfg_attr(not(test), allow(dead_code))]
+enum LeaseAttempt {
+    Acquired(AccountLease),
+    Busy,
+    SpacingWait(Duration),
+    ThreadCapFull,
+}
+
+fn codex_jittered_spacing(base: Duration, account_id: &str, seq: u64) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    let hash = account_id
+        .bytes()
+        .fold(seq, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+    let factor = 80 + (hash % 41);
+    Duration::from_millis((base_ms.saturating_mul(factor) / 100).max(1))
+}
+
+/// Codex 活跃会话统计滑动窗口（与 `affinity_ttl` 取小，默认最多 30 分钟）。
+const CODEX_ACTIVE_THREAD_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// cursor / agy / codex / google-plan 号的 provider 名(见 `CredentialState::warmup_cap`)。
 const CURSOR_PROVIDER: &str = "cursor";
 const AGY_PROVIDER: &str = "agy";
 const CODEX_PROVIDER: &str = "codex";
+const GOOGLE_PLAN_PROVIDER: &str = "google-plan";
+
+/// 根身份凭据键：变更代表账号换绑/重授权，需要清除所有运行态禁用与配额锁。
+pub(super) const ROOT_IDENTITY_CREDENTIAL_KEYS: &[&str] =
+    &["refresh_token", "dpop_key", "refresh_key", "sub"];
 
 /// 暖机阶段 + 该期的 RPM 上限;`None` = 不暖机(开关关 / 高优 / 已毕业 / 号龄未知)。
 ///
@@ -148,7 +185,7 @@ const CODEX_PROVIDER: &str = "codex";
 ///
 /// `group`(2026-08-11):命中 `group_policies` 的组由该策略**完全接管**(单期,
 /// `hours=0` = 该组显式关闭暖机),全局开关与两期参数对该组不再生效;
-/// 未命中的组走全局两期,kiro 新账号保护不变。
+/// 未命中的组走全局两期,kiro 补货保护不变。
 fn warmup_phase_cap(
     created_at: i64,
     rank: i64,
@@ -190,6 +227,9 @@ impl From<&SchedulerConfig> for Tuning {
             affinity_migrate_up: c.affinity_migrate_up,
             overload_steer: Duration::from_secs(c.codex_overload_steer_secs),
             rate_limit_cooldown: Duration::from_secs(c.rate_limit_cooldown_secs.max(1)),
+            dario_rate_limit_cooldown: Duration::from_secs(
+                c.dario_rate_limit_cooldown_secs.max(1),
+            ),
             suspended_cooldown: Duration::from_secs(c.suspended_cooldown_secs.max(1)),
             suspended_backoff_cap: Duration::from_secs(c.suspended_backoff_cap_secs.max(1)),
             suspend_retire_strikes: c.suspend_retire_strikes,
@@ -217,12 +257,24 @@ impl From<&SchedulerConfig> for Tuning {
                 phase2_hours: c.warmup_phase2_hours,
                 phase2_rpm: c.warmup_phase2_rpm.max(1),
                 group_policies: Arc::new(c.warmup_group_policies.clone()),
+                gp: gw_core::config::GooglePlanSchedulerConfig::default(),
             },
             algorithm: c.scheduler_algorithm.resolved(),
             ci: CiParams::from_config(c),
+            codex_max_active_threads: c.codex_max_active_threads,
+            codex_start_spacing: Duration::from_millis(c.codex_start_spacing_ms),
+            codex_default_max_concurrency: c.codex_default_max_concurrency.max(1),
+            codex_default_affinity_hold: Duration::from_millis(c.codex_default_affinity_hold_ms),
         }
     }
 }
+
+/// ksk_ 凭据失效类错误允许判死前的门槛:连续 ≥3 次且跨越 ≥10 分钟。
+const API_KEY_INVALID_MIN_STREAK: u32 = 3;
+const API_KEY_INVALID_MIN_SPAN: Duration = Duration::from_secs(10 * 60);
+/// 未达判死门槛时每次凭据失效类错误后的短冷却:避免一个真坏的 key 在 10 分钟观察期里被连续派单、
+/// 让每个请求都先失败再换号。到期自愈,不落库。
+const API_KEY_INVALID_COOLDOWN: Duration = Duration::from_secs(3 * 60);
 
 /// 账号被禁用/冷却的原因(决定自愈策略)。🟢 对齐 kiro.rs DisabledReason。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,9 +299,16 @@ enum DisabledReason {
     EmptyResponse,
     /// refresh_token 永久失效(invalid_grant),持久。
     InvalidRefreshToken,
+    /// ksk_ API Key 凭据失效:只有主推理**连续 ≥3 次、跨越 ≥10 分钟**才判,持久。
+    /// (ksk_ 没有 refresh_token,套用 `InvalidRefreshToken` 的理由本身就是错的。)
+    InvalidApiKey,
+    /// ksk_ 主推理返回凭据失效类错误但未达判死门槛:短冷却(`API_KEY_INVALID_COOLDOWN`),到期自愈。
+    ApiKeyInvalidCooldown,
     /// 号级拒答冷却(2026-12-03):短时间内被上游拒答太多次,先歇一歇再用,到期自愈。
     /// Kiro 对拒答过多的号会收回模型 / 删号,但次数阈值未知(见 `gates::account_refusal`)。
     RefusalCooldown,
+    /// Codex 静默降智自动冷却（命中 `sb_reasons="user_risk"` 或连续 0-reasoning 塌陷）。
+    DegradedCooldown,
 }
 
 impl DisabledReason {
@@ -262,6 +321,8 @@ impl DisabledReason {
                 | DisabledReason::EmptyResponse
                 | DisabledReason::QuotaWindow
                 | DisabledReason::RefusalCooldown
+                | DisabledReason::DegradedCooldown
+                | DisabledReason::ApiKeyInvalidCooldown
         )
     }
 }
@@ -321,7 +382,8 @@ fn rpm_limit(a: &Account) -> Option<u32> {
 /// 而管理面说的是约 30 秒生效(2026-11-06 审查发现)。
 const ROUTE_KEYS: [&str; 1] = [gw_kiro::ENDPOINT_KEY];
 
-/// 两份 extra 在 [`ROUTE_KEYS`] 上是否不同。null、空串与缺失视为同一个值(都是「默认」)。
+/// 两份 extra 在上游落点（`ROUTE_KEYS`）上是否不同。
+/// null、空串与缺失视为同一个值(都是「默认」)。
 fn route_changed(old: &Account, new: &Account) -> bool {
     let norm = |a: &Account, key: &str| {
         a.extra
@@ -331,6 +393,28 @@ fn route_changed(old: &Account, new: &Account) -> bool {
             .filter(|v| !v.is_empty())
     };
     ROUTE_KEYS.iter().any(|k| norm(old, k) != norm(new, k))
+}
+
+/// 仅 `google-plan` 账号专用的出口代理 / 通道启停变更检测，不波及其他既有 provider。
+fn google_plan_route_changed(old: &Account, new: &Account) -> bool {
+    fn norm_str<'a>(a: &'a Account, key: &str) -> Option<&'a str> {
+        a.extra
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+    let norm_bool = |a: &Account, key: &str, default: bool| {
+        a.extra
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    };
+    norm_str(old, "proxy") != norm_str(new, "proxy")
+        || norm_str(old, "google_plan_proxy") != norm_str(new, "google_plan_proxy")
+        || norm_bool(old, "agy_disabled", false) != norm_bool(new, "agy_disabled", false)
+        || norm_bool(old, "google_plan_enabled", true)
+            != norm_bool(new, "google_plan_enabled", true)
 }
 
 /// 账号级「中档优先」开关的键(`extra.preferred_load`,正数,单位 = 同时在跑的请求数)。
@@ -380,8 +464,8 @@ fn account_thread_cap(a: &Account) -> Option<u32> {
 
 /// 第 k 次连续 suspend 的冷却时长:`base * 2^(k-1)` 封顶 cap,再叠 ±20% 抖动。
 ///
-/// 抖动取账号 id + 档位的 FNV-1a 散列(仓库无 rand 依赖,与 `tier_held_total` 兼任
-/// 抖动源同一理由):同档不同号散到不同时刻,消除「整批死号同一秒复活、被一个请求
+/// 抖动取账号 id + 档位的 FNV-1a 散列(与 `tier_held_total` 兼任确定性抖动源同理):
+/// 同档不同号散到不同时刻,消除「整批死号同一秒复活、被一个请求
 /// 挨个泼客户原文」的同步性;确定性同时让测试能断言区间。
 fn suspended_backoff(tuning: &Tuning, account_id: &str, strikes: u32) -> Duration {
     let shift = strikes.saturating_sub(1).min(16);
@@ -403,19 +487,42 @@ fn suspended_backoff(tuning: &Tuning, account_id: &str, strikes: u32) -> Duratio
 }
 
 /// 墙钟 Unix 秒(retry_at 落库用;冷却计时本身仍用单调时钟 Instant)。
-/// 额度窗口重置时刻 → 冷却时长。重置时刻在 [`QUOTA_WINDOW_MAX`] 以内才算「窗口」(5 小时 / 周),
+/// 额度窗口重置时刻 → 冷却时长。重置时刻在上限以内才算「窗口」,
 /// 多留 [`QUOTA_WINDOW_MARGIN`] 防两边时钟差;已过期(时钟差)按余量短冷却;没给或远得离谱 → `None`
 /// (按永久耗尽处理,与 Kiro 月度积分一致)。
-fn quota_window_cooldown(resets_at: Option<i64>, now_unix: i64) -> Option<Duration> {
+fn quota_window_cooldown_with_max(
+    resets_at: Option<i64>,
+    now_unix: i64,
+    max_window: Duration,
+) -> Option<Duration> {
     let left = resets_at? - now_unix;
-    if left > QUOTA_WINDOW_MAX.as_secs() as i64 {
+    if left > max_window.as_secs() as i64 {
         return None;
     }
     Some(Duration::from_secs(left.max(0) as u64) + QUOTA_WINDOW_MARGIN)
 }
 
+fn quota_window_cooldown(resets_at: Option<i64>, now_unix: i64) -> Option<Duration> {
+    quota_window_cooldown_with_max(resets_at, now_unix, QUOTA_WINDOW_MAX)
+}
+
+fn quota_window_cooldown_for(
+    provider: &str,
+    resets_at: Option<i64>,
+    now_unix: i64,
+) -> Option<Duration> {
+    let max_window = if provider == "google-plan" {
+        GOOGLE_PLAN_QUOTA_WINDOW_MAX
+    } else {
+        QUOTA_WINDOW_MAX
+    };
+    quota_window_cooldown_with_max(resets_at, now_unix, max_window)
+}
+
 /// 额度窗口最长多久(周窗口 7 天,留 1 天余量)。
 const QUOTA_WINDOW_MAX: Duration = Duration::from_secs(8 * 86_400);
+/// `google-plan` 月度重置窗口上限(31 天月周期 + 1 天余量)。
+const GOOGLE_PLAN_QUOTA_WINDOW_MAX: Duration = Duration::from_secs(32 * 86_400);
 /// 冷却到重置时刻后再多等的余量。
 const QUOTA_WINDOW_MARGIN: Duration = Duration::from_secs(60);
 
@@ -426,13 +533,322 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct SharedRpmWindow {
+    hits: std::collections::VecDeque<(Instant, u64)>,
+    seq: u64,
+}
+
+struct ConcurrencyGateState {
+    capacity: usize,
+    active: usize,
+}
+
+/// 不可变 per-account 并发门控（H2）：容量升降时原地调整 `capacity`，
+/// 绝不替换门控对象，彻底消除 `max_concurrency` 变更期间出现双倍并发槽或主/3P 跨轨脱节的问题。
+struct ConcurrencyGate {
+    state: Mutex<ConcurrencyGateState>,
+}
+
+struct ConcurrencyPermit {
+    gate: Arc<ConcurrencyGate>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let mut s = self.gate.state.lock();
+        s.active = s.active.saturating_sub(1);
+    }
+}
+
+impl ConcurrencyGate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(ConcurrencyGateState {
+                capacity: capacity.max(1),
+                active: 0,
+            }),
+        }
+    }
+
+    fn available_permits(&self) -> usize {
+        let s = self.state.lock();
+        s.capacity.saturating_sub(s.active)
+    }
+
+    fn active(&self) -> usize {
+        self.state.lock().active
+    }
+
+    fn set_capacity(&self, capacity: usize) {
+        self.state.lock().capacity = capacity.max(1);
+    }
+
+    fn try_acquire_owned(self: Arc<Self>) -> Result<ConcurrencyPermit, ()> {
+        let mut s = self.state.lock();
+        if s.active >= s.capacity {
+            return Err(());
+        }
+        s.active += 1;
+        drop(s);
+        Ok(ConcurrencyPermit { gate: self })
+    }
+}
+
+struct SharedAccountLimit {
+    gate: Arc<ConcurrencyGate>,
+    rpm: Arc<Mutex<SharedRpmWindow>>,
+}
+
+/// 双通道共享的 per-account 并发门控与 RPM 滑动窗口（H2）：
+/// 宿主 AGY 调度器与嵌入式 3P (`google-plan`) 调度器共享同一实例，
+/// 防止同一 Google 账号在双通道并发叠加跑出 2× 并发与 2× RPM。
+///
+/// 锁顺序：`entries` → `SharedLaneLimits::slots`（仅在构造 / `sync_accounts_since` / `remove_account`），
+/// 以及 `entries` → `CredentialState::rpm` / `ConcurrencyGate::state`；永不反向取锁，无死锁风险。
+#[derive(Default)]
+pub struct SharedLaneLimits {
+    slots: Mutex<HashMap<String, SharedAccountLimit>>,
+}
+
+impl SharedLaneLimits {
+    fn get_or_init(
+        &self,
+        account_id: &str,
+        concurrency: usize,
+    ) -> (Arc<ConcurrencyGate>, Arc<Mutex<SharedRpmWindow>>) {
+        let mut slots = self.slots.lock();
+        let slot = slots
+            .entry(account_id.to_string())
+            .or_insert_with(|| SharedAccountLimit {
+                gate: Arc::new(ConcurrencyGate::new(concurrency)),
+                rpm: Arc::new(Mutex::new(SharedRpmWindow::default())),
+            });
+        slot.gate.set_capacity(concurrency);
+        (slot.gate.clone(), slot.rpm.clone())
+    }
+
+    fn sync_concurrency(&self, account_id: &str, concurrency: usize) -> Arc<ConcurrencyGate> {
+        let mut slots = self.slots.lock();
+        let slot = slots
+            .entry(account_id.to_string())
+            .or_insert_with(|| SharedAccountLimit {
+                gate: Arc::new(ConcurrencyGate::new(concurrency)),
+                rpm: Arc::new(Mutex::new(SharedRpmWindow::default())),
+            });
+        // 原地调整容量，绝不替换 Arc<ConcurrencyGate>：避免旧租约持有旧池导致超发。
+        slot.gate.set_capacity(concurrency);
+        slot.gate.clone()
+    }
+
+    fn prune_unused(&self, account_id: &str) {
+        let mut slots = self.slots.lock();
+        let unused = slots.get(account_id).is_some_and(|s| {
+            Arc::strong_count(&s.gate) == 1 && Arc::strong_count(&s.rpm) == 1
+        });
+        if unused {
+            slots.remove(account_id);
+        }
+    }
+}
+
+/// 将缺失键与 `Value::Null` 视为等价空值，避免 M1 `Value::Null` 语义分叉。
+pub(super) fn extra_non_null<'a>(
+    map: &'a BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    map.get(key).filter(|v| !v.is_null())
+}
+
+/// 比较两份 `extra` 的根身份凭据（`ROOT_IDENTITY_CREDENTIAL_KEYS` ∪ `gw_core::account::ROOT_CREDENTIAL_EXTRA_KEYS`）
+/// 是否发生变化，缺失键与 `Value::Null` 视为等价空值。
+pub(super) fn root_identity_creds_differ(
+    a: &BTreeMap<String, serde_json::Value>,
+    b: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    gw_core::account::root_credentials_differ(a, b)
+        || ROOT_IDENTITY_CREDENTIAL_KEYS
+            .iter()
+            .any(|k| extra_non_null(a, k) != extra_non_null(b, k))
+}
+
+/// Howard Hinnant 公历↔Unix 天数换算（零依赖，用于标准美/欧/澳夏令时判定）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+fn nth_sunday_day(year: i64, month: u32, nth: u32) -> i64 {
+    let first = days_from_civil(year, month, 1);
+    let wday = (first + 4).rem_euclid(7); // 0=Sun..6=Sat
+    let offset_to_first_sun = (7 - wday) % 7;
+    first + offset_to_first_sun + i64::from(nth.saturating_sub(1)) * 7
+}
+
+fn last_sunday_day(year: i64, month: u32) -> i64 {
+    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let last = days_from_civil(ny, nm, 1) - 1;
+    let wday = (last + 4).rem_euclid(7);
+    last - wday
+}
+
+/// 北美夏令时（3 月第 2 个周日当地 02:00 标准时 → 11 月第 1 个周日当地 02:00 夏令时）。
+fn is_us_dst(now_unix: i64, std_offset_secs: i64) -> bool {
+    let year = civil_from_days(now_unix.div_euclid(86_400)).0;
+    let start_utc = nth_sunday_day(year, 3, 2) * 86_400 + 2 * 3600 - std_offset_secs;
+    let end_utc = nth_sunday_day(year, 11, 1) * 86_400 + 3600 - std_offset_secs;
+    now_unix >= start_utc && now_unix < end_utc
+}
+
+/// 欧洲夏令时（3 月最后一个周日 01:00 UTC → 10 月最后一个周日 01:00 UTC）。
+fn is_eu_dst(now_unix: i64) -> bool {
+    let year = civil_from_days(now_unix.div_euclid(86_400)).0;
+    let start_utc = last_sunday_day(year, 3) * 86_400 + 3600;
+    let end_utc = last_sunday_day(year, 10) * 86_400 + 3600;
+    now_unix >= start_utc && now_unix < end_utc
+}
+
+/// 悉尼夏令时（10 月第 1 个周日 02:00 AEST → 次年 4 月第 1 个周日 02:00 AEST）。
+fn is_au_sydney_dst(now_unix: i64) -> bool {
+    let year = civil_from_days(now_unix.div_euclid(86_400)).0;
+    let end_utc = nth_sunday_day(year, 4, 1) * 86_400 + 2 * 3600 - 10 * 3600;
+    let start_utc = nth_sunday_day(year, 10, 1) * 86_400 + 2 * 3600 - 10 * 3600;
+    now_unix < end_utc || now_unix >= start_utc
+}
+
+/// 奥克兰夏令时（9 月最后一个周日 02:00 NZST → 次年 4 月第 1 个周日 02:00 NZST）。
+fn is_nz_dst(now_unix: i64) -> bool {
+    let year = civil_from_days(now_unix.div_euclid(86_400)).0;
+    let end_utc = nth_sunday_day(year, 4, 1) * 86_400 + 2 * 3600 - 12 * 3600;
+    let start_utc = last_sunday_day(year, 9) * 86_400 + 2 * 3600 - 12 * 3600;
+    now_unix < end_utc || now_unix >= start_utc
+}
+
+fn parse_timezone_offset_secs_at(raw: &str, now_unix: i64) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("utc") || s.eq_ignore_ascii_case("gmt") || s.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let offset_part = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("utc"))
+        .or_else(|| s.strip_prefix("GMT"))
+        .or_else(|| s.strip_prefix("gmt"))
+        .unwrap_or(s);
+    if let Some(sign) = offset_part.chars().next().filter(|&c| c == '+' || c == '-') {
+        let mult: i64 = if sign == '+' { 1 } else { -1 };
+        let body = &offset_part[1..];
+        let (hh_str, mm_str) = match body.split_once(':') {
+            Some((h, m)) => (h, m),
+            None => (body, "0"),
+        };
+        if let (Ok(hh), Ok(mm)) = (hh_str.parse::<i64>(), mm_str.parse::<i64>()) {
+            if (0..=14).contains(&hh) && (0..=59).contains(&mm) {
+                return Some(mult * (hh * 3600 + mm * 60));
+            }
+        }
+    }
+    match s {
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Taipei" | "Asia/Singapore" | "Asia/Macau" => Some(8 * 3600),
+        "Asia/Tokyo" | "Asia/Seoul" => Some(9 * 3600),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some(5 * 3600 + 1800),
+        "Asia/Dubai" => Some(4 * 3600),
+        "Europe/Moscow" => Some(3 * 3600),
+        "Europe/London" => Some(if is_eu_dst(now_unix) { 3600 } else { 0 }),
+        "Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Madrid" | "Europe/Rome" | "Europe/Zurich" => {
+            Some(if is_eu_dst(now_unix) { 2 * 3600 } else { 3600 })
+        }
+        "America/New_York" | "America/Toronto" | "US/Eastern" => {
+            let std = -5 * 3600;
+            Some(if is_us_dst(now_unix, std) { std + 3600 } else { std })
+        }
+        "America/Chicago" | "US/Central" => {
+            let std = -6 * 3600;
+            Some(if is_us_dst(now_unix, std) { std + 3600 } else { std })
+        }
+        "America/Denver" | "US/Mountain" => {
+            let std = -7 * 3600;
+            Some(if is_us_dst(now_unix, std) { std + 3600 } else { std })
+        }
+        "America/Los_Angeles" | "America/Vancouver" | "US/Pacific" => {
+            let std = -8 * 3600;
+            Some(if is_us_dst(now_unix, std) { std + 3600 } else { std })
+        }
+        "Australia/Sydney" => Some(if is_au_sydney_dst(now_unix) { 11 * 3600 } else { 10 * 3600 }),
+        "Pacific/Auckland" => Some(if is_nz_dst(now_unix) { 13 * 3600 } else { 12 * 3600 }),
+        _ => None,
+    }
+}
+
+fn local_hour_for_account(account: &Account, now_unix: i64) -> u8 {
+    let offset = account
+        .extra_str("timezone")
+        .and_then(|tz| parse_timezone_offset_secs_at(tz, now_unix))
+        .or_else(|| {
+            let global = gw_core::envnorm::current();
+            parse_timezone_offset_secs_at(&global.timezone, now_unix)
+        })
+        // 与 EnvNormalizeConfig 默认值 `Asia/Singapore` 对齐，避免静默偏移 8 小时到 UTC。
+        .unwrap_or(8 * 3600);
+    ((now_unix.saturating_add(offset)).rem_euclid(86_400) / 3600) as u8
+}
+
+/// Phase 3.1：对 `google-plan` 账号池按 `SHA-256("gp-tenant-subset-v1\0" || tenant_key || "\0" || account_id)`
+/// 计算确定性固定子集（前 `k` 个账号），防止单租户流量在全池 LRU 散射形成明显的多号共享指纹。
+fn tenant_preferred_subset(
+    universe: &[String],
+    tenant_key: &str,
+    k: usize,
+) -> HashSet<String> {
+    use sha2::Digest;
+    if k == 0 || universe.len() <= k {
+        return universe.iter().cloned().collect();
+    }
+    let mut ranked: Vec<([u8; 32], &String)> = universe
+        .iter()
+        .map(|id| {
+            let mut h = sha2::Sha256::new();
+            h.update(b"gp-tenant-subset-v1\0");
+            h.update(tenant_key.as_bytes());
+            h.update(b"\0");
+            h.update(id.as_bytes());
+            (h.finalize().into(), id)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    ranked.into_iter().take(k).map(|(_, id)| id.clone()).collect()
+}
+
 /// 单账号运行态(并发槽 + 禁用/冷却 + LRU + 失败计数)。🟢 对齐 kiro.rs CredentialEntry。
 /// 429 节流用的两个字段见 `paced_until` / `rate_limit_strikes`。
 struct CredentialState {
     /// 账号配置(含 extra 凭证字段)。刷新后由调度器整体替换为带新 token 的副本。
     account: Arc<Account>,
-    /// 单号并发上限信号量(容量 = account.max_concurrency)。
-    semaphore: Arc<Semaphore>,
+    /// 单号并发上限门控(容量 = account.max_concurrency；双通道共享时指向 `SharedLaneLimits` 同一不可变门控)。
+    semaphore: Arc<ConcurrencyGate>,
     /// **无视图时**的兜底排序(数值越小越优先);来自 account.extra.priority,缺省 100。
     ///
     /// ⚠️ 组内优先级的事实源是**成员边**(`account_groups.priority`),经 [`GroupView`]
@@ -457,6 +873,9 @@ struct CredentialState {
     quota_window_since: Option<Instant>,
     /// 连续 API 失败次数(成功清零;达 tuning.max_failures 禁用)。
     failure_count: u32,
+    /// ksk_ 主推理凭据失效类错误的连续次数与首次时刻(成功即清零)。
+    api_key_invalid_streak: u32,
+    api_key_invalid_since: Option<Instant>,
     /// 会话亲和 LRU:最后被选中的时刻(选中即更新,新会话按"最久未用优先"分配)。
     last_selected_at: Option<Instant>,
     /// 空响应固定窗口起点(v58 阈值冷却)。
@@ -464,6 +883,8 @@ struct CredentialState {
     /// —— 与 `disabled` 的本质区别是它不进 `/health` 的禁用统计、不影响面板"正常"状态,
     /// 也不会让整组被判 `AllDisabled`。到点自动可选,即"保持一个频率访问"。
     paced_until: Option<Instant>,
+    /// Phase 3.2：3P 账号随机起跑间隔截止时刻（`start_spacing_min_ms..=start_spacing_max_ms`）。
+    gp_start_spaced_until: Option<Instant>,
     /// 连续 429 次数(成功一次即清零)。撞到熔断阈值就放弃节流、退回二值冷却,
     /// 防止上游真把这个号限死时我们无限定频硬撞(22 分钟送走 5 个号就是这么来的)。
     rate_limit_strikes: u32,
@@ -489,22 +910,14 @@ struct CredentialState {
     empty_window_start: Option<Instant>,
     /// 当前窗口内 empty 次数。
     empty_count_in_window: u32,
-    /// RPM 滑动窗口:最近若干次**选中**时刻(升序),每条带一个**预留句柄**(递增序号)。
-    /// 见 [`rpm_limit`]。
-    ///
-    /// 用滑动窗口而非固定窗口:固定窗口允许"窗口末尾打满 + 下窗口开头再打满"的
-    /// 双倍突发(RPM=6 能在 2 秒内过 12 个),而封号看的正是这种瞬时节奏。
-    /// 长度天然被上限截断(超过 limit 条就 pop 掉最老的),所以不会无界增长。
-    ///
-    /// 记的是**选中**(select)而不是完成:一个请求跑 20 秒,按完成计会让 20 秒内
-    /// 选中的号全部漏过闸门。
-    ///
-    /// 为什么带句柄(对抗审查 [中]):预留/退还若按"无脑 pop_back"配对,A 预留后
-    /// 未拿到 permit、B 紧接着记了一次真实调用,A 的退还会把 B 的真实调用抹掉
-    /// (少记 = 超频窗口)。句柄让退还精确删除**自己那一条**,与他人的记账无关。
-    rpm_hits: std::collections::VecDeque<(Instant, u64)>,
-    /// 预留句柄发号器(只增;回绕需要 2^64 次选中,不防护)。
-    rpm_seq: u64,
+    /// RPM 滑动窗口(双通道共享时指向 `SharedLaneLimits` 同一窗口)。
+    rpm: Arc<Mutex<SharedRpmWindow>>,
+    /// 是否与其他通道共享 RPM 窗口（共享时即使本通道未设 RPM 上限也须记录每次选中，
+    /// 以便对侧通道准确感知同一账号的总 RPM）。
+    rpm_shared: bool,
+    /// Phase 3.2：3P 账号 1 小时 / 24 小时请求上限滑动窗口（仅在对应 cap > 0 时记账）。
+    hourly_hits: std::collections::VecDeque<Instant>,
+    daily_hits: std::collections::VecDeque<Instant>,
     /// upstream_cut 滑窗(软冷却信号,见 [`AccountScheduler::report_upstream_cut`])。
     /// 有界:只保留窗口内的戳,且条数封顶 [`CUTS_CAP`]。懒清理,无后台任务。
     cuts: std::collections::VecDeque<Instant>,
@@ -518,6 +931,13 @@ struct CredentialState {
     /// cuts/drain_until。lease 选号时快照;迟到的旧代际上报一律丢弃,
     /// 防止老流的 Drop 把前兆记到「救回来」的新运行态上(codex 对抗评审#7)。
     epoch: u64,
+    /// 根凭据世代号（H3）：仅在新建 / 根身份凭据变更 / 出口或通道路由变更 / disabled 翻转 /
+    /// reset_account 时递增。短生命周期 AT 刷新不递增本世代，避免并发 `QuotaExhausted` /
+    /// `RateLimited` / 5xx / `ModelNotAvailable` 被误丢弃或在途健康租约被误判失效。
+    root_cred_gen: u64,
+    /// 访问令牌世代号（H3）：每次 `root_cred_gen` 推进以及纯 AT 刷新时均递增，
+    /// 专用于过滤已过时 AT 迟到的 `TokenInvalid` 上报。
+    at_gen: u64,
     /// 最近一次 429 的时刻(最优控制调度器估 429 概率用;具备能力才记)。
     last_429_at: Option<Instant>,
     /// 最近一次**成功领到并发许可**(起跑)的时刻。个人号起跑间隔用;
@@ -532,18 +952,57 @@ struct CredentialState {
     recent_done: Arc<Mutex<std::collections::VecDeque<(Instant, Instant)>>>,
     /// 此刻正为等这个号而睡眠的请求数(最优控制调度器排队估计用,RAII 维护)。
     ci_waiters: Arc<std::sync::atomic::AtomicU32>,
+    /// Codex 活跃会话跟踪表（session_key → 最近访问时刻，用于 `codex_max_active_threads` 上限）。
+    codex_threads: HashMap<String, Instant>,
+    /// Codex 连续 0-reasoning 塌陷计数（effort >= medium 却产出 0 reasoning tokens）。
+    degraded_zero_reasoning_streak: u32,
+    /// Codex 安全缓冲实际触发（`sb_engaged > 0`）滑动窗口（容量 20；true = 命中安全缓冲扣留，false = 干净）。
+    codex_watchlist_window: std::collections::VecDeque<bool>,
+    /// Dario 按模型的明确额度窗口冷却截止时刻。
+    quota_windows: HashMap<String, Instant>,
+    /// 所属调度器的租约归还唤醒信号（Dario 锚定等待用）。
+    anchor_ready: Arc<tokio::sync::Notify>,
 }
 
 impl CredentialState {
+    #[allow(dead_code)]
     fn new(account: Arc<Account>) -> Self {
-        let concurrency = account.max_concurrency.max(1) as usize;
+        Self::new_with_codex_default_and_shared(account, 1, None)
+    }
+
+    fn new_with_codex_default(account: Arc<Account>, codex_default_conc: usize) -> Self {
+        Self::new_with_codex_default_and_shared(account, codex_default_conc, None)
+    }
+
+    fn new_with_codex_default_and_shared(
+        account: Arc<Account>,
+        codex_default_conc: usize,
+        shared: Option<&SharedLaneLimits>,
+    ) -> Self {
+        let concurrency = if account.provider == CODEX_PROVIDER && account.max_concurrency == 0 {
+            codex_default_conc.max(1)
+        } else {
+            account.max_concurrency.max(1) as usize
+        };
         let default_rank = account
             .extra
             .get("priority")
             .and_then(|v| v.as_i64())
             .unwrap_or(100);
+        let (semaphore, rpm, rpm_shared) = match shared {
+            Some(s) => {
+                let (sem, rpm) = s.get_or_init(&account.account_id, concurrency);
+                (sem, rpm, true)
+            }
+            None => (
+                Arc::new(ConcurrencyGate::new(concurrency)),
+                Arc::new(Mutex::new(SharedRpmWindow::default())),
+                false,
+            ),
+        };
+        let initial_gen = next_credential_gen();
         Self {
-            semaphore: Arc::new(Semaphore::new(concurrency)),
+            semaphore,
             default_rank,
             disabled: account.disabled,
             config_disabled: account.disabled,
@@ -553,8 +1012,11 @@ impl CredentialState {
             disabled_until: None,
             quota_window_since: None,
             failure_count: 0,
+            api_key_invalid_streak: 0,
+            api_key_invalid_since: None,
             last_selected_at: None,
             paced_until: None,
+            gp_start_spaced_until: None,
             rate_limit_strikes: 0,
             suspend_streak: 0,
             suspend_gen: 0,
@@ -563,19 +1025,38 @@ impl CredentialState {
             persist_rev: 0,
             empty_window_start: None,
             empty_count_in_window: 0,
-            rpm_hits: std::collections::VecDeque::new(),
-            rpm_seq: 0,
+            rpm,
+            rpm_shared,
+            hourly_hits: std::collections::VecDeque::new(),
+            daily_hits: std::collections::VecDeque::new(),
             cuts: std::collections::VecDeque::new(),
             drain_until: None,
             overloads: std::collections::VecDeque::new(),
             epoch: next_cut_epoch(),
+            root_cred_gen: initial_gen,
+            at_gen: initial_gen,
             last_429_at: None,
             last_start_at: None,
             inflight: Arc::new(Mutex::new(Vec::new())),
             recent_done: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             ci_waiters: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            codex_threads: HashMap::new(),
+            degraded_zero_reasoning_streak: 0,
+            codex_watchlist_window: std::collections::VecDeque::new(),
+            quota_windows: HashMap::new(),
+            anchor_ready: Arc::new(tokio::sync::Notify::new()),
             account,
         }
+    }
+
+    fn bump_root_cred(&mut self) {
+        let g = next_credential_gen();
+        self.root_cred_gen = g;
+        self.at_gen = g;
+    }
+
+    fn bump_at_only(&mut self) {
+        self.at_gen = next_credential_gen();
     }
 
     /// 号的**忙碌度** = max(最近 [`BUSY_WINDOW`] 内的平均同时在跑数, 此刻在途数)。
@@ -642,10 +1123,23 @@ impl CredentialState {
     ) -> Option<u32> {
         let configured = rpm_limit(&self.account);
         let warm = self.warmup_cap(rank, w, now_unix, group).map(|(_, cap)| cap);
-        match (configured, warm) {
+        let base = match (configured, warm) {
             (Some(c), Some(h)) => Some(c.min(h)),
             (c, h) => c.or(h),
+        };
+        if self.account.provider == GOOGLE_PLAN_PROVIDER && w.gp.quiet_hours_enabled {
+            let local_hour = local_hour_for_account(&self.account, now_unix);
+            if w.gp.in_quiet_hours(local_hour) {
+                if w.gp.quiet_hours_rpm == 0 {
+                    return Some(0);
+                }
+                return Some(match base {
+                    Some(b) => b.min(w.gp.quiet_hours_rpm),
+                    None => w.gp.quiet_hours_rpm,
+                });
+            }
         }
+        base
     }
 
     /// 暖机阶段(0 = 适应期,1 = 爬坡期);`None` = 不暖机(高优/毕业/未知号龄/开关关)。
@@ -660,9 +1154,8 @@ impl CredentialState {
         self.warmup_cap(rank, w, now_unix, group).map(|(p, _)| p)
     }
 
-    /// 本号的暖机阶段与上限。**cursor 号一律不暖机**(2026-11-07 用户要求):暖机是为 kiro
-    /// 新账号防封设计的,cursor 订阅号没有这个问题,限了只会让新号接不到量。
-    /// 写死在代码里而不是靠 `warmup_group_policies` 逐组覆盖 —— 新开的 cursor 组不会漏。
+    /// 本号的暖机阶段与上限。cursor / agy / codex 一律不暖机；
+    /// `google-plan` 由 `SystemConfig::google_plan.warmup_enabled` 显式控制（Phase 3.2）。
     fn warmup_cap(
         &self,
         rank: i64,
@@ -672,9 +1165,15 @@ impl CredentialState {
     ) -> Option<(u8, u32)> {
         if matches!(
             self.account.provider.as_str(),
-            CURSOR_PROVIDER | AGY_PROVIDER | CODEX_PROVIDER
+            CURSOR_PROVIDER | AGY_PROVIDER
         ) {
             return None;
+        }
+        if self.account.provider == GOOGLE_PLAN_PROVIDER {
+            if !w.gp.warmup_enabled {
+                return None;
+            }
+            return warmup_phase_cap(self.account.created_at, rank, w, now_unix, group);
         }
         warmup_phase_cap(self.account.created_at, rank, w, now_unix, group)
     }
@@ -682,42 +1181,180 @@ impl CredentialState {
     /// RPM 窗口内已用次数;顺带丢弃过期条目(懒清理,不需要后台任务)。
     /// 不设上限的号从不记账(见 rpm_note_selected),deque 为空,清理是 O(1)。
     fn rpm_used(&mut self, now: Instant) -> u32 {
-        while let Some((front, _)) = self.rpm_hits.front() {
+        let mut w = self.rpm.lock();
+        while let Some((front, _)) = w.hits.front() {
             if now.duration_since(*front) >= RPM_WINDOW {
-                self.rpm_hits.pop_front();
+                w.hits.pop_front();
             } else {
                 break;
             }
         }
-        self.rpm_hits.len() as u32
+        w.hits.len() as u32
     }
 
     /// 该号此刻是否已打满 RPM 配额(`limit` = [`Self::effective_rpm_limit`] 的结果)。
     fn rpm_exhausted(&mut self, now: Instant, limit: Option<u32>) -> bool {
         match limit {
             None => false,
+            Some(0) => true,
             Some(limit) => self.rpm_used(now) >= limit,
         }
     }
 
     /// 配额恢复一格的剩余时间(最老那条滑出窗口的时刻);没打满则 `None`。
     fn rpm_wait(&mut self, now: Instant, limit: Option<u32>) -> Option<Duration> {
-        if !self.rpm_exhausted(now, limit) {
+        let limit = limit?;
+        if limit == 0 {
+            return Some(RPM_WINDOW);
+        }
+        let mut w = self.rpm.lock();
+        while let Some((front, _)) = w.hits.front() {
+            if now.duration_since(*front) >= RPM_WINDOW {
+                w.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if (w.hits.len() as u32) < limit {
             return None;
         }
-        let (front, _) = *self.rpm_hits.front()?;
+        let (front, _) = *w.hits.front()?;
         Some(RPM_WINDOW.saturating_sub(now.duration_since(front)))
     }
 
-    /// 记一次调用,返回**预留句柄**(退还时按它精确删除)。只对设了上限的号记账
-    /// (`limit` = 有效上限,含暖机;`None` 不限 → 不记账,返回 None),
-    /// 避免给不限速的号(企业号)白加内存。
+    /// 原子检查并预留一次 RPM 名额（H1 跨通道并发安全）：
+    /// 在单次 `self.rpm.lock()` 内完成过期清理、配额校验与追加，彻底消除 AGY 与嵌入式 3P 之间
+    /// 各自持有独立 `entries` 锁时的 check-then-append 竞态。
+    ///
+    /// - 未超限：`Ok(Some(handle))`（当设了上限或跨通道共享 RPM）或 `Ok(None)`；
+    /// - 已超限：`Err(wait)`（不修改窗口）。
+    fn try_reserve_rpm(&self, now: Instant, limit: Option<u32>) -> Result<Option<u64>, Duration> {
+        if limit == Some(0) {
+            return Err(RPM_WINDOW);
+        }
+        if limit.is_none() && !self.rpm_shared {
+            return Ok(None);
+        }
+        let mut w = self.rpm.lock();
+        while let Some((front, _)) = w.hits.front() {
+            if now.duration_since(*front) >= RPM_WINDOW {
+                w.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(lim) = limit {
+            if (w.hits.len() as u32) >= lim {
+                let wait = w
+                    .hits
+                    .front()
+                    .map(|(front, _)| RPM_WINDOW.saturating_sub(now.duration_since(*front)))
+                    .unwrap_or(RPM_WINDOW);
+                return Err(wait);
+            }
+        }
+        w.seq += 1;
+        let handle = w.seq;
+        w.hits.push_back((now, handle));
+        Ok(Some(handle))
+    }
+
+    #[cfg(test)]
     fn rpm_note_selected(&mut self, now: Instant, limit: Option<u32>) -> Option<u64> {
-        limit?;
-        self.rpm_seq += 1;
-        let handle = self.rpm_seq;
-        self.rpm_hits.push_back((now, handle));
-        Some(handle)
+        self.try_reserve_rpm(now, limit).ok().flatten()
+    }
+
+    /// Phase 3.2：检查 3P 账号的小时级/日级请求上限，超限时返回最早腾出一格的等待时长。
+    fn gp_cap_wait(
+        &mut self,
+        now: Instant,
+        gp: &gw_core::config::GooglePlanSchedulerConfig,
+    ) -> Option<Duration> {
+        if self.account.provider != GOOGLE_PLAN_PROVIDER {
+            return None;
+        }
+        let mut wait: Option<Duration> = None;
+        if gp.hourly_request_cap > 0 {
+            const HOUR: Duration = Duration::from_secs(3600);
+            while let Some(front) = self.hourly_hits.front() {
+                if now.duration_since(*front) >= HOUR {
+                    self.hourly_hits.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if (self.hourly_hits.len() as u32) >= gp.hourly_request_cap {
+                let d = self
+                    .hourly_hits
+                    .front()
+                    .map(|f| HOUR.saturating_sub(now.duration_since(*f)))
+                    .unwrap_or(HOUR);
+                wait = Some(wait.map_or(d, |w| w.max(d)));
+            }
+        }
+        if gp.daily_request_cap > 0 {
+            const DAY: Duration = Duration::from_secs(86_400);
+            while let Some(front) = self.daily_hits.front() {
+                if now.duration_since(*front) >= DAY {
+                    self.daily_hits.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if (self.daily_hits.len() as u32) >= gp.daily_request_cap {
+                let d = self
+                    .daily_hits
+                    .front()
+                    .map(|f| DAY.saturating_sub(now.duration_since(*f)))
+                    .unwrap_or(DAY);
+                wait = Some(wait.map_or(d, |w| w.max(d)));
+            }
+        }
+        wait
+    }
+
+    /// Phase 3.2：记录一次 3P 请求到小时/日滑窗（仅在对应 cap > 0 时记账）。
+    fn note_gp_caps(
+        &mut self,
+        now: Instant,
+        gp: &gw_core::config::GooglePlanSchedulerConfig,
+    ) {
+        if self.account.provider != GOOGLE_PLAN_PROVIDER {
+            return;
+        }
+        if gp.hourly_request_cap > 0 {
+            const HOUR: Duration = Duration::from_secs(3600);
+            while self.hourly_hits.front().is_some_and(|f| now.duration_since(*f) >= HOUR) {
+                self.hourly_hits.pop_front();
+            }
+            self.hourly_hits.push_back(now);
+        }
+        if gp.daily_request_cap > 0 {
+            const DAY: Duration = Duration::from_secs(86_400);
+            while self.daily_hits.front().is_some_and(|f| now.duration_since(*f) >= DAY) {
+                self.daily_hits.pop_front();
+            }
+            self.daily_hits.push_back(now);
+        }
+    }
+
+    /// Phase 3.2：为 3P 账号设置下一次允许起跑的随机节律时刻（`start_spacing_min_ms..=start_spacing_max_ms`）。
+    fn note_gp_start_spacing(
+        &mut self,
+        now: Instant,
+        gp: &gw_core::config::GooglePlanSchedulerConfig,
+    ) {
+        if self.account.provider != GOOGLE_PLAN_PROVIDER {
+            return;
+        }
+        let (min_ms, max_ms) = gp.normalized_start_spacing_ms();
+        if max_ms == 0 {
+            return;
+        }
+        let spacing_ms = super::random_range_u64(min_ms, max_ms);
+        if spacing_ms > 0 {
+            self.gp_start_spaced_until = Some(now + Duration::from_millis(spacing_ms));
+        }
     }
 
     /// 按**句柄**退还一次预留(选号成功但 `try_lease` 没拿到 permit → 没发出上游调用)。
@@ -727,8 +1364,9 @@ impl CredentialState {
     /// 退错等于替别人的超频开窗(对抗审查 [中])。找不到句柄(已被窗口懒清理)也 no-op。
     fn rpm_refund_latest(&mut self, handle: Option<u64>) {
         let Some(handle) = handle else { return };
-        if let Some(pos) = self.rpm_hits.iter().position(|(_, h)| *h == handle) {
-            self.rpm_hits.remove(pos);
+        let mut w = self.rpm.lock();
+        if let Some(pos) = w.hits.iter().position(|(_, h)| *h == handle) {
+            w.hits.remove(pos);
         }
     }
 }
@@ -747,6 +1385,9 @@ pub struct AccountStatusSnapshot {
     pub failure_count: u32,
     /// 当前空闲并发许可数(max_concurrency - 在途)。
     pub available_permits: usize,
+    /// 本通道自身的实时在途请求数（不计入共享门控另一通道的占用，L3）。
+    #[serde(skip)]
+    pub in_flight: usize,
     pub max_concurrency: u32,
     /// 该号是否开了「排队等冷却」(`extra.queue_enabled`)。面板逐号展示 + 可开关。
     pub queue_enabled: bool,
@@ -782,6 +1423,53 @@ pub struct AccountStatusSnapshot {
     /// 距这个号最近一次**真正起跑**(领到并发许可)过了多少秒;本进程启动后还没用过 = `None`。
     /// 后台配额轮询据此区分活跃号与闲置号(闲置号很少查,见 worker `quota_poll_due`)。
     pub idle_secs: Option<u64>,
+    /// 运行时协议守卫拦截实况(如 agy-wire `-32042`/`-32043` 或 3P 协议守卫)。
+    /// 不置 `disabled=true`、不计 `failure_count`,控制面恢复或下次成功后自动清除;
+    /// 超过 [`GUARD_BLOCKED_TTL`] 无新命中亦自动过期。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_blocked: Option<GuardBlockSnapshot>,
+}
+
+/// 单账号协议守卫拦截快照(经 `/health` → `/admin/api/accounts/runtime` 透出给面板)。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GuardBlockSnapshot {
+    pub scope: String,
+    pub code: String,
+    pub field: String,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub hit_count: u64,
+}
+
+/// `mark_guard_blocked` 返回的结构化结果(供调用方决定是否发送去重通知)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardBlockEvent {
+    pub scope: String,
+    pub code: String,
+    pub field: String,
+    pub hit_count: u64,
+    pub should_notify: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GuardBlockEntry {
+    scope: String,
+    code: String,
+    field: String,
+    first_seen_at: i64,
+    last_seen_at: i64,
+    last_seen_mono: Instant,
+    hit_count: u64,
+}
+
+impl AccountStatusSnapshot {
+    #[allow(dead_code)]
+    pub(super) fn quota_window_reset_at(&self, now: i64) -> Option<i64> {
+        if !self.disabled || self.reason != "quota_window" {
+            return None;
+        }
+        Some(now + self.cooldown_remaining_secs as i64 - QUOTA_WINDOW_MARGIN.as_secs() as i64)
+    }
 }
 
 /// 一条 `(账号,模型)` 不可用标记的对外快照(见 [`AccountScheduler::model_unavailable`])。
@@ -793,6 +1481,8 @@ pub struct ModelUnavailableMark {
     pub remaining_secs: u64,
     /// 这条标记来自**独立额度池用完**且上游给了重置时刻(到点恢复),而不是「该号没有这个模型」。
     pub quota: bool,
+    /// 这条标记只是号的模型目录**此刻暂缺**该模型(短存活期,几分钟后重探),不是「该号没有这个模型」。
+    pub transient: bool,
     /// 这条标记按模型名前缀匹配(`model` 形如 `claude-*`),不是一个能直接请求的模型名。
     pub prefix: bool,
 }
@@ -835,13 +1525,16 @@ struct ModelMark {
     at: Instant,
     /// 明确的到期时刻:上游给了额度重置时刻时才有。没有 = 按固定存活期(`at + ttl`)到期。
     until: Option<Instant>,
+    /// 短暂标记:号的模型目录此刻暂缺该模型(见 `UpstreamError::unavailable_ttl`),`until` 是短存活期。
+    /// 它不顶掉任何还没到期的标记,任何正式标记都能顶掉它(见 [`put_mark`])。
+    transient: bool,
 }
 
 impl ModelMark {
     /// 普通标记:按固定存活期到期。
     #[cfg(test)]
     fn plain(at: Instant) -> Self {
-        Self { at, until: None }
+        Self { at, until: None, transient: false }
     }
 
     /// 在 `now` 这一刻还剩多久到期;已到期返回 `None`。
@@ -868,6 +1561,9 @@ fn model_has_prefix(model: &str, prefix: &str) -> bool {
 ///   也不能把 2 小时拉长成固定存活期)。
 /// - 新的有明确时刻、旧的没有:用新的。旧的截止时刻只是固定存活期的估计,不拿它和明确时刻比早晚。
 /// - 都没有:用新的(与改动前一致,重新打标即刷新)。
+///
+/// 短暂标记(`transient`,目录暂缺)另算:它**不顶掉**任何还没到期的旧标记(免得把 6 小时的正式标记
+/// 缩成几分钟);正式标记则总能顶掉还没到期的短暂标记(以正式结论为准)。
 fn put_mark(
     marks: &mut HashMap<(String, MarkKey), ModelMark>,
     ttl: Duration,
@@ -877,11 +1573,18 @@ fn put_mark(
 ) {
     let slot = (account_id.to_string(), key);
     if let Some(old) = marks.get(&slot) {
-        let keep_old = old.remaining(mark.at, ttl).is_some()
-            && match (old.until, mark.until) {
-                (Some(old_until), Some(new_until)) => old_until >= new_until,
-                (Some(_), None) => true,
-                (None, _) => false,
+        let old_live = old.remaining(mark.at, ttl).is_some();
+        let keep_old = old_live
+            && if mark.transient {
+                true
+            } else if old.transient {
+                false
+            } else {
+                match (old.until, mark.until) {
+                    (Some(old_until), Some(new_until)) => old_until >= new_until,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
             };
         if keep_old {
             return;
@@ -975,13 +1678,17 @@ pub struct QueueStats {
     /// 每号会话上限(agy):新会话因所有号都满而排队的次数(每次切片 +1)与最终报繁忙的次数。
     pub ci_thread_cap_waits: u64,
     pub ci_thread_cap_rejects: u64,
+    /// 每号会话上限(codex):新会话因全部合格号已达 `codex_max_active_threads` 而被拒的次数。
+    pub codex_thread_cap_rejects: u64,
 }
 
-/// [`AccountScheduler::sync_accounts`] 的变更统计(日志用)。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// [`AccountScheduler::sync_accounts`] 的变更统计(日志与缓存失效用)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
     pub added: usize,
     pub removed: usize,
+    /// 本次同步中认证凭据发生变化的账号 ID（如原位续签更新 `refresh_token`/`dpop_key`/`auth_issued_at`）。
+    pub credentials_changed: Vec<String>,
 }
 
 /// 老会话「向上迁移」去抖窗口:一次跨层迁回高层后,距上次迁移不足此窗口不再迁。
@@ -1063,6 +1770,57 @@ fn clamp_model_ttl(secs: u64) -> u64 {
     secs.max(MODEL_UNAVAILABLE_TTL_MIN_SECS)
 }
 
+/// 协议守卫拦截标记的陈旧过期时长:15 分钟内无新命中则从运行态快照自动消退,
+/// 避免空闲已恢复账号永久挂着旧拦截标记。
+const GUARD_BLOCKED_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// 协议守卫告警通知的去重冷却:同一 `(subject, code, field)` 60 分钟内只推一次,
+/// 防止高频并发重试刷爆通知通道。
+const GUARD_NOTIFY_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+
+/// 从协议守卫报错文本中提取 `(scope, code, field)`。
+/// 优先解析 `guard_blocked:` 后的结构化键值(避开前置诊断里的 `code=-32042`),
+/// 格式变化时回落到安全默认值,绝不透出敏感原文。
+pub fn parse_guard_blocked_detail(message: &str) -> (String, String, String) {
+    let tail = message
+        .split_once("guard_blocked:")
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(message);
+    let mut scope: Option<String> = None;
+    let mut code: Option<String> = None;
+    let mut field: Option<String> = None;
+    let sanitize = |raw: &str| -> Option<String> {
+        let cleaned = raw.trim_matches(|c: char| matches!(c, ',' | ')' | ';' | '"' | '\''));
+        if cleaned.is_empty()
+            || cleaned.len() > 128
+            || cleaned.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        Some(cleaned.to_string())
+    };
+    for tok in tail.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("scope=") {
+            if scope.is_none() {
+                scope = sanitize(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("code=") {
+            if code.is_none() {
+                code = sanitize(v);
+            }
+        } else if let Some(v) = tok.strip_prefix("field=") {
+            if field.is_none() {
+                field = sanitize(v);
+            }
+        }
+    }
+    (
+        scope.unwrap_or_else(|| "account".to_string()),
+        code.unwrap_or_else(|| "guard_blocked".to_string()),
+        field.unwrap_or_else(|| "unknown".to_string()),
+    )
+}
+
 /// 模型级过载窗口时长。收到显式 `MODEL_TEMPORARILY_UNAVAILABLE` 后的这段时间内,
 /// 该模型的通用 5xx 也按过载处理(见 `AccountScheduler::model_overloaded`)。
 ///
@@ -1084,6 +1842,14 @@ static CUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 fn next_cut_epoch() -> u64 {
     CUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 凭据世代发号器(进程内单调递增)。新 entry、sync_accounts 凭据变更、reset_account、
+/// 或 DB 凭据冲突时均换发新号，防止旧 RT 刷新失败（invalid_grant）迟到误杀刚续签的新凭据。
+static CREDENTIAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_credential_gen() -> u64 {
+    CREDENTIAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// draining 软冷却参数(env OnceLock,对齐 KIRO_MIN_THINKING_BUDGET 模式)。
@@ -1149,14 +1915,18 @@ struct AffinityEntry {
 pub struct AccountLease {
     /// 选中账号(已确保未禁用;token 有效性由 worker 的 ensure_credentialed 兜底)。
     pub account: Arc<Account>,
-    /// 并发许可:持有到响应流结束;Drop 自动归还信号量。
-    _permit: OwnedSemaphorePermit,
+    /// 并发许可:持有到响应流结束;Drop 自动归还门控计数。
+    _permit: ConcurrencyPermit,
     /// 选号时刻的 suspend 世代快照。成功/失败上报随身携带,调度器据此丢弃
     /// 旧世代的迟到上报(见 [`CredentialState::suspend_gen`])。
     pub suspend_gen: u64,
     /// 选号时刻的软冷却代际快照。upstream_cut 上报随身携带,代际不符即丢弃
     /// (见 [`CredentialState::epoch`] 与 [`AccountScheduler::report_upstream_cut`])。
     pub cut_epoch: u64,
+    /// 选号时刻的根凭据世代快照（H3）：`is_lease_still_valid` 及非 `TokenInvalid` 失败上报均以此为准。
+    pub credential_gen: u64,
+    /// 选号时刻的访问令牌世代快照（H3）：仅用于过滤已过时 AT 的迟到 `TokenInvalid` 上报。
+    pub at_gen: u64,
     /// 起跑时刻(领到并发许可的时刻)。线程热度与耗时估计用。
     pub leased_at: Instant,
     /// 调度钉号键(会话 + 线程),由 [`AccountScheduler::acquire_with_hints`] 填入;
@@ -1169,6 +1939,23 @@ pub struct AccountLease {
 /// 在途登记号发号器(进程内单调递增)。
 static INFLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Dario 会话锚点:一次会话始终锚定在同一个账号上,不因短时 429 或并发满换号。
+struct DarioAnchor {
+    primary: String,
+    last_access: Instant,
+    quota_move_after: Option<Instant>,
+}
+
+const DARIO_ANCHOR_CAP: usize = 16_384;
+pub(super) const DARIO_WAIT_SEGMENT: Duration = Duration::from_secs(60);
+const DARIO_QUOTA_SWITCH_WAIT: Duration = Duration::from_secs(60);
+
+enum AnchorWait {
+    Ready,
+    For(Duration),
+    Fail,
+}
+
 /// 在途登记的 RAII 句柄:lease 持有,Drop 时从该号的在途表里删掉自己。
 /// ⚠️ Drop 只拿在途表自己的锁,**绝不碰 `entries`**(parking_lot 不可重入,而 lease
 /// 可能在持有 `entries` 的代码路径上被丢弃)。
@@ -1176,6 +1963,7 @@ struct InflightGuard {
     list: Arc<Mutex<Vec<(u64, Instant)>>>,
     done: Arc<Mutex<std::collections::VecDeque<(Instant, Instant)>>>,
     id: u64,
+    ready: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for InflightGuard {
@@ -1196,6 +1984,8 @@ impl Drop for InflightGuard {
                 done.pop_front();
             }
         }
+        // _permit 在 _inflight 之前析构，唤醒时并发许可已经归还。
+        self.ready.notify_waiters();
     }
 }
 
@@ -1216,6 +2006,18 @@ impl Drop for CiWaiterGuard {
     }
 }
 
+/// 软 OS 亲和偏好（仅用于 Codex Desktop 新会话/改选选号时的优先级偏好，绝不硬排除可用号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "codex"), allow(dead_code))]
+pub enum PreferredOs {
+    /// Windows Desktop 请求：优先 Windows 身份号 → 回退 macOS → 回退任意可用号。
+    Windows,
+    /// macOS Desktop 请求：优先 macOS 身份号 → 回退 Windows → 回退任意可用号。
+    MacOs,
+    /// 未能判别具体桌面 OS 的 Codex Desktop 请求：优先 Windows/macOS → 回退任意可用号。
+    DesktopAny,
+}
+
 /// 最优控制调度器的选号提示(调用方按请求算好传入;全 `None`/0 时退化为无热度信息)。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PickHints<'a> {
@@ -1226,6 +2028,13 @@ pub struct PickHints<'a> {
     pub input_tokens_est: u64,
     /// 为等热号最多等到何时(从请求开始算,跨重试不叠加)。`None` = 从本次取号起算 `max_wait`。
     pub ci_wait_deadline: Option<Instant>,
+    /// 软 OS 亲和偏好（仅 Codex Desktop 请求设置；CLI / OpenCode 恒为 `None`，自由使用全部账号）。
+    pub preferred_os: Option<PreferredOs>,
+    /// Phase 3.1：租户/客户键（用于 `google-plan` 一致性哈希账号子集粘性，`None` 表示不启用子集限制）。
+    pub tenant_key: Option<&'a str>,
+    /// Delta H3：当本次选号受限于单个优先级层或主号定向 pass 时关闭 `heal_too_many_failures`，
+    /// 避免在其它层仍有健康号时把当前层连续失败被禁的账号误判成“全池耗尽”并反复复活。
+    pub disable_whole_pool_heal: bool,
 }
 
 /// 单个号的合格状态(见 [`AccountScheduler::entry_gate`])。
@@ -1235,6 +2044,8 @@ enum Gate {
     Ok,
     /// 429 节流中,剩余时长后自动可选。
     Paced(Duration),
+    /// Phase 3.2：3P 账号随机起跑间隔节律窗口中，剩余时长后自动可选（仅此阻塞时亲和主号原地等待不换号）。
+    GpSpacing(Duration),
     /// 自己的 RPM 窗口打满,剩余时长后腾出一格。
     Rpm(Duration),
     /// 429 冷却中(RateLimited、未人工停用),剩余时长后自愈。
@@ -1256,6 +2067,34 @@ enum CiPick {
     /// 开了每号会话上限(agy):能接本线程的号全都满了(或等待预算已尽仍起不来)。
     /// **不退回旧版循环**(旧版不认上限,会把会话塞给已满的号);由取号循环排队或报繁忙。
     ThreadCapFull,
+}
+
+/// 亲和调度器一轮原子选号 + 占并发位的结果。
+enum SelectOutcome {
+    /// 已在同一临界区内选号、拿到并发许可、预留 RPM 并提交亲和表。
+    Leased(AccountLease),
+    /// 命中的账号（或当前全部合格候选）并发已满；未改亲和表也未记 RPM。
+    Busy(String),
+    /// 命中的亲和主号健康且未达 RPM/额度上限，仅被 3P `gp_start_spaced_until` 短间隔窗口阻塞；
+    /// 未改亲和表也未记 RPM，由外层在截止/亲和预算内原地等待后重取原主号，避免把热会话踢到别的号。
+    SpacingWait {
+        primary: String,
+        wait: Duration,
+        /// 同一选择上下文中是否还有其它可直接承接的合格备号（不含 `primary`）。
+        /// 有备号时，原地等待受 `affinity_hold_ms` 剩余预算封顶（Delta M1）；无备号时可等到 `deadline`。
+        has_backup: bool,
+    },
+    /// Codex `codex_start_spacing_ms` 最小启动间隔等待。
+    CodexSpacingWait(Duration),
+    /// Codex `codex_max_active_threads` 全部合格号已达活跃线程上限。
+    ThreadCapFull,
+    /// 没有任何合格账号（交由调用方走排队 / RPM 等待 / 错误分类）。
+    None,
+}
+
+enum LeaseReject {
+    Busy,
+    Rpm(Duration),
 }
 
 impl AccountLease {
@@ -1290,6 +2129,10 @@ pub enum AcquireError {
     GroupEmpty,
     /// 开了每号会话上限(agy `agy_max_active_threads`):所有号的会话都满了,排队到上限仍没空位。
     ThreadCapFull,
+    /// 开了 Codex 每号会话上限(`codex_max_active_threads`):所有合格号的活跃会话都满了。
+    CodexThreadCapFull,
+    /// Dario 锚定账号排队超过请求总预算。
+    WaitTimeout,
 }
 
 impl std::fmt::Display for AcquireError {
@@ -1314,6 +2157,10 @@ impl std::fmt::Display for AcquireError {
             AcquireError::ThreadCapFull => {
                 write!(f, "组内所有账号同时会话数已达上限(agy_max_active_threads),排队超时")
             }
+            AcquireError::CodexThreadCapFull => {
+                write!(f, "组内所有账号同时会话数已达上限(codex_max_active_threads)")
+            }
+            AcquireError::WaitTimeout => write!(f, "等待原会话账号超过请求总预算"),
         }
     }
 }
@@ -1334,6 +2181,8 @@ impl AcquireError {
                 "当前请求量较大,请稍后重试"
             }
             AcquireError::ThreadCapFull => "Gemini 号池繁忙,请稍后重试",
+            AcquireError::CodexThreadCapFull => "当前活跃会话数已达上限,请稍后重试",
+            AcquireError::WaitTimeout => "等待会话可用名额超时，请稍后重试",
             // 503:我方配置/运行态(无账号/全禁用),客户只能等运维。
             AcquireError::AllDisabled | AcquireError::Empty | AcquireError::GroupEmpty => {
                 "服务暂时不可用,请稍后重试"
@@ -1370,6 +2219,14 @@ impl GroupView {
     pub fn new(group: impl Into<String>, rank: std::collections::HashMap<String, i64>) -> Self {
         Self { group: group.into(), rank }
     }
+
+    pub fn contains(&self, account_id: &str) -> bool {
+        self.rank.contains_key(account_id)
+    }
+
+    pub fn rank_of(&self, account_id: &str) -> Option<i64> {
+        self.rank.get(account_id).copied()
+    }
 }
 
 /// 本次请求下该账号的排序值;`None` = **不属于本组**,对本请求不存在。
@@ -1398,6 +2255,15 @@ fn rank_by_id(
 pub struct AccountScheduler {
     /// account_id → 运行态。HashMap 以 id 索引(选号在锁内遍历,组规模小,O(n) 可接受)。
     entries: Mutex<HashMap<String, CredentialState>>,
+    /// 双通道共享的 per-account 并发信号量与 RPM 滑动窗口（H2；仅 AGY + 嵌入式 3P 启用）。
+    shared_limits: Option<Arc<SharedLaneLimits>>,
+    /// google-plan 通道的 quota-window 冷却落盘(只有 3P 调度器挂了路径;其余号池不落盘,同 main)。
+    /// 锁序：`entries → state`（纯内存更新），放开 `entries` 后再在 blocking 线程 `io_lock → state` 读最新快照落盘。
+    quota_window: Arc<QuotaWindowPersist>,
+    /// 单账号协议守卫拦截运行态（锁序 `entries → guard_blocked`，不与 `guard_notify_at` 嵌套）。
+    guard_blocked: Mutex<HashMap<String, GuardBlockEntry>>,
+    /// 协议守卫告警通知去重时间表：`(subject, code, field) → 上次发送时刻`。
+    guard_notify_at: Mutex<HashMap<(String, String, String), Instant>>,
     /// 当前正在「排队等冷却」的请求数。上限按**可排队账号的并发之和**动态算(见
     /// [`Self::queue_probe`]):不设界的话,一波流量会全部堆在同一个号上等,
     /// 最后集体等到超时 —— 比直接快速失败更糟(客户等更久、结果一样)。
@@ -1412,7 +2278,7 @@ pub struct AccountScheduler {
     paced_total: std::sync::atomic::AtomicU64,
     /// 累计「降层前为高优先层等待」的睡眠次数(仅观测,口径见 [`QueueStats`] 同名字段)。
     /// 它还兼任**确定性抖动源**:同一个 paced 号上挂着的多个等待者若同时醒来会一起打
-    /// 上游、再撞一片 429,取它的低位散一点开(仓库无 rand 依赖,不为此引一个)。
+    /// 上游、再撞一片 429,取它的低位散一点开,保持确定性以便测试。
     tier_held_total: std::sync::atomic::AtomicU64,
     /// 累计「为亲和 primary 让路」的睡眠次数(仅观测,口径见 [`QueueStats`] 同名字段)。
     affinity_held_total: std::sync::atomic::AtomicU64,
@@ -1425,6 +2291,10 @@ pub struct AccountScheduler {
     affinity_spill_total: std::sync::atomic::AtomicU64,
     /// 会话亲和映射:session_key → primary。
     affinity: Mutex<HashMap<String, AffinityEntry>>,
+    /// Dario 专用会话锚点表:session_hash → 锚定账号(锁序 dario_anchors → entries)。
+    dario_anchors: Mutex<HashMap<String, DarioAnchor>>,
+    /// 任一租约归还时唤醒锚定等待者。
+    anchor_ready: Arc<tokio::sync::Notify>,
     /// 调度参数(可热更:admin 设置面板改后 worker 30s 轮询经 [`Self::update_tuning`] 替换;
     /// **已生效的冷却**用绝对 `Instant`,不受改参影响,只影响其后新设的冷却/阈值判定)。
     tuning: RwLock<Tuning>,
@@ -1481,6 +2351,126 @@ pub struct AccountScheduler {
     ci_fallbacks: std::sync::atomic::AtomicU64,
     ci_thread_cap_waits: std::sync::atomic::AtomicU64,
     ci_thread_cap_rejects: std::sync::atomic::AtomicU64,
+    codex_thread_cap_rejects: std::sync::atomic::AtomicU64,
+}
+
+/// 计算账号根身份凭据的非敏感指纹（`SHA-256(refresh_token + "\0" + dpop_key)` 前 16 位小写十六进制）。
+/// 若两者均为空则返回 `None`。仅用于持久化额度窗口防离线轮换回放，绝不落盘原始凭据。
+fn credential_fingerprint(acc: &Account) -> Option<String> {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+
+    let rt = acc.extra_str("refresh_token").map(str::trim).unwrap_or("");
+    let dpop = acc.extra_str("dpop_key").map(str::trim).unwrap_or("");
+    if rt.is_empty() && dpop.is_empty() {
+        return None;
+    }
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(rt.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(dpop.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum PersistedQuotaWindow {
+    Legacy(i64),
+    Tagged {
+        until: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cred_fp: Option<String>,
+    },
+}
+
+impl PersistedQuotaWindow {
+    fn until(&self) -> i64 {
+        match self {
+            Self::Legacy(until) | Self::Tagged { until, .. } => *until,
+        }
+    }
+
+    fn cred_fp(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Tagged { cred_fp, .. } => cred_fp.as_deref(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuotaWindowState {
+    path: Option<std::path::PathBuf>,
+    resets: BTreeMap<String, PersistedQuotaWindow>,
+    dirty_rev: u64,
+    flushed_rev: u64,
+}
+
+impl QuotaWindowState {
+    fn write_snapshot(
+        path: &std::path::Path,
+        resets: &BTreeMap<String, PersistedQuotaWindow>,
+    ) -> anyhow::Result<()> {
+        use std::io::Write;
+        let temporary = path.with_extension("json.next");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&serde_json::to_vec(resets)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+}
+
+/// quota-window 落盘状态 + 串行化写盘的独立锁(`Arc` 共享给 blocking 线程,见 [`AccountScheduler::flush_quota_window`])。
+#[derive(Default)]
+struct QuotaWindowPersist {
+    state: Mutex<QuotaWindowState>,
+    /// 串行化落盘 IO(严禁在持有调度器 `entries` 锁期间获取)。
+    io_lock: Mutex<()>,
+}
+
+impl QuotaWindowPersist {
+    /// 同步写盘(`write_all` + `sync_all` + `rename`)。只在 blocking 线程或无 tokio 运行时的场景调用;
+    /// 没有新变更(`flushed_rev >= dirty_rev`)时直接返回,不重写文件。失败只记日志。
+    fn flush_now(&self) {
+        let _io_guard = self.io_lock.lock();
+        let snapshot = {
+            let saved = self.state.lock();
+            if saved.flushed_rev >= saved.dirty_rev {
+                return;
+            }
+            let Some(path) = saved.path.clone() else {
+                return;
+            };
+            (path, saved.resets.clone(), saved.dirty_rev)
+        };
+        let (path, resets, rev) = snapshot;
+        match QuotaWindowState::write_snapshot(&path, &resets) {
+            Ok(()) => {
+                let mut saved = self.state.lock();
+                if rev > saved.flushed_rev {
+                    saved.flushed_rev = rev;
+                }
+            }
+            Err(error) => {
+                tracing::error!(path = %path.display(), "quota-window 运行态落盘失败(继续运行,下次变更重试): {error}");
+            }
+        }
+    }
 }
 
 impl AccountScheduler {
@@ -1496,12 +2486,20 @@ impl AccountScheduler {
         cfg: &SchedulerConfig,
         suspend_lifecycle_enabled: bool,
     ) -> Self {
+        let codex_default_conc = cfg.codex_default_max_concurrency.max(1);
+        let anchor_ready = Arc::new(tokio::sync::Notify::new());
         let mut entries = HashMap::with_capacity(accounts.len());
         for acc in accounts {
-            entries.insert(acc.account_id.clone(), CredentialState::new(acc));
+            let mut st = CredentialState::new_with_codex_default(acc, codex_default_conc);
+            st.anchor_ready = anchor_ready.clone();
+            entries.insert(st.account.account_id.clone(), st);
         }
         Self {
             entries: Mutex::new(entries),
+            shared_limits: None,
+            quota_window: Arc::new(QuotaWindowPersist::default()),
+            guard_blocked: Mutex::new(HashMap::new()),
+            guard_notify_at: Mutex::new(HashMap::new()),
             waiting: std::sync::atomic::AtomicUsize::new(0),
             rpm_waiting: std::sync::atomic::AtomicUsize::new(0),
             queued_total: std::sync::atomic::AtomicU64::new(0),
@@ -1512,6 +2510,8 @@ impl AccountScheduler {
             affinity_overflow_total: std::sync::atomic::AtomicU64::new(0),
             affinity_spill_total: std::sync::atomic::AtomicU64::new(0),
             affinity: Mutex::new(HashMap::new()),
+            dario_anchors: Mutex::new(HashMap::new()),
+            anchor_ready,
             tuning: RwLock::new(Tuning::from(cfg)),
             model_unavailable_ttl_secs: std::sync::atomic::AtomicU64::new(clamp_model_ttl(cfg.model_unavailable_ttl_secs)),
             model_unavailable: Mutex::new(HashMap::new()),
@@ -1533,9 +2533,143 @@ impl AccountScheduler {
             ci_fallbacks: std::sync::atomic::AtomicU64::new(0),
             ci_thread_cap_waits: std::sync::atomic::AtomicU64::new(0),
             ci_thread_cap_rejects: std::sync::atomic::AtomicU64::new(0),
+            codex_thread_cap_rejects: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    /// 让 google-plan 通道已确认的账号级额度窗口冷却跨重启保留(落在账号配置之外的运行态文件)。
+    /// 只给 3P 调度器(独立 google-plan worker / 嵌入式 3P 通道挂载时)调用;普通 AGY 等号池不落盘(审查 M4)。
+    /// 读文件失败只记日志并以空状态继续,**绝不**让 worker 或 3P 挂载失败;裁剪后的回写交给
+    /// [`Self::flush_quota_window`](tokio 线程上走 blocking 池)。
+    pub fn with_quota_window_state(self, path: std::path::PathBuf) -> Self {
+        let mut resets: BTreeMap<String, PersistedQuotaWindow> = match std::fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let mut corrupt_os = path.as_os_str().to_os_string();
+                    corrupt_os.push(".corrupt");
+                    let corrupt_path = std::path::PathBuf::from(corrupt_os);
+                    tracing::error!(
+                        path = %path.display(),
+                        quarantine = %corrupt_path.display(),
+                        %error,
+                        "quota-window 运行态文件损坏，已隔离为 .corrupt 并以空状态启动"
+                    );
+                    let _ = std::fs::remove_file(&corrupt_path);
+                    if let Err(rename_err) = std::fs::rename(&path, &corrupt_path) {
+                        tracing::error!(
+                            path = %path.display(),
+                            quarantine = %corrupt_path.display(),
+                            error = %rename_err,
+                            "隔离损坏的 quota-window 文件失败"
+                        );
+                    }
+                    Default::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => {
+                tracing::error!(
+                    path = %path.display(),
+                    %error,
+                    "quota-window 运行态文件读取失败,以空状态继续启动"
+                );
+                Default::default()
+            }
+        };
+        let now = unix_now();
+        let original_count = resets.len();
+        let mut entries = self.entries.lock();
+        resets.retain(|id, persisted| {
+            let Some(entry) = entries.get_mut(id) else { return false };
+            if !matches!(entry.account.provider.as_str(), "agy" | "google-plan")
+                || entry.config_disabled
+            {
+                return false;
+            }
+            let current_fp = credential_fingerprint(&entry.account);
+            if let Some(fp) = persisted.cred_fp() {
+                if current_fp.as_deref() != Some(fp) {
+                    tracing::info!(
+                        account = %id,
+                        "账号凭据已在停机期间轮换，跳过恢复陈旧的 quota-window 冷却"
+                    );
+                    return false;
+                }
+            }
+            let reset = persisted.until();
+            if reset <= now {
+                return false;
+            }
+            let Some(cooldown) =
+                quota_window_cooldown_for(&entry.account.provider, Some(reset), now)
+            else {
+                return false;
+            };
+            entry.disabled = true;
+            entry.disabled_reason = Some(DisabledReason::QuotaWindow);
+            entry.disabled_until = Some(Instant::now() + cooldown);
+            true
+        });
+        drop(entries);
+        let pruned = resets.len() != original_count;
+        *self.quota_window.state.lock() = QuotaWindowState {
+            path: Some(path),
+            resets,
+            // 裁剪掉过期/失效条目时标脏,交给 flush 回写;没变化不重写文件。
+            dirty_rev: u64::from(pruned),
+            flushed_rev: 0,
+        };
+        if pruned {
+            self.flush_quota_window();
+        }
+        self
+    }
+
+    /// 仅在持有 `entries` 锁时调用：纯内存更新 quota-window 状态（绝不做磁盘 IO）。
+    /// 没挂落盘路径(非 3P 调度器)直接返回 `false` 不动状态;内容确有变化才推进 `dirty_rev`
+    /// 并返回 `true`,调用方须在释放 `entries` 锁后调用 [`Self::flush_quota_window`]。
+    fn stage_quota_window(&self, id: &str, reset: Option<i64>, cred_fp: Option<String>) -> bool {
+        let mut saved = self.quota_window.state.lock();
+        if saved.path.is_none() {
+            return false;
+        }
+        let now = unix_now();
+        let reset = reset.filter(|reset| *reset > now);
+        let mut changed = match reset {
+            Some(until) => {
+                let next = PersistedQuotaWindow::Tagged { until, cred_fp };
+                saved.resets.insert(id.to_string(), next.clone()) != Some(next)
+            }
+            None => saved.resets.remove(id).is_some(),
+        };
+        let before = saved.resets.len();
+        saved.resets.retain(|_, persisted| persisted.until() > now);
+        changed |= saved.resets.len() != before;
+        if changed {
+            saved.dirty_rev = saved.dirty_rev.saturating_add(1);
+        }
+        changed
+    }
+
+    /// 必须在释放 `entries` 全局锁**之后**调用:把快照落盘(`write_all` + `sync_all` + `rename`)。
+    /// 在 tokio 运行时内一律丢给 blocking 线程池,绝不在 async 线程上同步写盘 + fsync(审查 M4);
+    /// 无运行时(纯同步单测)时就地执行。写序由 `dirty_rev`/`flushed_rev` + `io_lock` 保证单调。
+    fn flush_quota_window(&self) {
+        let persist = self.quota_window.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || persist.flush_now());
+            }
+            Err(_) => persist.flush_now(),
+        }
+    }
+
+    /// 测试用:在 tokio 运行时里同步等本调度器的 quota-window 快照落盘完毕。
+    #[cfg(test)]
+    pub(crate) fn flush_quota_window_now_for_test(&self) {
+        self.quota_window.flush_now();
+    }
     /// 赋予本调度器「最优控制调度器」能力(号型计价分类器)。只在生产 kiro worker 构造时调用;
     /// 真正生效还要设置 `scheduler_algorithm = cost_index`(默认即是),见 [`Self::cost_index_active`]。
     pub fn with_cost_index(
@@ -1628,6 +2762,103 @@ impl AccountScheduler {
         }
     }
 
+    fn account_runtime_os(account: &Account) -> Option<&'static str> {
+        if let Some(os_type) = account
+            .extra_str("codex_os_type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = os_type.to_ascii_lowercase();
+            return Some(if lower.contains("mac") || lower.contains("darwin") {
+                "macos"
+            } else if lower.contains("win") {
+                "windows"
+            } else {
+                "linux"
+            });
+        }
+        #[cfg(feature = "codex")]
+        if account.provider == CODEX_PROVIDER {
+            return Some(gw_codex::CodexIdentity::generate(&account.account_id).runtime_os());
+        }
+        None
+    }
+
+    /// 软 OS 亲和分层（绝不硬排除可用号，且严格尊重 `GroupView` 优先级分层）：
+    /// 先限定在最高优先级层（`rank_by_id` 最小，与 `tiered_lru` 同口径），在同层内优先有空闲 permit 的目标 OS，
+    /// 再回退同层有空闲 permit 的另一桌面 OS，再回退同层有空闲 permit 的任意号（如存量 Linux）；
+    /// 若该层全部号当前无空闲 permit，则按相同 OS 顺序回退该层交由既有 busy/降层/排队逻辑处理。
+    fn steer_by_preferred_os(
+        entries: &HashMap<String, CredentialState>,
+        ids: &[String],
+        view: Option<&GroupView>,
+        preferred: PreferredOs,
+    ) -> Vec<String> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let top_priority = ids
+            .iter()
+            .filter_map(|id| rank_by_id(view, entries, id))
+            .min()
+            .unwrap_or(i64::MAX);
+        let top_ids: Vec<&String> = ids
+            .iter()
+            .filter(|id| rank_by_id(view, entries, id) == Some(top_priority))
+            .collect();
+        if top_ids.is_empty() {
+            return Vec::new();
+        }
+        let classify = |id: &String| -> (u8, bool) {
+            let Some(e) = entries.get(id) else {
+                return (2, false);
+            };
+            let has_free = e.semaphore.available_permits() > 0;
+            let os = Self::account_runtime_os(&e.account);
+            let tier = match (preferred, os) {
+                (PreferredOs::Windows, Some("windows")) => 0,
+                (PreferredOs::Windows, Some("macos")) => 1,
+                (PreferredOs::MacOs, Some("macos")) => 0,
+                (PreferredOs::MacOs, Some("windows")) => 1,
+                (PreferredOs::DesktopAny, Some("windows" | "macos")) => 0,
+                _ => 2,
+            };
+            (tier, has_free)
+        };
+        let tagged: Vec<(&String, u8, bool)> = top_ids
+            .iter()
+            .map(|&id| {
+                let (tier, free) = classify(id);
+                (id, tier, free)
+            })
+            .collect();
+        // 先在同层有空闲 permit 的号里找最高 OS 亲和层；若同层全忙，则在同层里找最高 OS 亲和层。
+        let best_free_tier = tagged
+            .iter()
+            .filter(|(_, _, free)| *free)
+            .map(|(_, tier, _)| *tier)
+            .min();
+        let kept: Vec<String> = if let Some(target_tier) = best_free_tier {
+            tagged
+                .iter()
+                .filter(|(_, tier, free)| *free && *tier == target_tier)
+                .map(|(id, _, _)| (*id).clone())
+                .collect()
+        } else {
+            let best_tier = tagged.iter().map(|(_, tier, _)| *tier).min().unwrap_or(2);
+            tagged
+                .iter()
+                .filter(|(_, tier, _)| *tier == best_tier)
+                .map(|(id, _, _)| (*id).clone())
+                .collect()
+        };
+        if kept.len() == top_ids.len() {
+            Vec::new()
+        } else {
+            kept
+        }
+    }
+
     /// 是否具备最优控制调度能力(具备即维护线程热度表与池级 429 率,与当前算法无关)。
     pub fn cost_index_capable(&self) -> bool {
         self.cost_index.is_some()
@@ -1657,10 +2888,40 @@ impl AccountScheduler {
         *self.lifecycle_store.write() = Some(store);
     }
 
+    /// 挂载双通道共享的 per-account 并发信号量与 RPM 滑动窗口（H2）。
+    pub fn with_shared_limits(mut self, shared: Arc<SharedLaneLimits>) -> Self {
+        {
+            let mut entries = self.entries.lock();
+            for (id, e) in entries.iter_mut() {
+                let conc = e.account.max_concurrency.max(1) as usize;
+                let (sem, rpm) = shared.get_or_init(id, conc);
+                e.semaphore = sem;
+                e.rpm = rpm;
+                e.rpm_shared = true;
+            }
+        }
+        self.shared_limits = Some(shared);
+        self
+    }
+
+    /// 构造期设置 Google Plan (3P) 调度配置（Phase 3）。
+    pub fn with_google_plan_config(
+        self,
+        cfg: &gw_core::config::GooglePlanSchedulerConfig,
+    ) -> Self {
+        self.update_google_plan_config(cfg);
+        self
+    }
+
     /// 热更新调度参数(worker 30s 轮询经 settings overlay 调用)。整体替换 Tuning 快照;
-    /// 不动任何账号运行态(已生效冷却/失败计数保留),只影响其后的判定。
+    /// 保留已应用的 `google_plan` 调度配置，不动任何账号运行态。
     pub fn update_tuning(&self, cfg: &SchedulerConfig) {
-        *self.tuning.write() = Tuning::from(cfg);
+        let mut guard = self.tuning.write();
+        let prev_gp = guard.warmup.gp.clone();
+        let mut next = Tuning::from(cfg);
+        next.warmup.gp = prev_gp;
+        *guard = next;
+        drop(guard);
         self.model_unavailable_ttl_secs.store(
             clamp_model_ttl(cfg.model_unavailable_ttl_secs),
             std::sync::atomic::Ordering::Relaxed,
@@ -1669,7 +2930,29 @@ impl AccountScheduler {
 
     /// 当前 `(号,模型)` 不可用标记的存活时长。
     fn model_unavailable_ttl(&self) -> Duration {
-        Duration::from_secs(self.model_unavailable_ttl_secs.load(std::sync::atomic::Ordering::Relaxed))
+        Duration::from_secs(
+            self.model_unavailable_ttl_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// 热更新 Google Plan (3P) 拟人节律与调度配置（Phase 3）。
+    pub fn update_google_plan_config(&self, cfg: &gw_core::config::GooglePlanSchedulerConfig) {
+        self.tuning.write().warmup.gp = cfg.clone();
+    }
+
+    /// 读取当前生效的 Google Plan (3P) 拟人节律与调度配置快照。
+    pub fn google_plan_config(&self) -> gw_core::config::GooglePlanSchedulerConfig {
+        self.tuning.read().warmup.gp.clone()
+    }
+
+    /// 该账号是否在最近 `window` 内被选中承接过流量（Phase 3.3 `agy_lazy_quota_probe` 判活依据）。
+    pub fn last_selected_within(&self, id: &str, window: Duration) -> bool {
+        self.entries
+            .lock()
+            .get(id)
+            .and_then(|e| e.last_selected_at)
+            .is_some_and(|t| t.elapsed() <= window)
     }
 
     /// 构造 + 按落库的 suspend 生命周期水合运行态(重启不丢退避进度、不重抽抖动):
@@ -1695,7 +2978,7 @@ impl AccountScheduler {
             // 配置停用的号不水合运行态冷却/观察期:人工停用优先,免得冷却到期后
             // 自行爬回流量池(对抗审查高#5)。**例外:retired 行必须水合**——
             // 自动退役落库本来就是 disabled=1 + retired 行的组合,跳过会让重启后的
-            // 退役号丢掉原因(面板不再显示已退役,二轮高#3)。
+            // 退役号丢掉原因(面板不再显示已退役、restock 无法判死回收,二轮高#3)。
             if e.config_disabled && lc.reason.as_deref() != Some("suspended_retired") {
                 continue;
             }
@@ -1838,6 +3121,152 @@ impl AccountScheduler {
         self.tuning.read().tier_hold_window
     }
 
+    pub fn affinity_migrate_up(&self) -> bool {
+        self.tuning.read().affinity_migrate_up
+    }
+
+    /// 只读查询某会话在当前调度器中是否已绑定一个「未过期且健康」的亲和主号：
+    /// 返回 `Some((account_id, rank, last_access))`。
+    /// 用于双通道在 `affinity_migrate_up == false` 时将已有热会话所在的 `(lane, filter, tier)`
+    /// 提升至最前，避免高优层恢复时把正在低优层稳定命中缓存的会话强行撕离。
+    ///
+    /// 锁序：`entries -> affinity`（释放后再查 `quota_window_state` / `model_unavailable`），零嵌套死锁。
+    pub fn active_healthy_affinity_primary<F>(
+        &self,
+        session_key: Option<&str>,
+        tenant_key: Option<&str>,
+        supports: F,
+        view: Option<&GroupView>,
+        model: Option<&str>,
+    ) -> Option<(String, i64, Instant)>
+    where
+        F: Fn(&Account) -> bool,
+    {
+        let raw_key = session_key?;
+        let (warmup, mut affinity_ttl) = {
+            let t = self.tuning.read();
+            (t.warmup.clone(), t.affinity_ttl)
+        };
+        let now = Instant::now();
+        let now_unix = unix_now();
+        let found = {
+            let mut entries = self.entries.lock();
+            let is_gp_pool = Self::is_google_plan_entries(&entries);
+            if is_gp_pool {
+                affinity_ttl = Duration::from_secs(warmup.gp.affinity_ttl_secs.max(1));
+            }
+            let scoped_key_owned = match tenant_key {
+                Some(tk)
+                    if is_gp_pool && warmup.gp.tenant_subset_size > 0 && !tk.is_empty() =>
+                {
+                    Some(format!("{raw_key}\0t:{tk}"))
+                }
+                _ => None,
+            };
+            let key = scoped_key_owned.as_deref().unwrap_or(raw_key);
+            let (pid, last_access) = {
+                let map = self.affinity.lock();
+                let ent = map.get(key)?;
+                if now.duration_since(ent.last_access) >= affinity_ttl {
+                    return None;
+                }
+                (ent.primary.clone(), ent.last_access)
+            };
+            let rank = {
+                let e = entries.get_mut(&pid)?;
+                let r = rank_of(view, e)?;
+                if e.disabled || e.config_disabled || e.account.disabled {
+                    return None;
+                }
+                match Self::entry_gate(e, now, &supports, view, &warmup, now_unix) {
+                    Gate::Ok | Gate::GpSpacing(_) => r,
+                    _ => return None,
+                }
+            };
+            // 若启用 3P 租户子集选号，先收集同优先层的静态候选，释放 entries 锁后再按
+            // 与 `select_and_lease` 完全一致的运行时模型排除口径计算子集（Delta M4，零嵌套锁）。
+            let subset_candidates = if is_gp_pool && warmup.gp.tenant_subset_size > 0 {
+                tenant_key.filter(|s| !s.is_empty()).map(|tk| {
+                    let ids: Vec<String> = entries
+                        .values()
+                        .filter(|e| {
+                            e.account.provider == GOOGLE_PLAN_PROVIDER
+                                && !e.config_disabled
+                                && !e.account.disabled
+                                && rank_of(view, e) == Some(rank)
+                                && supports(&e.account)
+                        })
+                        .map(|e| e.account.account_id.clone())
+                        .collect();
+                    (tk.to_string(), warmup.gp.tenant_subset_size, ids)
+                })
+            } else {
+                None
+            };
+            (pid, rank, last_access, subset_candidates)
+        };
+        if let Some(m) = model {
+            if self.is_model_unavailable(&found.0, m) {
+                return None;
+            }
+        }
+        if let Some((tk, k, ids)) = found.3 {
+            let universe: Vec<String> = ids
+                .into_iter()
+                .filter(|id| model.is_none_or(|m| !self.is_model_unavailable(id, m)))
+                .collect();
+            let subset = tenant_preferred_subset(&universe, &tk, k);
+            if !subset.contains(&found.0) {
+                return None;
+            }
+        }
+        Some((found.0, found.1, found.2))
+    }
+
+    /// 非预留只读就绪探测（Delta M3）：检查是否存在此刻 `entry_gate == Gate::Ok`
+    /// 且拥有空闲并发许可（且未被标记模型不可用）的账号，
+    /// 供双通道决策 `skip_acquire_wait` 时识别“看似未禁用但实则并发满/节流/RPM 满”的低优层。
+    pub fn has_immediately_ready_candidate<F>(
+        &self,
+        supports: F,
+        view: Option<&GroupView>,
+        model: Option<&str>,
+    ) -> bool
+    where
+        F: Fn(&Account) -> bool,
+    {
+        let warmup = self.tuning.read().warmup.clone();
+        let now = Instant::now();
+        let now_unix = unix_now();
+        let ready_ids: Vec<String> = {
+            let mut entries = self.entries.lock();
+            entries
+                .values_mut()
+                .filter_map(|e| {
+                    if e.disabled || e.config_disabled || e.account.disabled {
+                        return None;
+                    }
+                    if e.semaphore.available_permits() == 0 {
+                        return None;
+                    }
+                    (Self::entry_gate(e, now, &supports, view, &warmup, now_unix) == Gate::Ok)
+                        .then(|| e.account.account_id.clone())
+                })
+                .collect()
+        };
+        ready_ids
+            .into_iter()
+            .any(|id| model.is_none_or(|m| !self.is_model_unavailable(&id, m)))
+    }
+
+    /// 非分层全池耗尽探测（Delta H3）：供双通道按层 pass 校验整条通道是否所有可服务账号均已停用。
+    pub(crate) fn is_whole_pool_exhausted<F>(&self, supports: F) -> bool
+    where
+        F: Fn(&Account) -> bool,
+    {
+        self.whole_pool_exhausted(&supports)
+    }
+
     /// 冷却自愈 sweep:RateLimited/EmptyResponse 且 disabled_until 已到期 → 重新启用。
     /// 在每轮选号前调用(对齐 kiro.rs acquire 开头的 sweep)。
     fn heal_cooldowns(
@@ -1884,6 +3313,7 @@ impl AccountScheduler {
     fn eligible_ids(
         entries: &mut HashMap<String, CredentialState>,
         exclude: &HashSet<String>,
+        spacing_excluded: &HashSet<String>,
         now: Instant,
         supports: &dyn Fn(&Account) -> bool,
         view: Option<&GroupView>,
@@ -1892,7 +3322,9 @@ impl AccountScheduler {
     ) -> Vec<String> {
         let mut out = Vec::new();
         for e in entries.values_mut() {
-            if exclude.contains(&e.account.account_id) {
+            if exclude.contains(&e.account.account_id)
+                || spacing_excluded.contains(&e.account.account_id)
+            {
                 continue;
             }
             if Self::entry_ok_ignoring_busy(e, now, supports, view, warmup, now_unix) {
@@ -1959,20 +3391,29 @@ impl AccountScheduler {
                 return Gate::Paced(t - now);
             }
         }
-        // RPM 打满的号本轮不可选。**必须排在上面的判定之后**:先排除掉压根选不中的号,
-        // 免得为它们做窗口清理。与 `paced_until` 一样是"没下线、到点自己回来"的软状态,
-        // 不进 `/health` 禁用统计、不让整组被判 AllDisabled。
+        // RPM / 夜间静默窗口 / 3P 小时与日请求上限打满的号本轮不可选。
         let limit = e.effective_rpm_limit(rank, warmup, now_unix, view.map(|v| v.group.as_str()));
         if e.rpm_exhausted(now, limit) {
             return Gate::Rpm(e.rpm_wait(now, limit).unwrap_or(RPM_WINDOW));
         }
+        if let Some(d) = e.gp_cap_wait(now, &warmup.gp) {
+            return Gate::Rpm(d);
+        }
         // 复活观察期单飞:已有在途请求(许可被拿走)就不再发第二个——
         // 冷却刚过的号若在第一个 403 返回前被塞满并发,复活瞬间就会
         // 把多个客户原文并发泼向一个大概率仍被封的号。
-        if e.probation
-            && e.semaphore.available_permits() < e.account.max_concurrency.max(1) as usize
-        {
+        if e.probation && e.semaphore.active() > 0 {
             return Gate::ProbationBusy;
+        }
+        // Phase 3.2：3P 账号起跑间隔节律窗口排在 429/RPM/cap/probation 之后：
+        // 返回 `Gate::GpSpacing(d)` 严格表明「唯一阻塞该号的条件就是短暂起跑间隔」，
+        // 亲和主号可据此原地等待而非把热会话踢到其他账号。
+        if e.account.provider == GOOGLE_PLAN_PROVIDER {
+            if let Some(t) = e.gp_start_spaced_until {
+                if now < t {
+                    return Gate::GpSpacing(t - now);
+                }
+            }
         }
         Gate::Ok
     }
@@ -2263,32 +3704,306 @@ impl AccountScheduler {
             .is_some_and(|e| e.semaphore.available_permits() > 0)
     }
 
-    /// 按会话亲和选一个账号 id(v52「落在哪个号就认哪个号」),并更新亲和表 + last_selected。
-    /// `session_key = None` 时退化为分层 LRU(无亲和记忆)。`exclude` = 本轮已 busy 的号。
-    /// `supports` = 模型能力过滤:primary 不支持本次模型时同样走「改选 + 当场转正」。
-    /// `view` = 本次请求所属分组的成员视图(`None` = 未分组请求,行为不变)。
-    ///
-    /// 返回 `(选中 id, RPM 预留句柄)`;句柄随 id 一同交给调用方,lease 失败时凭它
-    /// 精确退还(`rpm_refund`),不受并发下他人记账的错位影响。
-    fn select_id(
+    /// 从合格候选中优先挑选**此刻有空闲并发许可**的最高优先级号(优先 `normal`,
+    /// `normal` 全满时 fail-open 到有空位的 `draining`,全部满并发才退回 `pool` 分层 LRU)。
+    /// 开启过载避让(只有 Codex)时同 main:先在**整个候选集**里挑窗口内过载次数最少的那一档,
+    /// 再分层 LRU —— 不把避让限制在最高优先层,否则新会话会落到仍在过载窗口里的顶层号上(审查 S2)。
+    fn pick_ready_or_any(
+        entries: &HashMap<String, CredentialState>,
+        normal: &[String],
+        draining: &[String],
+        pool: &[String],
+        view: Option<&GroupView>,
+        now: Instant,
+        overload_window: Option<Duration>,
+        preferred_os: Option<PreferredOs>,
+    ) -> String {
+        let pick = |ids: &[String]| -> String {
+            let apply_os = |slice: &[String]| -> String {
+                if let Some(pref) = preferred_os {
+                    let os_steered = Self::steer_by_preferred_os(entries, slice, view, pref);
+                    if !os_steered.is_empty() {
+                        return Self::tiered_lru(entries, &os_steered, view);
+                    }
+                }
+                Self::tiered_lru(entries, slice, view)
+            };
+            let Some(window) = overload_window else {
+                return apply_os(ids);
+            };
+            let steered = Self::steer_by_overloads(entries, ids, now, window);
+            let after_overload = if steered.is_empty() { ids } else { &steered };
+            apply_os(after_overload)
+        };
+        let ready_normal: Vec<String> = normal
+            .iter()
+            .filter(|id| {
+                entries
+                    .get(*id)
+                    .is_some_and(|e| e.semaphore.available_permits() > 0)
+            })
+            .cloned()
+            .collect();
+        if !ready_normal.is_empty() {
+            return pick(&ready_normal);
+        }
+        let ready_draining: Vec<String> = draining
+            .iter()
+            .filter(|id| {
+                entries
+                    .get(*id)
+                    .is_some_and(|e| e.semaphore.available_permits() > 0)
+            })
+            .cloned()
+            .collect();
+        if !ready_draining.is_empty() {
+            return pick(&ready_draining);
+        }
+        pick(pool)
+    }
+
+    fn is_google_plan_entries(entries: &HashMap<String, CredentialState>) -> bool {
+        !entries.is_empty()
+            && entries
+                .values()
+                .all(|e| e.account.provider == GOOGLE_PLAN_PROVIDER)
+    }
+
+    /// 按会话亲和原子选号并领并发许可(v52「落在哪个号就认哪个号」):
+    /// - 全程在同一 `entries` 临界区内完成 Codex 线程上限/启动间隔复查、3P 租户子集与起跑间隔判定、
+    ///   并发许可认领及 RPM 预留，零 TOCTOU、无需退还 RPM；
+    /// - 非 3P 通道保留固定溢出伙伴（`ent.overflow`）与上迁对调语义；3P (`google-plan`) 采用纯主号亲和。
+    #[allow(clippy::too_many_arguments)]
+    fn select_and_lease_inner(
         &self,
         session_key: Option<&str>,
+        tenant_key: Option<&str>,
         exclude: &HashSet<String>,
+        spacing_excluded: &HashSet<String>,
         now: Instant,
         supports: &dyn Fn(&Account) -> bool,
         view: Option<&GroupView>,
-    ) -> Option<(String, Option<u64>)> {
-        let warmup = self.tuning.read().warmup.clone();
-        // 在拿 entries 锁之前读(与 warmup 同),不在持锁时再借 tuning。
-        let overload_window = self.overload_window();
+        preferred_os: Option<PreferredOs>,
+    ) -> SelectOutcome {
+        let (
+            warmup,
+            overload_window,
+            codex_thread_cap,
+            codex_start_spacing,
+            mut affinity_ttl,
+            migrate_up,
+        ) = {
+            let t = self.tuning.read();
+            let ow = if self.overload_steering && !t.overload_steer.is_zero() {
+                Some(t.overload_steer)
+            } else {
+                None
+            };
+            let tc = if self.overload_steering {
+                t.codex_max_active_threads
+            } else {
+                0
+            };
+            let sp = if self.overload_steering {
+                t.codex_start_spacing
+            } else {
+                Duration::ZERO
+            };
+            (t.warmup.clone(), ow, tc, sp, t.affinity_ttl, t.affinity_migrate_up)
+        };
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
-        Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
-        let eligible =
-            Self::eligible_ids(&mut entries, exclude, now, supports, view, &warmup, now_unix);
-        if eligible.is_empty() {
-            return None;
+        let is_gp_pool = Self::is_google_plan_entries(&entries);
+        if is_gp_pool {
+            affinity_ttl = Duration::from_secs(warmup.gp.affinity_ttl_secs.max(1));
         }
+        Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
+        let eligible = Self::eligible_ids(
+            &mut entries,
+            exclude,
+            spacing_excluded,
+            now,
+            supports,
+            view,
+            &warmup,
+            now_unix,
+        );
+        // 严格按「单一优先级层」计算 `google-plan` 的租户首选子集，绝不跨层扁平化，
+        // 彻底杜绝 priority=100 账号因哈希排序压过 priority=0 账号造成的跨层优先级反转。
+        let tier_gp_subset = |entries: &HashMap<String, CredentialState>,
+                              target_rank: i64,
+                              tk: &str|
+         -> HashSet<String> {
+            let universe: Vec<String> = entries
+                .values()
+                .filter(|e| {
+                    e.account.provider == GOOGLE_PLAN_PROVIDER
+                        && !e.config_disabled
+                        && !e.account.disabled
+                        && rank_of(view, e) == Some(target_rank)
+                        && supports(&e.account)
+                })
+                .map(|e| e.account.account_id.clone())
+                .collect();
+            tenant_preferred_subset(&universe, tk, warmup.gp.tenant_subset_size)
+        };
+        let primary_in_own_tier_subset =
+            |entries: &HashMap<String, CredentialState>, pid: &str| -> bool {
+                if warmup.gp.tenant_subset_size == 0 {
+                    return true;
+                }
+                let Some(tk) = tenant_key.filter(|s| !s.is_empty()) else {
+                    return true;
+                };
+                let Some(e) = entries.get(pid) else {
+                    return false;
+                };
+                if e.account.provider != GOOGLE_PLAN_PROVIDER {
+                    return true;
+                }
+                let Some(p_rank) = rank_of(view, e) else {
+                    return false;
+                };
+                tier_gp_subset(entries, p_rank, tk).contains(pid)
+            };
+
+        if eligible.is_empty() {
+            // 即使其它候选全不可用(如全被 RPM/节流/冷却挡住),若本会话原 primary 仅因先前
+            // 并发满留在 `exclude` 里、此刻已腾出并发位且健康,仍应优先收回原主号而不是返回 None;
+            // 若原 primary 未在 `exclude` 中且仅被 3P 短起跑间隔挡住，返回 SpacingWait 原地等待。
+            // Codex（overload_steering）不走 reclaim，避免绕过 thread_cap 与 start_spacing 检查。
+            let mut spacing_wait: Option<(String, Duration)> = None;
+            let reclaimed = if let Some(key) = session_key {
+                let mut map = self.affinity.lock();
+                map.retain(|_, v| now.duration_since(v.last_access) < affinity_ttl);
+                if let Some(ent) = map.get_mut(key) {
+                    if !self.overload_steering && exclude.contains(&ent.primary) {
+                        let primary_ready = primary_in_own_tier_subset(&entries, &ent.primary)
+                            && entries.get_mut(&ent.primary).is_some_and(|e| {
+                                e.semaphore.available_permits() > 0
+                                    && Self::entry_ok_ignoring_busy(
+                                        e, now, supports, view, &warmup, now_unix,
+                                    )
+                            });
+                        if primary_ready {
+                            let pid = ent.primary.clone();
+                            match Self::lease_and_reserve_rpm_locked(
+                                &mut entries,
+                                &pid,
+                                now,
+                                now_unix,
+                                view,
+                                &warmup,
+                            ) {
+                                Ok(lease) => {
+                                    ent.last_access = now;
+                                    Some((pid, lease))
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else if !spacing_excluded.contains(&ent.primary)
+                        && primary_in_own_tier_subset(&entries, &ent.primary)
+                    {
+                        if let Some(e) = entries.get_mut(&ent.primary) {
+                            if let Gate::GpSpacing(wait) =
+                                Self::entry_gate(e, now, supports, view, &warmup, now_unix)
+                            {
+                                spacing_wait = Some((ent.primary.clone(), wait));
+                            }
+                        }
+                        None
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((_chosen, lease)) = reclaimed {
+                if let Some(classify) = &self.cost_index {
+                    self.ci
+                        .lock()
+                        .note_pool(classify(&lease.account), now, true, false);
+                }
+                return SelectOutcome::Leased(lease);
+            }
+            if let Some((primary, wait)) = spacing_wait {
+                return SelectOutcome::SpacingWait {
+                    primary,
+                    wait,
+                    has_backup: false,
+                };
+            }
+            return SelectOutcome::None;
+        }
+
+        // ── Codex 拟人化会话上限 (`codex_max_active_threads`) ──
+        // 已在本号活跃表中的会话始终豁免；新会话仅从当前活跃线程数 < cap 的账号中选择。
+        let thread_ttl = affinity_ttl.min(CODEX_ACTIVE_THREAD_TTL);
+        let mut cap_eligible: Vec<String> = Vec::with_capacity(eligible.len());
+        let mut cap_blocked_any = false;
+        if self.overload_steering {
+            for id in &eligible {
+                let Some(e) = entries.get_mut(id) else {
+                    continue;
+                };
+                e.codex_threads
+                    .retain(|_, last| now.duration_since(*last) < thread_ttl);
+                let row_cap = account_thread_cap(&e.account)
+                    .map(|c| c as usize)
+                    .unwrap_or(codex_thread_cap);
+                let counted_here =
+                    session_key.is_some_and(|k| e.codex_threads.contains_key(k));
+                if row_cap > 0 && !counted_here && e.codex_threads.len() >= row_cap {
+                    cap_blocked_any = true;
+                    continue;
+                }
+                cap_eligible.push(id.clone());
+            }
+            if cap_eligible.is_empty() && cap_blocked_any {
+                return SelectOutcome::ThreadCapFull;
+            }
+        } else {
+            cap_eligible = eligible;
+        }
+
+        // ── Codex 拟人化请求启动最小间隔 (`codex_start_spacing_ms`, ±20% 抖动) ──
+        let mut spacing_ready: Vec<String> = Vec::with_capacity(cap_eligible.len());
+        let mut min_spacing_wait: Option<Duration> = None;
+        if self.overload_steering && !codex_start_spacing.is_zero() {
+            for id in &cap_eligible {
+                let Some(e) = entries.get(id) else {
+                    continue;
+                };
+                if let Some(last_start) = e.last_start_at {
+                    let seq = e.rpm.lock().seq;
+                    let jittered = codex_jittered_spacing(codex_start_spacing, id, seq);
+                    let elapsed = now.saturating_duration_since(last_start);
+                    if elapsed < jittered {
+                        let left = jittered - elapsed;
+                        min_spacing_wait = Some(match min_spacing_wait {
+                            Some(cur) => cur.min(left),
+                            None => left,
+                        });
+                        continue;
+                    }
+                }
+                spacing_ready.push(id.clone());
+            }
+            if spacing_ready.is_empty() {
+                if let Some(wait) = min_spacing_wait {
+                    return SelectOutcome::CodexSpacingWait(wait);
+                }
+            }
+        } else {
+            spacing_ready = cap_eligible;
+        }
+        let eligible = spacing_ready;
 
         // ── draining 软冷却拆分(codex 对抗评审#5)──
         // 既有谓词(warmup/RPM/probation/exclude/模型能力)已在 eligible_ids 全部跑完,
@@ -2325,32 +4040,154 @@ impl AccountScheduler {
         } else {
             &normal
         };
-        // ── codex 过载避让:新会话(含过载解绑后的重试、溢出临时挑号)只在窗口内过载次数
-        // 最少的那一档里按 LRU 挑。两档都来自合格集,只是偏好;已钉住且可用的会话不受影响。
-        let steered;
-        let pool: &[String] = match overload_window {
-            Some(window) => {
-                steered = Self::steer_by_overloads(&entries, pool, now, window);
-                if steered.is_empty() { pool } else { &steered }
-            }
-            None => pool,
-        };
 
-        let chosen = match session_key {
-            None => Self::tiered_lru(&entries, pool, view),
-            Some(key) => {
-                // tuning 锁在 `affinity` 之前一次读齐(锁序 entries → affinity,
-                // tuning 只在这之前短暂借一次)。
-                let (affinity_ttl, migrate_up) = {
-                    let t = self.tuning.read();
-                    (t.affinity_ttl, t.affinity_migrate_up)
+        // Phase 3.1：租户/客户一致性哈希固定子集选号（仅对 `google-plan` 生效），
+        // 严格限定在当前最高可用优先级层 `top_rank` 内计算子集（与 `pick_ready_or_any` 同口径：
+        // 优先有空位的 normal -> 有空位的 draining -> pool），绝不跨层颠倒优先级。
+        let (pick_normal, pick_draining, pick_pool): (Vec<String>, Vec<String>, Vec<String>) =
+            if warmup.gp.tenant_subset_size > 0 && tenant_key.is_some_and(|tk| !tk.is_empty()) {
+                let tk = tenant_key.unwrap_or_default();
+                let ready_normal_top = normal
+                    .iter()
+                    .filter(|id| {
+                        entries
+                            .get(*id)
+                            .is_some_and(|e| e.semaphore.available_permits() > 0)
+                    })
+                    .filter_map(|id| rank_by_id(view, &entries, id))
+                    .min();
+                let ready_draining_top = draining
+                    .iter()
+                    .filter(|id| {
+                        entries
+                            .get(*id)
+                            .is_some_and(|e| e.semaphore.available_permits() > 0)
+                    })
+                    .filter_map(|id| rank_by_id(view, &entries, id))
+                    .min();
+                let pool_top = pool
+                    .iter()
+                    .filter_map(|id| rank_by_id(view, &entries, id))
+                    .min();
+                // Delta M5：始终对着真正产出 `top_rank` 的那一档候选（ready normal / ready draining / pool）
+                // 校验租户子集可用性，防止 normal 饱和、draining 有空位时误按空的 `pool` 抛弃 `sub_draining`。
+                let (top_rank, active_slice): (Option<i64>, &[String]) =
+                    if let Some(tr) = ready_normal_top {
+                        (Some(tr), &normal)
+                    } else if let Some(tr) = ready_draining_top {
+                        (Some(tr), &draining)
+                    } else {
+                        (pool_top, pool)
+                    };
+
+                if let Some(top_rank) = top_rank.filter(|&tr| {
+                    active_slice.iter().any(|id| {
+                        rank_by_id(view, &entries, id) == Some(tr)
+                            && entries
+                                .get(id)
+                                .is_some_and(|e| e.account.provider == GOOGLE_PLAN_PROVIDER)
+                    })
+                }) {
+                    let subset = tier_gp_subset(&entries, top_rank, tk);
+                    let in_top_subset = |id: &String| -> bool {
+                        rank_by_id(view, &entries, id) == Some(top_rank) && subset.contains(id)
+                    };
+                    let sub_normal: Vec<String> = normal
+                        .iter()
+                        .filter(|id| in_top_subset(id))
+                        .cloned()
+                        .collect();
+                    let sub_draining: Vec<String> = draining
+                        .iter()
+                        .filter(|id| in_top_subset(id))
+                        .cloned()
+                        .collect();
+                    let sub_pool: Vec<String> = pool
+                        .iter()
+                        .filter(|id| in_top_subset(id))
+                        .cloned()
+                        .collect();
+                    let sub_active: Vec<&String> = active_slice
+                        .iter()
+                        .filter(|id| in_top_subset(id))
+                        .collect();
+                    let subset_has_free = sub_active.iter().any(|id| {
+                        entries
+                            .get(*id)
+                            .is_some_and(|e| e.semaphore.available_permits() > 0)
+                    });
+                    let top_tier_has_free = active_slice.iter().any(|id| {
+                        rank_by_id(view, &entries, id) == Some(top_rank)
+                            && entries
+                                .get(id)
+                                .is_some_and(|e| e.semaphore.available_permits() > 0)
+                    });
+                    if !sub_active.is_empty() && (subset_has_free || !top_tier_has_free) {
+                        (sub_normal, sub_draining, sub_pool)
+                    } else {
+                        (normal.clone(), draining.clone(), pool.to_vec())
+                    }
+                } else {
+                    (normal.clone(), draining.clone(), pool.to_vec())
+                }
+            } else {
+                (normal.clone(), draining.clone(), pool.to_vec())
+            };
+
+        let (chosen, lease) = match session_key {
+            None => {
+                let id = Self::pick_ready_or_any(
+                    &entries,
+                    &pick_normal,
+                    &pick_draining,
+                    &pick_pool,
+                    view,
+                    now,
+                    overload_window,
+                    preferred_os,
+                );
+                let lease = match Self::lease_and_reserve_rpm_locked(
+                    &mut entries,
+                    &id,
+                    now,
+                    now_unix,
+                    view,
+                    &warmup,
+                ) {
+                    Ok(lease) => lease,
+                    Err(LeaseReject::Busy) => return SelectOutcome::Busy(id),
+                    Err(LeaseReject::Rpm(_)) => return SelectOutcome::None,
                 };
+                (id, lease)
+            }
+            Some(key) => {
                 let mut map = self.affinity.lock();
                 map.retain(|_, v| now.duration_since(v.last_access) < affinity_ttl);
                 let eligible_set: HashSet<&String> = eligible.iter().collect();
                 match map.get_mut(key) {
                     None => {
-                        let id = Self::tiered_lru(&entries, pool, view);
+                        let id = Self::pick_ready_or_any(
+                            &entries,
+                            &pick_normal,
+                            &pick_draining,
+                            &pick_pool,
+                            view,
+                            now,
+                            overload_window,
+                            preferred_os,
+                        );
+                        let lease = match Self::lease_and_reserve_rpm_locked(
+                            &mut entries,
+                            &id,
+                            now,
+                            now_unix,
+                            view,
+                            &warmup,
+                        ) {
+                            Ok(lease) => lease,
+                            Err(LeaseReject::Busy) => return SelectOutcome::Busy(id),
+                            Err(LeaseReject::Rpm(_)) => return SelectOutcome::None,
+                        };
                         map.insert(
                             key.to_string(),
                             AffinityEntry {
@@ -2360,144 +4197,333 @@ impl AccountScheduler {
                                 last_upgrade: None,
                             },
                         );
-                        id
+                        (id, lease)
                     }
                     Some(ent) => {
-                        ent.last_access = now;
-                        if eligible_set.contains(&ent.primary) {
-                            // primary 当下可用:**即使 primary 在 draining 也保持粘着**
-                            // (冷却期内会话不挪窝,上游看到的是同会话重试,正常行为)。
-                            // 同层保持 v52 粘着(缓存热);但若 primary 落在
-                            // 低优先级层、而此刻更高层**有空闲 permit**,则向上迁移一次并转正
-                            // ——让高优先级号被积极使用。高层饱和 / 已在最高层 → 维持粘着。
-                            // 向上迁移目标从 **normal** 里挑(排除 draining,评审#5):
-                            // 不能把会话迁到一个正在软冷却的号上。
-                            // 去抖:距上次向上迁移不足 MIGRATE_UP_DEBOUNCE 则**不再迁**(cooled=false
-                            // 时连 best_available_higher 扫描都跳过),把跨层横跳频率硬上限到
-                            // 1 次/窗口/会话,防高层饱和线附近的橡皮筋抖动(见该常量注释)。
-                            let primary_priority =
-                                rank_by_id(view, &entries, &ent.primary).unwrap_or(i64::MAX);
-                            // `migrate_up=false` 时连扫描都跳过:跨层迁移本身就是一次
-                            // 「同一会话换账号」,而换账号=上游多一条「陌生号恢复长历史」
-                            // 的记录。想把换会话率压到底就得关掉它。
-                            let cooled = migrate_up
-                                && ent
-                                    .last_upgrade
-                                    .map_or(true, |t| now.duration_since(t) >= MIGRATE_UP_DEBOUNCE);
-                            let target = if cooled {
+                        let primary_priority =
+                            rank_by_id(view, &entries, &ent.primary).unwrap_or(i64::MAX);
+                        let primary_subset_ok = primary_in_own_tier_subset(&entries, &ent.primary);
+                        let primary_in_scope =
+                            eligible_set.contains(&ent.primary) && primary_subset_ok;
+                        if primary_in_scope {
+                            // primary 当下合格:默认保持粘着(即使在 draining 也守原号);
+                            // 仅在显式开启 `affinity_migrate_up` 且过了 60s 去抖窗口时才
+                            // 尝试迁回有空闲许可的更高层。
+                            let upgrade_cooled = ent
+                                .last_upgrade
+                                .map_or(true, |t| now.duration_since(t) >= MIGRATE_UP_DEBOUNCE);
+                            let upgrade_target = if migrate_up && upgrade_cooled {
                                 Self::best_available_higher(
                                     &entries,
-                                    &normal,
+                                    &pick_normal,
                                     primary_priority,
                                     view,
                                 )
                             } else {
                                 None
                             };
-                            match target {
-                                Some(higher) => {
-                                    // 迁移后**保留伙伴**:那个号仍是有效副号,清掉只会让
-                                    // 下次并发满时又去全池另挑一个。
-                                    //
-                                    // ⚠️ 唯一例外:伙伴就是迁移目标本身(对抗评审第四轮 [高],
-                                    // 三个评审员各自独立复现)。时序:primary=lo、溢出到 hi
-                                    // 记成伙伴 → 下一轮从 lo 上迁到 hi → primary 与 overflow
-                                    // 双双指向 hi。此后 hi 一忙,下面的溢出分支会把**同一个号**
-                                    // 既当 primary 又当伙伴,于是「伙伴也只是忙」恒真 ——
-                                    // 伙伴槽位被自己占死、每次溢出都得临时另挑,
-                                    // 「固定伙伴」绕道又退化成漂移,spill 计数也被虚增。
-                                    //
-                                    // 处置是**对调**而不是清空(第五轮 [中]):走到这里说明
-                                    // 旧 primary 本轮通过了合格判定(`eligible_set` 分支),
-                                    // 它是一个已知可用、且会话**已经用过**的号。清空的话
-                                    // 下次溢出会按分层 LRU 另挑一个更高层的陌生号,会话平白
-                                    // 多触达一个身份;对调则把会话稳稳锁在原来那两个号上。
+                            if let Some(higher) = upgrade_target {
+                                if let Ok(lease) = Self::lease_and_reserve_rpm_locked(
+                                    &mut entries,
+                                    &higher,
+                                    now,
+                                    now_unix,
+                                    view,
+                                    &warmup,
+                                ) {
+                                    // 伙伴恰好等于迁移目标时对调(保留旧 primary 作伙伴),
+                                    // 防止 primary == overflow 自配对(非 3P 通道)。
                                     if ent.overflow.as_deref() == Some(higher.as_str()) {
                                         ent.overflow = Some(std::mem::replace(
                                             &mut ent.primary,
                                             higher.clone(),
                                         ));
+                                    } else {
+                                        ent.primary = higher.clone();
                                     }
-                                    ent.primary = higher.clone();
                                     ent.last_upgrade = Some(now);
-                                    higher
+                                    ent.last_access = now;
+                                    (higher, lease)
+                                } else {
+                                    let id = ent.primary.clone();
+                                    let lease = match Self::lease_and_reserve_rpm_locked(
+                                        &mut entries,
+                                        &id,
+                                        now,
+                                        now_unix,
+                                        view,
+                                        &warmup,
+                                    ) {
+                                        Ok(lease) => lease,
+                                        Err(LeaseReject::Busy) => return SelectOutcome::Busy(id),
+                                        Err(LeaseReject::Rpm(_)) => return SelectOutcome::None,
+                                    };
+                                    ent.last_access = now;
+                                    (id, lease)
                                 }
-                                None => ent.primary.clone(),
+                            } else {
+                                let id = ent.primary.clone();
+                                let lease = match Self::lease_and_reserve_rpm_locked(
+                                    &mut entries,
+                                    &id,
+                                    now,
+                                    now_unix,
+                                    view,
+                                    &warmup,
+                                ) {
+                                    Ok(lease) => lease,
+                                    // primary 仅因并发满拿不到许可:不改钉,交由外层走 affinity_hold / 伙伴溢出。
+                                    Err(LeaseReject::Busy) => return SelectOutcome::Busy(id),
+                                    Err(LeaseReject::Rpm(_)) => return SelectOutcome::None,
+                                };
+                                ent.last_access = now;
+                                (id, lease)
                             }
                         } else {
-                            // primary 取不到号。**必须区分两种原因**,否则一次并发冲突就把
-                            // 整条会话搬家:
-                            //   - 仅因并发满(瞬时):走**溢出伙伴**,primary 原封不动;
-                            //   - 真失效(禁用/节流/RPM/额度/不支持本模型):才改钉。
-                            let only_busy = entries.get_mut(&ent.primary).is_some_and(|e| {
-                                Self::entry_ok_ignoring_busy(
-                                    e, now, supports, view, &warmup, now_unix,
-                                )
-                            });
-                            if only_busy {
-                                // 复用固定伙伴。伙伴不可用时**必须再分一次原因**
-                                // (对抗评审第三轮 [高]:我第一版漏了这层,只要伙伴进 busy
-                                // 就把临时候选写回 `ent.overflow`,于是高并发下伙伴沿全池
-                                // 漂移 —— 「固定伙伴」契约等于没实现):
-                                //   - 伙伴也只是并发满 → 本轮临时另选,**绝不写回**,
-                                //     它腾出槽位后会话仍回到原伙伴;
-                                //   - 伙伴真失效 → 才换伙伴并记住。
-                                let reuse = ent
-                                    .overflow
-                                    .clone()
-                                    .filter(|o| eligible_set.contains(o));
-                                match reuse {
-                                    Some(o) => o,
-                                    None => {
-                                        // 先判旧伙伴是不是「只是忙」,再取号 —— 可变借用
-                                        // 必须在 `tiered_lru(&entries, ..)` 之前结束。
-                                        let partner_only_busy = ent.overflow.as_ref().is_some_and(|o| {
-                                            entries.get_mut(o).is_some_and(|e| {
-                                                Self::entry_ok_ignoring_busy(
-                                                    e, now, supports, view, &warmup, now_unix,
-                                                )
-                                            })
-                                        });
-                                        let id = Self::tiered_lru(&entries, pool, view);
-                                        if partner_only_busy {
-                                            // primary 与伙伴双双只是忙 → 本轮临时用第三个号。
-                                            // 这是「账号少 + 并发高」开始咬人的唯一先行信号,
-                                            // 只计数,**不拦截**(见 `affinity_spill_total`)。
-                                            self.affinity_spill_total
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            tracing::debug!(
-                                                session = %key, primary = %ent.primary,
-                                                partner = ent.overflow.as_deref().unwrap_or("-"),
-                                                temp = %id,
-                                                "主号与伙伴双双并发满,本轮临时用第三个号(不改伙伴)",
-                                            );
-                                        } else {
-                                            // 只在伙伴位真的换人时记一次,便于观测溢出面。
-                                            if ent.overflow.as_deref() != Some(id.as_str()) {
-                                                self.affinity_overflow_total.fetch_add(
+                            // 若 primary 仅被 3P 随机起跑间隔 (`gp_start_spaced_until`) 挡住、
+                            // 且无需主动向上迁移，则绝不踢到其它空闲账号（保护前缀缓存与思考签名），
+                            // 返回 `SpacingWait` 由外层在亲和/截止预算内原地等待后重取原主号。
+                            if !exclude.contains(&ent.primary)
+                                && !spacing_excluded.contains(&ent.primary)
+                                && primary_subset_ok
+                            {
+                                let upgrade_cooled = ent
+                                    .last_upgrade
+                                    .map_or(true, |t| now.duration_since(t) >= MIGRATE_UP_DEBOUNCE);
+                                let should_migrate_up = migrate_up
+                                    && upgrade_cooled
+                                    && Self::best_available_higher(
+                                        &entries,
+                                        &pick_normal,
+                                        primary_priority,
+                                        view,
+                                    )
+                                    .is_some();
+                                if !should_migrate_up {
+                                    if let Some(e) = entries.get_mut(&ent.primary) {
+                                        if let Gate::GpSpacing(wait) = Self::entry_gate(
+                                            e, now, supports, view, &warmup, now_unix,
+                                        ) {
+                                            return SelectOutcome::SpacingWait {
+                                                primary: ent.primary.clone(),
+                                                wait,
+                                                has_backup: true,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                            // primary 不在 eligible_set 中:若它只是先前因并发满被放入 `exclude`,
+                            // 而在最后一次亲和等待睡眠期间刚刚腾出了并发位且仍健康,在溢出/改钉前做最后
+                            // 一次非阻塞原子复试(Codex 不走 reclaim,避免绕过 spacing/thread_cap)。
+                            let reclaimed = if !self.overload_steering
+                                && exclude.contains(&ent.primary)
+                                && !spacing_excluded.contains(&ent.primary)
+                                && primary_subset_ok
+                            {
+                                let primary_ready = entries.get_mut(&ent.primary).is_some_and(|e| {
+                                    e.semaphore.available_permits() > 0
+                                        && Self::entry_ok_ignoring_busy(
+                                            e, now, supports, view, &warmup, now_unix,
+                                        )
+                                });
+                                if primary_ready {
+                                    let pid = ent.primary.clone();
+                                    Self::lease_and_reserve_rpm_locked(
+                                        &mut entries,
+                                        &pid,
+                                        now,
+                                        now_unix,
+                                        view,
+                                        &warmup,
+                                    )
+                                    .ok()
+                                    .map(|lease| (pid, lease))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((pid, lease)) = reclaimed {
+                                ent.last_access = now;
+                                (pid, lease)
+                            } else {
+                                // 非 3P 通道保留固定溢出伙伴语义:primary 仅因并发满(在 exclude 中且
+                                // 除 busy 外完全健康)时走固定伙伴,不顶替 primary;3P (`google-plan`) 采用
+                                // 纯主号亲和,避免主/副号来回弹跳破坏按号绑定的缓存与签名。
+                                let only_busy = !is_gp_pool
+                                    && exclude.contains(&ent.primary)
+                                    && !spacing_excluded.contains(&ent.primary)
+                                    && primary_subset_ok
+                                    && entries.get_mut(&ent.primary).is_some_and(|e| {
+                                        Self::entry_ok_ignoring_busy(
+                                            e, now, supports, view, &warmup, now_unix,
+                                        )
+                                    });
+                                if only_busy {
+                                    let reuse = ent
+                                        .overflow
+                                        .clone()
+                                        .filter(|o| eligible_set.contains(o));
+                                    match reuse {
+                                        Some(o) => {
+                                            let lease = match Self::lease_and_reserve_rpm_locked(
+                                                &mut entries,
+                                                &o,
+                                                now,
+                                                now_unix,
+                                                view,
+                                                &warmup,
+                                            ) {
+                                                Ok(lease) => lease,
+                                                Err(LeaseReject::Busy) => {
+                                                    return SelectOutcome::Busy(o);
+                                                }
+                                                Err(LeaseReject::Rpm(_)) => {
+                                                    return SelectOutcome::None;
+                                                }
+                                            };
+                                            ent.last_access = now;
+                                            (o, lease)
+                                        }
+                                        None => {
+                                            let partner_only_busy =
+                                                ent.overflow.as_ref().is_some_and(|o| {
+                                                    entries.get_mut(o).is_some_and(|e| {
+                                                        Self::entry_ok_ignoring_busy(
+                                                            e, now, supports, view, &warmup,
+                                                            now_unix,
+                                                        )
+                                                    })
+                                                });
+                                            if partner_only_busy {
+                                                let id = Self::pick_ready_or_any(
+                                                    &entries,
+                                                    &pick_normal,
+                                                    &pick_draining,
+                                                    &pick_pool,
+                                                    view,
+                                                    now,
+                                                    overload_window,
+                                                    preferred_os,
+                                                );
+                                                let lease =
+                                                    match Self::lease_and_reserve_rpm_locked(
+                                                        &mut entries,
+                                                        &id,
+                                                        now,
+                                                        now_unix,
+                                                        view,
+                                                        &warmup,
+                                                    ) {
+                                                        Ok(lease) => lease,
+                                                        Err(LeaseReject::Busy) => {
+                                                            return SelectOutcome::Busy(id);
+                                                        }
+                                                        Err(LeaseReject::Rpm(_)) => {
+                                                            return SelectOutcome::None;
+                                                        }
+                                                    };
+                                                self.affinity_spill_total.fetch_add(
                                                     1,
                                                     std::sync::atomic::Ordering::Relaxed,
                                                 );
+                                                tracing::debug!(
+                                                    primary = %ent.primary,
+                                                    partner = ent.overflow.as_deref().unwrap_or("-"),
+                                                    temp = %id,
+                                                    "主号与伙伴双双并发满,本轮临时用第三个号(不改伙伴)",
+                                                );
+                                                ent.last_access = now;
+                                                (id, lease)
+                                            } else {
+                                                // 选固定伙伴按分层 LRU(不看 permit,保持上游既有伙伴契约),
+                                                // 记录伙伴后再尝试领并发位;若恰好也满,外层将其标 busy
+                                                // 并在下一轮进入 `partner_only_busy` 临时溢出。
+                                                let id = match preferred_os {
+                                                    Some(pref) => {
+                                                        let os_steered = Self::steer_by_preferred_os(
+                                                            &entries, &pick_pool, view, pref,
+                                                        );
+                                                        if os_steered.is_empty() {
+                                                            Self::tiered_lru(
+                                                                &entries, &pick_pool, view,
+                                                            )
+                                                        } else {
+                                                            Self::tiered_lru(
+                                                                &entries, &os_steered, view,
+                                                            )
+                                                        }
+                                                    }
+                                                    None => Self::tiered_lru(
+                                                        &entries, &pick_pool, view,
+                                                    ),
+                                                };
+                                                if ent.overflow.as_deref() != Some(id.as_str()) {
+                                                    self.affinity_overflow_total.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                                ent.overflow = Some(id.clone());
+                                                ent.last_access = now;
+                                                let lease =
+                                                    match Self::lease_and_reserve_rpm_locked(
+                                                        &mut entries,
+                                                        &id,
+                                                        now,
+                                                        now_unix,
+                                                        view,
+                                                        &warmup,
+                                                    ) {
+                                                        Ok(lease) => lease,
+                                                        Err(LeaseReject::Busy) => {
+                                                            return SelectOutcome::Busy(id);
+                                                        }
+                                                        Err(LeaseReject::Rpm(_)) => {
+                                                            return SelectOutcome::None;
+                                                        }
+                                                    };
+                                                (id, lease)
                                             }
-                                            ent.overflow = Some(id.clone());
                                         }
-                                        id
                                     }
+                                } else {
+                                    // primary 真失效(或 3P 通道并发满/间隔超预算):
+                                    // 选有空闲许可的最高层新号,拿到 lease 后直接改钉转正,绝不回弹。
+                                    let id = Self::pick_ready_or_any(
+                                        &entries,
+                                        &pick_normal,
+                                        &pick_draining,
+                                        &pick_pool,
+                                        view,
+                                        now,
+                                        overload_window,
+                                        preferred_os,
+                                    );
+                                    let lease = match Self::lease_and_reserve_rpm_locked(
+                                        &mut entries,
+                                        &id,
+                                        now,
+                                        now_unix,
+                                        view,
+                                        &warmup,
+                                    ) {
+                                        Ok(lease) => lease,
+                                        Err(LeaseReject::Busy) => return SelectOutcome::Busy(id),
+                                        Err(LeaseReject::Rpm(_)) => return SelectOutcome::None,
+                                    };
+                                    if id != ent.primary {
+                                        self.affinity_rebind_total
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    ent.primary = id.clone();
+                                    // 主号都换了,旧伙伴关系作废,不然会拖着一个无关的号。
+                                    ent.overflow = None;
+                                    ent.last_access = now;
+                                    (id, lease)
                                 }
-                            } else {
-                                // 真失效 → 改钉并当场转正,永不迁回(下沉/同层横切同理)。
-                                // 改选同样优先 normal,normal 全空才 fail-open 到 draining。
-                                let id = Self::tiered_lru(&entries, pool, view);
-                                // 只在**真的换了号**时计数:同一个 id 被重新选中不算改钉,
-                                // 否则指标会被 draining/normal 分组的抖动灌水。
-                                if id != ent.primary {
-                                    self.affinity_rebind_total
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                ent.primary = id.clone();
-                                // 主号都换了,旧伙伴关系作废,不然会拖着一个无关的号。
-                                ent.overflow = None;
-                                id
                             }
                         }
                     }
@@ -2505,27 +4531,22 @@ impl AccountScheduler {
             }
         };
 
-        // 选中即更新 last_selected_at(让 LRU 反映实时负载,新会话才轮转),
-        // 并**在同一把锁内预留一个 RPM 名额**。
-        //
-        // 为什么必须在这里预留(对抗审查第二轮 [高]):追加调用侧的 `note_upstream_call`
-        // 是「检查 + 记账」原子准入,若选号不预留,账号仅剩 1 个名额时**多个并发请求**会在
-        // 第一个记账之前全部通过 `eligible_ids` 的检查 → 实际调用突破 rpm_limit,
-        // 突发幅度可达 `max_concurrency`。检查与占位必须原子。
-        //
-        // 预留可能被退还:`try_lease` 拿不到 permit 时没发出任何上游调用,
-        // 由调用方凭**句柄**退回自己那条(见 `acquire_in_group` 与 `rpm_refund`)。
-        // 同一 lease 上的**重试**则额外各记一次,见 [`Self::note_upstream_call`]。
-        let mut reservation = None;
-        if let Some(e) = entries.get_mut(&chosen) {
-            e.last_selected_at = Some(now);
-            // eligible_ids 保证了 rank_of(view, _) = Some;用同一视图重算有效上限,
-            // 与检查侧(eligible_ids)逐字节同口径,预留才不漏记也不多记。
-            let rank = rank_of(view, e).unwrap_or(e.default_rank);
-            let limit = e.effective_rpm_limit(rank, &warmup, now_unix, view.map(|v| v.group.as_str()));
-            reservation = e.rpm_note_selected(now, limit);
+        // Codex 活跃会话登记在同一 `entries` 临界区内、拿到并发许可后提交，
+        // 绝不在未领到许可时白占 30 分钟线程名额。
+        if self.overload_steering {
+            if let Some(key) = session_key {
+                if let Some(e) = entries.get_mut(&chosen) {
+                    e.codex_threads.insert(key.to_string(), now);
+                }
+            }
         }
-        Some((chosen, reservation))
+        // 并发许可与 RPM 均已在 lease_and_reserve_rpm_locked 内原子扣减（锁序 entries → ci）。
+        if let Some(classify) = &self.cost_index {
+            self.ci
+                .lock()
+                .note_pool(classify(&lease.account), now, true, false);
+        }
+        SelectOutcome::Leased(lease)
     }
 
     /// 最优控制调度器的一轮选号(见 [`super::cost_index`] 的模型说明)。
@@ -2598,7 +4619,7 @@ impl AccountScheduler {
                 Gate::Ok => Duration::ZERO,
                 // 下限 1ms:剩余恰为 0 的边界上仍按「要等」处理,绝不把 RPM 打满的号当成
                 // 能立刻起跑(那会让预留越过上限)。
-                Gate::Paced(d) | Gate::Rpm(d) | Gate::Cooling(d) => {
+                Gate::Paced(d) | Gate::GpSpacing(d) | Gate::Rpm(d) | Gate::Cooling(d) => {
                     d.max(Duration::from_millis(1))
                 }
                 Gate::ProbationBusy | Gate::Out => continue,
@@ -2758,22 +4779,22 @@ impl AccountScheduler {
                 let (chosen_touched, chosen_hot) = (rows[i].touched, rows[i].hot);
                 let chosen_counted = rows[i].counted_here;
                 let id = rows[i].id.clone();
-                let Some(lease) = Self::lease_locked(&mut entries, &id, now) else {
-                    // 理论不可达(锁内看到空位且无人能在锁外领许可);保守地短等后重评。
-                    return CiPick::Wait(MIN_TIER_HOLD, rows[i].waiters.clone());
+                let lease = match Self::lease_and_reserve_rpm_locked(
+                    &mut entries,
+                    &id,
+                    now,
+                    now_unix,
+                    view,
+                    &warmup,
+                ) {
+                    Ok(lease) => lease,
+                    Err(LeaseReject::Busy) => {
+                        return CiPick::Wait(MIN_TIER_HOLD, rows[i].waiters.clone());
+                    }
+                    Err(LeaseReject::Rpm(w)) => {
+                        return CiPick::Wait(w.min(MIN_TIER_HOLD), rows[i].waiters.clone());
+                    }
                 };
-                if let Some(e) = entries.get_mut(&id) {
-                    // 与旧版 select_id 同口径:选中即更新 LRU,并在同一临界区预留 RPM 名额。
-                    e.last_selected_at = Some(now);
-                    let rank = rank_of(view, e).unwrap_or(e.default_rank);
-                    let limit = e.effective_rpm_limit(
-                        rank,
-                        &warmup,
-                        now_unix,
-                        view.map(|v| v.group.as_str()),
-                    );
-                    e.rpm_note_selected(now, limit);
-                }
                 state.note_pool(chosen.class, now, true, false);
                 // 开了会话上限时:只要本线程此刻不计在该号名下(新会话、安静过期后回来、搬家)
                 // 就立刻登记,首轮还在跑时也占住名额,并发进来的新会话不会把号挤爆。
@@ -2822,6 +4843,7 @@ impl AccountScheduler {
     /// 句柄由 `select_id` 随选中 id 一同返回;`None` = 当时未记账(不限速),no-op。
     /// 句柄制让退还精确命中自己的预留,不会因并发下 deque 尾部错位而退掉别人的
     /// 真实调用(对抗审查 [中]),也不再需要调用方回传视图重算口径。
+    #[allow(dead_code)]
     fn rpm_refund(&self, account_id: &str, handle: Option<u64>) {
         if handle.is_none() {
             return;
@@ -2849,38 +4871,196 @@ impl AccountScheduler {
     /// 随后看不到这些真实调用)。人工探针等无分组上下文的调用方传 `None`
     /// (default_rank 口径,取舍见 [`CredentialState::effective_rpm_limit`])。
     ///
-    /// 账号已不在池中(sync 移走)返回 `true` 不拦:那通调用会自然失败,拦它无意义。
+    /// 账号已不在池中或已停用返回 `false` 拒绝追加发送。
     pub fn note_upstream_call(&self, account_id: &str, view: Option<&GroupView>) -> bool {
         let now = Instant::now();
         let warmup = self.tuning.read().warmup.clone();
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
-        let Some(e) = entries.get_mut(account_id) else { return true };
-        let rank = rank_of(view, e).unwrap_or(e.default_rank);
-        let limit = e.effective_rpm_limit(rank, &warmup, now_unix, view.map(|v| v.group.as_str()));
-        // 检查与记账在同一把锁内原子完成(与 select_id 的预留同一原则):
-        // 并发重试不会在第一个记账前全部漏过闸门。
-        if e.rpm_exhausted(now, limit) {
+        let Some(e) = entries.get_mut(account_id) else { return false };
+        // 已移除 / 配置停用的号拒绝追加发送;运行态冷却只拦 3P(同 is_lease_still_valid,审查 S3)。
+        let gp = e.account.provider == GOOGLE_PLAN_PROVIDER;
+        if (gp && e.disabled) || e.config_disabled || e.account.disabled {
             return false;
         }
-        e.rpm_note_selected(now, limit);
+        if e.account.provider == GOOGLE_PLAN_PROVIDER
+            && e.gp_start_spaced_until.is_some_and(|t| now < t)
+        {
+            return false;
+        }
+        if e.gp_cap_wait(now, &warmup.gp).is_some() {
+            return false;
+        }
+        let rank = rank_of(view, e).unwrap_or(e.default_rank);
+        let limit = e.effective_rpm_limit(rank, &warmup, now_unix, view.map(|v| v.group.as_str()));
+        // 在单次 SharedRpmWindow 锁内原子检查并预留，跨通道并发调用不会突破共享 RPM 上限。
+        if e.try_reserve_rpm(now, limit).is_err() {
+            return false;
+        }
+        e.note_gp_caps(now, &warmup.gp);
+        e.note_gp_start_spacing(now, &warmup.gp);
         true
     }
 
-    /// 取选中账号的并发许可 + 账号副本。permit 满返回 `Ok(None)`(调用方标 busy 重试);
-    /// 账号不存在返回 `Ok(None)`。
+    /// 异步版 [`Self::note_upstream_call`]（M9）：对处于 3P `start_spacing` 窗口内的追加调用，
+    /// 先在不持锁状态下等待至起跑节律窗口结束（受 `deadline` 约束），再原子校验并记账 RPM/spacing。
+    pub async fn note_upstream_call_paced(
+        &self,
+        account_id: &str,
+        view: Option<&GroupView>,
+        deadline: Option<Instant>,
+    ) -> bool {
+        loop {
+            let spacing_wait = {
+                let entries = self.entries.lock();
+                let Some(e) = entries.get(account_id) else { return false };
+                let gp = e.account.provider == GOOGLE_PLAN_PROVIDER;
+                if (gp && e.disabled) || e.config_disabled || e.account.disabled {
+                    return false;
+                }
+                if gp {
+                    e.gp_start_spaced_until
+                        .and_then(|t| t.checked_duration_since(Instant::now()))
+                } else {
+                    None
+                }
+            };
+            if let Some(wait) = spacing_wait.filter(|d| !d.is_zero()) {
+                if let Some(dl) = deadline {
+                    let left = dl.saturating_duration_since(Instant::now());
+                    if left < wait {
+                        return false;
+                    }
+                }
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return self.note_upstream_call(account_id, view);
+        }
+    }
+
+    /// 人工探针 / test-chat 专用的 RPM 准入：允许探测已停用账号以判断是否可复活，但账号已移出池或达 RPM/spacing 上限时仍拒绝。
+    pub(crate) fn note_manual_upstream_call(&self, account_id: &str) -> bool {
+        let now = Instant::now();
+        let warmup = self.tuning.read().warmup.clone();
+        let now_unix = unix_now();
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(account_id) else { return false };
+        if e.account.provider == GOOGLE_PLAN_PROVIDER
+            && e.gp_start_spaced_until.is_some_and(|t| now < t)
+        {
+            return false;
+        }
+        if e.gp_cap_wait(now, &warmup.gp).is_some() {
+            return false;
+        }
+        let limit = e.effective_rpm_limit(e.default_rank, &warmup, now_unix, None);
+        if e.try_reserve_rpm(now, limit).is_err() {
+            return false;
+        }
+        e.note_gp_caps(now, &warmup.gp);
+        e.note_gp_start_spacing(now, &warmup.gp);
+        true
+    }
+
+    fn lease_and_reserve_rpm_locked(
+        entries: &mut HashMap<String, CredentialState>,
+        id: &str,
+        now: Instant,
+        now_unix: i64,
+        view: Option<&GroupView>,
+        warmup: &WarmupTuning,
+    ) -> Result<AccountLease, LeaseReject> {
+        let lease = Self::lease_locked(entries, id, now).ok_or(LeaseReject::Busy)?;
+        if let Some(e) = entries.get_mut(id) {
+            if let Some(wait) = e.gp_cap_wait(now, &warmup.gp) {
+                drop(lease);
+                return Err(LeaseReject::Rpm(wait));
+            }
+            let rank = rank_of(view, e).unwrap_or(e.default_rank);
+            let limit =
+                e.effective_rpm_limit(rank, warmup, now_unix, view.map(|v| v.group.as_str()));
+            if let Err(wait) = e.try_reserve_rpm(now, limit) {
+                drop(lease);
+                return Err(LeaseReject::Rpm(wait));
+            }
+            e.last_selected_at = Some(now);
+            e.note_gp_caps(now, &warmup.gp);
+            e.note_gp_start_spacing(now, &warmup.gp);
+        }
+        Ok(lease)
+    }
+
+    /// 取选中账号的并发许可 + 账号副本。permit 满返回 `None`(调用方标 busy 重试);
+    /// 账号不存在返回 `None`。
+    #[cfg(test)]
     fn try_lease(&self, id: &str) -> Option<AccountLease> {
-        // 全程持 entries 锁:**观察期单飞的「检查 + 认领」必须在同一临界区**——
-        // 锁外先检查后抢 permit 的话,两个并发请求都看到空位、都抢到 permit,
-        // 单飞被突破(对抗审查阻断#1)。try_acquire_owned 非阻塞,持锁无 await 成本。
         let now = Instant::now();
         let mut entries = self.entries.lock();
         let lease = Self::lease_locked(&mut entries, id, now)?;
-        // 具备能力时,旧版起跑也计入池级 429 率的分母(锁序 entries → ci)。
         if let Some(classify) = &self.cost_index {
             self.ci.lock().note_pool(classify(&lease.account), now, true, false);
         }
         Some(lease)
+    }
+
+    /// 原子认领选中账号的租约：对 Codex（`overload_steering == true`），在**同一把 `entries` 锁内**
+    /// 复查 `codex_start_spacing` 与 `codex_max_active_threads` → 领信号量 permit → 提交
+    /// `last_start_at` 与 `codex_threads`，彻底消除「选号失败白占线程槽」与「并发击穿启动间隔」。
+    #[cfg(test)]
+    fn try_lease_selected(&self, id: &str, session_key: Option<&str>) -> LeaseAttempt {
+        if !self.overload_steering {
+            return match self.try_lease(id) {
+                Some(lease) => LeaseAttempt::Acquired(lease),
+                None => LeaseAttempt::Busy,
+            };
+        }
+        let (codex_thread_cap, codex_start_spacing, thread_ttl) = {
+            let t = self.tuning.read();
+            (
+                t.codex_max_active_threads,
+                t.codex_start_spacing,
+                t.affinity_ttl.min(CODEX_ACTIVE_THREAD_TTL),
+            )
+        };
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else {
+            return LeaseAttempt::Busy;
+        };
+        if !codex_start_spacing.is_zero() {
+            if let Some(last_start) = e.last_start_at {
+                let seq = e.rpm.lock().seq;
+                let jittered = codex_jittered_spacing(codex_start_spacing, id, seq);
+                let elapsed = now.saturating_duration_since(last_start);
+                if elapsed < jittered {
+                    return LeaseAttempt::SpacingWait(jittered - elapsed);
+                }
+            }
+        }
+        e.codex_threads
+            .retain(|_, last| now.duration_since(*last) < thread_ttl);
+        let row_cap = account_thread_cap(&e.account)
+            .map(|c| c as usize)
+            .unwrap_or(codex_thread_cap);
+        if let Some(key) = session_key {
+            if row_cap > 0 && !e.codex_threads.contains_key(key) && e.codex_threads.len() >= row_cap
+            {
+                return LeaseAttempt::ThreadCapFull;
+            }
+        }
+        let Some(lease) = Self::lease_locked(&mut entries, id, now) else {
+            return LeaseAttempt::Busy;
+        };
+        if let Some(key) = session_key {
+            if let Some(e) = entries.get_mut(id) {
+                e.codex_threads.insert(key.to_string(), now);
+            }
+        }
+        if let Some(classify) = &self.cost_index {
+            self.ci.lock().note_pool(classify(&lease.account), now, true, false);
+        }
+        LeaseAttempt::Acquired(lease)
     }
 
     /// 在**已持有 `entries` 锁**的前提下认领并发许可、登记在途。
@@ -2891,9 +5071,7 @@ impl AccountScheduler {
         now: Instant,
     ) -> Option<AccountLease> {
         let e = entries.get_mut(id)?;
-        if e.probation
-            && e.semaphore.available_permits() < e.account.max_concurrency.max(1) as usize
-        {
+        if e.probation && e.semaphore.active() > 0 {
             return None;
         }
         let permit = e.semaphore.clone().try_acquire_owned().ok()?;
@@ -2905,14 +5083,379 @@ impl AccountScheduler {
             _permit: permit,
             suspend_gen: e.suspend_gen,
             cut_epoch: e.epoch,
+            credential_gen: e.root_cred_gen,
+            at_gen: e.at_gen,
             leased_at: now,
             pin_key: None,
             _inflight: InflightGuard {
                 list: e.inflight.clone(),
                 done: e.recent_done.clone(),
                 id: seq,
+                ready: e.anchor_ready.clone(),
             },
         })
+    }
+
+    /// 锚点满时按 last_access 淘汰最旧的 1/8,摊薄排序成本。
+    fn evict_idle_anchors(anchors: &mut HashMap<String, DarioAnchor>) {
+        let mut ages: Vec<(Instant, String)> = anchors
+            .iter()
+            .map(|(k, a)| (a.last_access, k.clone()))
+            .collect();
+        ages.sort_unstable();
+        for (_, k) in ages.into_iter().take((DARIO_ANCHOR_CAP / 8).max(1)) {
+            anchors.remove(&k);
+        }
+        tracing::warn!(cap = DARIO_ANCHOR_CAP, "Dario 会话锚点达到容量,淘汰最旧一批");
+    }
+
+    /// 锚定账号是否处于「等待解决不了」的状态,必须改锚。
+    /// 短时 429 不因冷却超过本请求剩余预算而改锚;额度耗尽另走 QuotaExhausted。
+    /// 空响应冷却只有超出本请求截止时才算。
+    /// 被封的号同样等不好,下一条请求改锚;本条请求不扩散由 chat 循环的
+    /// `worth_switching_account` 保证。
+    fn anchor_must_move(
+        e: &CredentialState,
+        model: &str,
+        supports: &dyn Fn(&Account) -> bool,
+        view: Option<&GroupView>,
+        deadline: Instant,
+    ) -> bool {
+        if e.config_disabled || rank_of(view, e).is_none() || !supports(&e.account) {
+            return true;
+        }
+        if e.quota_windows.get(model).is_some_and(|until| *until > deadline) {
+            return true;
+        }
+        if !e.disabled {
+            return false;
+        }
+        match e.disabled_reason {
+            Some(DisabledReason::RateLimited) => false,
+            Some(DisabledReason::EmptyResponse) | None => {
+                e.disabled_until.is_none_or(|t| t > deadline)
+            }
+            _ => true,
+        }
+    }
+
+    /// 不需要改锚的账号此刻的可用性。
+    fn anchor_wait(
+        e: &mut CredentialState,
+        model: &str,
+        routable: &dyn Fn(&Account) -> bool,
+        now: Instant,
+        deadline: Instant,
+        limit: Option<u32>,
+    ) -> AnchorWait {
+        if let Some(until) = e.quota_windows.get(model).filter(|until| **until > now) {
+            return AnchorWait::For(until.saturating_duration_since(now));
+        }
+        if e.disabled {
+            return match e.disabled_until {
+                Some(t) => AnchorWait::For(t.min(deadline).saturating_duration_since(now)),
+                _ => AnchorWait::Fail,
+            };
+        }
+        if !routable(&e.account) {
+            return AnchorWait::For(Duration::from_secs(1));
+        }
+        if let Some(t) = e.paced_until.filter(|t| *t > now) {
+            return AnchorWait::For(t - now);
+        }
+        if let Some(w) = e.rpm_wait(now, limit) {
+            return AnchorWait::For(w);
+        }
+        AnchorWait::Ready
+    }
+
+    fn heal_failures_locked(
+        entries: &mut HashMap<String, CredentialState>,
+        supports: &dyn Fn(&Account) -> bool,
+        view: Option<&GroupView>,
+    ) -> bool {
+        let mut healed = false;
+        for e in entries.values_mut() {
+            if rank_of(view, e).is_none() {
+                continue;
+            }
+            if e.disabled
+                && e.disabled_reason == Some(DisabledReason::TooManyFailures)
+                && supports(&e.account)
+            {
+                e.disabled = false;
+                e.disabled_reason = None;
+                e.failure_count = 0;
+                healed = true;
+            }
+        }
+        if healed {
+            tracing::warn!("可用账号全因连续失败禁用,执行全灭自愈(清零失败计数)");
+        }
+        healed
+    }
+
+    /// 新会话或改锚时选号:优先此刻就能发的号(未禁用、可路由、有并发余量、
+    /// 未节流、RPM 未满),没有就选一个能在截止前等到的号。层内 LRU。
+    #[allow(clippy::too_many_arguments)]
+    fn pick_anchor(
+        entries: &mut HashMap<String, CredentialState>,
+        model: &str,
+        supports: &dyn Fn(&Account) -> bool,
+        routable: &dyn Fn(&Account) -> bool,
+        view: Option<&GroupView>,
+        warmup: &WarmupTuning,
+        now: Instant,
+        now_unix: i64,
+        deadline: Instant,
+    ) -> Result<String, AcquireError> {
+        if entries.is_empty() {
+            return Err(AcquireError::Empty);
+        }
+        let members: Vec<&CredentialState> =
+            entries.values().filter(|e| rank_of(view, e).is_some()).collect();
+        if members.is_empty() {
+            return Err(AcquireError::GroupEmpty);
+        }
+        if !members.iter().any(|e| supports(&e.account)) {
+            return Err(AcquireError::NoModelSupport);
+        }
+        if !entries.values().any(|e| !e.disabled && supports(&e.account)) {
+            Self::heal_failures_locked(entries, supports, view);
+        }
+        let mut candidates = Vec::new();
+        let mut ready = Vec::new();
+        for e in entries.values_mut() {
+            if Self::anchor_must_move(e, model, supports, view, deadline) {
+                continue;
+            }
+            let rank = rank_of(view, e).unwrap_or(e.default_rank);
+            let limit =
+                e.effective_rpm_limit(rank, warmup, now_unix, view.map(|v| v.group.as_str()));
+            let id = e.account.account_id.clone();
+            match Self::anchor_wait(e, model, routable, now, deadline, limit) {
+                AnchorWait::Fail => continue,
+                AnchorWait::Ready if e.semaphore.available_permits() > 0 && !e.probation => {
+                    ready.push(id.clone());
+                }
+                _ => {}
+            }
+            candidates.push(id);
+        }
+        let pool = if ready.is_empty() { candidates } else { ready };
+        if pool.is_empty() {
+            return Err(AcquireError::AllDisabled);
+        }
+        Ok(Self::tiered_lru(entries, &pool, view))
+    }
+
+    /// Dario 专用选号:同一会话始终锚定一个账号。
+    ///
+    /// - RPM / 暖机 / 并发满 / 429 节流或冷却 → 原号排队。每段最多
+    ///   [`DARIO_WAIT_SEGMENT`],段满继续排,所有轮次共用调用方给的绝对 `deadline`,
+    ///   到点报 [`AcquireError::WaitTimeout`];不换号、不返回限速。
+    /// - 额度窗口能在截止前恢复 → 等原号；否则至少等待 60 秒再改锚。
+    /// - 凭据失效、被封、连续失败停用、配置停用、移出分组、模型不支持、
+    ///   空响应冷却超出截止 → 改锚,新锚同样固定,不回弹。
+    ///
+    /// 锁序 dario_anchors → entries;其它路径不持 dario_anchors。
+    pub async fn acquire_anchored<F, R>(
+        &self,
+        session_key: &str,
+        model: &str,
+        supports: F,
+        routable: R,
+        view: Option<&GroupView>,
+        deadline: Instant,
+    ) -> Result<AccountLease, AcquireError>
+    where
+        F: Fn(&Account) -> bool,
+        R: Fn(&Account) -> bool,
+    {
+        let key = gw_core::routing::short_hash(&["dario-anchor-v1", session_key]);
+        let mut queued = false;
+        loop {
+            let wake = self.anchor_ready.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(AcquireError::WaitTimeout);
+            }
+            let warmup = self.tuning.read().warmup.clone();
+            let now_unix = unix_now();
+            let wait = {
+                let mut anchors = self.dario_anchors.lock();
+                let mut entries = self.entries.lock();
+                Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
+                let previous = anchors.get(&key).map(|a| a.primary.clone());
+                let quota_wait = previous
+                    .as_ref()
+                    .and_then(|id| entries.get(id))
+                    .filter(|e| {
+                        !e.config_disabled
+                            && rank_of(view, e).is_some()
+                            && supports(&e.account)
+                            && (e.quota_windows.get(model).is_some_and(|until| *until > deadline)
+                                || e.disabled_reason == Some(DisabledReason::QuotaExhausted))
+                            && entries.values().any(|other| {
+                                other.account.account_id != e.account.account_id
+                                    && !Self::anchor_must_move(other, model, &supports, view, deadline)
+                            })
+                    })
+                    .map(|_| {
+                        let anchor = anchors.get_mut(&key).unwrap();
+                        anchor.last_access = now;
+                        let until =
+                            *anchor.quota_move_after.get_or_insert(now + DARIO_QUOTA_SWITCH_WAIT);
+                        until.saturating_duration_since(now)
+                    })
+                    .filter(|wait| !wait.is_zero());
+                if let Some(wait) = quota_wait {
+                    wait
+                } else {
+                    let keep = previous.clone().filter(|id| {
+                        entries
+                            .get(id)
+                            .is_some_and(|e| !Self::anchor_must_move(e, model, &supports, view, deadline))
+                    });
+                    let is_existing = keep.is_some();
+                    let id = match keep {
+                        Some(id) => id,
+                        None => Self::pick_anchor(
+                            &mut entries,
+                            model,
+                            &supports,
+                            &routable,
+                            view,
+                            &warmup,
+                            now,
+                            now_unix,
+                            deadline,
+                        )?,
+                    };
+                    if is_existing {
+                        let quota_move_after = anchors
+                            .get(&key)
+                            .filter(|anchor| anchor.primary == id)
+                            .filter(|_| {
+                                entries.get(&id).is_some_and(|e| {
+                                    e.disabled_reason == Some(DisabledReason::QuotaExhausted)
+                                        || e.quota_windows.values().any(|until| *until > now)
+                                })
+                            })
+                            .and_then(|anchor| anchor.quota_move_after);
+                        anchors.insert(
+                            key.clone(),
+                            DarioAnchor {
+                                primary: id.clone(),
+                                last_access: now,
+                                quota_move_after,
+                            },
+                        );
+                    }
+                    let Some(e) = entries.get_mut(&id) else {
+                        return Err(AcquireError::AllDisabled);
+                    };
+                    let rank = rank_of(view, e).unwrap_or(e.default_rank);
+                    let limit =
+                        e.effective_rpm_limit(rank, &warmup, now_unix, view.map(|v| v.group.as_str()));
+                    let earliest_candidate_wait =
+                        |entries: &mut HashMap<String, CredentialState>, fallback: Duration| {
+                            entries
+                                .values_mut()
+                                .filter_map(|cand| {
+                                    let r = rank_of(view, cand)?;
+                                    if Self::anchor_must_move(cand, model, &supports, view, deadline) {
+                                        return None;
+                                    }
+                                    let lim = cand.effective_rpm_limit(
+                                        r,
+                                        &warmup,
+                                        now_unix,
+                                        view.map(|v| v.group.as_str()),
+                                    );
+                                    match Self::anchor_wait(cand, model, &routable, now, deadline, lim) {
+                                        AnchorWait::For(d) => Some(d),
+                                        AnchorWait::Ready => Some(DARIO_WAIT_SEGMENT),
+                                        AnchorWait::Fail => None,
+                                    }
+                                })
+                                .min()
+                                .unwrap_or(fallback)
+                        };
+                    match Self::anchor_wait(e, model, &routable, now, deadline, limit) {
+                        AnchorWait::Fail => return Err(AcquireError::AllDisabled),
+                        AnchorWait::For(d) => {
+                            if is_existing {
+                                d
+                            } else {
+                                earliest_candidate_wait(&mut entries, d)
+                            }
+                        }
+                        AnchorWait::Ready => {
+                            match Self::lease_and_reserve_rpm_locked(
+                                &mut entries,
+                                &id,
+                                now,
+                                now_unix,
+                                view,
+                                &warmup,
+                            ) {
+                                Ok(lease) => {
+                                    if !is_existing {
+                                        if let Some(old) = previous {
+                                            if old != id {
+                                                self.affinity_rebind_total
+                                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                tracing::info!(from = %old, to = %id, "Dario 会话锚定账号不可恢复,改锚");
+                                            }
+                                        } else if anchors.len() >= DARIO_ANCHOR_CAP {
+                                            Self::evict_idle_anchors(&mut anchors);
+                                        }
+                                        anchors.insert(
+                                            key.clone(),
+                                            DarioAnchor {
+                                                primary: id.clone(),
+                                                last_access: now,
+                                                quota_move_after: None,
+                                            },
+                                        );
+                                    }
+                                    return Ok(lease);
+                                }
+                                Err(LeaseReject::Rpm(w)) => w,
+                                Err(LeaseReject::Busy) => {
+                                    // 并发满:租约归还时 anchor_ready 唤醒;新会话同时考虑其他候选号的
+                                    // 最早定时恢复(RPM/冷却不会触发 anchor_ready),避免睡满 60s 错过早恢复的备选号。
+                                    if is_existing {
+                                        DARIO_WAIT_SEGMENT
+                                    } else {
+                                        earliest_candidate_wait(&mut entries, DARIO_WAIT_SEGMENT)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let left = deadline_left(Some(deadline));
+            if left.is_zero() {
+                return Err(AcquireError::WaitTimeout);
+            }
+            if !queued {
+                queued = true;
+                self.queued_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let nap = wait
+                .clamp(Duration::from_millis(10), DARIO_WAIT_SEGMENT)
+                .min(left);
+            tokio::select! {
+                _ = &mut wake => {}
+                _ = tokio::time::sleep(nap) => {}
+            }
+        }
     }
 
     /// 选号 + 取并发许可,**无模型过滤**(等价 `acquire_where(_, |_| true)`)。
@@ -2921,7 +5464,6 @@ impl AccountScheduler {
     pub async fn acquire(&self, session_key: Option<&str>) -> Result<AccountLease, AcquireError> {
         self.acquire_where(session_key, |_| true).await
     }
-
     /// 选号 + 取并发许可(v52 亲和 + 模型能力过滤)。返回租约;持有期间占并发槽,Drop 释放。
     ///
     /// `supports` 判定账号能否服务本次模型(来自 `Provider::account_supports_model`,
@@ -3034,10 +5576,34 @@ impl AccountScheduler {
         let max_attempts = (total * ACQUIRE_ATTEMPTS_PER_ACCOUNT).max(2);
         // 排队等冷却的预算(热值)。`started` 是**唯一**的循环边界 —— 等待分支刻意不消耗
         // `attempts`(那是给 busy 换号用的预算),否则号一多就会在等到冷却前先被判 AllBusy。
-        let (queue_wait, tier_hold, rpm_wait, affinity_hold) = {
+        let (queue_wait, tier_hold, rpm_wait, mut affinity_hold, gp_cfg) = {
             let t = self.tuning.read();
-            (t.queue_wait, t.tier_hold, t.rpm_wait, t.affinity_hold)
+            let hold = if self.overload_steering && t.affinity_hold.is_zero() {
+                t.codex_default_affinity_hold
+            } else {
+                t.affinity_hold
+            };
+            (
+                t.queue_wait,
+                t.tier_hold,
+                t.rpm_wait,
+                hold,
+                t.warmup.gp.clone(),
+            )
         };
+        let is_gp_pool = Self::is_google_plan_entries(&self.entries.lock());
+        if is_gp_pool {
+            affinity_hold = Duration::from_millis(gp_cfg.affinity_hold_ms);
+        }
+        // Phase 3.1 (M7)：启用 3P 租户子集选号时按 tenant_key 隔离调度器亲和键，
+        // 防止租户 B 复用租户 A 落在其子集之外的会话亲和钉号。
+        let scoped_session_key_owned: Option<String> = match (session_key, hints.tenant_key) {
+            (Some(k), Some(tk)) if is_gp_pool && gp_cfg.tenant_subset_size > 0 && !tk.is_empty() => {
+                Some(format!("{k}\0t:{tk}"))
+            }
+            _ => None,
+        };
+        let session_key = scoped_session_key_owned.as_deref().or(session_key);
         let started = Instant::now();
         // ── 最优控制调度器 ──
         // 一次取号只用一种算法:进循环前快照,中途热切换不来回翻。
@@ -3062,7 +5628,11 @@ impl AccountScheduler {
         // RPM 等待者名额同理:首次进入 RPM 等待时取,RAII 归还(见 [`RpmWaiterGuard`])。
         let mut rpm_waiter_slot: Option<RpmWaiterGuard> = None;
         let mut attempts = 0;
+        let mut spacing_waits = 0u32;
         let mut busy: HashSet<String> = HashSet::new();
+        // Delta H4：独立记录因超出预算而放弃原地间隔等待的亲和主号，
+        // 绝不混入 `busy`（避免与并发满状态混在一起引起空转重试）。
+        let mut spacing_excluded: HashSet<String> = HashSet::new();
         let mut self_healed = false;
 
         loop {
@@ -3166,7 +5736,7 @@ impl AccountScheduler {
                             continue;
                         }
                         // 抖动:同一个号上挂着的多个等待者若同时醒来会一起抢同一个 permit,
-                        // 只有一个能成,其余全是空转 + 争锁。取计数器低位散开(仓库无 rand)。
+                        // 只有一个能成,其余全是空转 + 争锁。取计数器低位确定性散开。
                         let n = self
                             .affinity_held_total
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3273,7 +5843,67 @@ impl AccountScheduler {
                 }
             }
 
-            let Some((id, reservation)) = self.select_id(session_key, &busy, now, &supports, view) else {
+            let id = match self.select_and_lease_inner(
+                session_key,
+                hints.tenant_key,
+                &busy,
+                &spacing_excluded,
+                now,
+                &supports,
+                view,
+                hints.preferred_os,
+            ) {
+                SelectOutcome::Leased(mut lease) => {
+                    lease.pin_key = hints.pin_key.map(Arc::from);
+                    return Ok(lease);
+                }
+                SelectOutcome::SpacingWait {
+                    primary,
+                    wait,
+                    has_backup,
+                } => {
+                    let left = deadline_left(deadline);
+                    // Delta M1：同层存在其它可用备号时，原地等待与并发亲和共用 `affinity_hold` 累计预算
+                    // （如 `affinity_hold_ms=0` 时绝不空等）；无备号时受 `deadline` 封顶。
+                    let max_wait = if has_backup {
+                        let elapsed = affinity_started.map_or(Duration::ZERO, |t| t.elapsed());
+                        affinity_hold.saturating_sub(elapsed).min(left)
+                    } else {
+                        left
+                    };
+                    if !max_wait.is_zero()
+                        && wait <= max_wait
+                        && (deadline.is_some() || spacing_waits < 8)
+                    {
+                        if has_backup {
+                            affinity_started.get_or_insert(now);
+                        }
+                        spacing_waits += 1;
+                        let sleep_dur = (wait + Duration::from_millis(1)).min(max_wait);
+                        tokio::time::sleep(sleep_dur).await;
+                        continue;
+                    }
+                    // Delta H4：等待超出预算时记入独立 `spacing_excluded`，
+                    // 有备号则下一轮立即改选备号，无备号则落入 `SelectOutcome::None` 有界等待/返回 AllBusy。
+                    spacing_excluded.insert(primary);
+                    continue;
+                }
+                SelectOutcome::CodexSpacingWait(wait) => {
+                    let left = deadline_left(deadline);
+                    let sleep_for = wait.min(budget_cap).min(left);
+                    if sleep_for.is_zero() {
+                        return Err(AcquireError::AllBusy);
+                    }
+                    tokio::time::sleep(sleep_for.max(Duration::from_millis(5)).min(left)).await;
+                    continue;
+                }
+                SelectOutcome::ThreadCapFull => {
+                    self.codex_thread_cap_rejects
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(AcquireError::CodexThreadCapFull);
+                }
+                SelectOutcome::Busy(id) => id,
+                SelectOutcome::None => {
                 // 无合格号:区分"没号支持该模型" vs "本组无成员" vs "全 busy(有可用但
                 // 占满)" vs "全禁用"。计数都只看**支持该模型**的号——不支持的号既救不了
                 // busy 等待,也不该让错误从 NoModelSupport 误报成 AllDisabled。
@@ -3284,25 +5914,20 @@ impl AccountScheduler {
                     avail_total,
                     avail_not_busy,
                     paced_soonest,
+                    gp_spacing_soonest,
                     rpm_soonest,
                     probation_busy,
                 ) = {
+                    let warmup = self.tuning.read().warmup.clone();
+                    let now_u = unix_now();
                     let mut entries = self.entries.lock();
                     let mut any = false;
                     let mut member_any = false;
                     let mut avail = 0usize;
                     let mut not_busy = 0usize;
-                    // 处于 429 节流窗口内的号:**没下线**,到点自己就回来。必须单独统计 ——
-                    // 否则它既被 select_id 跳过、又被算进 avail_total,两边都不认领,
-                    // 最后掉进 AllDisabled 分支把 503 抛给客户(本用例抓到的真实缺陷)。
                     let mut paced: Option<Duration> = None;
-                    // RPM 等待**单独统计**,不与 paced 合并(对抗审查 gpt-5.6-sol [高]):
-                    // paced 分支每轮只睡 ≤50ms 且消耗一次 `attempts`,那对几百毫秒的 429
-                    // 窗口合适;但 RPM 等待是**秒级**(最长 60s),混进去会在恢复前把
-                    // `attempts`(total×5)烧光 → 误报 AllBusy,还绕过队列容量控制。
+                    let mut gp_spacing: Option<Duration> = None;
                     let mut rpm_soonest: Option<Duration> = None;
-                    // 复活观察期且已有在途探测请求的号:eligible_ids 把它跳过(单飞),
-                    // 这里必须认领为"忙",否则两边都不认领 → 掉进 AllDisabled 误报 503。
                     let mut probation_busy = false;
                     for e in entries.values_mut() {
                         if !supports(&e.account) {
@@ -3315,21 +5940,19 @@ impl AccountScheduler {
                             continue;
                         }
                         avail += 1;
-                        // 观察期单飞:有在途请求的观察期号按"忙"认领(等探测结果)。
-                        if e.probation
-                            && e.semaphore.available_permits()
-                                < e.account.max_concurrency.max(1) as usize
-                        {
+                        if e.probation && e.semaphore.active() > 0 {
                             probation_busy = true;
                             continue;
                         }
-                        // RPM 打满:号没下线、到点自己回来(与 paced 同属软状态),必须被
-                        // 某个分支认领 —— 否则它既被 select_id 跳过、又被算进 avail_total,
-                        // 两边都不认领 → 掉进 AllDisabled 把 503 抛给客户。
-                        // 上限口径与 select_id 相同(含暖机,同视图 rank)。
-                        let warmup = self.tuning.read().warmup.clone();
-                        if let Some(d) =
-                            e.rpm_wait(now, e.effective_rpm_limit(rank, &warmup, unix_now(), view.map(|v| v.group.as_str())))
+                        let eff_limit = e.effective_rpm_limit(
+                            rank,
+                            &warmup,
+                            now_u,
+                            view.map(|v| v.group.as_str()),
+                        );
+                        if let Some(d) = e
+                            .rpm_wait(now, eff_limit)
+                            .or_else(|| e.gp_cap_wait(now, &warmup.gp))
                         {
                             if d > Duration::ZERO
                                 && rpm_soonest.map(|m| d < m).unwrap_or(true)
@@ -3338,13 +5961,23 @@ impl AccountScheduler {
                             }
                             continue;
                         }
+                        if e.account.provider == GOOGLE_PLAN_PROVIDER {
+                            if let Some(until) = e.gp_start_spaced_until {
+                                let d = until.saturating_duration_since(now);
+                                if d > Duration::ZERO {
+                                    if gp_spacing.map(|m| d < m).unwrap_or(true) {
+                                        gp_spacing = Some(d);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(until) = e.paced_until {
                             let d = until.saturating_duration_since(now);
                             if d > Duration::ZERO {
                                 if paced.map(|m| d < m).unwrap_or(true) {
                                     paced = Some(d);
                                 }
-                                // 节流中的号本轮不可选,不计入"未 busy 的可用号"。
                                 continue;
                             }
                         }
@@ -3352,14 +5985,20 @@ impl AccountScheduler {
                             not_busy += 1;
                         }
                     }
-                    (any, member_any, avail, not_busy, paced, rpm_soonest, probation_busy)
+                    (
+                        any,
+                        member_any,
+                        avail,
+                        not_busy,
+                        paced,
+                        gp_spacing,
+                        rpm_soonest,
+                        probation_busy,
+                    )
                 };
                 if !supported_any {
                     return Err(AcquireError::NoModelSupport);
                 }
-                // 本组一个能服务该模型的成员都没有(组没配号/配的号都不支持该模型):
-                // 是配置态而非瞬时故障,但仍报可重试的 GroupEmpty —— 运维加条成员边就
-                // 恢复,不该让客户端拿到"换模型才能解决"的 400。
                 if !member_any {
                     return Err(AcquireError::GroupEmpty);
                 }
@@ -3368,15 +6007,48 @@ impl AccountScheduler {
                     && (!busy.is_empty() || probation_busy)
                     && rpm_soonest.is_none()
                 {
-                    // 有可用号但全 busy(含观察期单飞占用)→ 等并发释放后重试。
-                    //
-                    // `rpm_soonest.is_none()` 的前提(对抗审核 [高]):混合「A 并发满 +
-                    // B 被 RPM 闸住」时,本分支每轮睡 50ms 还**消耗 attempts**,会在 B 的
-                    // RPM 窗口滑出前先把换号预算烧光 → 误报 AllBusy。让给下面的 RPM
-                    // 分支(不耗 attempts、分片重选),期间 permit 释放照样能被选中。
+                    let left = deadline_left(deadline);
+                    if left.is_zero() {
+                        return Err(AcquireError::AllBusy);
+                    }
                     busy.clear();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let sleep_for = match gp_spacing_soonest {
+                        Some(d) => d.min(Duration::from_millis(50)).min(left),
+                        None => Duration::from_millis(50).min(left),
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                    if !spacing_excluded.is_empty() {
+                        let after = Instant::now();
+                        let entries = self.entries.lock();
+                        spacing_excluded.retain(|id| {
+                            entries
+                                .get(id)
+                                .and_then(|e| e.gp_start_spaced_until)
+                                .is_some_and(|until| until > after)
+                        });
+                    }
                     attempts += 1;
+                    continue;
+                }
+                // Phase 3.2：3P 账号随机起跑间隔等待（秒级，不消耗 busy 换号预算 `attempts`）。
+                // 若最早到期时间已超出请求剩余截止 `left`，必不可能在截止前放行，直接返回 AllBusy 避免空等。
+                if let Some(d) = gp_spacing_soonest {
+                    let left = deadline_left(deadline);
+                    if left.is_zero() || d > left {
+                        return Err(AcquireError::AllBusy);
+                    }
+                    busy.clear();
+                    tokio::time::sleep(d.min(Duration::from_millis(250)).min(left)).await;
+                    if !spacing_excluded.is_empty() {
+                        let after = Instant::now();
+                        let entries = self.entries.lock();
+                        spacing_excluded.retain(|id| {
+                            entries
+                                .get(id)
+                                .and_then(|e| e.gp_start_spaced_until)
+                                .is_some_and(|until| until > after)
+                        });
+                    }
                     continue;
                 }
                 // 号只是在 429 节流窗口内(未下线)→ 等窗口过去再选,**与队列开关无关**:
@@ -3396,7 +6068,8 @@ impl AccountScheduler {
                 // 本组视图(对抗审查 Skeptic#4)。否则一个只含单个坏号的小组,即使 worker
                 // 里还有大量健康号,也能每个请求触发一次"全灭"自愈 → 该号被反复复活、
                 // 连续失败保护对它彻底失效;而它可能同时属于别的组,污染面不止本组。
-                if !self_healed
+                if !hints.disable_whole_pool_heal
+                    && !self_healed
                     && self.whole_pool_exhausted(&supports)
                     && self.heal_too_many_failures(&supports, view)
                 {
@@ -3501,35 +6174,25 @@ impl AccountScheduler {
                     return Err(AcquireError::AllRpmLimited);
                 }
                 return Err(AcquireError::AllDisabled);
+                }
             };
 
-            match self.try_lease(&id) {
-                Some(mut lease) => {
-                    lease.pin_key = hints.pin_key.map(Arc::from);
-                    return Ok(lease);
-                }
-                None => {
-                    // 并发满:标 busy,换号重试。选号时预留的 RPM 名额要**退还** ——
-                    // 这一轮没有发出任何上游调用,不退会让健康号被虚假限流近 60 秒。
-                    // 按句柄精确退自己那条(并发下 deque 尾部可能是别人的真实调用)。
-                    self.rpm_refund(&id, reservation);
-                    // 粘性重试(本轮是我们特意把 primary 从 busy 摘掉后重选中它)输掉了
-                    // TOCTOU 竞态 → **不消耗换号预算**,由粘性时间预算兜底。否则几十个
-                    // 并发等待者会在还有备用号时把 `total*5` 烧光并误报 AllBusy。
-                    let sticky_retry = sticky_pinned.as_deref() == Some(id.as_str());
-                    sticky_pinned = None;
-                    busy.insert(id);
-                    if sticky_retry {
-                        // **必须让步**(对抗评审第二轮 [中]):粘性重试不记 `attempts`,
-                        // 而「探测到空位 → 摘 busy → continue」这条路径本身不含任何
-                        // `.await`。竞态连续失败时就成了不让步的热循环 —— 墙上时钟最终
-                        // 会收敛,但期间会独占 worker 线程、把同 runtime 上别的请求饿着。
-                        // 让出一次调度即可:抢走 permit 的那个任务本来就该先跑完。
-                        tokio::task::yield_now().await;
-                    } else {
-                        attempts += 1;
-                    }
-                }
+            // 并发满:标 busy,换号重试（lease_and_reserve_rpm_locked 失败未扣 RPM 也未占位）。
+            // 粘性重试(本轮是我们特意把 primary 从 busy 摘掉后重选中它)输掉了
+            // TOCTOU 竞态 → **不消耗换号预算**,由粘性时间预算兜底。否则几十个
+            // 并发等待者会在还有备用号时把 `total*5` 烧光并误报 AllBusy。
+            let sticky_retry = sticky_pinned.as_deref() == Some(id.as_str());
+            sticky_pinned = None;
+            busy.insert(id);
+            if sticky_retry {
+                // **必须让步**(对抗评审第二轮 [中]):粘性重试不记 `attempts`,
+                // 而「探测到空位 → 摘 busy → continue」这条路径本身不含任何
+                // `.await`。竞态连续失败时就成了不让步的热循环 —— 墙上时钟最终
+                // 会收敛,但期间会独占 worker 线程、把同 runtime 上别的请求饿着。
+                // 让出一次调度即可:抢走 permit 的那个任务本来就该先跑完。
+                tokio::task::yield_now().await;
+            } else {
+                attempts += 1;
             }
         }
     }
@@ -3568,6 +6231,7 @@ impl AccountScheduler {
             ci_fallbacks: self.ci_fallbacks.load(std::sync::atomic::Ordering::Relaxed),
             ci_thread_cap_waits: self.ci_thread_cap_waits.load(std::sync::atomic::Ordering::Relaxed),
             ci_thread_cap_rejects: self.ci_thread_cap_rejects.load(std::sync::atomic::Ordering::Relaxed),
+            codex_thread_cap_rejects: self.codex_thread_cap_rejects.load(std::sync::atomic::Ordering::Relaxed),
             // 锁序 entries → ci(上面已持 entries)。
             ci_threads: self.ci.lock().threads(),
             ..Default::default()
@@ -3730,6 +6394,7 @@ impl AccountScheduler {
     /// 读取 DB 前捕获版本，发布时只接纳没有被本地更新越过的 extra。
     pub fn sync_accounts_since(&self, accounts: Vec<Arc<Account>>, revisions: &HashMap<String, u64>) -> SyncOutcome {
         let mut out = SyncOutcome::default();
+        let mut qw_dirty = false;
         let mut entries = self.entries.lock();
 
         let incoming: HashSet<String> =
@@ -3740,47 +6405,61 @@ impl AccountScheduler {
             .cloned()
             .collect();
         for id in &removed_ids {
+            qw_dirty |= self.stage_quota_window(id, None, None);
             entries.remove(id);
+            if let Some(shared) = &self.shared_limits {
+                shared.prune_unused(id);
+            }
             out.removed += 1;
         }
 
+        let codex_default_conc = self.tuning.read().codex_default_max_concurrency;
         let mut route_changed_ids: Vec<String> = Vec::new();
+        let mut root_cred_cleared_ids: Vec<String> = Vec::new();
         for acc in accounts {
             match entries.get_mut(&acc.account_id) {
                 None => {
                     tracing::info!(account = %acc.account_id, "sync:新增账号");
-                    entries.insert(acc.account_id.clone(), CredentialState::new(acc));
+                    let mut state = CredentialState::new_with_codex_default_and_shared(
+                        acc,
+                        codex_default_conc,
+                        self.shared_limits.as_deref(),
+                    );
+                    state.anchor_ready = self.anchor_ready.clone();
+                    entries.insert(state.account.account_id.clone(), state);
                     out.added += 1;
                 }
                 Some(e) => {
+                    let mut bumped_root_gen = false;
                     // 配置 disabled 翻转才动 runtime(同值保持,避免周期 sync 洗状态)。
                     if acc.disabled != e.config_disabled {
+                        e.bump_root_cred();
+                        bumped_root_gen = true;
+                        qw_dirty |= self.stage_quota_window(&acc.account_id, None, None);
+                        self.guard_blocked.lock().remove(&acc.account_id);
                         e.config_disabled = acc.disabled;
                         e.disabled = acc.disabled;
                         e.disabled_reason = None;
                         e.disabled_until = None;
+                        e.quota_windows.clear();
                         if acc.disabled {
                             tracing::info!(account = %acc.account_id, "sync:配置禁用");
                         } else {
                             tracing::info!(account = %acc.account_id,
                                 "sync:配置启用(清运行时禁用 + suspend 生命周期)");
                             e.failure_count = 0;
+                            e.degraded_zero_reasoning_streak = 0;
+                            e.codex_watchlist_window.clear();
                             // 人工启用 = 原子恢复的运行态一半(库侧清生命周期行由
                             // admin restore_account 同事务完成):退避进度、观察期一并清,
                             // 世代递增使任何在途旧请求的上报失效。
                             e.suspend_streak = 0;
                             e.probation = false;
                             e.suspend_gen += 1;
-                            // 软冷却同理:重启用 = 新运行态,换发代际使在途旧请求的
-                            // upstream_cut 上报失效,冷却状态清零(评审#7)。
                             e.epoch = next_cut_epoch();
                             e.cuts.clear();
                             e.drain_until = None;
                             e.overloads.clear();
-                            // 同步落库清零行兜底(任何绕过 restore_account 的启用路径
-                            // 都不该让陈旧的 retry_at/retired 行在重启后复活旧退避)。
-                            // 带当前 epoch:若是经 restore 的恢复,其 epoch 已递增,
-                            // 本条会成为落败写被条件写拒掉——无害。
                             if self.suspend_lifecycle_enabled {
                                 e.persist_rev += 1;
                                 self.pending_lifecycle.lock().insert(
@@ -3801,7 +6480,6 @@ impl AccountScheduler {
                     if revisions.get(&acc.account_id) != Some(&e.extra_revision) {
                         acc.extra = e.account.extra.clone();
                     } else {
-                        // 只覆盖待写字段；管理员修改的并发、priority、proxy 等继续生效。
                         for (key, change) in &e.pending_extra {
                             match &change.value {
                                 Some(value) => { acc.extra.insert(key.clone(), value.clone()); }
@@ -3810,30 +6488,81 @@ impl AccountScheduler {
                         }
                     }
                     let acc = Arc::new(acc);
-                    // 并发上限变化 → 换新信号量(在途许可持旧信号量,自然衰减)。
-                    if acc.max_concurrency != e.account.max_concurrency {
-                        e.semaphore =
-                            Arc::new(Semaphore::new(acc.max_concurrency.max(1) as usize));
+                    // 并发上限变化（或双通道共享门控）：原地调整容量，绝不替换门控对象，
+                    // 彻底杜绝缩容/扩容瞬间因旧租约持旧池导致并发超发。
+                    let conc = if acc.provider == CODEX_PROVIDER && acc.max_concurrency == 0 {
+                        codex_default_conc.max(1)
+                    } else {
+                        acc.max_concurrency.max(1) as usize
+                    };
+                    if let Some(shared) = &self.shared_limits {
+                        let shared_gate = shared.sync_concurrency(&acc.account_id, conc);
+                        if !Arc::ptr_eq(&e.semaphore, &shared_gate) {
+                            e.semaphore = shared_gate;
+                        }
+                    } else if acc.max_concurrency != e.account.max_concurrency
+                        || (acc.provider == CODEX_PROVIDER && acc.max_concurrency == 0)
+                    {
+                        e.semaphore.set_capacity(conc);
                     }
                     e.default_rank = acc
                         .extra
                         .get("priority")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(100);
+                    let is_google_plan = acc.provider == "google-plan";
                     if route_changed(&e.account, &acc) {
                         tracing::info!(account = %acc.account_id,
                             "sync:上游落点变了,清掉该号的模型不可用标记");
                         route_changed_ids.push(acc.account_id.clone());
                     }
+                    let agy_channel_toggled = acc.provider == "agy"
+                        && e.account
+                            .extra
+                            .get("agy_disabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            != acc
+                                .extra
+                                .get("agy_disabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                    if (is_google_plan && google_plan_route_changed(&e.account, &acc))
+                        || agy_channel_toggled
+                    {
+                        tracing::info!(account = %acc.account_id,
+                            "sync:3P 出口代理/通道启停变了,清掉该号的模型不可用标记并推进凭据世代");
+                        route_changed_ids.push(acc.account_id.clone());
+                        if !bumped_root_gen {
+                            e.bump_root_cred();
+                            bumped_root_gen = true;
+                        }
+                    }
+                    let root_cred_changed = root_identity_creds_differ(&e.account.extra, &acc.extra);
+                    let at_cred_changed = !root_cred_changed
+                        && (gw_core::account::access_token_differs(&e.account.extra, &acc.extra)
+                            || gw_core::account::PRIMARY_CREDENTIAL_EXTRA_KEYS
+                                .iter()
+                                .any(|k| extra_non_null(&e.account.extra, k) != extra_non_null(&acc.extra, k)));
+                    if root_cred_changed {
+                        if !bumped_root_gen {
+                            e.bump_root_cred();
+                        }
+                        out.credentials_changed.push(acc.account_id.clone());
+                    } else if at_cred_changed {
+                        // H3：纯 AT 刷新只推进 at_gen，不推进 root_cred_gen。
+                        e.bump_at_only();
+                        out.credentials_changed.push(acc.account_id.clone());
+                    }
+                    // 自动清除运行时禁用仅限 google-plan（3P 7 天重授自愈），不影响 Kiro/Codex/AGY 等既有号池。
+                    if is_google_plan && root_cred_changed && !e.config_disabled {
+                        qw_dirty |=
+                            self.clear_runtime_state_on_root_cred_change(&acc.account_id, e, "sync");
+                        root_cred_cleared_ids.push(acc.account_id.clone());
+                    }
                     e.account = acc;
                 }
             }
-        }
-        // 落点变了的号:旧落点上得出的模型不可用结论作废(锁序 entries → model_unavailable)。
-        if !route_changed_ids.is_empty() {
-            self.model_unavailable
-                .lock()
-                .retain(|(a, _), _| !route_changed_ids.contains(a));
         }
         // 清掉指向已移除账号的亲和(下次该会话自然重选)。
         //
@@ -3843,8 +6572,8 @@ impl AccountScheduler {
         // 就能看到「新 B + 旧 overflow=B」,正好复活本轮要消灭的陈旧伙伴关系。
         // 账号表与亲和表是一对关联状态,必须在同一临界区里改。
         //
-        // 锁序 entries → affinity / entries → model_unavailable,与 `select_id`、
-        // `affinity_primary_if_only_busy`、`live_model_marks` 一致,不构成环。
+        // 锁序 entries → affinity / entries → model_unavailable / entries → guard_blocked,
+        // 与 `select_and_lease_inner`、`affinity_primary_if_only_busy`、`live_model_marks` 一致,不构成环。
         if !removed_ids.is_empty() {
             let removed: HashSet<&String> = removed_ids.iter().collect();
             {
@@ -3858,12 +6587,29 @@ impl AccountScheduler {
                     }
                 }
             }
-            // 一并清掉已移除账号的模型不可用标记(仿亲和清理,防陈旧项积压)。
+            // 一并清掉已移除账号的模型不可用与协议守卫拦截标记(仿亲和清理,防陈旧项积压)。
             self.model_unavailable
                 .lock()
                 .retain(|(a, _), _| !removed.contains(a));
+            self.guard_blocked
+                .lock()
+                .retain(|a, _| !removed.contains(a));
         }
         drop(entries);
+        if qw_dirty {
+            self.flush_quota_window();
+        }
+        // 落点或根凭据变了的号:在释放 `entries` 锁后清掉旧模型不可用与守卫拦截结论，避免嵌套持锁。
+        if !route_changed_ids.is_empty() || !root_cred_cleared_ids.is_empty() {
+            route_changed_ids.extend(root_cred_cleared_ids);
+            self.clear_external_runtime_marks(&route_changed_ids);
+        }
+        if !removed_ids.is_empty() {
+            let removed: HashSet<&String> = removed_ids.iter().collect();
+            self.guard_notify_at
+                .lock()
+                .retain(|(a, _, _), _| !removed.contains(a));
+        }
         out
     }
 
@@ -3884,64 +6630,256 @@ impl AccountScheduler {
         !self.pending_extra(id).is_empty()
     }
 
-    /// 只确认本次已写版本。期间新增字段或同字段新版本继续待写。
-    pub fn acknowledge_extra(&self, id: &str, written: &gw_core::account::ExtraChanges,
-        actual: &std::collections::BTreeMap<String, serde_json::Value>) {
-        let mut entries = self.entries.lock();
-        let Some(e) = entries.get_mut(id) else { return };
-        let mut acc = (*e.account).clone();
-        let credential_conflict = written.iter().any(|(key, change)|
-            gw_core::account::CREDENTIAL_EXTRA_KEYS.contains(&key.as_str())
-                && actual.get(key) != change.value.as_ref());
-        for (key, change) in written {
-            let Some(pending) = e.pending_extra.get_mut(key) else { continue };
-            let conflict = ((gw_core::account::CREDENTIAL_EXTRA_KEYS.contains(&key.as_str()) || change.requires_credentials)
-                && credential_conflict) || actual.get(key) != change.value.as_ref();
-            if pending.revision != change.revision && !conflict {
-                // 旧写入已落库，新版本应以上次写后的 DB 值为比较基准。
-                pending.previous = actual.get(key).cloned();
-                continue;
+    /// 从调度器立即移除单个账号（如并发解绑 3P 后立刻清掉陈旧运行态条目，不等下轮 sync）。
+    pub fn remove_account(&self, id: &str) -> bool {
+        let (removed, qw_dirty) = {
+            let mut entries = self.entries.lock();
+            if entries.remove(id).is_none() {
+                return false;
             }
-            e.pending_extra.remove(key);
-            match actual.get(key) {
-                Some(value) => { acc.extra.insert(key.clone(), value.clone()); }
-                None => { acc.extra.remove(key); }
+            if let Some(shared) = &self.shared_limits {
+                shared.prune_unused(id);
             }
+            let qw_dirty = self.stage_quota_window(id, None, None);
+            self.affinity.lock().retain(|_, v| v.primary != id);
+            self.model_unavailable.lock().retain(|(a, _), _| a != id);
+            self.guard_blocked.lock().remove(id);
+            (true, qw_dirty)
+        };
+        if qw_dirty {
+            self.flush_quota_window();
         }
-        e.account = Arc::new(acc);
-        e.extra_revision += 1;
+        if removed {
+            self.guard_notify_at.lock().retain(|(a, _, _), _| a != id);
+        }
+        removed
+    }
+
+    /// 仅供 `google-plan`：根身份凭据变更（且非配置禁用）时清除账号的配额窗、非封禁运行时禁用与冷却。
+    /// 封禁/暂停态（`TemporarilySuspended` / `SuspendedRetired`）绝不自动解封，须由管理员显式恢复。
+    /// 调用方必须已持有 `entries` 锁（纯内存更新 `stage_quota_window`），
+    /// 并在释放 `entries` 锁后按返回值调用 [`Self::flush_quota_window`] 与 [`Self::clear_external_runtime_marks`]。
+    fn clear_runtime_state_on_root_cred_change(
+        &self,
+        id: &str,
+        e: &mut CredentialState,
+        source: &str,
+    ) -> bool {
+        let is_suspended = matches!(
+            e.disabled_reason,
+            Some(DisabledReason::TemporarilySuspended | DisabledReason::SuspendedRetired)
+        );
+        if is_suspended {
+            tracing::warn!(
+                account = %id,
+                reason = ?e.disabled_reason,
+                "{source}:google-plan 根身份凭据变更，但账号处于封禁/暂停态，保留运行时禁用（需管理员显式恢复）"
+            );
+            return false;
+        }
+        let qw_dirty = self.stage_quota_window(id, None, None);
+        e.quota_windows.clear();
+        e.quota_window_since = None;
+        e.paced_until = None;
+        e.gp_start_spaced_until = None;
+        e.hourly_hits.clear();
+        e.daily_hits.clear();
+        e.rate_limit_strikes = 0;
+        e.last_429_at = None;
+        e.empty_window_start = None;
+        e.empty_count_in_window = 0;
+        if e.disabled {
+            tracing::info!(
+                account = %id,
+                reason = ?e.disabled_reason,
+                "{source}:google-plan 根身份凭据已变更，自动清除非封禁运行时禁用与配额冷却"
+            );
+            e.failure_count = 0;
+            e.disabled = false;
+            e.disabled_reason = None;
+            e.disabled_until = None;
+        }
+        qw_dirty
+    }
+
+    /// 清理指定账号的 `model_unavailable` 与 `guard_blocked` 外部运行态标记。
+    /// 须在释放 `entries` 锁后调用，严守锁序避免嵌套。
+    fn clear_external_runtime_marks(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.model_unavailable
+            .lock()
+            .retain(|(a, _), _| !ids.contains(a));
+        self.guard_blocked
+            .lock()
+            .retain(|a, _| !ids.contains(a));
+    }
+
+    /// 只确认本次已写版本。期间新增字段或同字段新版本继续待写。
+    /// 返回 `true` 表示本次写入检测到 DB 凭据与在途刷新发生冲突（调用方应中止旧租约重试并清冷却）。
+    pub fn acknowledge_extra(
+        &self,
+        id: &str,
+        written: &gw_core::account::ExtraChanges,
+        actual: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> bool {
+        let (conflict_or_rotated, clear_external_marks, qw_dirty) = {
+            let mut entries = self.entries.lock();
+            let Some(e) = entries.get_mut(id) else { return false };
+            let mut acc = (*e.account).clone();
+            let credential_conflict = written.iter().any(|(key, change)|
+                gw_core::account::PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&key.as_str())
+                    && actual.get(key) != change.value.as_ref());
+            for (key, change) in written {
+                let Some(pending) = e.pending_extra.get_mut(key) else { continue };
+                let conflict = ((gw_core::account::PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&key.as_str()) || change.requires_credentials)
+                    && credential_conflict) || actual.get(key) != change.value.as_ref();
+                if pending.revision != change.revision && !conflict {
+                    // 旧写入已落库，新版本应以上次写后的 DB 值为比较基准。
+                    pending.previous = actual.get(key).cloned();
+                    continue;
+                }
+                e.pending_extra.remove(key);
+                match actual.get(key) {
+                    Some(value) => { acc.extra.insert(key.clone(), value.clone()); }
+                    None => { acc.extra.remove(key); }
+                }
+            }
+            let root_cred_changed = ROOT_IDENTITY_CREDENTIAL_KEYS
+                .iter()
+                .chain(gw_core::account::ROOT_CREDENTIAL_EXTRA_KEYS.iter())
+                .any(|k| {
+                    let actual_val = extra_non_null(actual, k);
+                    let written_matches = written
+                        .get(*k)
+                        .is_some_and(|c| c.value.as_ref().filter(|v| !v.is_null()) == actual_val);
+                    extra_non_null(&e.account.extra, k) != actual_val && !written_matches
+                });
+            if root_cred_changed {
+                for k in ROOT_IDENTITY_CREDENTIAL_KEYS
+                    .iter()
+                    .chain(gw_core::account::ROOT_CREDENTIAL_EXTRA_KEYS.iter())
+                {
+                    match extra_non_null(actual, k) {
+                        Some(v) => {
+                            acc.extra.insert((*k).to_string(), v.clone());
+                        }
+                        None => {
+                            acc.extra.remove(*k);
+                        }
+                    }
+                }
+            }
+            let root_conflict = written.iter().any(|(key, change)| {
+                (gw_core::account::is_root_credential_extra_key(key)
+                    || ROOT_IDENTITY_CREDENTIAL_KEYS.contains(&key.as_str()))
+                    && extra_non_null(actual, key) != change.value.as_ref().filter(|v| !v.is_null())
+            });
+            if root_cred_changed || root_conflict {
+                e.bump_root_cred();
+            } else if credential_conflict {
+                e.bump_at_only();
+            }
+            let clear_external_marks =
+                e.account.provider == "google-plan" && root_cred_changed && !e.config_disabled;
+            let qw_dirty = if clear_external_marks {
+                self.clear_runtime_state_on_root_cred_change(id, e, "acknowledge_extra")
+            } else {
+                false
+            };
+            e.account = Arc::new(acc);
+            e.extra_revision += 1;
+            (credential_conflict || root_cred_changed, clear_external_marks, qw_dirty)
+        };
+        if qw_dirty {
+            self.flush_quota_window();
+        }
+        if clear_external_marks {
+            self.clear_external_runtime_marks(&[id.to_string()]);
+        }
+        conflict_or_rotated
     }
 
     /// 相对网络调用前的基准生成增量，合入当前账号；不回写整个旧 Account。
     pub fn queue_extra(&self, base: &Account, delta: std::collections::BTreeMap<String, serde_json::Value>) {
-        self.queue_extra_inner(base, delta, false);
+        let _ = self.queue_extra_inner(base, delta, false, None);
     }
 
     /// 刷新/身份发现返回的数据须保留网络调用前的认证基准。
-    pub fn queue_extra_for_credentials(&self, base: &Account, delta: std::collections::BTreeMap<String, serde_json::Value>) {
-        self.queue_extra_inner(base, delta, true);
+    /// 返回 `true` 表示本地主凭据已先于本次回写变更（即存在并发轮换冲突），增量已被丢弃。
+    pub fn queue_extra_for_credentials(
+        &self,
+        base: &Account,
+        delta: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> bool {
+        self.queue_extra_inner(base, delta, true, None).0
     }
 
-    fn queue_extra_inner(&self, base: &Account, delta: std::collections::BTreeMap<String, serde_json::Value>, requires_credentials: bool) {
-        use gw_core::account::{CREDENTIAL_EXTRA_KEYS, ExtraChange};
+    /// 与 [`Self::queue_extra_for_credentials`] 相同，额外返回写入前 `root_cred_gen` 是否已偏离
+    /// `expected_root_gen`（例如刷新在途期间管理员修改了出口代理或启停状态）：
+    /// 即使发生了非根凭据路由漂移，只要主凭据未冲突，新轮换出的 RT/AT 仍会安全落盘（M2），
+    /// 同时调用方可据此中止旧租约、绝不把新代理/新身份静默套回旧租约（P2-H4）。
+    pub fn queue_extra_for_credentials_checked(
+        &self,
+        base: &Account,
+        delta: std::collections::BTreeMap<String, serde_json::Value>,
+        expected_root_gen: Option<u64>,
+    ) -> (bool, bool) {
+        self.queue_extra_inner(base, delta, true, expected_root_gen)
+    }
+
+    fn queue_extra_inner(
+        &self,
+        base: &Account,
+        delta: std::collections::BTreeMap<String, serde_json::Value>,
+        requires_credentials: bool,
+        expected_root_gen: Option<u64>,
+    ) -> (bool, bool) {
+        use gw_core::account::{ExtraChange, PRIMARY_CREDENTIAL_EXTRA_KEYS};
         let mut entries = self.entries.lock();
-        let Some(e) = entries.get_mut(&base.account_id) else { return };
-        if requires_credentials && CREDENTIAL_EXTRA_KEYS.iter().any(|key| e.account.extra.get(*key) != base.extra.get(*key)) {
+        let Some(e) = entries.get_mut(&base.account_id) else {
+            return (false, expected_root_gen.is_some_and(|exp| exp != 0));
+        };
+        let root_drifted_before_write =
+            expected_root_gen.is_some_and(|exp| exp != 0 && e.root_cred_gen != exp);
+        if requires_credentials
+            && PRIMARY_CREDENTIAL_EXTRA_KEYS
+                .iter()
+                .any(|key| extra_non_null(&e.account.extra, key) != extra_non_null(&base.extra, key))
+        {
             // 已知本地身份变更时不短暂发布旧查询结果；DB 尚未同步的竞态由事务兜底。
-            return;
+            return (true, root_drifted_before_write);
         }
-        let credentials_changed = delta.iter().any(|(key, value)|
-            CREDENTIAL_EXTRA_KEYS.contains(&key.as_str()) && base.extra.get(key) != Some(value));
+        let root_changed = delta.iter().any(|(key, value)| {
+            (gw_core::account::is_root_credential_extra_key(key)
+                || ROOT_IDENTITY_CREDENTIAL_KEYS.contains(&key.as_str()))
+                && extra_non_null(&base.extra, key) != (!value.is_null()).then_some(value)
+        });
+        let at_changed = delta.iter().any(|(key, value)| {
+            gw_core::account::is_access_token_extra_key(key)
+                && extra_non_null(&base.extra, key) != (!value.is_null()).then_some(value)
+        });
+        let credentials_changed = root_changed || at_changed;
         let mut values: std::collections::BTreeMap<String, Option<serde_json::Value>> = delta.into_iter()
             .filter(|(key, value)| base.extra.get(key) != Some(value))
             .map(|(key, value)| (key, Some(value))).collect();
         if credentials_changed || (requires_credentials && !values.is_empty()) {
-            for &key in CREDENTIAL_EXTRA_KEYS {
+            for &key in PRIMARY_CREDENTIAL_EXTRA_KEYS {
                 values.entry(key.into()).or_insert_with(|| base.extra.get(key).cloned());
             }
         }
-        if values.is_empty() { return; }
+        if values.is_empty() {
+            return (false, root_drifted_before_write);
+        }
         e.extra_revision += 1;
+        if root_changed || at_changed {
+            // 本进程自身刷新轮换 RT/AT 属于同一账号租约的延续：只推进 at_gen（过滤旧 AT 迟到 401），
+            // 绝不推进 root_cred_gen，以免中止当前请求、同号 403 重试与并发在途请求。
+            // 只有外部来源变更（sync_accounts / acknowledge_extra 冲突 / reset_account / 配置禁启用 /
+            // google-plan 出口变更）才推进 root_cred_gen 并中止旧租约。
+            e.bump_at_only();
+        }
         let mut acc = (*e.account).clone();
         for (key, value) in values {
             let previous = e.pending_extra.get(&key).map(|c| c.previous.clone())
@@ -3953,6 +6891,7 @@ impl AccountScheduler {
             e.pending_extra.insert(key, ExtraChange { previous, value, revision: e.extra_revision, requires_credentials });
         }
         e.account = Arc::new(acc);
+        (false, root_drifted_before_write)
     }
 
     /// 全账号运行态快照(worker /status → admin 账号页;id 升序稳定输出)。
@@ -3974,7 +6913,8 @@ impl AccountScheduler {
                     .push(ModelUnavailableMark {
                         model: m.label(),
                         remaining_secs: left.as_secs(),
-                        quota: mark.until.is_some(),
+                        quota: mark.until.is_some() && !mark.transient,
+                        transient: mark.transient,
                         prefix: matches!(m, MarkKey::Prefix(_)),
                     });
             }
@@ -3992,23 +6932,52 @@ impl AccountScheduler {
             .unwrap_or_default()
     }
 
+    fn live_guard_blocks(&self, now: Instant) -> HashMap<String, GuardBlockSnapshot> {
+        let mut map = self.guard_blocked.lock();
+        map.retain(|_, e| now.saturating_duration_since(e.last_seen_mono) < GUARD_BLOCKED_TTL);
+        map.iter()
+            .map(|(k, e)| {
+                (
+                    k.clone(),
+                    GuardBlockSnapshot {
+                        scope: e.scope.clone(),
+                        code: e.code.clone(),
+                        field: e.field.clone(),
+                        first_seen_at: e.first_seen_at,
+                        last_seen_at: e.last_seen_at,
+                        hit_count: e.hit_count,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn status_snapshot(&self) -> Vec<AccountStatusSnapshot> {
+        self.status_snapshot_in_group(None)
+    }
+
+    /// 管理面按 worker 归属组展示运行态快照，使用该组的成员优先级及暖机策略。
+    pub fn status_snapshot_in_group(&self, view: Option<&GroupView>) -> Vec<AccountStatusSnapshot> {
         let overload_window = self.overload_window();
         let now = Instant::now();
-        // 快照无视图(全池观测),暖机 rank 按 default_rank 口径(取舍见
-        // effective_rpm_limit 注释);rpm_limit 字段报的是**有效**上限(含暖机 min)。
-        let warmup = self.tuning.read().warmup.clone();
         // 调参锁不能在 entries 锁里取(与 update_tuning 的锁序相反),先读好。
-        let (cap_ttl, cap_default) = {
-            let p = self.ci_params();
-            (p.cache_ttl, p.thread_cap)
+        let (warmup, cap_ttl, cap_default, codex_thread_cap, codex_thread_ttl) = {
+            let t = self.tuning.read();
+            let p = t.ci.with_model(self.cost_model);
+            (
+                t.warmup.clone(),
+                p.cache_ttl,
+                p.thread_cap,
+                t.codex_max_active_threads as u32,
+                t.affinity_ttl.min(CODEX_ACTIVE_THREAD_TTL),
+            )
         };
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
         Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
-        // 未过期的模型不可用标记按账号归拢(锁顺序 entries → model_unavailable,
-        // 与 eligible_ids → supports 谓词里的取锁顺序一致)。
+        // 未过期的模型不可用标记与守卫拦截记录按账号归拢(锁顺序 entries → model_unavailable / guard_blocked)。
         let mut marks_by_account = self.live_model_marks(now);
+        let mut guard_by_account = self.live_guard_blocks(now);
         // 锁序 entries → ci。开了会话上限的模型报准入用的精确计数,否则报平局用的近似计数。
         let ci_state = self.ci.lock();
         let cap_counts = self
@@ -4018,6 +6987,8 @@ impl AccountScheduler {
         let mut snap: Vec<AccountStatusSnapshot> = entries
             .values_mut()
             .map(|e| {
+                let rank = rank_of(view, e).unwrap_or(e.default_rank);
+                let group = view.map(|v| v.group.as_str());
                 let reason = match e.disabled_reason {
                     Some(DisabledReason::RateLimited) => "rate_limited",
                     Some(DisabledReason::TemporarilySuspended) => "temporarily_suspended",
@@ -4026,12 +6997,20 @@ impl AccountScheduler {
                     Some(DisabledReason::QuotaExhausted) => "quota_exhausted",
                     Some(DisabledReason::QuotaWindow) => "quota_window",
                     Some(DisabledReason::InvalidRefreshToken) => "invalid_refresh_token",
+                    Some(DisabledReason::InvalidApiKey) => "invalid_api_key",
+                    Some(DisabledReason::ApiKeyInvalidCooldown) => "api_key_invalid_cooldown",
                     Some(DisabledReason::TooManyFailures) => "too_many_failures",
                     Some(DisabledReason::RefusalCooldown) => "refusal_cooldown",
+                    Some(DisabledReason::DegradedCooldown) => "degraded_cooldown",
                     None if e.disabled => "config",
                     None => "",
                 };
+                if self.overload_steering {
+                    e.codex_threads
+                        .retain(|_, last| now.duration_since(*last) < codex_thread_ttl);
+                }
                 let busy = e.busy_level(now);
+                let in_flight = e.inflight.lock().len();
                 AccountStatusSnapshot {
                     account_id: e.account.account_id.clone(),
                     priority: e.default_rank,
@@ -4043,22 +7022,29 @@ impl AccountScheduler {
                         .unwrap_or(0),
                     failure_count: e.failure_count,
                     available_permits: e.semaphore.available_permits(),
+                    in_flight,
                     max_concurrency: e.account.max_concurrency,
                     queue_enabled: queue_enabled(&e.account),
                     preferred_load: preferred_load(&e.account),
                     busy_level: busy,
-                    active_threads: match &cap_counts {
-                        Some(m) => m.get(&e.account.account_id).copied().unwrap_or(0),
-                        None => ci_state.active_threads(&e.account.account_id),
+                    active_threads: if self.overload_steering {
+                        e.codex_threads.len() as u32
+                    } else {
+                        match &cap_counts {
+                            Some(m) => m.get(&e.account.account_id).copied().unwrap_or(0),
+                            None => ci_state.active_threads(&e.account.account_id),
+                        }
                     },
-                    thread_cap: if self.cost_model.thread_cap {
+                    thread_cap: if self.overload_steering {
+                        account_thread_cap(&e.account).unwrap_or(codex_thread_cap)
+                    } else if self.cost_model.thread_cap {
                         account_thread_cap(&e.account).unwrap_or(cap_default)
                     } else {
                         0
                     },
-                    rpm_limit: e.effective_rpm_limit(e.default_rank, &warmup, now_unix, None),
+                    rpm_limit: e.effective_rpm_limit(rank, &warmup, now_unix, group),
                     rpm_used: e.rpm_used(now),
-                    warmup_phase: e.warmup_phase(e.default_rank, &warmup, now_unix, None),
+                    warmup_phase: e.warmup_phase(rank, &warmup, now_unix, group),
                     suspend_streak: e.suspend_streak,
                     probation: e.probation,
                     model_unavailable: marks_by_account
@@ -4067,6 +7053,7 @@ impl AccountScheduler {
                     recent_overloads: overload_window
                         .map_or(0, |w| Self::overloads_within(e, now, w)),
                     idle_secs: e.last_start_at.map(|t| now.saturating_duration_since(t).as_secs()),
+                    guard_blocked: guard_by_account.remove(&e.account.account_id),
                 }
             })
             .collect();
@@ -4126,34 +7113,48 @@ impl AccountScheduler {
     /// 配置层禁用(admin 开关 disabled=true)**不**在此解除——那是显式运营意图,
     /// 走 PATCH disabled=false。返回是否找到该账号。
     pub fn reset_account(&self, id: &str) -> bool {
-        let mut entries = self.entries.lock();
-        let Some(e) = entries.get_mut(id) else { return false };
-        e.disabled = e.config_disabled;
-        e.disabled_reason = None;
-        e.disabled_until = None;
-        e.failure_count = 0;
-        e.empty_window_start = None;
-        e.empty_count_in_window = 0;
-        // 429 节流窗口与 strikes 也要清 —— "救号"就该让它立刻可用。
-        e.paced_until = None;
-        e.rate_limit_strikes = 0;
-        e.last_429_at = None;
-        // RPM 滑动窗口同样清空(对抗审查 [中]):不清的话 admin reset 返回成功、
-        // 面板显示已启用,号却仍被自己的 RPM 闸挡在选号池外直到旧 hit 自然过期,
-        // 运维完全看不出原因。
-        e.rpm_hits.clear();
-        // 软冷却同样换发新代际并清空:reset 后的号是「新运行态」,老流迟到的
-        // upstream_cut 上报按代际不符丢弃(见 report_upstream_cut,评审#7)。
-        e.epoch = next_cut_epoch();
-        e.cuts.clear();
-        e.drain_until = None;
-        e.overloads.clear();
-        // (账号,模型) 不可用标记一并清:否则 reset 返回成功、面板显示已启用,
-        // 号却仍被 INVALID_MODEL_ID 标记逐模型挡在选号池外直到 6h TTL 自然过期
-        // (与上面清 RPM 窗口同款理由)。锁顺序 entries → model_unavailable,与
-        // eligible_ids → supports 谓词一致。
-        self.model_unavailable.lock().retain(|(a, _), _| a.as_str() != id);
-        tracing::info!(account = %id, "admin reset:清运行时禁用与计数(含节流/RPM 窗口/模型不可用标记)");
+        let qw_dirty = {
+            let mut entries = self.entries.lock();
+            let Some(e) = entries.get_mut(id) else { return false };
+            let qw_dirty = self.stage_quota_window(id, None, None);
+            e.disabled = e.config_disabled;
+            e.disabled_reason = None;
+            e.disabled_until = None;
+            e.quota_windows.clear();
+            e.failure_count = 0;
+            e.degraded_zero_reasoning_streak = 0;
+            e.codex_watchlist_window.clear();
+            e.codex_threads.clear();
+            e.empty_window_start = None;
+            e.empty_count_in_window = 0;
+            // 429 节流窗口与 strikes 也要清 —— "救号"就该让它立刻可用。
+            e.paced_until = None;
+            e.gp_start_spaced_until = None;
+            e.hourly_hits.clear();
+            e.daily_hits.clear();
+            e.rate_limit_strikes = 0;
+            e.last_429_at = None;
+            // 双通道共享 RPM 窗口跨轨生效：单通道 reset 不清共享窗口，避免重置 3P 顺手抹掉宿主 AGY 刚打出的 RPM 计数。
+            if !e.rpm_shared {
+                e.rpm.lock().hits.clear();
+            }
+            e.epoch = next_cut_epoch();
+            e.bump_root_cred();
+            e.cuts.clear();
+            e.drain_until = None;
+            e.overloads.clear();
+            // (账号,模型) 不可用标记一并清:否则 reset 返回成功、面板显示已启用,
+            // 号却仍被 INVALID_MODEL_ID 标记逐模型挡在选号池外直到 6h TTL 自然过期
+            // (与上面清 RPM 窗口同款理由)。锁顺序 entries → model_unavailable,与
+            // eligible_ids → supports 谓词一致。
+            self.model_unavailable.lock().retain(|(a, _), _| a.as_str() != id);
+            self.guard_blocked.lock().remove(id);
+            tracing::info!(account = %id, "admin reset:清运行时禁用与计数(含节流/RPM 窗口/模型不可用标记)");
+            qw_dirty
+        };
+        if qw_dirty {
+            self.flush_quota_window();
+        }
         true
     }
 
@@ -4163,24 +7164,35 @@ impl AccountScheduler {
     /// agy 号额度已归零仍要再冷 4 天多)。额度轮询看到额度已明显没用满时调用本方法。
     ///
     /// 只解除 `QuotaWindow` 一类(其他原因的禁用与配置层禁用都不碰),且要求查询是在进入冷却
-    /// **之后**发出的(`observed_at` = 查询发出时刻)。返回是否解除。
+    /// **之后**发出的(`observed_at` = 查询发出时刻)。`google-plan` 的本地配额仅反映 7 天授权
+    /// 倒计时而非真实推理额度，禁止提前解除其 `QuotaWindow`。返回是否解除。
     pub fn lift_quota_window(&self, id: &str, observed_at: Instant) -> bool {
-        let mut entries = self.entries.lock();
-        let Some(e) = entries.get_mut(id) else { return false };
-        if e.config_disabled || e.disabled_reason != Some(DisabledReason::QuotaWindow) {
-            return false;
+        let qw_dirty = {
+            let mut entries = self.entries.lock();
+            let Some(e) = entries.get_mut(id) else { return false };
+            if e.config_disabled
+                || e.account.provider == GOOGLE_PLAN_PROVIDER
+                || e.disabled_reason != Some(DisabledReason::QuotaWindow)
+            {
+                return false;
+            }
+            if e.quota_window_since.is_some_and(|since| observed_at <= since) {
+                return false;
+            }
+            let left = e
+                .disabled_until
+                .map(|until| until.saturating_duration_since(Instant::now()).as_secs());
+            let qw_dirty = self.stage_quota_window(id, None, None);
+            e.disabled = false;
+            e.disabled_reason = None;
+            e.disabled_until = None;
+            e.quota_window_since = None;
+            tracing::info!(account = %id, cooldown_left_secs = ?left, "额度已恢复,提前解除额度窗口冷却");
+            qw_dirty
+        };
+        if qw_dirty {
+            self.flush_quota_window();
         }
-        if e.quota_window_since.is_some_and(|since| observed_at <= since) {
-            return false;
-        }
-        let left = e
-            .disabled_until
-            .map(|until| until.saturating_duration_since(Instant::now()).as_secs());
-        e.disabled = false;
-        e.disabled_reason = None;
-        e.disabled_until = None;
-        e.quota_window_since = None;
-        tracing::info!(account = %id, cooldown_left_secs = ?left, "额度已恢复,提前解除额度窗口冷却");
         true
     }
 
@@ -4222,6 +7234,9 @@ impl AccountScheduler {
         let mut entries = self.entries.lock();
         if let Some(e) = entries.get_mut(id) {
             e.failure_count = 0;
+            // ksk_ 的凭据失效计数必须**连续**:一次完整成功即清零。
+            e.api_key_invalid_streak = 0;
+            e.api_key_invalid_since = None;
             // 成功即清零 429 连击并解除节流闸:熔断只该对**持续**限流生效,
             // 竞争期间偶发的 429 不该累积到把号打回二值冷却。
             e.rate_limit_strikes = 0;
@@ -4248,10 +7263,19 @@ impl AccountScheduler {
                 tracing::info!(account = %id, "完整成功:清 suspend 退避进度,退出观察期");
             }
         }
+        self.guard_blocked.lock().remove(id);
         drop(entries);
         if let Some((fid, lc, sd)) = flush {
             self.flush_lifecycle_now(&fid, lc, sd);
         }
+    }
+
+    /// 账号当前是否处于禁用/冷却状态(含配置禁用与运行时禁用)。
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.entries
+            .lock()
+            .get(id)
+            .is_some_and(|e| e.account.disabled || e.disabled)
     }
 
     /// 该号此刻是否在正常接单:配置未禁用、运行态未禁用/冷却、本轮 suspend 生命周期没被封过。
@@ -4270,6 +7294,53 @@ impl AccountScheduler {
     /// 如人工强制刷新端点;见该端点注释)。
     pub fn current_suspend_gen(&self, id: &str) -> u64 {
         self.entries.lock().get(id).map(|e| e.suspend_gen).unwrap_or(0)
+    }
+
+    /// 读账号当前根凭据世代（`None` 表示账号已不在调度器中）。
+    pub fn credential_gen(&self, id: &str) -> Option<u64> {
+        self.entries.lock().get(id).map(|e| e.root_cred_gen)
+    }
+
+    /// 读账号当前访问令牌世代（H3，`None` 表示账号已不在调度器中）。
+    pub fn at_gen(&self, id: &str) -> Option<u64> {
+        self.entries.lock().get(id).map(|e| e.at_gen)
+    }
+
+    /// 原子读取账号快照及其当前根凭据世代。
+    #[allow(dead_code)]
+    pub(crate) fn account_with_cred_gen(&self, id: &str) -> Option<(Arc<Account>, u64)> {
+        self.entries
+            .lock()
+            .get(id)
+            .map(|e| (e.account.clone(), e.root_cred_gen))
+    }
+
+    /// 原子读取账号快照及其当前 `(root_cred_gen, at_gen)`（H3）。
+    pub(crate) fn account_with_cred_gens(&self, id: &str) -> Option<(Arc<Account>, u64, u64)> {
+        self.entries
+            .lock()
+            .get(id)
+            .map(|e| (e.account.clone(), e.root_cred_gen, e.at_gen))
+    }
+
+    /// 校验在途租约是否仍有效：账号仍在池中、未被配置态停用，未关闭对应通道，且根凭据世代未轮换。
+    /// 纯 AT 刷新不推进 `root_cred_gen`，因此不会误判健康在途租约失效（H3）。
+    ///
+    /// **运行态停用**(并发请求的 429 / 失败冷却等)只对 3P(google-plan)中止同租约续发;
+    /// 其余号池同 main:刷新成功后用新 token 在同一枚租约上继续,不因别的请求刚把号打进冷却而回 502(审查 S3)。
+    pub(crate) fn is_lease_still_valid(&self, id: &str, expected_cred_gen: u64) -> bool {
+        let entries = self.entries.lock();
+        entries.get(id).is_some_and(|e| {
+            let gp = e.account.provider == GOOGLE_PLAN_PROVIDER;
+            (!gp || !e.disabled)
+                && !e.config_disabled
+                && !e.account.disabled
+                && !(e.account.provider == AGY_PROVIDER
+                    && gw_core::account::is_agy_channel_disabled(&e.account))
+                && !(e.account.provider == GOOGLE_PLAN_PROVIDER
+                    && !gw_core::account::is_google_plan_enabled(&e.account))
+                && e.root_cred_gen == expected_cred_gen
+        })
     }
 
     /// 上报一次「上游静默掐流」前兆(provider 显式信号,见 `StreamItem::UpstreamCut`)。
@@ -4382,6 +7453,34 @@ impl AccountScheduler {
         self.report_failure_with_detail(id, kind, gen, "");
     }
 
+    /// 记录明确的模型额度窗口，不永久禁用账号，不影响其他模型。
+    pub fn report_quota_window(&self, id: &str, model: &str, retry_after: Duration) {
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else { return };
+        if e.config_disabled
+            || e.disabled_reason
+                .is_some_and(|r| r != DisabledReason::RateLimited)
+        {
+            return;
+        }
+        // 已确认的窗口信息取代先前普通 429 的估算冷却，不改变其他禁用原因。
+        e.disabled = false;
+        e.disabled_reason = None;
+        e.disabled_until = None;
+        e.paced_until = None;
+        e.quota_windows.retain(|_, until| *until > Instant::now());
+        e.quota_windows
+            .insert(model.to_string(), Instant::now() + retry_after);
+        tracing::warn!(
+            account = %id,
+            model,
+            reset_in_secs = retry_after.as_secs(),
+            "额度窗口耗尽,恢复前不再请求此号此模型;改锚前等待 60 秒"
+        );
+        drop(entries);
+        self.anchor_ready.notify_waiters();
+    }
+
     /// [`Self::report_failure_with_gen`] 的带详情版。`detail` = 上游错误原文
     /// (截断):TokenInvalid 判死必须留下证据 —— shouldLogout(服务端踢会话,
     /// 终态)/ 401(RT 被外部轮换)/ 403(出口被拦)外观相同但处置完全不同,
@@ -4393,36 +7492,155 @@ impl AccountScheduler {
         gen: u64,
         detail: &str,
     ) {
-        self.report_failure_full(id, kind, gen, detail, None);
+        self.report_failure_full(id, kind, gen, None, None, detail, None, None);
+    }
+
+    /// 带根凭据世代校验的失败上报：若 `expected_cred_gen` 与当前 `root_cred_gen` 不一致则忽略。
+    pub fn report_failure_with_cred_gen(
+        &self,
+        id: &str,
+        kind: UpstreamErrorKind,
+        gen: u64,
+        expected_cred_gen: Option<u64>,
+        detail: &str,
+    ) {
+        self.report_failure_full(id, kind, gen, expected_cred_gen, None, detail, None, None);
+    }
+
+    /// 带 `(root_cred_gen, at_gen)` 双世代校验的失败上报（H3）：
+    /// - `TokenInvalid` 同时核对 `root_cred_gen` 与 `at_gen`（过滤已过时 AT 的迟到 401）；
+    /// - `QuotaExhausted` / `RateLimited` / 5xx 等只核对 `root_cred_gen`（不被小时级 AT 刷新丢弃）。
+    pub fn report_failure_with_gens(
+        &self,
+        id: &str,
+        kind: UpstreamErrorKind,
+        gen: u64,
+        expected_root_cred_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+        detail: &str,
+    ) {
+        self.report_failure_full(
+            id,
+            kind,
+            gen,
+            expected_root_cred_gen,
+            expected_at_gen,
+            detail,
+            None,
+            None,
+        );
     }
 
     /// 按上游错误原样上报:与 [`Self::report_failure_with_detail`] 相同,另外带上
     /// [`UpstreamError::quota_resets_at`](额度窗口的重置时刻),让窗口额度用完的号到点自动恢复。
     pub fn report_upstream_failure(&self, id: &str, err: &gw_core::error::UpstreamError, gen: u64) {
+        self.report_upstream_failure_inner(id, err, gen, None, None);
+    }
+
+    /// [`Self::report_upstream_failure`] 的根凭据世代校验版。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn report_upstream_failure_for_cred_gen(
+        &self,
+        id: &str,
+        err: &gw_core::error::UpstreamError,
+        gen: u64,
+        expected_cred_gen: u64,
+    ) {
+        self.report_upstream_failure_inner(id, err, gen, Some(expected_cred_gen), None);
+    }
+
+    /// [`Self::report_upstream_failure`] 的 `(root_cred_gen, at_gen)` 双世代校验版（H3）。
+    pub fn report_upstream_failure_for_gens(
+        &self,
+        id: &str,
+        err: &gw_core::error::UpstreamError,
+        gen: u64,
+        expected_root_cred_gen: u64,
+        expected_at_gen: u64,
+    ) {
+        self.report_upstream_failure_inner(
+            id,
+            err,
+            gen,
+            Some(expected_root_cred_gen),
+            Some(expected_at_gen),
+        );
+    }
+
+    fn report_upstream_failure_inner(
+        &self,
+        id: &str,
+        err: &gw_core::error::UpstreamError,
+        gen: u64,
+        expected_root_cred_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+    ) {
         // 掉模型(上游限制该号使用某模型)计入号池熔断。放在这里:所有失败出口都经过它,
         // 不依赖各出口有没有 (号,模型) 标记。每个号在窗口内只计一次(熔断器自己去重)。
         if err.model_restriction {
             super::pool_breaker::note(id, super::pool_breaker::EventKind::ModelRestricted);
         }
         let detail: String = err.to_string().chars().take(300).collect();
-        self.report_failure_full(id, err.kind, gen, &detail, err.quota_resets_at);
+        self.report_failure_full(
+            id,
+            err.kind,
+            gen,
+            expected_root_cred_gen,
+            expected_at_gen,
+            &detail,
+            err.quota_resets_at,
+            err.quota_retry_after,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn report_failure_full(
         &self,
         id: &str,
         kind: UpstreamErrorKind,
         gen: u64,
+        expected_root_cred_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
         detail: &str,
         quota_resets_at: Option<i64>,
+        quota_retry_after: Option<Duration>,
     ) {
         let now = Instant::now();
         let tuning = self.tuning.read().clone();
         let mut flush: Option<(String, gw_core::store::SuspendLifecycle, bool)> = None;
+        let mut qw_dirty = false;
         let mut entries = self.entries.lock();
         let Some(e) = entries.get_mut(id) else { return };
         // 已禁用(含手动/额度)不覆盖原因,幂等。
         if e.disabled {
+            return;
+        }
+        let root_stale = expected_root_cred_gen
+            .is_some_and(|expected| expected != 0 && e.root_cred_gen != expected);
+        let at_stale = kind == UpstreamErrorKind::TokenInvalid
+            && expected_at_gen.is_some_and(|expected| expected != 0 && e.at_gen != expected);
+        if (root_stale || at_stale)
+            && matches!(
+                kind,
+                UpstreamErrorKind::TokenInvalid
+                    | UpstreamErrorKind::QuotaExhausted
+                    | UpstreamErrorKind::RateLimited
+                    | UpstreamErrorKind::TemporarilyBlocked
+                    | UpstreamErrorKind::ModelNotAvailable
+                    | UpstreamErrorKind::ServerError
+                    | UpstreamErrorKind::Network
+                    | UpstreamErrorKind::Other
+            )
+        {
+            tracing::info!(
+                account = %id,
+                kind = ?kind,
+                expected_root_cred_gen = ?expected_root_cred_gen,
+                current_root_cred_gen = e.root_cred_gen,
+                expected_at_gen = ?expected_at_gen,
+                current_at_gen = e.at_gen,
+                "忽略旧凭据/令牌世代的失败上报，避免迟到错误污染新凭据"
+            );
             return;
         }
         match kind {
@@ -4435,47 +7653,77 @@ impl AccountScheduler {
                     e.last_429_at = Some(now);
                     self.ci.lock().note_pool(class, now, false, true);
                 }
-                // 排队号(企业号形态,不会被封)的 429 口径**与算法无关**,只认
-                // rate_limit_pace_*:生产熔断阈值 0 = 永不因 429 下线。2026-09-30 曾让它在新算法下
-                // 改用 cost_index_pace_*(默认熔断 3 次),企业号连撞 3 次就进了冷却,已回退修正。
-                // cost_index_pace_* 只管个人号:默认**不**节流(历史上定频探测 22 分钟送走 5 个号),
-                // 开了 cost_index_pace_personal 才节流;冷却也不再导致永久改钉 —— 冷却中的热号
-                // 作为「要等的候选」参与比较(见 select_ci)。
-                let ci_active = class.is_some() && tuning.algorithm == SchedulerAlgorithm::CostIndex;
-                let personal_paced = !queue_enabled(&e.account)
-                    && ci_active
-                    && tuning.ci.pace_personal
-                    && class == Some(PriceClass::Personal);
-                let (pace, pace_max_strikes) = if personal_paced {
-                    (tuning.ci.pace, tuning.ci.pace_max_strikes)
+                // google-plan 带上游显式 Retry-After / retryDelay 时优先施加显式冷却（钳位 1..=300s），
+                // 绝不因宿主继承的 queue_enabled=true 落入通用毫秒级 rate_limit_pace_ms 节流分支。
+                let explicit_gp_cooldown = if e.account.provider == GOOGLE_PLAN_PROVIDER {
+                    quota_retry_after
+                        .map(|d| d.clamp(Duration::from_secs(1), Duration::from_secs(300)))
                 } else {
-                    (tuning.rate_limit_pace, tuning.rate_limit_pace_max_strikes)
+                    None
                 };
-                let pace_eligible = queue_enabled(&e.account) || personal_paced;
-                // 开了排队的号:429 是**跨租户竞争**,不是我方过载 —— 把号整个拉出轮转
-                // 只会让请求转去烧别的号(而企业号往往正握着大部分剩余额度)。
-                // 改成节流:号不下线,只是 pace 毫秒内不被选中,到点继续抢。
-                // 熔断:连续撞太多次说明上游是真把它限死了,退回二值冷却别硬撞。
-                // 熔断阈值 0 = 永不退回冷却。429 只是竞争,真正的下线信号是
-                // 403 TEMPORARILY_SUSPENDED(走 TemporarilyBlocked 分支,1h 冷却)。
-                let paced = pace_eligible
-                    && !pace.is_zero()
-                    && (pace_max_strikes == 0 || e.rate_limit_strikes <= pace_max_strikes);
-                if paced {
-                    self.paced_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    e.paced_until = Some(now + pace);
-                    tracing::debug!(
-                        account = %id, strikes = e.rate_limit_strikes,
-                        "命中限流,节流 {}ms(号不下线)", pace.as_millis(),
-                    );
-                } else {
+                if let Some(cooldown) = explicit_gp_cooldown {
                     e.disabled = true;
                     e.disabled_reason = Some(DisabledReason::RateLimited);
-                    e.disabled_until = Some(now + tuning.rate_limit_cooldown);
+                    e.disabled_until = Some(now + cooldown);
                     e.paced_until = None;
-                    tracing::warn!(account = %id, strikes = e.rate_limit_strikes,
-                        "命中限流,冷却 {}s", tuning.rate_limit_cooldown.as_secs());
+                    tracing::warn!(
+                        account = %id,
+                        strikes = e.rate_limit_strikes,
+                        "google-plan 命中限流(显式 Retry-After),冷却 {}s",
+                        cooldown.as_secs()
+                    );
+                } else {
+                    // 排队号(企业号形态,不会被封)的 429 口径**与算法无关**,只认
+                    // rate_limit_pace_*:生产熔断阈值 0 = 永不因 429 下线。2026-09-30 曾让它在新算法下
+                    // 改用 cost_index_pace_*(默认熔断 3 次),企业号连撞 3 次就进了冷却,已回退修正。
+                    // cost_index_pace_* 只管个人号:默认**不**节流(历史上定频探测 22 分钟送走 5 个号),
+                    // 开了 cost_index_pace_personal 才节流;冷却也不再导致永久改钉 —— 冷却中的热号
+                    // 作为「要等的候选」参与比较(见 select_ci)。
+                    let ci_active = class.is_some() && tuning.algorithm == SchedulerAlgorithm::CostIndex;
+                    let personal_paced = !queue_enabled(&e.account)
+                        && ci_active
+                        && tuning.ci.pace_personal
+                        && class == Some(PriceClass::Personal);
+                    let (pace, pace_max_strikes) = if personal_paced {
+                        (tuning.ci.pace, tuning.ci.pace_max_strikes)
+                    } else {
+                        (tuning.rate_limit_pace, tuning.rate_limit_pace_max_strikes)
+                    };
+                    let pace_eligible = queue_enabled(&e.account) || personal_paced;
+                    // 开了排队的号:429 是**跨租户竞争**,不是我方过载 —— 把号整个拉出轮转
+                    // 只会让请求转去烧别的号(而企业号往往正握着大部分剩余额度)。
+                    // 改成节流:号不下线,只是 pace 毫秒内不被选中,到点继续抢。
+                    // 熔断:连续撞太多次说明上游是真把它限死了,退回二值冷却别硬撞。
+                    // 熔断阈值 0 = 永不退回冷却。429 只是竞争,真正的下线信号是
+                    // 403 TEMPORARILY_SUSPENDED(走 TemporarilyBlocked 分支,1h 冷却)。
+                    let paced = pace_eligible
+                        && !pace.is_zero()
+                        && (pace_max_strikes == 0 || e.rate_limit_strikes <= pace_max_strikes);
+                    if paced {
+                        self.paced_total
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        e.paced_until = Some(now + pace);
+                        tracing::debug!(
+                            account = %id, strikes = e.rate_limit_strikes,
+                            "命中限流,节流 {}ms(号不下线)", pace.as_millis(),
+                        );
+                    } else {
+                        // claude-dario:基础冷却 60s;即使超过请求剩余预算也保留原锚点,
+                        // 等到请求总截止时报等待超时,不将短时 429 扩散到其它健康号。
+                        let cooldown = if e.account.provider == "claude-dario" {
+                            tuning.dario_rate_limit_cooldown
+                        } else if e.account.provider == GOOGLE_PLAN_PROVIDER {
+                            gw_google_plan::error::jitter_duration_25pct(tuning.rate_limit_cooldown)
+                        } else {
+                            tuning.rate_limit_cooldown
+                        };
+                        e.disabled = true;
+                        e.disabled_reason = Some(DisabledReason::RateLimited);
+                        e.disabled_until = Some(now + cooldown);
+                        e.paced_until = None;
+                        tracing::warn!(account = %id, strikes = e.rate_limit_strikes,
+                            "命中限流,冷却 {}s", cooldown.as_secs());
+                    }
                 }
             }
             UpstreamErrorKind::TemporarilyBlocked => {
@@ -4487,13 +7735,15 @@ impl AccountScheduler {
                 // 新状态——第一个报告已计击,后续回声只是同一次封禁的余波。
                 // (已禁用号在上面被提前 return,能走到这的都是"在役/观察期"的号。)
                 if !self.suspend_lifecycle_enabled {
-                    // 非 kiro provider:逐字节旧行为(平冷却,到期满血复活,不计击
-                    // 不退避不退役不落库)——suspend 不可恢复的实测只覆盖 Kiro 号。
+                    let cd = if e.account.provider == GOOGLE_PLAN_PROVIDER {
+                        gw_google_plan::error::jitter_duration_25pct(tuning.suspended_cooldown)
+                    } else {
+                        tuning.suspended_cooldown
+                    };
                     e.disabled = true;
                     e.disabled_reason = Some(DisabledReason::TemporarilySuspended);
-                    e.disabled_until = Some(now + tuning.suspended_cooldown);
-                    tracing::warn!(account = %id, "账号被上游临时封禁,冷却 {}s",
-                        tuning.suspended_cooldown.as_secs());
+                    e.disabled_until = Some(now + cd);
+                    tracing::warn!(account = %id, "账号被上游临时封禁,冷却 {}s", cd.as_secs());
                 } else if gen == e.suspend_gen {
                     e.suspend_streak = e.suspend_streak.saturating_add(1);
                     e.suspend_gen += 1;
@@ -4561,28 +7811,39 @@ impl AccountScheduler {
                     if queue_enabled(&e.account) {
                         // 排队号(企业共享池)空响应不下线:它的空响应多为跨租户拥挤的
                         // 上游抖动(与 429 同哲学——唯一 hold 下线信号是 403 suspend)。
-                        // 下线会误缩小健康账号池。
+                        // 下线会缩小健康池、让 restock 把"假冷却"当成缺口一直买号。
                         // 只重置窗口计数,号留在轮转里;真毒报文有 poison_memo 多账号
                         // 确认机制兜底,不靠冷却防扩散(EmptyResponse 本来就不换号)。
                         e.empty_window_start = None;
                         e.empty_count_in_window = 0;
                         tracing::debug!(account = %id, "空响应达阈值(排队号不下线,仅计数)");
                     } else {
+                        let cd = if e.account.provider == GOOGLE_PLAN_PROVIDER {
+                            gw_google_plan::error::jitter_duration_25pct(tuning.empty_cooldown)
+                        } else {
+                            tuning.empty_cooldown
+                        };
                         e.disabled = true;
                         e.disabled_reason = Some(DisabledReason::EmptyResponse);
-                        e.disabled_until = Some(now + tuning.empty_cooldown);
+                        e.disabled_until = Some(now + cd);
                         e.empty_window_start = None;
                         e.empty_count_in_window = 0;
-                        tracing::warn!(account = %id, "空响应达阈值,冷却 {}s",
-                            tuning.empty_cooldown.as_secs());
+                        tracing::warn!(account = %id, "空响应达阈值,冷却 {}s", cd.as_secs());
                     }
                 }
             }
-            UpstreamErrorKind::QuotaExhausted => match quota_window_cooldown(quota_resets_at, unix_now()) {
+            UpstreamErrorKind::QuotaExhausted => match quota_window_cooldown_for(&e.account.provider, quota_resets_at, unix_now()) {
                 Some(cd) => {
                     e.disabled = true;
                     e.disabled_reason = Some(DisabledReason::QuotaWindow);
                     e.disabled_until = Some(now + cd);
+                    if matches!(e.account.provider.as_str(), "agy" | "google-plan") {
+                        qw_dirty = self.stage_quota_window(
+                            id,
+                            quota_resets_at,
+                            credential_fingerprint(&e.account),
+                        );
+                    }
                     e.quota_window_since = Some(now);
                     tracing::warn!(account = %id, resets_at = ?quota_resets_at,
                         "额度窗口用完,冷却 {}s 到上游重置时刻后自动恢复", cd.as_secs());
@@ -4595,15 +7856,42 @@ impl AccountScheduler {
                 }
             },
             UpstreamErrorKind::TokenInvalid => {
-                // refresh_token 永久失效:立即禁用(worker 区分 access vs refresh 失效;
-                // 这里收到的是已判定的永久失效)。
-                e.disabled = true;
-                e.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
-                e.disabled_until = None;
-                if detail.is_empty() {
-                    tracing::error!(account = %id, "refresh_token 永久失效,禁用");
+                if gw_kiro::machine_id::is_api_key_credential(&e.account) {
+                    // ksk_ 没有 refresh_token:控制面 401/403 已在 gw-kiro 侧降级为可重试错误,
+                    // 走到这里的只可能是**主推理**明确返回的凭据失效类错误。
+                    // 但单次/短时间内的失效不足以判死(区域回落、权限面抖动都会以 401/403 现身),
+                    // 必须连续 ≥3 次且跨越 ≥10 分钟才允许按凭据失效处理;在此之前只记账号问题、不停用。
+                    let since = *e.api_key_invalid_since.get_or_insert(now);
+                    e.api_key_invalid_streak = e.api_key_invalid_streak.saturating_add(1);
+                    let span = now.saturating_duration_since(since);
+                    if e.api_key_invalid_streak >= API_KEY_INVALID_MIN_STREAK
+                        && span >= API_KEY_INVALID_MIN_SPAN
+                    {
+                        e.disabled = true;
+                        e.disabled_reason = Some(DisabledReason::InvalidApiKey);
+                        e.disabled_until = None;
+                        tracing::error!(account = %id, streak = e.api_key_invalid_streak, span_secs = span.as_secs(), "ksk_ 主推理连续返回凭据失效类错误且跨越足够时间,按凭据失效禁用: {detail}");
+                    } else {
+                        // 不判死,但短冷却,免得观察期里每个请求都先撞这个号再换号。
+                        if !e.disabled {
+                            e.disabled = true;
+                            e.disabled_reason = Some(DisabledReason::ApiKeyInvalidCooldown);
+                            e.disabled_until = Some(now + API_KEY_INVALID_COOLDOWN);
+                            e.paced_until = None;
+                        }
+                        tracing::warn!(account = %id, streak = e.api_key_invalid_streak, span_secs = span.as_secs(), "ksk_ 主推理返回凭据失效类错误:未达「连续≥3次且跨越≥10分钟」,不停用,短冷却 {}s: {detail}", API_KEY_INVALID_COOLDOWN.as_secs());
+                    }
                 } else {
-                    tracing::error!(account = %id, "refresh_token 永久失效,禁用: {detail}");
+                    // refresh_token 永久失效:立即禁用(worker 区分 access vs refresh 失效;
+                    // 这里收到的是已判定的永久失效)。
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+                    e.disabled_until = None;
+                    if detail.is_empty() {
+                        tracing::error!(account = %id, "refresh_token 永久失效,禁用");
+                    } else {
+                        tracing::error!(account = %id, "refresh_token 永久失效,禁用: {detail}");
+                    }
                 }
             }
             UpstreamErrorKind::ServerError | UpstreamErrorKind::Network | UpstreamErrorKind::Other => {
@@ -4637,9 +7925,14 @@ impl AccountScheduler {
             | UpstreamErrorKind::Overloaded
             | UpstreamErrorKind::ContentFiltered
             // 伪造签名是客户的问题,号本身健康。
-            | UpstreamErrorKind::SignatureInvalid => {}
+            | UpstreamErrorKind::SignatureInvalid
+            // 协议守卫拦截只记运行态标记并告警，不惩罚账号健康。
+            | UpstreamErrorKind::GuardBlocked => {}
         }
         drop(entries);
+        if qw_dirty {
+            self.flush_quota_window();
+        }
         // 即时落库(B4):把"崩溃丢转换"窗口从 30s sync 周期压到毫秒级;
         // 失败不致命——队列条目仍在,sync 周期会重试。
         if let Some((fid, lc, sd)) = flush {
@@ -4724,9 +8017,132 @@ impl AccountScheduler {
         true
     }
 
-    /// 只打一条「完整模型名 + 固定存活期」的标记。正式代码的各失败出口都走
-    /// [`Self::note_model_unavailable`](带着上游报错);这个只留给测试直接造标记。
-    #[cfg(test)]
+    /// Codex 静默降智诊断上报与自动冷却：
+    /// - 命中 `is_user_risk`（`sb_reasons="user_risk"`）→ 立即自动冷却 30 分钟；
+    /// - 连续 3 轮命中 `is_zero_reasoning_collapse`（`effort >= medium` 却 0 reasoning tokens）→ 自动冷却 15 分钟；
+    /// - 命中 `rerouted` → 进入 15 分钟软冷却（`drain_until`），新会话优先避开该号；
+    /// - 正常产出 `reasoning_output_tokens > 0` → 清零塌陷连击。
+    /// 返回触发的冷却原因标签（若触发冷却）。
+    pub fn report_codex_diagnostics(
+        &self,
+        account_id: &str,
+        diag: &gw_core::NativeDiagnostics,
+    ) -> Option<&'static str> {
+        const USER_RISK_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+        const ZERO_REASONING_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+        const WATCHLIST_COOLDOWN: Duration = Duration::from_secs(20 * 60);
+        const REROUTED_DRAIN: Duration = Duration::from_secs(15 * 60);
+        const ZERO_REASONING_THRESHOLD: u32 = 5;
+        const WATCHLIST_WINDOW_CAP: usize = 20;
+        const WATCHLIST_MIN_SAMPLES: usize = 6;
+
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let e = entries.get_mut(account_id)?;
+
+        if diag.is_user_risk {
+            tracing::error!(
+                account = %account_id,
+                sb_reasons = ?diag.sb_reasons,
+                sb_engaged = diag.sb_engaged,
+                "🚨 Codex 账号命中 user_risk 风险标记，自动冷却 {}s",
+                USER_RISK_COOLDOWN.as_secs()
+            );
+            if !e.disabled {
+                e.disabled = true;
+                e.disabled_reason = Some(DisabledReason::DegradedCooldown);
+                e.disabled_until = Some(now + USER_RISK_COOLDOWN);
+                e.paced_until = None;
+            }
+            return Some("user_risk");
+        }
+
+        if diag.is_zero_reasoning_collapse && diag.reasoning_output_tokens == Some(0) {
+            e.degraded_zero_reasoning_streak = e.degraded_zero_reasoning_streak.saturating_add(1);
+            let streak = e.degraded_zero_reasoning_streak;
+            tracing::warn!(
+                account = %account_id,
+                streak,
+                effort_req = ?diag.effort_req,
+                effort_resp = ?diag.effort_resp,
+                "Codex 账号出现 0-reasoning 塌陷（第 {streak}/{ZERO_REASONING_THRESHOLD} 次）"
+            );
+            if streak >= ZERO_REASONING_THRESHOLD {
+                e.degraded_zero_reasoning_streak = 0;
+                tracing::error!(
+                    account = %account_id,
+                    "🚨 Codex 账号连续 {ZERO_REASONING_THRESHOLD} 轮 0-reasoning 塌陷，自动冷却 {}s",
+                    ZERO_REASONING_COOLDOWN.as_secs()
+                );
+                if !e.disabled {
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::DegradedCooldown);
+                    e.disabled_until = Some(now + ZERO_REASONING_COOLDOWN);
+                    e.paced_until = None;
+                }
+                return Some("zero_reasoning_collapse");
+            }
+        } else if diag.reasoning_output_tokens.is_some_and(|n| n > 0) {
+            e.degraded_zero_reasoning_streak = 0;
+        }
+
+        // 安全缓冲高频触发滑动窗口：仅纳入拿到真实终态观测的样本（`diag.observed_terminal == true`），
+        // 避免断连、取消、建流前失败稀释命中率。
+        // 注：官方 `codex-cli 0.178.0` / `gpt-6.3-astra` 在所有健康回复上都会返回 `safety_buffering=false`
+        // 且 `sb_engaged=0`，因此绝不能把 `safety_buffering == Some(false)` 当成异常观察名单误封号；
+        // 仅当上游实际发生安全缓冲扣留（`sb_engaged > 0`）且样本 >= 6、命中率 >= 70% 时自动冷却 20 分钟。
+        if diag.observed_terminal {
+            let hit = diag.sb_engaged > 0;
+            if e.codex_watchlist_window.len() >= WATCHLIST_WINDOW_CAP {
+                e.codex_watchlist_window.pop_front();
+            }
+            e.codex_watchlist_window.push_back(hit);
+            let total = e.codex_watchlist_window.len();
+            if total >= WATCHLIST_MIN_SAMPLES {
+                let hits = e.codex_watchlist_window.iter().filter(|&&h| h).count();
+                if hits * 10 >= total * 7 {
+                    e.codex_watchlist_window.clear();
+                    let until = now + WATCHLIST_COOLDOWN;
+                    if e.drain_until.is_none_or(|cur| cur < until) {
+                        e.drain_until = Some(until);
+                    }
+                    if !e.disabled {
+                        e.disabled = true;
+                        e.disabled_reason = Some(DisabledReason::DegradedCooldown);
+                        e.disabled_until = Some(until);
+                        e.paced_until = None;
+                    }
+                    tracing::error!(
+                        account = %account_id,
+                        hits,
+                        total,
+                        "🚨 Codex 账号安全缓冲实际触发（sb_engaged>0）命中率 {hits}/{total} >= 70%，自动冷却 {}s",
+                        WATCHLIST_COOLDOWN.as_secs()
+                    );
+                    return Some("watchlist_high_rate");
+                }
+            }
+        }
+
+        if diag.rerouted {
+            let until = now + REROUTED_DRAIN;
+            if e.drain_until.is_none_or(|cur| cur < until) {
+                e.drain_until = Some(until);
+            }
+            tracing::warn!(
+                account = %account_id,
+                effort_req = ?diag.effort_req,
+                effort_resp = ?diag.effort_resp,
+                "Codex 账号命中服务端模型改道 (rerouted=true)，进入 15m 软降权"
+            );
+            return Some("rerouted");
+        }
+        None
+    }
+
+    /// 只打一条「完整模型名 + 固定存活期」的标记。正式代码的各失败出口优先走
+    /// [`Self::note_model_unavailable`] / [`Self::note_model_unavailable_for_cred_gen`]。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_model_unavailable(&self, account_id: &str, model: &str) {
         let ttl = self.model_unavailable_ttl();
         put_mark(
@@ -4734,8 +8150,211 @@ impl AccountScheduler {
             ttl,
             account_id,
             MarkKey::Exact(model.to_string()),
-            ModelMark { at: Instant::now(), until: None },
+            ModelMark { at: Instant::now(), until: None, transient: false },
         );
+    }
+
+    /// 带根凭据世代校验的模型不可用标记：若 `expected_cred_gen != 0` 且当前账号根凭据世代已推进
+    /// （或账号已被移除），忽略旧世代迟到的 `ModelNotAvailable`，避免污染刚轮换/变更的新凭据。
+    pub fn mark_model_unavailable_for_cred_gen(
+        &self,
+        account_id: &str,
+        model: &str,
+        expected_cred_gen: u64,
+    ) {
+        if expected_cred_gen != 0 {
+            let entries = self.entries.lock();
+            let Some(e) = entries.get(account_id) else {
+                return;
+            };
+            if e.root_cred_gen != expected_cred_gen {
+                tracing::info!(
+                    account = %account_id,
+                    model = %model,
+                    expected_cred_gen,
+                    current_cred_gen = e.root_cred_gen,
+                    "忽略旧根凭据世代的模型不可用标记，避免污染刚轮换/变更的新凭据"
+                );
+                return;
+            }
+            // 锁序 entries → model_unavailable（与 sync_accounts_since / live_model_marks 一致）
+            let ttl = self.model_unavailable_ttl();
+            put_mark(
+                &mut self.model_unavailable.lock(),
+                ttl,
+                account_id,
+                MarkKey::Exact(model.to_string()),
+                ModelMark { at: Instant::now(), until: None, transient: false },
+            );
+            return;
+        }
+        self.mark_model_unavailable(account_id, model);
+    }
+
+    /// 带根凭据世代校验的 [`Self::note_model_unavailable`]：保留前缀/重置时刻语义并忽略旧世代迟到报错。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn note_model_unavailable_for_cred_gen(
+        &self,
+        account_id: &str,
+        model: &str,
+        err: &gw_core::error::UpstreamError,
+        expected_cred_gen: u64,
+    ) {
+        if err.kind != UpstreamErrorKind::ModelNotAvailable {
+            return;
+        }
+        if expected_cred_gen != 0 {
+            let entries = self.entries.lock();
+            let Some(e) = entries.get(account_id) else {
+                return;
+            };
+            if e.root_cred_gen != expected_cred_gen {
+                tracing::info!(
+                    account = %account_id,
+                    model = %model,
+                    expected_cred_gen,
+                    current_cred_gen = e.root_cred_gen,
+                    "忽略旧根凭据世代的模型不可用标记，避免污染刚轮换/变更的新凭据"
+                );
+                return;
+            }
+            // 锁序 entries → model_unavailable
+            self.note_model_unavailable(account_id, model, err);
+            return;
+        }
+        self.note_model_unavailable(account_id, model, err);
+    }
+
+    /// 记录一次协议守卫拦截(不禁用账号、不扣健康),并返回是否需要发送去重预警通知。
+    pub fn mark_guard_blocked(&self, account_id: &str, message: &str) -> GuardBlockEvent {
+        self.mark_guard_blocked_at(account_id, message, Instant::now(), unix_now())
+    }
+
+    fn mark_guard_blocked_at(
+        &self,
+        account_id: &str,
+        message: &str,
+        now_mono: Instant,
+        now_unix: i64,
+    ) -> GuardBlockEvent {
+        let (scope, code, field) = parse_guard_blocked_detail(message);
+        // 锁序：先单独查 entries 判断是否为通道级锁存（释放后再拿 guard_blocked / guard_notify_at）。
+        // google-plan 全通道守卫与 codex 通道级（scope=codex）锁存必须按通道键去重，避免 N 个账号各发一封轰炸告警；
+        // codex 账号级/模型级隔离仍按 account_id 保留独立去重。
+        let dedup_subject = {
+            let is_gp = account_id == GOOGLE_PLAN_PROVIDER
+                || self
+                    .entries
+                    .lock()
+                    .get(account_id)
+                    .is_some_and(|e| e.account.provider == GOOGLE_PLAN_PROVIDER);
+            if is_gp {
+                GOOGLE_PLAN_PROVIDER.to_string()
+            } else if scope == "codex" || account_id == "codex" {
+                "codex".to_string()
+            } else {
+                account_id.to_string()
+            }
+        };
+        let hit_count = {
+            let mut map = self.guard_blocked.lock();
+            match map.get_mut(account_id) {
+                Some(prev)
+                    if now_mono.saturating_duration_since(prev.last_seen_mono) < GUARD_BLOCKED_TTL
+                        && prev.scope == scope
+                        && prev.code == code
+                        && prev.field == field =>
+                {
+                    prev.hit_count = prev.hit_count.saturating_add(1);
+                    prev.last_seen_at = now_unix;
+                    prev.last_seen_mono = now_mono;
+                    prev.hit_count
+                }
+                _ => {
+                    map.insert(
+                        account_id.to_string(),
+                        GuardBlockEntry {
+                            scope: scope.clone(),
+                            code: code.clone(),
+                            field: field.clone(),
+                            first_seen_at: now_unix,
+                            last_seen_at: now_unix,
+                            last_seen_mono: now_mono,
+                            hit_count: 1,
+                        },
+                    );
+                    1
+                }
+            }
+        };
+        let should_notify = {
+            let mut notify_map = self.guard_notify_at.lock();
+            let key = (dedup_subject, code.clone(), field.clone());
+            let fire = match notify_map.get(&key) {
+                Some(last) => now_mono.saturating_duration_since(*last) >= GUARD_NOTIFY_COOLDOWN,
+                None => true,
+            };
+            if fire {
+                notify_map.insert(key, now_mono);
+                if notify_map.len() > 256 {
+                    let keep_window = GUARD_NOTIFY_COOLDOWN * 2;
+                    notify_map.retain(|_, t| now_mono.saturating_duration_since(*t) < keep_window);
+                }
+            }
+            fire
+        };
+        GuardBlockEvent {
+            scope,
+            code,
+            field,
+            hit_count,
+            should_notify,
+        }
+    }
+
+    /// 管理员人工解除通道级协议守卫后清理该通道的运行态守卫记录与告警去重窗口，
+    /// 确保若随后再次触发新守卫异常能够第一时间重新发送告警。
+    pub fn clear_guard_blocked_for(&self, subject: &str) {
+        let clear_all = subject == GOOGLE_PLAN_PROVIDER || subject == "codex";
+        self.guard_blocked.lock().retain(|k, _| {
+            if clear_all {
+                false
+            } else {
+                k != subject
+            }
+        });
+        self.guard_notify_at.lock().retain(|(subj, _, _), _| {
+            if clear_all {
+                false
+            } else {
+                subj != subject
+            }
+        });
+    }
+
+    /// 统计当前组内未禁用且未被协议守卫拦截的可用账号数 `(available_unblocked, total_enabled)`。
+    pub fn unblocked_available_counts(&self, view: Option<&GroupView>) -> (usize, usize) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        Self::heal_cooldowns(&mut entries, now, self.suspend_lifecycle_enabled);
+        let active_guards = self.live_guard_blocks(now);
+        let mut available = 0usize;
+        let mut total_enabled = 0usize;
+        for e in entries.values() {
+            if let Some(v) = view {
+                if !v.contains(&e.account.account_id) {
+                    continue;
+                }
+            }
+            if e.config_disabled {
+                continue;
+            }
+            total_enabled += 1;
+            if !e.disabled && !active_guards.contains_key(&e.account.account_id) {
+                available += 1;
+            }
+        }
+        (available, total_enabled)
     }
 
     /// 按上游报错登记 `(账号, 模型)` 不可用。报错不是 `ModelNotAvailable` 时什么都不做,
@@ -4756,9 +8375,14 @@ impl AccountScheduler {
         }
         let ttl = self.model_unavailable_ttl();
         let now = Instant::now();
+        let quota_left = quota_window_cooldown(err.quota_resets_at, unix_now());
+        // 额度重置时刻优先;没有时才看「目录暂缺」的短存活期(两者都没有 = 固定存活期)。
+        let transient = quota_left.is_none() && err.unavailable_ttl.is_some();
         let mark = ModelMark {
             at: now,
-            until: quota_window_cooldown(err.quota_resets_at, unix_now()).map(|left| now + left),
+            // 短存活期不超过固定存活期(热设置把固定存活期调得比它还短时,以热设置为准)。
+            until: quota_left.or(err.unavailable_ttl.map(|t| t.min(ttl))).map(|left| now + left),
+            transient,
         };
         let mut marks = self.model_unavailable.lock();
         let mut covered = false;
@@ -5087,6 +8711,52 @@ mod tests {
     }
 
     #[test]
+    fn catalog_miss_mark_is_short_and_never_shortens_a_formal_mark() {
+        use gw_core::error::UpstreamError;
+        let ttl = MODEL_UNAVAILABLE_TTL.as_secs();
+        let miss = || {
+            UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "unknown model: x (not in account catalog)")
+                .with_unavailable_ttl(Duration::from_secs(600))
+        };
+        let plain = || UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "INVALID_MODEL_ID");
+
+        // 目录暂缺:只停 10 分钟,面板标成 transient、不算额度标记。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "gemini-4-neon-high", &miss());
+        assert!(s.is_model_unavailable_at("a", "gemini-4-neon-high", after(590)));
+        assert!(!s.is_model_unavailable_at("a", "gemini-4-neon-high", after(610)), "10 分钟后重探");
+        let m = &s.status_snapshot()[0].model_unavailable[0];
+        assert!(m.transient && !m.quota && m.remaining_secs <= 600, "{m:?}");
+
+        // 已有 6 小时正式标记时,目录暂缺不能把它缩短。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "gemini-4-neon-high", &plain());
+        s.note_model_unavailable("a", "gemini-4-neon-high", &miss());
+        assert!(s.is_model_unavailable_at("a", "gemini-4-neon-high", after(ttl - 10)), "正式标记不被短标记顶掉");
+        assert!(!s.status_snapshot()[0].model_unavailable[0].transient);
+
+        // 没到期的短标记不被新的短标记续期(否则持续撞上会一直停着,永远不重探)。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "gemini-4-neon-high", &miss());
+        {
+            let mut marks = s.model_unavailable.lock();
+            for mark in marks.values_mut() {
+                mark.at -= Duration::from_secs(300);
+                mark.until = mark.until.map(|u| u - Duration::from_secs(300));
+            }
+        }
+        s.note_model_unavailable("a", "gemini-4-neon-high", &miss());
+        assert!(!s.is_model_unavailable_at("a", "gemini-4-neon-high", after(310)), "第二次短标记不续期");
+
+        // 先有短标记、再来正式结论:以正式标记为准。
+        let s = sched(vec![acct("a", 2, None)]);
+        s.note_model_unavailable("a", "gemini-4-neon-high", &miss());
+        s.note_model_unavailable("a", "gemini-4-neon-high", &plain());
+        assert!(s.is_model_unavailable_at("a", "gemini-4-neon-high", after(ttl - 10)), "正式标记顶掉短标记");
+        assert!(!s.status_snapshot()[0].model_unavailable[0].transient);
+    }
+
+    #[test]
     fn note_model_unavailable_ignores_other_error_kinds() {
         // 各失败出口无条件调用:不是 ModelNotAvailable 的报错(哪怕带着范围)不得留下任何标记。
         let s = sched(vec![acct("a", 2, None)]);
@@ -5151,7 +8821,7 @@ mod tests {
         let s = sched(vec![acct("a", 2, None)]);
         s.model_unavailable.lock().insert(
             ("a".to_string(), MarkKey::Prefix("claude-".to_string())),
-            ModelMark { at: Instant::now(), until: Some(Instant::now()) },
+            ModelMark { at: Instant::now(), until: Some(Instant::now()), transient: false },
         );
         s.note_model_unavailable("a", "claude-opus-5-5", &pool_quota_err(3600));
         assert!(s.is_model_unavailable_at("a", "claude-opus-5-5", after(1800)));
@@ -5228,7 +8898,7 @@ mod tests {
         // 旧标记已到期:新标记无条件生效,哪怕它没带时刻。
         s.model_unavailable.lock().insert(
             ("a".to_string(), MarkKey::Exact("m".to_string())),
-            ModelMark { at: Instant::now(), until: Some(Instant::now()) },
+            ModelMark { at: Instant::now(), until: Some(Instant::now()), transient: false },
         );
         assert_eq!(left(&s), None);
         s.mark_model_unavailable("a", "m");
@@ -5406,9 +9076,16 @@ mod tests {
 
     // ── codex 过载避让(overload steering)──
 
-    /// 开了避让的调度器(窗口取默认 300s)。
+    /// 开了避让的调度器(窗口取默认 300s；关闭默认 500ms 起步间隔以免干扰纯过载避让测试)。
     fn steering_sched(accounts: Vec<Arc<Account>>) -> AccountScheduler {
-        sched(accounts).with_overload_steering()
+        AccountScheduler::new(
+            accounts,
+            &SchedulerConfig {
+                codex_start_spacing_ms: 0,
+                ..SchedulerConfig::default()
+            },
+        )
+        .with_overload_steering()
     }
 
     /// 无会话挑号 N 次,统计各号被选中的次数(每次立刻放回许可)。
@@ -5431,6 +9108,18 @@ mod tests {
         // 新会话(带会话键)同样只落干净号
         let l = s.acquire(Some("new-session")).await.unwrap();
         assert_eq!(l.account_id(), "c");
+    }
+
+    /// 审查 S2 回归:过载避让作用于整个候选池(同 main),不限于最高优先层 ——
+    /// 高优先层的号还在过载窗口里时,新会话落到低一层的干净号上。
+    #[tokio::test]
+    async fn overload_steering_spans_the_whole_pool_not_just_top_tier() {
+        let s = steering_sched(vec![acct("hot-top", 2, Some(0)), acct("clean-low", 2, Some(100))]);
+        s.report_overload("hot-top");
+        let c = pick_counts(&s, 4).await;
+        assert_eq!(c.get("clean-low"), Some(&4), "过载中的顶层号不接新会话: {c:?}");
+        let l = s.acquire(Some("new-session")).await.unwrap();
+        assert_eq!(l.account_id(), "clean-low");
     }
 
     #[tokio::test]
@@ -5759,6 +9448,17 @@ mod tests {
         assert!(!s.lift_quota_window("b", Instant::now() + Duration::from_secs(1)));
         assert!(s.status_snapshot().iter().any(|x| x.account_id == "b" && x.disabled));
         assert!(!s.lift_quota_window("ghost", Instant::now()));
+
+        // google-plan 的本地配额只是 7 天授权倒计时，绝不能提前解除 429 月/日额度耗尽冷却。
+        let mut gp = (*acct("gp", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        let sg = sched(vec![Arc::new(gp)]);
+        sg.report_upstream_failure("gp", &week, 0);
+        assert!(
+            !sg.lift_quota_window("gp", Instant::now() + Duration::from_secs(1)),
+            "google-plan 的 QuotaWindow 不应被本地 7d 授权窗口提前解除"
+        );
+        assert!(sg.status_snapshot().iter().any(|x| x.account_id == "gp" && x.disabled));
     }
 
     /// 没给重置时刻(Kiro 月度积分)或远到不像窗口:仍是永久的 `quota_exhausted`,heal 不动它。
@@ -5784,6 +9484,159 @@ mod tests {
         assert_eq!(quota_window_cooldown(Some(now - 5), now), Some(QUOTA_WINDOW_MARGIN), "已过(时钟差)按余量短冷却");
         assert!(quota_window_cooldown(Some(now + 7 * 86_400), now).is_some(), "周窗口算");
         assert_eq!(quota_window_cooldown(Some(now + 9 * 86_400), now), None, "超过 8 天不算窗口");
+        assert!(
+            quota_window_cooldown_for("google-plan", Some(now + 20 * 86_400), now).is_some(),
+            "google-plan 月度 20 天窗口应被接受"
+        );
+        assert_eq!(
+            quota_window_cooldown_for("google-plan", Some(now + 33 * 86_400), now),
+            None,
+            "超过 32 天不算窗口"
+        );
+    }
+
+    #[test]
+    fn google_plan_rate_limited_uses_clamped_quota_retry_after() {
+        let mut gp = (*acct("gp", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        let mut gp_hi = (*acct("gp-hi", 2, Some(1))).clone();
+        gp_hi.provider = "google-plan".into();
+        let mut gp_lo = (*acct("gp-lo", 2, Some(1))).clone();
+        gp_lo.provider = "google-plan".into();
+        let kiro = acct("kiro-1", 2, Some(1));
+        let s = sched(vec![Arc::new(gp), Arc::new(gp_hi), Arc::new(gp_lo), kiro]);
+
+        let mut e18 = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "burst 18s");
+        e18.quota_retry_after = Some(Duration::from_secs(18));
+        s.report_upstream_failure("gp", &e18, 0);
+        s.report_upstream_failure("kiro-1", &e18, 0);
+
+        let mut e_hi = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "burst 900s");
+        e_hi.quota_retry_after = Some(Duration::from_secs(900));
+        s.report_upstream_failure("gp-hi", &e_hi, 0);
+
+        let mut e_lo = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "burst 0s");
+        e_lo.quota_retry_after = Some(Duration::from_secs(0));
+        s.report_upstream_failure("gp-lo", &e_lo, 0);
+
+        let snap = s.status_snapshot();
+        let gp_snap = snap.iter().find(|x| x.account_id == "gp").unwrap();
+        assert!(gp_snap.disabled && gp_snap.reason == "rate_limited");
+        assert!(
+            (17..=18).contains(&gp_snap.cooldown_remaining_secs),
+            "google-plan 18s burst 冷却应为 ~18s, 实际 {}s",
+            gp_snap.cooldown_remaining_secs
+        );
+        let hi_snap = snap.iter().find(|x| x.account_id == "gp-hi").unwrap();
+        assert!(
+            (299..=300).contains(&hi_snap.cooldown_remaining_secs),
+            "google-plan burst 冷却上限应钳位到 300s, 实际 {}s",
+            hi_snap.cooldown_remaining_secs
+        );
+        let lo_snap = snap.iter().find(|x| x.account_id == "gp-lo").unwrap();
+        assert!(
+            lo_snap.cooldown_remaining_secs <= 1,
+            "google-plan burst 冷却下限应钳位到 1s, 实际 {}s",
+            lo_snap.cooldown_remaining_secs
+        );
+        let kiro_snap = snap.iter().find(|x| x.account_id == "kiro-1").unwrap();
+        assert!(
+            kiro_snap.cooldown_remaining_secs > 18,
+            "非 google-plan 渠道应维持默认 rate_limit_cooldown, 实际 {}s",
+            kiro_snap.cooldown_remaining_secs
+        );
+    }
+
+    /// 审查 M4 回归:quota-window 落盘出错(此处把路径指向一个目录:读、写都会失败)只记日志,
+    /// 构造调度器不 panic、不返回错误,冷却照常在内存生效。
+    #[test]
+    fn quota_window_io_failures_never_break_scheduler() {
+        let dir = std::env::temp_dir().join(format!("qw-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gp = (*acct("gp-io", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        let s = AccountScheduler::new(vec![Arc::new(gp)], &Default::default())
+            .with_quota_window_state(dir.clone());
+        let err = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "q")
+            .with_quota_resets_at(unix_now() + 3_600);
+        s.report_upstream_failure("gp-io", &err, 0);
+        assert_eq!(s.status_snapshot()[0].reason, "quota_window");
+        assert!(dir.is_dir(), "写盘失败不得破坏原路径");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("json.next"));
+    }
+
+    /// 审查 M4 回归:没挂落盘路径的调度器(普通 AGY 等号池)完全不记 quota-window 快照;
+    /// 挂了路径时内容不变的重复登记不推进 dirty_rev(不重写文件)。
+    #[test]
+    fn quota_window_stage_is_noop_without_path_and_skips_unchanged_writes() {
+        let mut agy = (*acct("agy-1", 2, Some(1))).clone();
+        agy.provider = "agy".into();
+        let plain = AccountScheduler::new(vec![Arc::new(agy)], &Default::default());
+        let err = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "q")
+            .with_quota_resets_at(unix_now() + 3_600);
+        plain.report_upstream_failure("agy-1", &err, 0);
+        assert_eq!(plain.status_snapshot()[0].reason, "quota_window", "冷却本身照常生效");
+        {
+            let st = plain.quota_window.state.lock();
+            assert!(st.path.is_none() && st.resets.is_empty() && st.dirty_rev == 0);
+        }
+
+        let path = std::env::temp_dir().join(format!("qw-noop-{}.json", uuid::Uuid::new_v4()));
+        let mut gp = (*acct("gp-2", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        let s = AccountScheduler::new(vec![Arc::new(gp)], &Default::default())
+            .with_quota_window_state(path.clone());
+        let until = unix_now() + 3_600;
+        assert!(s.stage_quota_window("gp-2", Some(until), Some("fp".into())), "首次登记是变更");
+        let rev = s.quota_window.state.lock().dirty_rev;
+        assert!(!s.stage_quota_window("gp-2", Some(until), Some("fp".into())), "同值重复登记不是变更");
+        assert!(!s.stage_quota_window("other", None, None), "移除不存在的号不是变更");
+        assert_eq!(s.quota_window.state.lock().dirty_rev, rev, "无变更不得推进 dirty_rev");
+        assert!(s.stage_quota_window("gp-2", None, None), "清除是变更");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn google_plan_monthly_quota_window_persists_across_restart() {
+        let mut gp = (*acct("gp-month", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        let gp = Arc::new(gp);
+        let path = std::env::temp_dir().join(format!("gp-quota-window-{}.json", uuid::Uuid::new_v4()));
+        let make = || {
+            AccountScheduler::new(vec![gp.clone()], &Default::default())
+                .with_quota_window_state(path.clone())
+        };
+
+        let s1 = make();
+        let resets_at = unix_now() + 20 * 86_400;
+        let err = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "monthly quota")
+            .with_quota_resets_at(resets_at);
+        s1.report_upstream_failure("gp-month", &err, 0);
+        let snap1 = s1.status_snapshot();
+        assert!(snap1[0].disabled);
+        assert_eq!(snap1[0].reason, "quota_window");
+        assert!(
+            snap1[0].cooldown_remaining_secs >= 20 * 86_400 - 5,
+            "20 天月度窗口应进入 quota_window 冷却: {}s",
+            snap1[0].cooldown_remaining_secs
+        );
+
+        // 重启后重新水合：仍处于 quota_window 冷却。
+        let s2 = make();
+        let snap2 = s2.status_snapshot();
+        assert!(snap2[0].disabled);
+        assert_eq!(snap2[0].reason, "quota_window");
+        assert!(snap2[0].cooldown_remaining_secs >= 20 * 86_400 - 5);
+
+        // sync 更新 dpop_key/auth_issued_at 应报告 credentials_changed。
+        let mut updated = (*gp).clone();
+        updated.extra.insert("dpop_key".into(), serde_json::json!("new-dpop"));
+        updated.extra.insert("auth_issued_at".into(), serde_json::json!("2026-12-18T00:00:00Z"));
+        let out = s2.sync_accounts(vec![Arc::new(updated)]);
+        assert_eq!(out.credentials_changed, vec!["gp-month".to_string()]);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -6465,7 +10318,7 @@ mod tests {
 
     // ─────────────────── 低优先新号暖机(动态有效 RPM)───────────────────
     //
-    // 背景(2026-08-10 ha7477062):新账号上线即被鲸客流量瞬时灌满,几分钟封号。
+    // 背景(2026-08-10 ha7477062):补货新号上线即被鲸客流量瞬时灌满,几分钟封号。
     // 低优先号(rank >= 100)按号龄两期限速:0~2h RPM=2(适应期),2~24h RPM=6(爬坡期),
     // >24h 毕业。有效 RPM = min(extra.rpm_limit, 暖机上限),高优号完全豁免。
 
@@ -6678,7 +10531,7 @@ mod tests {
         assert_eq!(warmup_phase_cap(now - 5 * 3600, 100, &w, now, Some("CUR")), None, "策略到期毕业");
         // hours=0 = 该组显式关闭暖机(刚出生也不限)。
         assert_eq!(warmup_phase_cap(now, 100, &w, now, Some("OFF")), None);
-        // 未列出的组走全局两期,kiro 新账号保护不变。
+        // 未列出的组走全局两期,kiro 补货保护不变。
         assert_eq!(warmup_phase_cap(now, 100, &w, now, Some("G0")), Some((0, 2)));
         // 高优号即使组有策略也豁免(rank 闸在策略查找之前)。
         assert_eq!(warmup_phase_cap(now, 0, &w, now, Some("CUR")), None);
@@ -6747,7 +10600,7 @@ mod tests {
         {
             let mut entries = s.entries.lock();
             let e = entries.get_mut("only").unwrap();
-            e.rpm_hits.push_back((Instant::now() - Duration::from_millis(59_700), 0));
+            e.rpm.lock().hits.push_back((Instant::now() - Duration::from_millis(59_700), 0));
         }
         let t0 = std::time::Instant::now();
         let lease = s.acquire(Some("s")).await.unwrap();
@@ -6812,7 +10665,7 @@ mod tests {
         {
             let mut entries = s.entries.lock();
             let e = entries.get_mut("b").unwrap();
-            e.rpm_hits.push_back((Instant::now() - Duration::from_millis(59_600), 0));
+            e.rpm.lock().hits.push_back((Instant::now() - Duration::from_millis(59_600), 0));
         }
         let hog = s.acquire(Some("hog")).await.unwrap(); // 占住 A 的唯一 permit
         assert_eq!(hog.account_id(), "a");
@@ -6876,18 +10729,18 @@ mod tests {
         let h1 = e.rpm_note_selected(t0, Some(5)); // A 的选号预留
         let h2 = e.rpm_note_selected(t1, Some(5)); // B 的真实追加调用(后到,在尾部)
         e.rpm_refund_latest(h1); // A 的 lease 失败,退自己的预留
-        assert_eq!(e.rpm_hits.len(), 1, "只退 A 自己那条");
+        assert_eq!(e.rpm.lock().hits.len(), 1, "只退 A 自己那条");
         assert_eq!(
-            e.rpm_hits.front().unwrap().1,
+            e.rpm.lock().hits.front().unwrap().1,
             h2.unwrap(),
             "留下的必须是 B 的真实调用(旧 pop_back 会把它抹掉 → 少记 = 超频窗口)"
         );
         // 无句柄(预留时未记账)/ 重复退还同一一句柄:都 no-op。
         e.rpm_refund_latest(None);
         e.rpm_refund_latest(h1);
-        assert_eq!(e.rpm_hits.len(), 1, "无句柄/重复退不得误删");
+        assert_eq!(e.rpm.lock().hits.len(), 1, "无句柄/重复退不得误删");
         e.rpm_refund_latest(h2);
-        assert_eq!(e.rpm_hits.len(), 0, "按句柄能退掉 B 那条");
+        assert_eq!(e.rpm.lock().hits.len(), 0, "按句柄能退掉 B 那条");
     }
 
     /// 最坏情形:整个高优层都被封 1h(2026-08-09 生产上 12/12 就是这样)。
@@ -7443,7 +11296,7 @@ mod tests {
 
     /// 退役行水合不受配置停用守卫影响(二轮高#3):自动退役落库的形态本来就是
     /// `accounts.disabled=1` + retired 生命周期行,重启后必须恢复"已退役"原因——
-    /// 否则面板不再显示已退役。
+    /// 否则面板不再显示已退役、restock 无法判死回收。
     #[test]
     fn hydration_restores_retired_even_when_config_disabled() {
         let mut m = HashMap::new();
@@ -7498,7 +11351,7 @@ mod tests {
     }
 
     /// 排队号空响应**不下线**(与 429 同哲学:企业共享池的空响应多是跨租户拥挤,
-    /// 下线会误缩小健康账号池);非排队号维持阈值冷却。
+    /// 下线缩小健康池 → restock 把假冷却当缺口一直买号);非排队号维持阈值冷却。
     #[tokio::test]
     async fn queue_account_does_not_cool_down_on_empty_response() {
         let cfg = SchedulerConfig {
@@ -7801,7 +11654,8 @@ mod tests {
         const ALL: &[K] = &[
             K::TokenInvalid, K::RateLimited, K::TemporarilyBlocked, K::QuotaExhausted,
             K::Network, K::ServerError, K::Overloaded, K::BadRequest,
-            K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::SignatureInvalid, K::Other,
+            K::ModelNotAvailable, K::EmptyResponse, K::ContentFiltered, K::SignatureInvalid,
+            K::GuardBlocked, K::Other,
         ];
         for &kind in ALL {
             // 两个号:避免单号被禁时"全灭自愈"重置计数,掩盖真实惩罚行为。
@@ -8561,7 +12415,14 @@ mod tests {
     }
 
     fn hints(pin: &str, x: u64) -> PickHints<'_> {
-        PickHints { pin_key: Some(pin), input_tokens_est: x, ci_wait_deadline: None }
+        PickHints {
+            pin_key: Some(pin),
+            input_tokens_est: x,
+            ci_wait_deadline: None,
+            preferred_os: None,
+            tenant_key: None,
+            disable_whole_pool_heal: false,
+        }
     }
 
     /// 把耗时中位数估计压到约 1 秒(让「并发满要等多久」可预期)。
@@ -8965,6 +12826,9 @@ mod tests {
             pin_key: Some("t1"),
             input_tokens_est: 10_000,
             ci_wait_deadline: Some(Instant::now()),
+            preferred_os: None,
+            tenant_key: None,
+            disable_whole_pool_heal: false,
         };
         let r = s
             .acquire_with_hints(None, &h, |_| true, None, true, Some(Instant::now() + Duration::from_secs(3)))
@@ -9218,6 +13082,9 @@ mod tests {
                     pin_key: Some(&pin),
                     input_tokens_est: (i % 5) * 100_000,
                     ci_wait_deadline: Some(Instant::now() + Duration::from_millis(300)),
+                    preferred_os: None,
+                    tenant_key: None,
+                    disable_whole_pool_heal: false,
                 };
                 if let Ok(l) = s
                     .acquire_with_hints(None, &h, |_| true, None, true, Some(Instant::now() + Duration::from_secs(3)))
@@ -9293,7 +13160,12 @@ mod tests {
     async fn agy_thread_cap_queues_then_reports_busy_without_legacy_fallback() {
         let s = agy_sched(vec![acct("a", 4, None), acct("b", 4, None)], 2);
         agy_seed_threads(&s);
-        let h = PickHints { pin_key: Some("n1"), input_tokens_est: 10_000, ci_wait_deadline: Some(Instant::now() + Duration::from_millis(300)) };
+        let h = PickHints {
+            pin_key: Some("n1"),
+            input_tokens_est: 10_000,
+            ci_wait_deadline: Some(Instant::now() + Duration::from_millis(300)),
+            ..PickHints::default()
+        };
         let r = s.acquire_with_hints(Some("n1"), &h, |_| true, None, true, None).await;
         assert_eq!(r.err(), Some(AcquireError::ThreadCapFull));
         let q = s.queue_stats();
@@ -9436,5 +13308,2797 @@ mod tests {
         }
         assert!(matches!(ci_pick(&s, &hints("n1", 50_000), false), CiPick::Lease(_)), "Kiro 不认账号上限");
         assert_eq!(s.status_snapshot()[0].thread_cap, 0);
+    }
+
+    fn codex_acct(id: &str, concurrency: u32, created_at: i64) -> Arc<Account> {
+        Arc::new(Account {
+            account_id: id.into(),
+            provider: CODEX_PROVIDER.into(),
+            max_concurrency: concurrency,
+            disabled: false,
+            created_at,
+            extra: Default::default(),
+        })
+    }
+
+    #[test]
+    fn codex_account_is_no_longer_exempt_from_warmup_cap() {
+        let now = unix_now();
+        let cfg = SchedulerConfig {
+            warmup_enabled: true,
+            warmup_phase1_hours: 6,
+            warmup_phase1_rpm: 2,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![codex_acct("cx-new", 1, now - 60)], &cfg)
+            .with_overload_steering();
+        let snap = s.status_snapshot();
+        assert_eq!(snap[0].warmup_phase, Some(0), "新 Codex 号必须进入暖机适应期");
+        assert_eq!(snap[0].rpm_limit, Some(2));
+    }
+
+    #[test]
+    fn codex_unconfigured_concurrency_uses_codex_default() {
+        let cfg = SchedulerConfig {
+            codex_default_max_concurrency: 1,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![codex_acct("cx-0", 0, 0)], &cfg)
+            .with_overload_steering();
+        assert_eq!(s.status_snapshot()[0].available_permits, 1);
+    }
+
+    #[tokio::test]
+    async fn codex_enforces_max_active_threads_and_allows_existing_session() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 2,
+            codex_start_spacing_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![codex_acct("cx-1", 2, 0)], &cfg)
+            .with_overload_steering();
+        let l1 = s.acquire_in_group(Some("t1"), |_| true, None, false).await.unwrap();
+        drop(l1);
+        let l2 = s.acquire_in_group(Some("t2"), |_| true, None, false).await.unwrap();
+        drop(l2);
+        // 已有会话 t1 不受上限阻挡
+        let l1_again = s.acquire_in_group(Some("t1"), |_| true, None, false).await.unwrap();
+        drop(l1_again);
+        // 第 3 个新会话触发 CodexThreadCapFull（绝不混报 Gemini 文案，且计入 codex_thread_cap_rejects）
+        let err = match s.acquire_in_group(Some("t3"), |_| true, None, false).await {
+            Ok(_) => panic!("第 3 个新会话应触发 CodexThreadCapFull"),
+            Err(e) => e,
+        };
+        assert_eq!(err, AcquireError::CodexThreadCapFull);
+        assert_eq!(err.client_message(), "当前活跃会话数已达上限,请稍后重试");
+        assert!(!err.client_message().contains("Gemini"));
+        assert!(err.to_string().contains("codex_max_active_threads"));
+        assert_eq!(s.queue_stats().codex_thread_cap_rejects, 1);
+    }
+
+    #[tokio::test]
+    async fn codex_default_thread_cap_is_unlimited() {
+        let cfg = SchedulerConfig {
+            codex_start_spacing_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        assert_eq!(cfg.codex_max_active_threads, 0);
+        let s = AccountScheduler::new(vec![codex_acct("cx-default", 4, 0)], &cfg)
+            .with_overload_steering();
+        for i in 1..=5 {
+            let sid = format!("session-{i}");
+            let lease = s.acquire_in_group(Some(&sid), |_| true, None, false).await.unwrap();
+            drop(lease);
+        }
+        let snap = s.status_snapshot();
+        assert_eq!(snap[0].thread_cap, 0);
+        assert_eq!(snap[0].active_threads, 5);
+        assert_eq!(s.queue_stats().codex_thread_cap_rejects, 0);
+    }
+
+    #[tokio::test]
+    async fn codex_failed_lease_does_not_leak_active_thread_slot_or_bypass_spacing() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 1,
+            codex_start_spacing_ms: 0,
+            codex_default_affinity_hold_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![codex_acct("cx-busy", 1, 0)], &cfg)
+            .with_overload_steering();
+        // 先直接占满信号量（不登记任何会话）
+        let held = s.try_lease("cx-busy").unwrap();
+        // 尝试用新会话 t-fail 领租约：因为并发满必须失败，且绝不能把 t-fail 泄漏进 codex_threads
+        let attempt = s.try_lease_selected("cx-busy", Some("t-fail"));
+        assert!(matches!(attempt, LeaseAttempt::Busy));
+        assert_eq!(
+            s.status_snapshot()[0].active_threads,
+            0,
+            "失败的 try_lease 绝不能占用 codex_threads 槽位"
+        );
+        drop(held);
+
+        // 打开 start_spacing_ms 后，连续第二次 try_lease_selected 必须在同一临界区被 SpacingWait 拦下
+        // （使用独立调度器与干净账号，避免上半段 `held` 刚刚记录的 last_start_at 提前拦下 `first`）。
+        let s_spacing = AccountScheduler::new(
+            vec![codex_acct("cx-spacing", 1, 0)],
+            &SchedulerConfig {
+                codex_max_active_threads: 3,
+                codex_start_spacing_ms: 5000,
+                codex_default_affinity_hold_ms: 0,
+                ..SchedulerConfig::default()
+            },
+        )
+        .with_overload_steering();
+        let first = s_spacing.try_lease_selected("cx-spacing", Some("t-ok"));
+        assert!(matches!(first, LeaseAttempt::Acquired(_)));
+        drop(first);
+        let second = s_spacing.try_lease_selected("cx-spacing", Some("t-ok-2"));
+        assert!(
+            matches!(second, LeaseAttempt::SpacingWait(_)),
+            "同一临界区必须拦截并发/紧邻击穿 start_spacing"
+        );
+        assert_eq!(
+            s_spacing.status_snapshot()[0].active_threads,
+            1,
+            "被 SpacingWait 拦下的新会话同样不能占用 codex_threads"
+        );
+    }
+
+    #[test]
+    fn codex_diagnostics_auto_cools_on_user_risk_and_consecutive_zero_reasoning() {
+        let s = AccountScheduler::new(
+            vec![codex_acct("cx-risk", 1, 0), codex_acct("cx-zero", 1, 0)],
+            &SchedulerConfig::default(),
+        )
+        .with_overload_steering();
+
+        let risk = gw_core::NativeDiagnostics {
+            is_user_risk: true,
+            sb_reasons: Some("user_risk".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.report_codex_diagnostics("cx-risk", &risk), Some("user_risk"));
+        let snap = s.status_snapshot();
+        let risk_row = snap.iter().find(|r| r.account_id == "cx-risk").unwrap();
+        assert!(risk_row.disabled);
+        assert_eq!(risk_row.reason, "degraded_cooldown");
+
+        let missing = gw_core::NativeDiagnostics {
+            reasoning_output_tokens: None,
+            is_zero_reasoning_collapse: true,
+            effort_req: Some("medium".into()),
+            ..Default::default()
+        };
+        // 缺失 reasoning_tokens（None）绝不能误触发 15m 冷却
+        for _ in 0..5 {
+            assert_eq!(s.report_codex_diagnostics("cx-zero", &missing), None);
+        }
+
+        let zero = gw_core::NativeDiagnostics {
+            reasoning_output_tokens: Some(0),
+            is_zero_reasoning_collapse: true,
+            effort_req: Some("medium".into()),
+            ..Default::default()
+        };
+        let healthy = gw_core::NativeDiagnostics {
+            reasoning_output_tokens: Some(120),
+            ..Default::default()
+        };
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        // 中间插入一次正常思考会清零连续塌陷计数
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &healthy), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(s.report_codex_diagnostics("cx-zero", &zero), None);
+        assert_eq!(
+            s.report_codex_diagnostics("cx-zero", &zero),
+            Some("zero_reasoning_collapse")
+        );
+        let snap = s.status_snapshot();
+        let zero_row = snap.iter().find(|r| r.account_id == "cx-zero").unwrap();
+        assert!(zero_row.disabled);
+        assert_eq!(zero_row.reason, "degraded_cooldown");
+    }
+
+    #[test]
+    fn codex_watchlist_high_rate_triggers_cooldown_while_low_rate_passes() {
+        let s = AccountScheduler::new(
+            vec![
+                codex_acct("cx-high", 1, 0),
+                codex_acct("cx-low", 1, 0),
+                codex_acct("cx-reroute", 1, 0),
+                codex_acct("cx-unobserved", 1, 0),
+                codex_acct("cx-normal-sb-false", 1, 0),
+            ],
+            &SchedulerConfig::default(),
+        );
+        let hit = gw_core::NativeDiagnostics {
+            safety_buffering: Some(true),
+            sb_engaged: 1,
+            observed_terminal: true,
+            ..Default::default()
+        };
+        let clean = gw_core::NativeDiagnostics {
+            safety_buffering: Some(false),
+            sb_engaged: 0,
+            observed_terminal: true,
+            ..Default::default()
+        };
+        let unobserved_fail = gw_core::NativeDiagnostics {
+            safety_buffering: None,
+            sb_engaged: 0,
+            observed_terminal: false,
+            ..Default::default()
+        };
+
+        // 0.178.0 / gpt-6.3-astra 健康回复 100% 带 safety_buffering=false & sb_engaged=0，连续 10 轮绝不误封
+        for _ in 0..10 {
+            assert_eq!(s.report_codex_diagnostics("cx-normal-sb-false", &clean), None);
+        }
+        assert!(
+            !s.status_snapshot()
+                .iter()
+                .find(|r| r.account_id == "cx-normal-sb-false")
+                .unwrap()
+                .disabled
+        );
+
+        // 5/6 (83%) 实际触发安全缓冲（sb_engaged > 0）→ 在第 6 样本触发 watchlist_high_rate 冷却
+        for _ in 0..4 {
+            assert_eq!(s.report_codex_diagnostics("cx-high", &hit), None);
+        }
+        assert_eq!(s.report_codex_diagnostics("cx-high", &clean), None);
+        assert_eq!(
+            s.report_codex_diagnostics("cx-high", &hit),
+            Some("watchlist_high_rate")
+        );
+        let snap = s.status_snapshot();
+        let high_row = snap.iter().find(|r| r.account_id == "cx-high").unwrap();
+        assert!(high_row.disabled);
+        assert_eq!(high_row.reason, "degraded_cooldown");
+
+        // 回归(R4 P2 #9): 4 次真实命中 + 多次无观测失败（observed_terminal=false）绝不能稀释滑窗；
+        // 随后再补 2 次真实命中（累计 6/6）仍必须触发 watchlist_high_rate。
+        for _ in 0..4 {
+            assert_eq!(s.report_codex_diagnostics("cx-unobserved", &hit), None);
+        }
+        for _ in 0..5 {
+            assert_eq!(
+                s.report_codex_diagnostics("cx-unobserved", &unobserved_fail),
+                None
+            );
+        }
+        assert_eq!(s.report_codex_diagnostics("cx-unobserved", &hit), None);
+        assert_eq!(
+            s.report_codex_diagnostics("cx-unobserved", &hit),
+            Some("watchlist_high_rate")
+        );
+
+        // 1/6 (17%) 不触发
+        assert_eq!(s.report_codex_diagnostics("cx-low", &hit), None);
+        for _ in 0..5 {
+            assert_eq!(s.report_codex_diagnostics("cx-low", &clean), None);
+        }
+        let snap = s.status_snapshot();
+        let low_row = snap.iter().find(|r| r.account_id == "cx-low").unwrap();
+        assert!(!low_row.disabled);
+
+        // rerouted 返回 Some("rerouted") 并进入软降权
+        let rerouted = gw_core::NativeDiagnostics {
+            rerouted: true,
+            observed_terminal: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.report_codex_diagnostics("cx-reroute", &rerouted),
+            Some("rerouted")
+        );
+    }
+
+    fn codex_os_account(id: &str, os_type: &str, max_concurrency: u32) -> Arc<Account> {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "codex_os_type".to_owned(),
+            serde_json::Value::String(os_type.to_owned()),
+        );
+        Arc::new(Account {
+            account_id: id.to_owned(),
+            provider: CODEX_PROVIDER.to_owned(),
+            max_concurrency,
+            disabled: false,
+            created_at: 0,
+            extra,
+        })
+    }
+
+    #[tokio::test]
+    async fn codex_soft_os_affinity_prefers_matching_os_and_falls_back_without_wasting_idle_accounts() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 0,
+            codex_start_spacing_ms: 0,
+            codex_default_affinity_hold_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(
+            vec![
+                codex_os_account("linux-1", "Ubuntu", 1),
+                codex_os_account("mac-1", "Mac OS", 1),
+                codex_os_account("win-1", "Windows", 1),
+            ],
+            &cfg,
+        )
+        .with_overload_steering();
+
+        // 1) Windows Desktop 优先选 Windows 号
+        let win_hints = PickHints {
+            preferred_os: Some(PreferredOs::Windows),
+            ..PickHints::default()
+        };
+        let l_win = s
+            .acquire_with_hints(Some("th-win-1"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_win.account_id(), "win-1");
+
+        // 2) Windows 号正忙时，新的 Windows Desktop 请求立即软回退到空闲 macOS 号（不浪费空闲号）
+        let l_win_fb_mac = s
+            .acquire_with_hints(Some("th-win-2"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_win_fb_mac.account_id(), "mac-1");
+
+        // 3) Windows 与 macOS 都忙时，再软回退到空闲存量 Linux 号
+        let l_win_fb_linux = s
+            .acquire_with_hints(Some("th-win-3"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_win_fb_linux.account_id(), "linux-1");
+
+        drop(l_win);
+        drop(l_win_fb_mac);
+        drop(l_win_fb_linux);
+
+        // 4) macOS Desktop 优先选 macOS 号；macOS 忙时回退 Windows
+        let mac_hints = PickHints {
+            preferred_os: Some(PreferredOs::MacOs),
+            ..PickHints::default()
+        };
+        let l_mac = s
+            .acquire_with_hints(Some("th-mac-1"), &mac_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_mac.account_id(), "mac-1");
+        let l_mac_fb_win = s
+            .acquire_with_hints(Some("th-mac-2"), &mac_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_mac_fb_win.account_id(), "win-1");
+
+        // 5) 已有会话 th-win-2 钉在 mac-1 上：即使释放 win-1 后，再次续传仍保持粘着原号不跳号
+        drop(l_mac);
+        drop(l_mac_fb_win);
+        let l_pinned = s
+            .acquire_with_hints(Some("th-win-2"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_pinned.account_id(), "mac-1");
+        drop(l_pinned);
+
+        // 5b) 未识别具体 OS 的 Desktop 请求（DesktopAny）优先桌面 OS（macOS/Windows），两者皆忙时回退 Linux
+        let any_desktop_hints = PickHints {
+            preferred_os: Some(PreferredOs::DesktopAny),
+            ..PickHints::default()
+        };
+        let l_any_1 = s
+            .acquire_with_hints(Some("th-any-1"), &any_desktop_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert!(matches!(l_any_1.account_id(), "win-1" | "mac-1"));
+        let l_any_2 = s
+            .acquire_with_hints(Some("th-any-2"), &any_desktop_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert!(matches!(l_any_2.account_id(), "win-1" | "mac-1"));
+        assert_ne!(l_any_1.account_id(), l_any_2.account_id());
+        let l_any_3 = s
+            .acquire_with_hints(Some("th-any-3"), &any_desktop_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l_any_3.account_id(), "linux-1");
+        drop(l_any_1);
+        drop(l_any_2);
+        drop(l_any_3);
+
+        // 6) CLI / OpenCode (preferred_os = None) 自由轮转全部账号（含存量 Linux 号）
+        let cli_hints = PickHints::default();
+        let mut seen = HashSet::new();
+        for i in 0..3 {
+            let lease = s
+                .acquire_with_hints(
+                    Some(&format!("th-cli-{i}")),
+                    &cli_hints,
+                    |_| true,
+                    None,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            seen.insert(lease.account_id().to_owned());
+        }
+        assert!(seen.contains("linux-1"), "CLI/OpenCode 应自由使用存量 Linux 号: {seen:?}");
+        assert!(seen.contains("mac-1"), "CLI/OpenCode 应自由使用 macOS 号: {seen:?}");
+        assert!(seen.contains("win-1"), "CLI/OpenCode 应自由使用 Windows 号: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn codex_soft_os_affinity_respects_group_priority_tiers() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 0,
+            codex_start_spacing_ms: 0,
+            codex_default_affinity_hold_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(
+            vec![
+                codex_os_account("win-0", "Windows", 1),
+                codex_os_account("mac-0", "Mac OS", 1),
+                codex_os_account("win-1", "Windows", 1),
+            ],
+            &cfg,
+        )
+        .with_overload_steering();
+        // Tier 0（主力）= win-0, mac-0；Tier 1（兜底）= win-1
+        let v = view(&[("win-0", 0), ("mac-0", 0), ("win-1", 10)]);
+        let win_hints = PickHints {
+            preferred_os: Some(PreferredOs::Windows),
+            ..PickHints::default()
+        };
+
+        // 1) Tier 0 有空闲 Windows 号 → 选中 win-0
+        let l1 = s
+            .acquire_with_hints(Some("th-tier-1"), &win_hints, |_| true, Some(&v), false, None)
+            .await
+            .unwrap();
+        assert_eq!(l1.account_id(), "win-0");
+
+        // 2) Tier 0 win-0 忙但 mac-0 空闲：绝不得为凑 Windows 跳过 Tier 0 落入 Tier 1 win-1
+        let l2 = s
+            .acquire_with_hints(Some("th-tier-2"), &win_hints, |_| true, Some(&v), false, None)
+            .await
+            .unwrap();
+        assert_eq!(l2.account_id(), "mac-0");
+
+        // 3) Tier 0 全忙后才降层使用 Tier 1 win-1
+        let l3 = s
+            .acquire_with_hints(Some("th-tier-3"), &win_hints, |_| true, Some(&v), false, None)
+            .await
+            .unwrap();
+        assert_eq!(l3.account_id(), "win-1");
+    }
+
+    /// 审查 S3 回归:非 3P 号被并发请求的 429 打进运行态冷却后,同一枚租约上「刷新后续发」
+    /// 仍有效、追加调用仍放行(同 main);3P 号的运行态停用照旧中止续发。
+    /// 已移除 / 配置停用 / 根凭据轮换对两类号都中止。
+    #[test]
+    fn runtime_cooldown_does_not_abort_same_lease_continuation_for_non_3p() {
+        let kiro = acct("k1", 2, Some(1));
+        let mut gp = (*acct("g1", 2, Some(1))).clone();
+        gp.provider = "google-plan".into();
+        gp.extra.insert("google_plan_enabled".into(), serde_json::json!(true));
+        let sched = AccountScheduler::new(vec![kiro.clone(), Arc::new(gp)], &SchedulerConfig::default());
+        let gk = sched.credential_gen("k1").unwrap();
+        let gg = sched.credential_gen("g1").unwrap();
+        sched.report_failure("k1", UpstreamErrorKind::RateLimited);
+        sched.report_failure("g1", UpstreamErrorKind::RateLimited);
+        assert!(sched.is_disabled("k1") && sched.is_disabled("g1"), "两号都进入运行态冷却");
+        assert!(sched.is_lease_still_valid("k1", gk), "非 3P:并发 429 冷却不得令同租约续发失效");
+        assert!(sched.note_upstream_call("k1", None), "非 3P:续发的追加调用照常放行");
+        assert!(!sched.is_lease_still_valid("g1", gg), "3P:运行态停用照旧中止续发");
+        assert!(!sched.note_upstream_call("g1", None));
+        // 根凭据轮换(外部 sync 换 RT)对非 3P 同样中止。
+        let mut rotated = (*kiro).clone();
+        rotated.extra.insert("refresh_token".into(), serde_json::json!("rt-external"));
+        sched.sync_accounts(vec![Arc::new(rotated)]);
+        assert_ne!(sched.credential_gen("k1"), Some(gk), "外部换 RT 推进根凭据世代");
+        assert!(!sched.is_lease_still_valid("k1", gk), "根凭据轮换后旧租约失效");
+        // 移除后一律失效。
+        sched.sync_accounts(vec![]);
+        assert!(!sched.is_lease_still_valid("k1", gk));
+        assert!(!sched.note_upstream_call("k1", None));
+    }
+
+    #[test]
+    fn is_lease_still_valid_and_note_upstream_call_reject_missing_disabled_and_rotated() {
+        let a = Arc::new(Account {
+            account_id: "acct-v".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("rt-1")),
+                ("access_token".into(), serde_json::json!("at-1")),
+            ]),
+        });
+        let sched = AccountScheduler::new(vec![a.clone()], &SchedulerConfig::default());
+        let g1 = sched.credential_gen("acct-v").unwrap();
+        let at1 = sched.at_gen("acct-v").unwrap();
+        assert!(sched.is_lease_still_valid("acct-v", g1));
+        assert!(sched.note_upstream_call("acct-v", None));
+
+        // H3：纯 AT 刷新只推进 at_gen，不推进 root_cred_gen，健康在途租约继续有效
+        sched.queue_extra_for_credentials(
+            &a,
+            BTreeMap::from([("access_token".into(), serde_json::json!("at-2"))]),
+        );
+        let g_after_at = sched.credential_gen("acct-v").unwrap();
+        let at2 = sched.at_gen("acct-v").unwrap();
+        assert_eq!(g_after_at, g1, "纯 AT 刷新不得推进 root_cred_gen");
+        assert_ne!(at2, at1, "纯 AT 刷新必须推进 at_gen");
+        assert!(sched.is_lease_still_valid("acct-v", g1), "纯 AT 刷新不得令在途租约失效");
+
+        // 本进程自身刷新轮换 RT（queue_extra_for_credentials）属于同一账号延续：
+        // 只推进 at_gen，不推进 root_cred_gen，健康在途租约继续有效（不会中止当前请求/403 重试）
+        let cur_before_rot = sched.account("acct-v").unwrap();
+        sched.queue_extra_for_credentials(
+            &cur_before_rot,
+            BTreeMap::from([("refresh_token".into(), serde_json::json!("rt-2"))]),
+        );
+        let g_after_self_rot = sched.credential_gen("acct-v").unwrap();
+        let at3 = sched.at_gen("acct-v").unwrap();
+        assert_eq!(g_after_self_rot, g1, "自身刷新轮换 RT 不得推进 root_cred_gen");
+        assert_ne!(at3, at2, "自身刷新轮换 RT 必须推进 at_gen");
+        assert!(sched.is_lease_still_valid("acct-v", g1), "自身刷新轮换 RT 不得令在途租约失效");
+        // 模拟自身刷新完成落库并确认（清空 pending_extra），随后外部 sync_accounts 换入新根凭据
+        let pending_self = sched.pending_extra("acct-v");
+        let persisted_self = sched.account("acct-v").unwrap();
+        assert!(!sched.acknowledge_extra("acct-v", &pending_self, &persisted_self.extra));
+
+        // 外部来源（sync_accounts）更换根凭据推进 root_cred_gen -> 旧 gen 失效
+        let mut ext_rot = (*sched.account("acct-v").unwrap()).clone();
+        ext_rot.extra.insert("refresh_token".into(), serde_json::json!("rt-external"));
+        sched.sync_accounts(vec![Arc::new(ext_rot)]);
+        let g2 = sched.credential_gen("acct-v").unwrap();
+        assert_ne!(g2, g1);
+        assert!(!sched.is_lease_still_valid("acct-v", g1));
+        assert!(sched.is_lease_still_valid("acct-v", g2));
+
+        // 非凭据字段不推进 credential_gen
+        let cur = sched.account("acct-v").unwrap();
+        sched.queue_extra(
+            &cur,
+            BTreeMap::from([("subscription_title".into(), serde_json::json!("ULTRA"))]),
+        );
+        assert_eq!(sched.credential_gen("acct-v"), Some(g2));
+
+        // 停用账号后 is_lease_still_valid 与 note_upstream_call 均返回 false
+        sched.report_failure("acct-v", UpstreamErrorKind::TokenInvalid);
+        assert!(!sched.is_lease_still_valid("acct-v", g2));
+        assert!(!sched.note_upstream_call("acct-v", None));
+
+        // 移除账号后均返回 false
+        sched.sync_accounts(vec![]);
+        assert!(!sched.is_lease_still_valid("acct-v", g2));
+        assert!(!sched.note_upstream_call("acct-v", None));
+    }
+
+    #[test]
+    fn sync_accounts_clears_invalid_refresh_token_when_credentials_rotate() {
+        let a = Arc::new(Account {
+            account_id: "acct-m03".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("rt-1")),
+                ("dpop_key".into(), serde_json::json!("dk-1")),
+            ]),
+        });
+        let sched = AccountScheduler::new(vec![a.clone()], &SchedulerConfig::default());
+        sched.report_failure("acct-m03", UpstreamErrorKind::TokenInvalid);
+        assert!(sched.is_disabled("acct-m03"));
+
+        // 凭据未变化时 sync 不误解除 InvalidRefreshToken
+        sched.sync_accounts(vec![a.clone()]);
+        assert!(sched.is_disabled("acct-m03"));
+
+        // 凭据轮换后 sync 自动清除 InvalidRefreshToken
+        let mut rotated = (*a).clone();
+        rotated
+            .extra
+            .insert("refresh_token".into(), serde_json::json!("rt-2"));
+        rotated
+            .extra
+            .insert("dpop_key".into(), serde_json::json!("dk-2"));
+        sched.sync_accounts(vec![Arc::new(rotated)]);
+        assert!(!sched.is_disabled("acct-m03"));
+    }
+
+    #[test]
+    fn google_plan_is_exempt_from_warmup_cap() {
+        let now = unix_now();
+        let mut cfg = SchedulerConfig::default();
+        cfg.warmup_enabled = true;
+        cfg.warmup_phase1_hours = 24;
+        cfg.warmup_phase1_rpm = 2;
+
+        let gp = Arc::new(Account {
+            account_id: "gp-new".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: now,
+            extra: BTreeMap::from([("priority".into(), serde_json::json!(100))]),
+        });
+        let kiro = Arc::new(Account {
+            account_id: "kiro-new".into(),
+            provider: "kiro".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: now,
+            extra: BTreeMap::from([("priority".into(), serde_json::json!(100))]),
+        });
+        let sched = AccountScheduler::new(vec![gp, kiro], &cfg);
+        // 默认 google_plan.warmup_enabled = false，3P 新号默认不进 Kiro 暖机，kiro 对照组仍正常暖机
+        let snaps_off = sched.status_snapshot();
+        let gp_snap_off = snaps_off.iter().find(|s| s.account_id == "gp-new").unwrap();
+        let kiro_snap = snaps_off.iter().find(|s| s.account_id == "kiro-new").unwrap();
+        assert_eq!(gp_snap_off.warmup_phase, None, "默认 warmup_enabled=false 时 google-plan 豁免暖机");
+        assert_eq!(gp_snap_off.rpm_limit, None);
+        assert_eq!(kiro_snap.warmup_phase, Some(0), "kiro 对照组仍正常暖机");
+        assert_eq!(kiro_snap.rpm_limit, Some(2));
+
+        // 显式开启 google_plan.warmup_enabled 后，google-plan 新号进入暖机
+        let mut gp_on = gw_core::config::GooglePlanSchedulerConfig::default();
+        gp_on.warmup_enabled = true;
+        sched.update_google_plan_config(&gp_on);
+        let snaps_on = sched.status_snapshot();
+        let gp_snap_on = snaps_on.iter().find(|s| s.account_id == "gp-new").unwrap();
+        assert_eq!(gp_snap_on.warmup_phase, Some(0), "warmup_enabled=true 时 google-plan 新号须参与暖机");
+        assert_eq!(gp_snap_on.rpm_limit, Some(2));
+    }
+
+    #[test]
+    fn with_quota_window_state_quarantines_corrupt_json_and_starts_clean() {
+        let path = std::env::temp_dir().join(format!(
+            "corrupt-quota-window-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"{corrupt json").unwrap();
+        let gp = Arc::new(Account {
+            account_id: "gp-corrupt".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        });
+        let sched = AccountScheduler::new(vec![gp], &SchedulerConfig::default())
+            // 损坏的 quota-window 文件不得阻断启动(构造本身已不可失败)。
+            .with_quota_window_state(path.clone());
+        assert!(!sched.is_disabled("gp-corrupt"));
+        assert!(!path.exists(), "原损坏文件应已被移走");
+        let mut corrupt_os = path.as_os_str().to_os_string();
+        corrupt_os.push(".corrupt");
+        let corrupt_path = std::path::PathBuf::from(corrupt_os);
+        assert!(corrupt_path.exists(), "损坏文件应被隔离为 .corrupt");
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{corrupt json");
+        let _ = std::fs::remove_file(&corrupt_path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_accounts_root_credential_change_clears_all_runtime_disables_and_saved_quota() {
+        let path = std::env::temp_dir().join(format!(
+            "root-cred-clear-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let make_acc = |id: &str, rt: &str, dpop: &str, sub: &str| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("dpop_key".into(), serde_json::json!(dpop)),
+                    ("sub".into(), serde_json::json!(sub)),
+                ]),
+            })
+        };
+        let a_qw = make_acc("a-qw", "rt-1", "dk-1", "s-1");
+        let a_qe = make_acc("a-qe", "rt-1", "dk-1", "s-2");
+        let a_rl = make_acc("a-rl", "rt-1", "dk-1", "s-3");
+        let a_tmf = make_acc("a-tmf", "rt-1", "dk-1", "s-4");
+        let a_irt = make_acc("a-irt", "rt-1", "dk-1", "s-5");
+        let mut cfg = SchedulerConfig::default();
+        cfg.max_failures = 1;
+        let sched = AccountScheduler::new(
+            vec![a_qw.clone(), a_qe.clone(), a_rl.clone(), a_tmf.clone(), a_irt.clone()],
+            &cfg,
+        )
+        .with_quota_window_state(path.clone());
+
+        let err_qw = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "qw")
+            .with_quota_resets_at(unix_now() + 86_400);
+        sched.report_upstream_failure("a-qw", &err_qw, 0);
+        sched.mark_model_unavailable("a-qw", "gemini-4-neon");
+        sched.mark_guard_blocked("a-qw", "guard_blocked: scope=lane code=test field=hdr");
+        sched.report_failure("a-qe", UpstreamErrorKind::QuotaExhausted);
+        sched.report_failure("a-rl", UpstreamErrorKind::RateLimited);
+        sched.report_failure("a-tmf", UpstreamErrorKind::ServerError);
+        sched.report_failure("a-irt", UpstreamErrorKind::TokenInvalid);
+
+        for id in ["a-qw", "a-qe", "a-rl", "a-tmf", "a-irt"] {
+            assert!(sched.is_disabled(id), "{id} 应处于运行时禁用态");
+        }
+        assert!(path.exists(), "a-qw 应已持久化 quota-window");
+
+        // 仅改 access_token 不应清除 QuotaWindow
+        let mut at_only = (*a_qw).clone();
+        at_only.extra.insert("access_token".into(), serde_json::json!("at-new"));
+        sched.sync_accounts(vec![
+            Arc::new(at_only),
+            a_qe.clone(),
+            a_rl.clone(),
+            a_tmf.clone(),
+            a_irt.clone(),
+        ]);
+        assert!(sched.is_disabled("a-qw"), "仅改 access_token 不得误清 QuotaWindow");
+
+        // 根身份凭据变更（refresh_token / dpop_key / refresh_key / sub）后清除所有运行时禁用与持久配额窗
+        let mut b_qw = (*a_qw).clone();
+        b_qw.extra.insert("refresh_token".into(), serde_json::json!("rt-2"));
+        let mut b_qe = (*a_qe).clone();
+        b_qe.extra.insert("dpop_key".into(), serde_json::json!("dk-2"));
+        let mut b_rl = (*a_rl).clone();
+        b_rl.extra.insert("sub".into(), serde_json::json!("s-3-new"));
+        let mut b_tmf = (*a_tmf).clone();
+        b_tmf.extra.insert("refresh_key".into(), serde_json::json!("rk-2"));
+        let mut b_irt = (*a_irt).clone();
+        b_irt.extra.insert("refresh_token".into(), serde_json::json!("rt-2"));
+
+        let out = sched.sync_accounts(vec![
+            Arc::new(b_qw),
+            Arc::new(b_qe),
+            Arc::new(b_rl),
+            Arc::new(b_tmf),
+            Arc::new(b_irt),
+        ]);
+        assert_eq!(out.credentials_changed.len(), 5);
+        for id in ["a-qw", "a-qe", "a-rl", "a-tmf", "a-irt"] {
+            assert!(!sched.is_disabled(id), "{id} 根凭据变更后应清除运行时禁用");
+        }
+        assert!(!sched.is_model_unavailable("a-qw", "gemini-4-neon"));
+        assert!(
+            sched
+                .status_snapshot()
+                .iter()
+                .find(|s| s.account_id == "a-qw")
+                .unwrap()
+                .guard_blocked
+                .is_none()
+        );
+        // 持久化文件也已清除 a-qw 的 quota_window
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(persisted.get("a-qw").is_none(), "save_quota_window(None) 应清除持久化记录");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_accounts_does_not_auto_clear_non_3p_or_suspended_accounts_and_proxy_edit_keeps_non_3p_gen() {
+        let make = |id: &str, provider: &str, rt: &str, proxy: &str| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: provider.into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("proxy".into(), serde_json::json!(proxy)),
+                ]),
+            })
+        };
+        let kiro_acc = make("kiro-1", "kiro", "rt-old", "http://p1:8080");
+        let agy_acc = make("agy-1", "agy", "rt-old", "http://p1:8080");
+        let gp_susp = make("gp-susp", "google-plan", "rt-old", "http://p1:8080");
+        let sched = AccountScheduler::new(
+            vec![kiro_acc.clone(), agy_acc.clone(), gp_susp.clone()],
+            &SchedulerConfig::default(),
+        );
+
+        let kiro_gen0 = sched.credential_gen("kiro-1").unwrap();
+        let agy_gen0 = sched.credential_gen("agy-1").unwrap();
+
+        // 1) 非 3P 账号改代理不得推进 root_cred_gen、不得中止在途租约
+        let mut kiro_p2 = (*kiro_acc).clone();
+        kiro_p2.extra.insert("proxy".into(), serde_json::json!("http://p2:8080"));
+        let mut agy_p2 = (*agy_acc).clone();
+        agy_p2.extra.insert("proxy".into(), serde_json::json!("http://p2:8080"));
+        sched.sync_accounts(vec![Arc::new(kiro_p2.clone()), Arc::new(agy_p2.clone()), gp_susp.clone()]);
+        assert_eq!(sched.credential_gen("kiro-1").unwrap(), kiro_gen0, "kiro 改代理不得推进世代号");
+        assert_eq!(sched.credential_gen("agy-1").unwrap(), agy_gen0, "agy 改代理不得推进世代号");
+        assert!(sched.is_lease_still_valid("kiro-1", kiro_gen0));
+        assert!(sched.is_lease_still_valid("agy-1", agy_gen0));
+
+        // 2) 非 3P 账号运行时禁用（含 QuotaExhausted / TemporarilyBlocked）在 sync 换 RT 时不自动解禁；
+        //    google-plan 被封/暂停态（TemporarilyBlocked）同样不得因重导 RT 自动回池。
+        sched.report_failure("kiro-1", UpstreamErrorKind::QuotaExhausted);
+        sched.report_failure("agy-1", UpstreamErrorKind::TemporarilyBlocked);
+        sched.report_failure("gp-susp", UpstreamErrorKind::TemporarilyBlocked);
+        assert!(sched.is_disabled("kiro-1"));
+        assert!(sched.is_disabled("agy-1"));
+        assert!(sched.is_disabled("gp-susp"));
+
+        let mut kiro_rt2 = kiro_p2;
+        kiro_rt2.extra.insert("refresh_token".into(), serde_json::json!("rt-new"));
+        let mut agy_rt2 = agy_p2;
+        agy_rt2.extra.insert("refresh_token".into(), serde_json::json!("rt-new"));
+        let mut gp_rt2 = (*gp_susp).clone();
+        gp_rt2.extra.insert("refresh_token".into(), serde_json::json!("rt-new"));
+        sched.sync_accounts(vec![Arc::new(kiro_rt2), Arc::new(agy_rt2), Arc::new(gp_rt2)]);
+
+        assert!(sched.is_disabled("kiro-1"), "kiro 不得在 sync 换 RT 时自动清运行时禁用");
+        assert!(sched.is_disabled("agy-1"), "agy 不得在 sync 换 RT 时自动清运行时禁用");
+        assert!(sched.is_disabled("gp-susp"), "google-plan 封禁/暂停态不得因重导 RT 自动回池");
+    }
+
+    #[test]
+    fn mark_guard_blocked_dedups_google_plan_at_lane_scope() {
+        let a1 = Arc::new(Account {
+            account_id: "gp-1".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        });
+        let a2 = Arc::new(Account {
+            account_id: "gp-2".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        });
+        let sched = AccountScheduler::new(vec![a1, a2], &SchedulerConfig::default());
+        let msg = "guard_blocked: scope=lane code=inference_dpop_required field=www-authenticate";
+        let t0 = Instant::now();
+        let e1 = sched.mark_guard_blocked_at("gp-1", msg, t0, 1000);
+        assert!(e1.should_notify, "首条 google-plan 守卫告警应触发通知");
+        let e2 = sched.mark_guard_blocked_at("gp-2", msg, t0 + Duration::from_secs(10), 1010);
+        assert!(
+            !e2.should_notify,
+            "google-plan 不同账号同 code/field 在冷却窗内应按通道级去重"
+        );
+        let e3 = sched.mark_guard_blocked_at(
+            "google-plan",
+            msg,
+            t0 + Duration::from_secs(20),
+            1020,
+        );
+        assert!(!e3.should_notify, "oauth_exchange 复用 google-plan 通道键亦去重");
+        let e4 = sched.mark_guard_blocked_at(
+            "gp-2",
+            msg,
+            t0 + GUARD_NOTIFY_COOLDOWN + Duration::from_secs(1),
+            5000,
+        );
+        assert!(e4.should_notify, "超过去重冷却后应允许再次告警");
+    }
+
+    #[test]
+    fn acknowledge_extra_root_credential_rotation_clears_runtime_disables_and_respects_config_disabled() {
+        let path = std::env::temp_dir().join(format!(
+            "ack-root-cred-clear-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let make_acc = |id: &str, disabled: bool| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!("rt-old")),
+                    ("dpop_key".into(), serde_json::json!("dk-old")),
+                    ("access_token".into(), serde_json::json!("at-old")),
+                ]),
+            })
+        };
+        let a_qw = make_acc("ack-qw", false);
+        let a_irt = make_acc("ack-irt", false);
+        let a_cfg_off = make_acc("ack-cfg-off", true);
+        let sched = AccountScheduler::new(
+            vec![a_qw.clone(), a_irt.clone(), a_cfg_off.clone()],
+            &SchedulerConfig::default(),
+        )
+        .with_quota_window_state(path.clone());
+
+        // 置运行态禁用、持久化 quota-window、model_unavailable、guard_blocked 与脏 pending_extra
+        let err_qw = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "qw")
+            .with_quota_resets_at(unix_now() + 86_400);
+        sched.report_upstream_failure("ack-qw", &err_qw, 0);
+        sched.mark_model_unavailable("ack-qw", "gemini-4-neon");
+        sched.mark_guard_blocked("ack-qw", "guard_blocked: scope=lane code=test field=hdr");
+        sched.report_failure("ack-irt", UpstreamErrorKind::TokenInvalid);
+
+        for acc in [&a_qw, &a_irt, &a_cfg_off] {
+            assert!(!sched.queue_extra_for_credentials(
+                acc,
+                BTreeMap::from([("access_token".into(), serde_json::json!("at-dirty"))]),
+            ));
+        }
+
+        // 模拟 DB 根凭据已轮换 -> acknowledge_extra 收到新 actual
+        let rotated_actual: BTreeMap<String, serde_json::Value> = BTreeMap::from([
+            ("refresh_token".into(), serde_json::json!("rt-new")),
+            ("dpop_key".into(), serde_json::json!("dk-new")),
+            ("access_token".into(), serde_json::json!("at-new")),
+        ]);
+        for id in ["ack-qw", "ack-irt", "ack-cfg-off"] {
+            let written = sched.pending_extra(id);
+            assert!(sched.acknowledge_extra(id, &written, &rotated_actual));
+        }
+
+        assert!(!sched.is_disabled("ack-qw"), "acknowledge_extra 必须清除 QuotaWindow 禁用");
+        assert!(!sched.is_disabled("ack-irt"), "acknowledge_extra 必须清除 InvalidRefreshToken 禁用");
+        assert!(sched.is_disabled("ack-cfg-off"), "config_disabled 账号绝不可因根凭据轮换解除禁用");
+        assert!(!sched.is_model_unavailable("ack-qw", "gemini-4-neon"));
+        assert!(
+            sched
+                .status_snapshot()
+                .iter()
+                .find(|s| s.account_id == "ack-qw")
+                .unwrap()
+                .guard_blocked
+                .is_none()
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            persisted.get("ack-qw").is_none(),
+            "acknowledge_extra 必须清除 quota-window-*.json 持久化记录"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stale_cred_gen_skips_quota_rate_limit_failures_token_invalid_and_model_unavailable() {
+        let make_gp = |id: &str, rt: &str| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("dpop_key".into(), serde_json::json!("dk-1")),
+                ]),
+            })
+        };
+        let mut cfg = SchedulerConfig::default();
+        cfg.max_failures = 1;
+        let sched = AccountScheduler::new(vec![make_gp("gp-m1", "rt-old")], &cfg);
+        let old_gen = sched.credential_gen("gp-m1").unwrap();
+
+        // 轮换凭据推进 credential_gen
+        sched.sync_accounts(vec![make_gp("gp-m1", "rt-new")]);
+        let new_gen = sched.credential_gen("gp-m1").unwrap();
+        assert_ne!(new_gen, old_gen);
+
+        // 旧世代迟到的 QuotaExhausted(31d QuotaWindow) / RateLimited / ServerError(TooManyFailures) /
+        // TokenInvalid / ModelNotAvailable 全部必须被忽略
+        let err_qw = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "31d")
+            .with_quota_resets_at(unix_now() + 31 * 86_400);
+        sched.report_upstream_failure_for_cred_gen("gp-m1", &err_qw, 0, old_gen);
+        assert!(!sched.is_disabled("gp-m1"), "旧世代 31d QuotaWindow 不得锁死新凭据");
+
+        let mut err_rl = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "429");
+        err_rl.quota_retry_after = Some(Duration::from_secs(60));
+        sched.report_upstream_failure_for_cred_gen("gp-m1", &err_rl, 0, old_gen);
+        assert!(!sched.is_disabled("gp-m1"), "旧世代 RateLimited 不得冷却新凭据");
+
+        let err_500 = gw_core::error::UpstreamError::new(UpstreamErrorKind::ServerError, "500");
+        sched.report_upstream_failure_for_cred_gen("gp-m1", &err_500, 0, old_gen);
+        assert!(!sched.is_disabled("gp-m1"), "旧世代 ServerError 不得触发 TooManyFailures");
+
+        let err_ti = gw_core::error::UpstreamError::new(UpstreamErrorKind::TokenInvalid, "401");
+        sched.report_upstream_failure_for_cred_gen("gp-m1", &err_ti, 0, old_gen);
+        assert!(!sched.is_disabled("gp-m1"), "旧世代 TokenInvalid 不得禁用新凭据");
+
+        sched.mark_model_unavailable_for_cred_gen("gp-m1", "gemini-4-neon", old_gen);
+        assert!(
+            !sched.is_model_unavailable("gp-m1", "gemini-4-neon"),
+            "旧世代 ModelNotAvailable 不得标记新凭据"
+        );
+
+        // 当前世代（new_gen）的上报照常生效
+        sched.mark_model_unavailable_for_cred_gen("gp-m1", "gemini-4-neon", new_gen);
+        assert!(sched.is_model_unavailable("gp-m1", "gemini-4-neon"));
+        sched.report_upstream_failure_for_cred_gen("gp-m1", &err_qw, 0, new_gen);
+        assert!(sched.is_disabled("gp-m1"));
+    }
+
+    #[test]
+    fn quota_window_state_skips_stale_window_after_offline_credential_rotation_and_supports_legacy() {
+        let path = std::env::temp_dir().join(format!(
+            "offline-rot-qw-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let make_gp = |id: &str, rt: &str, dpop: &str| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("dpop_key".into(), serde_json::json!(dpop)),
+                ]),
+            })
+        };
+
+        // 1) 进程 1：记录 20 天额度窗并持久化（含非敏感 cred_fp，不含原始凭据）
+        let acc_old = make_gp("gp-off", "1//secret-rt-old", "secret-dpop-old");
+        let s1 = AccountScheduler::new(vec![acc_old.clone()], &SchedulerConfig::default())
+            .with_quota_window_state(path.clone());
+        let resets_at = unix_now() + 20 * 86_400;
+        let err = gw_core::error::UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "monthly")
+            .with_quota_resets_at(resets_at);
+        s1.report_upstream_failure("gp-off", &err, 0);
+        assert!(s1.is_disabled("gp-off"));
+        let raw_json = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("secret-rt-old"), "持久化文件绝不得含明文 RT");
+        assert!(!raw_json.contains("secret-dpop-old"), "持久化文件绝不得含明文 DPoP");
+        assert!(raw_json.contains("cred_fp"), "应记录非敏感 cred_fp: {raw_json}");
+
+        // 2) 未轮换凭据重启 -> 正常恢复 QuotaWindow
+        let s_same = AccountScheduler::new(vec![acc_old], &SchedulerConfig::default())
+            .with_quota_window_state(path.clone());
+        assert!(s_same.is_disabled("gp-off"), "同凭据重启应恢复 QuotaWindow");
+
+        // 3) 离线轮换凭据后重启 -> cred_fp 不匹配，跳过恢复并从持久化文件清理
+        let acc_new = make_gp("gp-off", "1//secret-rt-new", "secret-dpop-new");
+        let s_rot = AccountScheduler::new(vec![acc_new.clone()], &SchedulerConfig::default())
+            .with_quota_window_state(path.clone());
+        assert!(
+            !s_rot.is_disabled("gp-off"),
+            "离线轮换凭据后重启不得恢复旧凭据的 QuotaWindow"
+        );
+        let persisted_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(persisted_after.get("gp-off").is_none());
+
+        // 4) 兼容旧格式裸 i64 时间戳 JSON 文件
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "gp-off": resets_at })).unwrap(),
+        )
+        .unwrap();
+        let s_legacy = AccountScheduler::new(vec![acc_new], &SchedulerConfig::default())
+            .with_quota_window_state(path.clone());
+        assert!(
+            s_legacy.is_disabled("gp-off"),
+            "旧版裸 i64 时间戳格式必须向后兼容正常恢复"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn google_plan_explicit_retry_after_takes_precedence_over_queue_enabled_pacing() {
+        let gp = Arc::new(Account {
+            account_id: "gp-q".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("queue_enabled".into(), serde_json::json!(true))]),
+        });
+        let cfg = SchedulerConfig {
+            rate_limit_pace_ms: 500,
+            rate_limit_pace_max_strikes: 0,
+            rate_limit_cooldown_secs: 10,
+            ..Default::default()
+        };
+        let sched = AccountScheduler::new(vec![gp], &cfg);
+        let mut err = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "429 burst");
+        err.quota_retry_after = Some(Duration::from_secs(45));
+        sched.report_upstream_failure("gp-q", &err, 0);
+
+        let snap = sched.status_snapshot();
+        assert!(
+            snap[0].disabled,
+            "google-plan 带显式 quota_retry_after 时不得被 queue_enabled 降级为毫秒 pacing"
+        );
+        assert_eq!(snap[0].reason, "rate_limited");
+        assert!(
+            (40..=46).contains(&snap[0].cooldown_remaining_secs),
+            "应按显式 45s 冷却而非 500ms pacing，实际 {}s",
+            snap[0].cooldown_remaining_secs
+        );
+        assert_eq!(sched.queue_stats().paced_total, 0);
+    }
+
+    #[test]
+    fn sync_accounts_bumps_cred_gen_on_route_proxy_channel_or_disabled_changes() {
+        let base = Account {
+            account_id: "acc-route".into(),
+            provider: "agy".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("1//agy-rt")),
+                ("proxy".into(), serde_json::json!("http://p1:8080")),
+                ("google_plan_proxy".into(), serde_json::json!("http://gp1:8080")),
+                ("agy_disabled".into(), serde_json::json!(false)),
+                ("google_plan_enabled".into(), serde_json::json!(true)),
+            ]),
+        };
+        let sched = AccountScheduler::new(vec![Arc::new(base.clone())], &SchedulerConfig::default());
+        let g0 = sched.credential_gen("acc-route").unwrap();
+        assert!(sched.is_lease_still_valid("acc-route", g0));
+
+        // 1) 非 3P 宿主 AGY 改 proxy 不推进 credential_gen（不打断非 3P 在途租约）
+        let mut a1 = base.clone();
+        a1.extra.insert("proxy".into(), serde_json::json!("http://p2:8080"));
+        sched.sync_accounts(vec![Arc::new(a1.clone())]);
+        let g1 = sched.credential_gen("acc-route").unwrap();
+        assert_eq!(g1, g0);
+        assert!(sched.is_lease_still_valid("acc-route", g0));
+
+        // 2) agy_disabled 置为 true -> 推进 credential_gen 且 is_lease_still_valid 返回 false
+        let mut a2 = a1.clone();
+        a2.extra
+            .insert("agy_disabled".into(), serde_json::json!(true));
+        sched.sync_accounts(vec![Arc::new(a2.clone())]);
+        let g2 = sched.credential_gen("acc-route").unwrap();
+        assert_ne!(g2, g1);
+        assert!(!sched.is_lease_still_valid("acc-route", g2));
+
+        // 3) disabled 翻转 -> 推进 credential_gen
+        let mut a3 = a2;
+        a3.disabled = true;
+        sched.sync_accounts(vec![Arc::new(a3)]);
+        let g3 = sched.credential_gen("acc-route").unwrap();
+        assert_ne!(g3, g2);
+        assert!(!sched.is_lease_still_valid("acc-route", g3));
+
+        // 4) google-plan 账号：proxy / google_plan_proxy / google_plan_enabled / disabled 变更均推进 credential_gen
+        let gp_base = Account {
+            account_id: "gp-route".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("1//gp-rt")),
+                ("proxy".into(), serde_json::json!("http://p1:8080")),
+                ("google_plan_proxy".into(), serde_json::json!("http://gp1:8080")),
+                ("google_plan_enabled".into(), serde_json::json!(true)),
+            ]),
+        };
+        let gp_sched =
+            AccountScheduler::new(vec![Arc::new(gp_base.clone())], &SchedulerConfig::default());
+        let gg0 = gp_sched.credential_gen("gp-route").unwrap();
+        let mut g1_acc = gp_base.clone();
+        g1_acc.extra.insert("proxy".into(), serde_json::json!("http://p2:8080"));
+        gp_sched.sync_accounts(vec![Arc::new(g1_acc.clone())]);
+        let gg1 = gp_sched.credential_gen("gp-route").unwrap();
+        assert_ne!(gg1, gg0);
+        assert!(!gp_sched.is_lease_still_valid("gp-route", gg0));
+
+        let mut g2_acc = g1_acc.clone();
+        g2_acc
+            .extra
+            .insert("google_plan_proxy".into(), serde_json::json!("http://gp2:8080"));
+        gp_sched.sync_accounts(vec![Arc::new(g2_acc.clone())]);
+        let gg2 = gp_sched.credential_gen("gp-route").unwrap();
+        assert_ne!(gg2, gg1);
+
+        let mut g3_acc = g2_acc;
+        g3_acc
+            .extra
+            .insert("google_plan_enabled".into(), serde_json::json!(false));
+        gp_sched.sync_accounts(vec![Arc::new(g3_acc)]);
+        let gg3 = gp_sched.credential_gen("gp-route").unwrap();
+        assert_ne!(gg3, gg2);
+    }
+
+    #[tokio::test]
+    async fn h2_shared_lane_limits_enforces_cross_lane_concurrency_and_rpm() {
+        let shared = Arc::new(SharedLaneLimits::default());
+        let host_acc = Arc::new(Account {
+            account_id: "dual-1".into(),
+            provider: "agy".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("rpm_limit".into(), serde_json::json!(1))]),
+        });
+        let tp_acc = Arc::new(Account {
+            account_id: "dual-1".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("rpm_limit".into(), serde_json::json!(1))]),
+        });
+        let fast_gp = gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 0,
+            ..Default::default()
+        };
+        let host = AccountScheduler::new(vec![host_acc.clone()], &SchedulerConfig::default())
+            .with_shared_limits(shared.clone())
+            .with_google_plan_config(&fast_gp);
+        let tp = AccountScheduler::new(vec![tp_acc.clone()], &SchedulerConfig::default())
+            .with_shared_limits(shared.clone())
+            .with_google_plan_config(&fast_gp);
+
+        // 1) Shared concurrency = 1: holding lease on 3P blocks host AGY acquire immediately.
+        let lease_tp = tp
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .expect("3P should acquire first slot");
+        let host_err = host
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .err()
+            .expect("host AGY must be blocked while 3P holds slot");
+        assert!(
+            matches!(host_err, AcquireError::AllBusy | AcquireError::AllRpmLimited),
+            "holding 3P concurrency/RPM must block host AGY on same account_id, got {host_err:?}"
+        );
+
+        // 2) After releasing 3P lease, shared RPM=1 hit still blocks host AGY with AllRpmLimited.
+        drop(lease_tp);
+        let host_rpm_err = host
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .err()
+            .expect("host AGY must see shared RPM exhaustion");
+        assert!(
+            matches!(host_rpm_err, AcquireError::AllRpmLimited),
+            "3P RPM consumption must share RPM budget with host AGY, got {host_rpm_err:?}"
+        );
+
+        // 3) Syncing higher max_concurrency=2 updates shared semaphore permits across both lanes.
+        let mut host_acc2 = (*host_acc).clone();
+        host_acc2.max_concurrency = 2;
+        host_acc2.extra.insert("rpm_limit".into(), serde_json::json!(10));
+        let mut tp_acc2 = (*tp_acc).clone();
+        tp_acc2.max_concurrency = 2;
+        tp_acc2.extra.insert("rpm_limit".into(), serde_json::json!(10));
+        host.sync_accounts(vec![Arc::new(host_acc2)]);
+        tp.sync_accounts(vec![Arc::new(tp_acc2)]);
+        let l1 = tp
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .expect("slot 1 on 3P");
+        let l2 = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .expect("slot 2 on host AGY");
+        let l3 = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await;
+        assert!(matches!(l3, Err(AcquireError::AllBusy)));
+        drop((l1, l2));
+    }
+
+    #[test]
+    fn h3_at_refresh_preserves_non_token_failures_while_filtering_stale_token_invalid() {
+        let base = Account {
+            account_id: "gp-h3".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("1//rt-same")),
+                ("dpop_key".into(), serde_json::json!("dpop-same")),
+                ("access_token".into(), serde_json::json!("at-v1")),
+                ("expires_at".into(), serde_json::json!("2099-01-01T00:00:00Z")),
+            ]),
+        };
+        let sched = AccountScheduler::new(vec![Arc::new(base.clone())], &SchedulerConfig::default());
+        let root0 = sched.credential_gen("gp-h3").unwrap();
+        let at0 = sched.at_gen("gp-h3").unwrap();
+
+        // Hourly AT-only refresh via queue_extra_for_credentials: bumps ONLY at_gen, NOT root_cred_gen.
+        let mut delta = BTreeMap::new();
+        delta.insert("access_token".into(), serde_json::json!("at-v2"));
+        delta.insert("expires_at".into(), serde_json::json!("2099-01-01T01:00:00Z"));
+        assert!(!sched.queue_extra_for_credentials(&base, delta));
+        let root1 = sched.credential_gen("gp-h3").unwrap();
+        let at1 = sched.at_gen("gp-h3").unwrap();
+        assert_eq!(root1, root0, "AT-only refresh must NOT advance root_cred_gen");
+        assert_ne!(at1, at0, "AT-only refresh MUST advance at_gen");
+        assert!(
+            sched.is_lease_still_valid("gp-h3", root0),
+            "in-flight lease with same root_cred_gen must remain valid after AT-only refresh"
+        );
+
+        // Stale-AT TokenInvalid (old at0) MUST be filtered out and NOT disable the account.
+        let ti = gw_core::error::UpstreamError::new(UpstreamErrorKind::TokenInvalid, "stale at 401");
+        sched.report_upstream_failure_for_gens("gp-h3", &ti, 0, root0, at0);
+        assert!(
+            !sched.is_disabled("gp-h3"),
+            "stale-AT TokenInvalid must be ignored after AT refresh"
+        );
+
+        // Concurrent RateLimited & ModelNotAvailable with old at0 MUST NOT be discarded!
+        sched.mark_model_unavailable_for_cred_gen("gp-h3", "gemini-4-neon", root0);
+        assert!(sched.is_model_unavailable("gp-h3", "gemini-4-neon"));
+        let mut rl = gw_core::error::UpstreamError::new(UpstreamErrorKind::RateLimited, "429");
+        rl.quota_retry_after = Some(Duration::from_secs(60));
+        sched.report_upstream_failure_for_gens("gp-h3", &rl, 0, root0, at0);
+        assert!(
+            sched.is_disabled("gp-h3"),
+            "concurrent RateLimited must NOT be discarded by hourly AT refresh"
+        );
+
+        // Reset, then verify current-AT TokenInvalid DOES disable the account.
+        assert!(sched.reset_account("gp-h3"));
+        let root2 = sched.credential_gen("gp-h3").unwrap();
+        let at2 = sched.at_gen("gp-h3").unwrap();
+        sched.report_upstream_failure_for_gens("gp-h3", &ti, 0, root2, at2);
+        assert!(sched.is_disabled("gp-h3"));
+    }
+
+    #[tokio::test]
+    async fn phase3_tenant_subset_pins_to_k_accounts_and_fails_open() {
+        let accounts: Vec<Arc<Account>> = (0..5)
+            .map(|i| {
+                Arc::new(Account {
+                    account_id: format!("gp-t-{i}"),
+                    provider: "google-plan".into(),
+                    max_concurrency: 2,
+                    disabled: false,
+                    created_at: 0,
+                    extra: BTreeMap::new(),
+                })
+            })
+            .collect();
+        let sched = AccountScheduler::new(accounts, &SchedulerConfig::default())
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 0,
+                start_spacing_max_ms: 0,
+                warmup_enabled: false,
+                tenant_subset_size: 2,
+                ..Default::default()
+            });
+        let hints = PickHints {
+            tenant_key: Some("tenant-alpha"),
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let lease = sched
+                .acquire_with_hints(None, &hints, |_| true, None, false, Some(Instant::now()))
+                .await
+                .unwrap();
+            seen.insert(lease.account_id().to_string());
+        }
+        assert!(
+            !seen.is_empty() && seen.len() <= 2,
+            "tenant_subset_size=2 must constrain picks to <=2 accounts, saw {seen:?}"
+        );
+
+        // Disabling the preferred subset must fail open to remaining healthy accounts.
+        for id in &seen {
+            sched.report_failure(id, UpstreamErrorKind::TokenInvalid);
+        }
+        let fallback = sched
+            .acquire_with_hints(None, &hints, |_| true, None, false, Some(Instant::now()))
+            .await
+            .expect("must fail open outside tenant subset when subset is unavailable");
+        assert!(!seen.contains(fallback.account_id()));
+    }
+
+    #[tokio::test]
+    async fn phase3_google_plan_start_spacing_caps_and_quiet_hours() {
+        let acc = Arc::new(Account {
+            account_id: "gp-rhythm".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("timezone".into(), serde_json::json!("UTC"))]),
+        });
+        let sched = AccountScheduler::new(vec![acc], &SchedulerConfig::default())
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 60,
+                start_spacing_max_ms: 60,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                hourly_request_cap: 2,
+                daily_request_cap: 0,
+                quiet_hours_enabled: false,
+                ..Default::default()
+            });
+
+        // 1) Two consecutive acquires enforce >=60ms start spacing.
+        let t0 = Instant::now();
+        let l1 = sched
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(t0 + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        drop(l1);
+        let l2 = sched
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(t0 + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        drop(l2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(50),
+            "expected start_spacing wait >= 50ms, elapsed={:?}",
+            t0.elapsed()
+        );
+
+        // 2) Third acquire hits hourly_request_cap=2 -> AllRpmLimited.
+        let err_cap = sched
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .err()
+            .expect("3rd acquire should hit hourly_request_cap");
+        assert!(
+            matches!(err_cap, AcquireError::AllRpmLimited),
+            "hourly_request_cap=2 must block 3rd acquire with AllRpmLimited, got {err_cap:?}"
+        );
+
+        // 3) Quiet hours covering current UTC hour with quiet_hours_rpm=0 pauses dispatching.
+        let utc_hour = ((unix_now().rem_euclid(86_400)) / 3600) as u8;
+        sched.update_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 0,
+            hourly_request_cap: 0,
+            quiet_hours_enabled: true,
+            quiet_hours_start: utc_hour,
+            quiet_hours_end: (utc_hour + 1) % 24,
+            quiet_hours_rpm: 0,
+            ..Default::default()
+        });
+        let err_quiet = sched
+            .acquire_with_hints(
+                None,
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .err()
+            .expect("quiet_hours_rpm=0 should pause dispatching");
+        assert!(
+            matches!(err_quiet, AcquireError::AllRpmLimited),
+            "quiet_hours_rpm=0 during active quiet hour must return AllRpmLimited, got {err_quiet:?}"
+        );
+    }
+
+    #[test]
+    fn phase3_google_plan_cooldown_jitter_within_25_percent() {
+        let acc = Arc::new(Account {
+            account_id: "gp-jitter".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        });
+        let cfg = SchedulerConfig {
+            rate_limit_cooldown_secs: 100,
+            ..Default::default()
+        };
+        let sched = AccountScheduler::new(vec![acc], &cfg);
+        sched.report_failure("gp-jitter", UpstreamErrorKind::RateLimited);
+        let snap = sched.status_snapshot();
+        assert!(snap[0].disabled);
+        assert!(
+            (74..=126).contains(&snap[0].cooldown_remaining_secs),
+            "expected ±25% jittered cooldown around 100s, got {}s",
+            snap[0].cooldown_remaining_secs
+        );
+    }
+
+    /// P2-H1：AGY 与嵌入式 3P 共享 RPM 窗口时，并发竞争 `rpm_limit=1`（`max_concurrency=2`）
+    /// 必须原子裁决，跨通道绝不能超发成 2 次准入。
+    #[tokio::test]
+    async fn codex_p2_h1_atomic_shared_rpm_across_lanes_never_over_admits() {
+        for _ in 0..20 {
+            let shared = Arc::new(SharedLaneLimits::default());
+            let mut extra = BTreeMap::new();
+            extra.insert("rpm_limit".into(), serde_json::json!(1));
+            let host_acc = Arc::new(Account {
+                account_id: "dual-race".into(),
+                provider: "agy".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: extra.clone(),
+            });
+            let tp_acc = Arc::new(Account {
+                account_id: "dual-race".into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra,
+            });
+            let gp_cfg = gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 0,
+                start_spacing_max_ms: 0,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                ..Default::default()
+            };
+            let host = Arc::new(
+                AccountScheduler::new(vec![host_acc], &SchedulerConfig::default())
+                    .with_shared_limits(shared.clone()),
+            );
+            let tp = Arc::new(
+                AccountScheduler::new(vec![tp_acc], &SchedulerConfig::default())
+                    .with_shared_limits(shared)
+                    .with_google_plan_config(&gp_cfg),
+            );
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let h1 = host.clone();
+            let t1 = tokio::spawn(async move {
+                b1.wait().await;
+                h1.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+                    .await
+            });
+            let b2 = barrier.clone();
+            let p1 = tp.clone();
+            let t2 = tokio::spawn(async move {
+                b2.wait().await;
+                p1.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+                    .await
+            });
+            let (r1, r2) = tokio::join!(t1, t2);
+            let ok_count = usize::from(r1.unwrap().is_ok()) + usize::from(r2.unwrap().is_ok());
+            assert_eq!(ok_count, 1, "rpm_limit=1 跨通道并发竞争必须严格只放行 1 个请求");
+        }
+    }
+
+    /// P2-H2：并发上限热缩容（2 -> 1）与热扩容（1 -> 3）原地更新 `ConcurrencyGate`，
+    /// 绝不替换信号量实例导致超额发放新许可。
+    #[tokio::test]
+    async fn codex_p2_h2_concurrency_gate_in_place_resize_never_over_allocates() {
+        let shared = Arc::new(SharedLaneLimits::default());
+        let make = |provider: &str, conc: u32| {
+            Arc::new(Account {
+                account_id: "dual-conc".into(),
+                provider: provider.into(),
+                max_concurrency: conc,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            })
+        };
+        let gp_cfg = gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 0,
+            ..Default::default()
+        };
+        let host = AccountScheduler::new(vec![make("agy", 2)], &SchedulerConfig::default())
+            .with_shared_limits(shared.clone());
+        let tp = AccountScheduler::new(vec![make("google-plan", 2)], &SchedulerConfig::default())
+            .with_shared_limits(shared)
+            .with_google_plan_config(&gp_cfg);
+
+        // 同时占满 2 个并发槽（1 AGY + 1 3P）
+        let l1 = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        let l2 = tp
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+
+        // 仅 3P 先同步缩容到 1（模拟嵌入式先于宿主 sync）-> 绝不出现第 3 个许可
+        tp.sync_accounts(vec![make("google-plan", 1)]);
+        assert!(matches!(
+            host.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllBusy)
+        ));
+        assert!(matches!(
+            tp.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllBusy)
+        ));
+        host.sync_accounts(vec![make("agy", 1)]);
+
+        // 释放 1 个后 active=1 == cap=1 -> 仍不得发新租约
+        drop(l1);
+        assert!(matches!(
+            tp.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllBusy)
+        ));
+
+        // 释放第 2 个后 active=0 < cap=1 -> 恢复放行 1 个
+        drop(l2);
+        let l3 = tp
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllBusy)
+        ));
+
+        // 在持 1 个租约时扩容到 3 -> 最多再放行 2 个（总共 3 个，第 4 个拒）
+        tp.sync_accounts(vec![make("google-plan", 3)]);
+        host.sync_accounts(vec![make("agy", 3)]);
+        let l4 = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        let l5 = tp
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllBusy)
+        ));
+        drop((l3, l4, l5));
+    }
+
+    /// P2-H6：根凭据轮换后，旧世代迟到的 `TemporarilyBlocked` / `ModelNotAvailable` 必须被丢弃；
+    /// 而纯小时级 AT 刷新不推进 `root_cred_gen`，不会误丢这两类有效故障。
+    #[test]
+    fn codex_p2_h6_stale_root_rejects_temporarily_blocked_and_model_unavailable() {
+        let acc = Arc::new(Account {
+            account_id: "gp-h6".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!("rt-old")),
+                ("access_token".into(), serde_json::json!("at-1")),
+            ]),
+        });
+        let sched = AccountScheduler::new(vec![acc.clone()], &SchedulerConfig::default());
+        let root_gen_1 = sched.credential_gen("gp-h6").unwrap();
+        let at_gen_1 = sched.at_gen("gp-h6").unwrap();
+
+        // 1) 管理员轮换根凭据 -> root_cred_gen 推进
+        let mut rotated = (*acc).clone();
+        rotated.extra.insert("refresh_token".into(), serde_json::json!("rt-new"));
+        sched.sync_accounts(vec![Arc::new(rotated.clone())]);
+        let root_gen_2 = sched.credential_gen("gp-h6").unwrap();
+        assert_ne!(root_gen_2, root_gen_1);
+
+        // 旧世代迟到的 TemporarilyBlocked 不得冷却新凭据
+        sched.report_upstream_failure_for_gens(
+            "gp-h6",
+            &gw_core::error::UpstreamError::new(UpstreamErrorKind::TemporarilyBlocked, "old suspension"),
+            0,
+            root_gen_1,
+            at_gen_1,
+        );
+        assert!(!sched.is_disabled("gp-h6"), "旧 root_gen 的 TemporarilyBlocked 不得冷却替换凭据");
+
+        // 旧世代迟到的 ModelNotAvailable 不得污染新凭据
+        sched.mark_model_unavailable_for_cred_gen("gp-h6", "gemini-4-neon", root_gen_1);
+        assert!(
+            !sched.is_model_unavailable("gp-h6", "gemini-4-neon"),
+            "旧 root_gen 的 ModelNotAvailable 不得污染替换凭据"
+        );
+
+        // 2) 纯 AT 刷新（root_cred_gen 不变）后，TemporarilyBlocked 仍正常生效
+        sched.queue_extra_for_credentials(
+            &rotated,
+            BTreeMap::from([("access_token".into(), serde_json::json!("at-2"))]),
+        );
+        sched.report_upstream_failure_for_gens(
+            "gp-h6",
+            &gw_core::error::UpstreamError::new(UpstreamErrorKind::TemporarilyBlocked, "current suspension"),
+            0,
+            root_gen_2,
+            at_gen_1,
+        );
+        assert!(sched.is_disabled("gp-h6"), "同 root_gen（即使 at_gen 更新）的 TemporarilyBlocked 必须生效");
+    }
+
+    /// P2-M1：嵌入式 3P 通道执行 `reset_account` 不得清空跨通道共享的 RPM 历史。
+    #[tokio::test]
+    async fn codex_p2_m1_reset_account_preserves_shared_rpm_history() {
+        let shared = Arc::new(SharedLaneLimits::default());
+        let mut extra = BTreeMap::new();
+        extra.insert("rpm_limit".into(), serde_json::json!(1));
+        let host = AccountScheduler::new(
+            vec![Arc::new(Account {
+                account_id: "dual-reset".into(),
+                provider: "agy".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: extra.clone(),
+            })],
+            &SchedulerConfig::default(),
+        )
+        .with_shared_limits(shared.clone());
+        let tp = AccountScheduler::new(
+            vec![Arc::new(Account {
+                account_id: "dual-reset".into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra,
+            })],
+            &SchedulerConfig::default(),
+        )
+        .with_shared_limits(shared)
+        .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 0,
+            ..Default::default()
+        });
+
+        let l = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        drop(l);
+        // 3P 单轨 reset 后，共享 RPM 历史必须保留，3P 不能立刻突破 rpm_limit=1
+        tp.reset_account("dual-reset");
+        assert!(matches!(
+            tp.acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now())).await,
+            Err(AcquireError::AllRpmLimited)
+        ));
+    }
+
+    /// P2-M7：不同租户携带相同 conversation `affinity_key` 时，不得跨租户继承子集外的旧亲和账号。
+    #[tokio::test]
+    async fn codex_p2_m7_tenant_affinity_does_not_leak_outside_subset() {
+        let accounts: Vec<Arc<Account>> = (0..8)
+            .map(|i| {
+                Arc::new(Account {
+                    account_id: format!("gp-sub-{i}"),
+                    provider: "google-plan".into(),
+                    max_concurrency: 4,
+                    disabled: false,
+                    created_at: 0,
+                    extra: BTreeMap::new(),
+                })
+            })
+            .collect();
+        let universe: Vec<String> = accounts.iter().map(|a| a.account_id.clone()).collect();
+        let sched = AccountScheduler::new(accounts, &SchedulerConfig::default())
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                tenant_subset_size: 2,
+                start_spacing_min_ms: 0,
+                start_spacing_max_ms: 0,
+                warmup_enabled: false,
+                ..Default::default()
+            });
+
+        // 找两个拥有不相交首选子集的租户
+        let sub_a = tenant_preferred_subset(&universe, "tenant-alpha", 2);
+        let tenant_b = (0..100)
+            .map(|i| format!("tenant-beta-{i}"))
+            .find(|t| {
+                let s = tenant_preferred_subset(&universe, t, 2);
+                s.is_disjoint(&sub_a)
+            })
+            .expect("should find disjoint tenant subset among 8 accounts");
+        let sub_b = tenant_preferred_subset(&universe, &tenant_b, 2);
+
+        let hints_a = PickHints {
+            tenant_key: Some("tenant-alpha"),
+            ..Default::default()
+        };
+        let l_a = sched
+            .acquire_with_hints(Some("shared-conv-key"), &hints_a, |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        assert!(sub_a.contains(l_a.account_id()));
+        drop(l_a);
+
+        // Tenant B 使用完全相同的 affinity_key -> 必须落在 sub_b 内，绝不继承 sub_a 的号
+        let hints_b = PickHints {
+            tenant_key: Some(&tenant_b),
+            ..Default::default()
+        };
+        let l_b = sched
+            .acquire_with_hints(Some("shared-conv-key"), &hints_b, |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        assert!(
+            sub_b.contains(l_b.account_id()),
+            "Tenant B must pick inside its own subset {sub_b:?}, got {}",
+            l_b.account_id()
+        );
+    }
+
+    /// P2-M9：追加调用 (`note_upstream_call` / `note_manual_upstream_call` / `note_upstream_call_paced`)
+    /// 必须遵守并推进 `google-plan` 的 `start_spacing`。
+    #[tokio::test]
+    async fn codex_p2_m9_start_spacing_enforced_on_additional_and_manual_calls() {
+        let acc = Arc::new(Account {
+            account_id: "gp-space".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        });
+        let sched = AccountScheduler::new(vec![acc], &SchedulerConfig::default())
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 80,
+                start_spacing_max_ms: 80,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                ..Default::default()
+            });
+
+        let t0 = Instant::now();
+        let l = sched
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(t0 + Duration::from_secs(1)))
+            .await
+            .unwrap();
+        // 刚刚发完首发：同步追加调用与手动调用都必须被 start_spacing 拦住
+        assert!(!sched.note_upstream_call("gp-space", None));
+        assert!(!sched.note_manual_upstream_call("gp-space"));
+
+        // 异步 paced 接口无锁等待间隔后准入，并推进下一次间距窗口
+        assert!(sched.note_upstream_call_paced("gp-space", None, Some(t0 + Duration::from_secs(2))).await);
+        assert!(t0.elapsed() >= Duration::from_millis(70), "paced wait must honor >=70ms spacing");
+        assert!(!sched.note_upstream_call("gp-space", None), "paced 记账后必须推进下一次 start_spacing");
+        drop(l);
+    }
+
+    /// P2-M10：静默时段同时支持 DST 夏令时（美/欧/澳）及无 `extra.timezone` 时回退全局 `envnorm` 时区（默认 Asia/Singapore +8h）。
+    #[test]
+    fn codex_p2_m10_quiet_hours_honors_dst_and_global_envnorm_timezone() {
+        // 2026-01-15 12:00:00 UTC (冬令时) vs 2026-07-15 12:00:00 UTC (夏令时)
+        let jan_ts = 1_768_478_400_i64;
+        let jul_ts = 1_784_116_800_i64;
+        assert_eq!(parse_timezone_offset_secs_at("America/New_York", jan_ts), Some(-5 * 3600));
+        assert_eq!(parse_timezone_offset_secs_at("America/New_York", jul_ts), Some(-4 * 3600));
+        assert_eq!(parse_timezone_offset_secs_at("Europe/London", jan_ts), Some(0));
+        assert_eq!(parse_timezone_offset_secs_at("Europe/London", jul_ts), Some(3600));
+        assert_eq!(parse_timezone_offset_secs_at("Australia/Sydney", jan_ts), Some(11 * 3600));
+        assert_eq!(parse_timezone_offset_secs_at("Australia/Sydney", jul_ts), Some(10 * 3600));
+
+        // 未配置 extra.timezone 的账号回退全局 envnorm 时区（默认 Asia/Singapore = UTC+8）
+        let acc_no_tz = Account {
+            account_id: "gp-tz".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        };
+        let expected_offset = parse_timezone_offset_secs_at(&gw_core::envnorm::current().timezone, jan_ts)
+            .unwrap_or(8 * 3600);
+        let expected_hour = ((jan_ts + expected_offset).rem_euclid(86_400) / 3600) as u8;
+        assert_eq!(local_hour_for_account(&acc_no_tz, jan_ts), expected_hour);
+    }
+
+    /// P2-L3：跨通道共享并发池时，`status_snapshot().in_flight` 只反映当前通道自身在途数，
+    /// 不把宿主 AGY 流量误报成嵌入式 3P 在途。
+    #[tokio::test]
+    async fn codex_p2_l3_lane_local_in_flight_count_isolated_from_shared_permits() {
+        let shared = Arc::new(SharedLaneLimits::default());
+        let host = AccountScheduler::new(
+            vec![Arc::new(Account {
+                account_id: "dual-inflight".into(),
+                provider: "agy".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            })],
+            &SchedulerConfig::default(),
+        )
+        .with_shared_limits(shared.clone());
+        let tp = AccountScheduler::new(
+            vec![Arc::new(Account {
+                account_id: "dual-inflight".into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            })],
+            &SchedulerConfig::default(),
+        )
+        .with_shared_limits(shared);
+
+        let l_agy = host
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        let host_snap = host.status_snapshot();
+        let tp_snap = tp.status_snapshot();
+        assert_eq!(host_snap[0].in_flight, 1);
+        assert_eq!(host_snap[0].available_permits, 1);
+        assert_eq!(tp_snap[0].in_flight, 0, "宿主 AGY 在途不得计入 3P 的 lane-local in_flight");
+        assert_eq!(tp_snap[0].available_permits, 1, "共享可用许可仍如实反映剩余 1 槽");
+        drop(l_agy);
+    }
+
+    /// #60-2：`tenant_preferred_subset` 严格在单一优先级层内计算，绝不跨层扁平化，
+    /// 保证 priority=0 的 3P 账号在任意 tenant_key 下始终压过 priority=100 账号；
+    /// 且 `affinity_migrate_up=false` 时不因高优层恢复而驱逐低优层在途热会话。
+    #[tokio::test]
+    async fn tenant_subset_never_inverts_priority_tiers() {
+        let mut accounts = Vec::new();
+        accounts.push(Arc::new(Account {
+            account_id: "gp-p0".into(),
+            provider: "google-plan".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("priority".into(), serde_json::json!(0))]),
+        }));
+        for i in 0..8 {
+            accounts.push(Arc::new(Account {
+                account_id: format!("gp-p100-{i}"),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([("priority".into(), serde_json::json!(100))]),
+            }));
+        }
+        let sched = AccountScheduler::new(
+            accounts,
+            &SchedulerConfig {
+                affinity_migrate_up: false,
+                ..Default::default()
+            },
+        )
+        .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+            tenant_subset_size: 2,
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            ..Default::default()
+        });
+
+        // 1) 50 个不同 tenant_key 必须全部命中 priority=0 的 gp-p0（零跨层反转）
+        for i in 0..50 {
+            let tk = format!("tenant-{i}");
+            let hints = PickHints {
+                tenant_key: Some(&tk),
+                ..Default::default()
+            };
+            let lease = sched
+                .acquire_with_hints(None, &hints, |_| true, None, false, Some(Instant::now()))
+                .await
+                .unwrap();
+            assert_eq!(
+                lease.account_id(),
+                "gp-p0",
+                "tenant={tk} 不得跳过 priority=0 选中 priority=100 账号"
+            );
+            drop(lease);
+        }
+
+        // 2) gp-p0 占满并发时，会话粘着到 priority=100 账号；随后 gp-p0 恢复空闲，
+        //    affinity_migrate_up=false 时该老会话仍守在原 priority=100 账号（不被 top_rank=0 子集驱逐），
+        //    而新会话立即命中 gp-p0。
+        let hold_p0 = sched
+            .acquire_with_hints(None, &PickHints::default(), |_| true, None, false, Some(Instant::now()))
+            .await
+            .unwrap();
+        assert_eq!(hold_p0.account_id(), "gp-p0");
+
+        let hints_sticky = PickHints {
+            tenant_key: Some("tenant-sticky"),
+            ..Default::default()
+        };
+        let l1 = sched
+            .acquire_with_hints(
+                Some("conv-p100"),
+                &hints_sticky,
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .unwrap();
+        let p100_id = l1.account_id().to_string();
+        assert!(p100_id.starts_with("gp-p100-"));
+        drop(l1);
+        drop(hold_p0); // priority=0 恢复空闲
+
+        let l2 = sched
+            .acquire_with_hints(
+                Some("conv-p100"),
+                &hints_sticky,
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            l2.account_id(),
+            p100_id,
+            "affinity_migrate_up=false 时老会话应保留原 priority=100 热号"
+        );
+        drop(l2);
+
+        let l_new = sched
+            .acquire_with_hints(
+                Some("conv-fresh"),
+                &hints_sticky,
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(l_new.account_id(), "gp-p0", "新会话必须严格优先命中 priority=0");
+    }
+
+    /// #60-3：同一会话连续两轮间隔 50ms（小于 `start_spacing=150ms`）且池中有第 2 个空闲 3P 账号时，
+    /// 必须原地等待短暂起跑间隔并留在同一主号上，绝不把热会话踢到另一账号；
+    /// 当 `deadline` 已无剩余预算时，优雅回退到空闲账号而不卡死。
+    #[tokio::test]
+    async fn gp_start_spacing_waits_in_place_instead_of_hopping_pinned_session() {
+        let accounts = vec![
+            Arc::new(Account {
+                account_id: "gp-s1".into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            }),
+            Arc::new(Account {
+                account_id: "gp-s2".into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            }),
+        ];
+        let sched = AccountScheduler::new(accounts, &SchedulerConfig::default())
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 150,
+                start_spacing_max_ms: 150,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                affinity_hold_ms: 500,
+                ..Default::default()
+            });
+
+        // Turn 1：建立亲和绑定
+        let t1 = Instant::now();
+        let l1 = sched
+            .acquire_with_hints(
+                Some("conv-fast-tool"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(t1 + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let primary = l1.account_id().to_string();
+        drop(l1);
+
+        // 50ms 后 Turn 2 到达（距离 150ms 间隔还剩 ~100ms），另一个账号完全空闲
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t2 = Instant::now();
+        let l2 = sched
+            .acquire_with_hints(
+                Some("conv-fast-tool"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(t2 + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            l2.account_id(),
+            primary,
+            "热会话在 gp_start_spaced_until 窗口内必须原地等待同一账号，绝不得跳到空闲备号"
+        );
+        assert!(
+            t2.elapsed() >= Duration::from_millis(75),
+            "应真实等待剩余 start_spacing 窗口，elapsed={:?}",
+            t2.elapsed()
+        );
+        drop(l2);
+
+        // 零预算 deadline（Immediate）时绝不卡死，优雅改选到空闲备号
+        let l3 = sched
+            .acquire_with_hints(
+                Some("conv-fast-tool"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            l3.account_id(),
+            primary,
+            "deadline 已到零预算时应优雅回退到空闲备号而非卡死"
+        );
+    }
+
+    /// Delta H4 + M1：
+    /// 1) 存在空闲备号时，若 `affinity_hold_ms = 0`，`SpacingWait` 必须立即拒绝等待并改选备号
+    ///    （不得等待 500ms，也不得因反复重试主号导致空转）；
+    /// 2) 单号池在 `start_spacing > deadline_left` 时必须立即返回 `AcquireError::AllBusy`，绝不空转。
+    #[tokio::test]
+    async fn delta_h4_and_m1_spacing_wait_respects_affinity_hold_and_never_spins() {
+        let mk = |id: &str| {
+            Arc::new(Account {
+                account_id: id.into(),
+                provider: "google-plan".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::new(),
+            })
+        };
+        let cfg = SchedulerConfig::default();
+        let sched = AccountScheduler::new(vec![mk("gp-1"), mk("gp-2")], &cfg)
+            .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 500,
+                start_spacing_max_ms: 500,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                affinity_hold_ms: 0,
+                ..Default::default()
+            });
+
+        // Turn 1：建立亲和绑定，同时为主号写入 500ms `gp_start_spaced_until`
+        let l1 = sched
+            .acquire_with_hints(
+                Some("conv-h4"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let primary = l1.account_id().to_string();
+        drop(l1);
+
+        // Turn 2：有备号且 affinity_hold_ms=0 -> 必须立刻切备号（< 150ms），绝不空等 500ms 也不得忙等
+        let t2 = Instant::now();
+        let l2 = sched
+            .acquire_with_hints(
+                Some("conv-h4"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(t2 + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            l2.account_id(),
+            primary,
+            "affinity_hold_ms=0 且有空闲备号时应立即改选备号"
+        );
+        assert!(
+            t2.elapsed() < Duration::from_millis(150),
+            "有备号且 affinity_hold_ms=0 时不得空等或忙等，elapsed={:?}",
+            t2.elapsed()
+        );
+        drop(l2);
+
+        // 单号池：start_spacing=2000ms > deadline_left=400ms -> 必须立刻报 AllBusy（< 150ms）
+        let solo = AccountScheduler::new(vec![mk("gp-only")], &cfg).with_google_plan_config(
+            &gw_core::config::GooglePlanSchedulerConfig {
+                start_spacing_min_ms: 2000,
+                start_spacing_max_ms: 2000,
+                warmup_enabled: false,
+                tenant_subset_size: 0,
+                affinity_hold_ms: 0,
+                ..Default::default()
+            },
+        );
+        let s1 = solo
+            .acquire_with_hints(
+                Some("conv-solo"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        drop(s1);
+
+        let ts = Instant::now();
+        let err = solo
+            .acquire_with_hints(
+                Some("conv-solo"),
+                &PickHints::default(),
+                |_| true,
+                None,
+                false,
+                Some(ts + Duration::from_millis(400)),
+            )
+            .await
+            .err();
+        assert_eq!(err, Some(AcquireError::AllBusy));
+        assert!(
+            ts.elapsed() < Duration::from_millis(150),
+            "单号间隔超过剩余截止时应立刻返回 AllBusy 而非空等/忙等，elapsed={:?}",
+            ts.elapsed()
+        );
+    }
+
+    /// Delta M5：当 `normal` 候选全部并发占满而退回 `draining` 切片时，
+    /// 租户优先子集也必须对照实际激活切片（`draining`）求交与判定，不得在 `draining` 路径丢弃租户子集。
+    #[tokio::test]
+    async fn delta_m5_draining_fallback_respects_tenant_subset() {
+        let ids = ["gp-d0", "gp-d1", "gp-d2", "gp-d3"];
+        let accounts: Vec<Arc<Account>> = ids
+            .iter()
+            .map(|id| {
+                let mut extra = BTreeMap::new();
+                extra.insert("priority".into(), serde_json::json!(100));
+                Arc::new(Account {
+                    account_id: (*id).into(),
+                    provider: "google-plan".into(),
+                    max_concurrency: 1,
+                    disabled: false,
+                    created_at: 0,
+                    extra,
+                })
+            })
+            .collect();
+        let sched = AccountScheduler::new(accounts, &SchedulerConfig::default())
+        .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 1,
+            ..Default::default()
+        });
+
+        let universe: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+        let sub = tenant_preferred_subset(&universe, "tenant-drain", 1);
+        assert_eq!(sub.len(), 1);
+        let pref = sub.iter().next().unwrap().clone();
+        let non_pref: Vec<String> = universe.into_iter().filter(|id| id != &pref).collect();
+        let other_drain = non_pref[0].clone();
+        let normal_busy_1 = non_pref[1].clone();
+        let normal_busy_2 = non_pref[2].clone();
+
+        // 将 `pref` 和 `other_drain` 置为 draining，将两个 `normal` 账号打满并发
+        {
+            let mut entries = sched.entries.lock();
+            let until = Instant::now() + Duration::from_secs(60);
+            entries.get_mut(&pref).unwrap().drain_until = Some(until);
+            entries.get_mut(&other_drain).unwrap().drain_until = Some(until);
+        }
+        let _h1 = sched.try_lease(&normal_busy_1).unwrap();
+        let _h2 = sched.try_lease(&normal_busy_2).unwrap();
+
+        let hints = PickHints {
+            tenant_key: Some("tenant-drain"),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let lease = sched
+                .acquire_with_hints(None, &hints, |_| true, None, false, Some(Instant::now()))
+                .await
+                .unwrap();
+            assert_eq!(
+                lease.account_id(),
+                pref,
+                "退回 draining 切片时必须持续命中租户子集账号 {pref}，而非飘到 {other_drain}"
+            );
+        }
+    }
+
+    /// Delta M4：`active_healthy_affinity_primary` 计算 `tenant_preferred_subset` 时必须剔除
+    /// 运行时 `is_model_unavailable` 的号，与选号时的子集全集完全对齐。
+    #[tokio::test]
+    async fn delta_m4_active_healthy_affinity_primary_aligns_subset_with_runtime_model_unavailability() {
+        let ids = ["gp-r0", "gp-r1", "gp-r2", "gp-r3"];
+        let accounts: Vec<Arc<Account>> = ids
+            .iter()
+            .map(|id| {
+                let mut extra = BTreeMap::new();
+                extra.insert("priority".into(), serde_json::json!(100));
+                Arc::new(Account {
+                    account_id: (*id).into(),
+                    provider: "google-plan".into(),
+                    max_concurrency: 2,
+                    disabled: false,
+                    created_at: 0,
+                    extra,
+                })
+            })
+            .collect();
+        let sched = AccountScheduler::new(
+            accounts,
+            &SchedulerConfig {
+                affinity_migrate_up: false,
+                ..SchedulerConfig::default()
+            },
+        )
+        .with_google_plan_config(&gw_core::config::GooglePlanSchedulerConfig {
+            start_spacing_min_ms: 0,
+            start_spacing_max_ms: 0,
+            warmup_enabled: false,
+            tenant_subset_size: 1,
+            ..Default::default()
+        });
+
+        let universe: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+        let static_pref = tenant_preferred_subset(&universe, "tenant-m4", 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        // 将静态首选号标记为当前模型不可用 -> 运行时选号会基于剩余 3 个号计算租户子集
+        sched.mark_model_unavailable(&static_pref, "gemini-4-neon");
+
+        let hints = PickHints {
+            tenant_key: Some("tenant-m4"),
+            ..Default::default()
+        };
+        let lease = sched
+            .acquire_with_hints(
+                Some("conv-m4"),
+                &hints,
+                |a| !sched.is_model_unavailable(&a.account_id, "gemini-4-neon"),
+                None,
+                false,
+                Some(Instant::now()),
+            )
+            .await
+            .unwrap();
+        let runtime_pref = lease.account_id().to_string();
+        assert_ne!(runtime_pref, static_pref);
+        drop(lease);
+
+        let probed = sched.active_healthy_affinity_primary(
+            Some("conv-m4"),
+            Some("tenant-m4"),
+            |_| true,
+            None,
+            Some("gemini-4-neon"),
+        );
+        assert_eq!(
+            probed.map(|(id, rank, _)| (id, rank)),
+            Some((runtime_pref, 100)),
+            "active_healthy_affinity_primary 必须与运行时模型可用性过滤后的子集宇宙保持一致"
+        );
+    }
+
+    fn soon(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    async fn anchored(
+        s: &AccountScheduler,
+        session: &str,
+        deadline: Instant,
+    ) -> Result<AccountLease, AcquireError> {
+        s.acquire_anchored(session, "model", |_| true, |_| true, None, deadline).await
+    }
+
+    async fn anchored_id(s: &AccountScheduler, session: &str) -> String {
+        anchored(s, session, soon(1_000)).await.unwrap().account_id().to_string()
+    }
+
+    /// 把该号 RPM 窗口里唯一一条记录改成 `free_in` 后滑出窗口。
+    fn rpm_frees_in(s: &AccountScheduler, id: &str, free_in: Duration) {
+        let mut entries = s.entries.lock();
+        let e = entries.get_mut(id).unwrap();
+        let mut rpm = e.rpm.lock();
+        assert_eq!(rpm.hits.len(), 1);
+        let handle = rpm.hits[0].1;
+        rpm.hits[0] = (Instant::now() - RPM_WINDOW + free_in, handle);
+    }
+
+    #[tokio::test]
+    async fn anchored_session_stays_on_one_account() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s1").await;
+        for _ in 0..5 {
+            assert_eq!(anchored_id(&s, "s1").await, first, "同会话不随 LRU 轮转");
+        }
+        assert_ne!(anchored_id(&s, "s2").await, first, "新会话仍按 LRU 分到其它号");
+        assert_eq!(anchored_id(&s, "s1").await, first, "其它会话不影响已有锚点");
+    }
+
+    #[tokio::test]
+    async fn anchored_rpm_full_waits_on_anchor_while_other_account_idle() {
+        let s = sched(vec![racct("a", 4, 100, 1), racct("b", 4, 100, 1)]);
+        let first = anchored_id(&s, "s").await;
+        rpm_frees_in(&s, &first, Duration::from_millis(300));
+        let t0 = Instant::now();
+        let lease = anchored(&s, "s", soon(5_000)).await.unwrap();
+        assert_eq!(lease.account_id(), first, "另一个号空闲也只等原号");
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(250), "确实等了名额: {waited:?}");
+        assert!(waited < Duration::from_secs(2), "名额空出即发: {waited:?}");
+    }
+
+    #[tokio::test]
+    async fn anchored_wait_times_out_at_deadline_without_touching_other_account() {
+        let s = sched(vec![racct("a", 4, 100, 1), racct("b", 4, 100, 1)]);
+        let first = anchored_id(&s, "s").await;
+        let other = if first == "a" { "b" } else { "a" };
+        let t0 = Instant::now();
+        let err = anchored(&s, "s", soon(300)).await.err();
+        assert_eq!(err, Some(AcquireError::WaitTimeout));
+        assert!(t0.elapsed() >= Duration::from_millis(250));
+        assert!(s.entries.lock()[other].rpm.lock().hits.is_empty(), "未在另一个号上占名额");
+        assert_eq!(anchored_id_after_free(&s, &first).await, first, "超时后锚点不变");
+    }
+
+    async fn anchored_id_after_free(s: &AccountScheduler, id: &str) -> String {
+        rpm_frees_in(s, id, Duration::ZERO);
+        anchored_id(s, "s").await
+    }
+
+    #[tokio::test]
+    async fn anchored_concurrency_full_waits_for_release_without_overflow() {
+        let s = Arc::new(sched(vec![acct("a", 1, None), acct("b", 1, None)]));
+        let held = anchored(&s, "s", soon(1_000)).await.unwrap();
+        let first = held.account_id().to_string();
+        let sc = s.clone();
+        let waiter = tokio::spawn(async move {
+            anchored(&sc, "s", soon(3_000)).await.map(|l| l.account_id().to_string())
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiter.is_finished(), "并发满不溢出到空闲的另一个号");
+        let t0 = Instant::now();
+        drop(held);
+        assert_eq!(waiter.await.unwrap().unwrap(), first);
+        assert!(t0.elapsed() < Duration::from_millis(500), "租约归还即唤醒等待者");
+    }
+
+    #[tokio::test]
+    async fn anchored_waiter_cancellation_leaves_no_state() {
+        let s = Arc::new(sched(vec![acct("a", 1, None), acct("b", 1, None)]));
+        let held = anchored(&s, "s", soon(1_000)).await.unwrap();
+        let first = held.account_id().to_string();
+        let sc = s.clone();
+        let waiter = tokio::spawn(async move { anchored(&sc, "s", soon(10_000)).await.is_ok() });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        drop(held);
+        assert_eq!(anchored_id(&s, "s").await, first);
+        assert_eq!(s.entries.lock()[first.as_str()].semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn anchored_short_cooldown_waits_on_anchor() {
+        let cfg = SchedulerConfig {
+            rate_limit_cooldown_secs: 1,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![acct("a", 4, None), acct("b", 4, None)], &cfg);
+        let first = anchored_id(&s, "s").await;
+        s.report_failure(&first, UpstreamErrorKind::RateLimited);
+        let t0 = Instant::now();
+        let lease = anchored(&s, "s", soon(3_000)).await.unwrap();
+        assert_eq!(lease.account_id(), first, "截止前能到期的冷却在原号等");
+        assert!(t0.elapsed() >= Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn anchored_rate_limit_beyond_deadline_times_out_without_rebinding() {
+        let cfg = SchedulerConfig {
+            rate_limit_cooldown_secs: 1,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(vec![acct("a", 4, None), acct("b", 4, None)], &cfg);
+        let first = anchored_id(&s, "s").await;
+        let other = if first == "a" { "b" } else { "a" };
+        s.report_failure(&first, UpstreamErrorKind::RateLimited);
+        assert_eq!(anchored(&s, "s", soon(100)).await.err(), Some(AcquireError::WaitTimeout));
+        assert_eq!(s.affinity_rebind_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+        {
+            let mut entries = s.entries.lock();
+            assert!(entries[other].rpm.lock().hits.is_empty(), "晚到 429 不占另一个号的名额");
+            entries.get_mut(&first).unwrap().disabled_until = Some(Instant::now());
+        }
+        assert_eq!(anchored_id(&s, "s").await, first, "冷却结束后仍保留原锚点");
+    }
+
+    #[tokio::test]
+    async fn anchored_expired_deadline_does_not_acquire_or_create_anchor() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        assert_eq!(anchored(&s, "s", Instant::now()).await.err(), Some(AcquireError::WaitTimeout));
+        assert!(s.dario_anchors.lock().is_empty());
+        assert!(s.entries.lock().values().all(|e| e.rpm.lock().hits.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn anchored_moves_on_quota_exhausted_and_does_not_snap_back() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s").await;
+        s.report_failure(&first, UpstreamErrorKind::QuotaExhausted);
+        assert!(tokio::time::timeout(Duration::from_millis(50), anchored(&s, "s", soon(70_000))).await.is_err(),
+            "永久额度耗尽也不立即改锚");
+        expire_quota_switch_wait(&s, "s");
+        let moved = anchored_id(&s, "s").await;
+        assert_ne!(moved, first);
+        assert!(s.reset_account(&first));
+        assert_eq!(anchored_id(&s, "s").await, moved, "原号恢复后不回跳");
+    }
+
+    fn expire_quota_switch_wait(s: &AccountScheduler, session: &str) {
+        let key = gw_core::routing::short_hash(&["dario-anchor-v1", session]);
+        let mut anchors = s.dario_anchors.lock();
+        let anchor = anchors.get_mut(&key).unwrap();
+        let remaining = anchor.quota_move_after.unwrap().saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(59), "生产切号间隔固定为 60 秒");
+        anchor.quota_move_after = Some(Instant::now());
+    }
+
+    #[tokio::test]
+    async fn anchored_quota_window_waits_before_moving_and_never_snaps_back() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s").await;
+        s.report_quota_window(&first, "model", Duration::from_secs(3600));
+        assert!(tokio::time::timeout(Duration::from_millis(50), anchored(&s, "s", soon(70_000))).await.is_err());
+        assert_eq!(s.affinity_rebind_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+        expire_quota_switch_wait(&s, "s");
+        let moved = anchored_id(&s, "s").await;
+        assert_ne!(moved, first);
+        assert!(s.reset_account(&first));
+        assert_eq!(anchored_id(&s, "s").await, moved);
+    }
+
+    #[tokio::test]
+    async fn anchored_quota_window_recovering_before_deadline_keeps_original() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s").await;
+        s.report_quota_window(&first, "model", Duration::from_millis(100));
+        let start = Instant::now();
+        assert_eq!(anchored_id(&s, "s").await, first);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        assert_eq!(s.affinity_rebind_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn anchored_quota_window_deadline_and_cancellation_do_not_move_or_leak() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s").await;
+        s.report_quota_window(&first, "model", Duration::from_secs(3600));
+        assert_eq!(anchored(&s, "s", soon(100)).await.err(), Some(AcquireError::WaitTimeout));
+        assert!(tokio::time::timeout(Duration::from_millis(20), anchored(&s, "s", soon(70_000))).await.is_err());
+        assert_eq!(s.affinity_rebind_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(s.status_snapshot().iter().all(|entry| entry.available_permits == 4));
+        expire_quota_switch_wait(&s, "s");
+        assert_ne!(anchored_id(&s, "s").await, first);
+    }
+
+    #[tokio::test]
+    async fn anchored_quota_window_is_model_scoped_and_shares_pending_migration() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s").await;
+        s.report_quota_window(&first, "model", Duration::from_secs(3600));
+        assert!(tokio::time::timeout(Duration::from_millis(20), anchored(&s, "s", soon(70_000))).await.is_err());
+        let key = gw_core::routing::short_hash(&["dario-anchor-v1", "s"]);
+        let wait_until = s.dario_anchors.lock()[&key].quota_move_after;
+        let other_model = s.acquire_anchored("s", "other-model", |_| true, |_| true, None, soon(100)).await.unwrap();
+        assert_eq!(other_model.account_id(), first, "模型窗口耗尽不影响该号的其他模型");
+        drop(other_model);
+        assert_eq!(s.dario_anchors.lock()[&key].quota_move_after, wait_until);
+        s.report_quota_window(&first, "model", Duration::from_secs(3600));
+        assert!(tokio::time::timeout(Duration::from_millis(20), anchored(&s, "s", soon(70_000))).await.is_err());
+        assert_eq!(s.dario_anchors.lock()[&key].quota_move_after, wait_until, "并发/后续请求不重开等待计时");
+        assert_ne!(anchored_id(&s, "new-session").await, first, "新会话跳过已知耗尽账号");
+    }
+
+    #[tokio::test]
+    async fn anchored_suspended_account_moves_next_request_and_others_keep_anchor() {
+        let s = sched(vec![acct("a", 4, None), acct("b", 4, None)]);
+        let first = anchored_id(&s, "s1").await;
+        let second = anchored_id(&s, "s2").await;
+        assert_ne!(first, second);
+        s.report_failure(&first, UpstreamErrorKind::TemporarilyBlocked);
+        assert_eq!(anchored_id(&s, "s1").await, second);
+        assert_eq!(anchored_id(&s, "s2").await, second, "健康号上的会话不受影响");
+    }
+
+    #[tokio::test]
+    async fn anchored_all_unusable_reports_disabled_not_timeout() {
+        let s = sched(vec![acct("a", 4, None)]);
+        anchored_id(&s, "s").await;
+        s.report_failure("a", UpstreamErrorKind::QuotaExhausted);
+        let t0 = Instant::now();
+        assert_eq!(anchored(&s, "s", soon(2_000)).await.err(), Some(AcquireError::AllDisabled));
+        assert!(t0.elapsed() < Duration::from_millis(200), "等不好的状态不白等");
+    }
+
+    #[tokio::test]
+    async fn anchored_heals_when_whole_pool_failed_out() {
+        let s = sched(vec![acct("a", 4, None)]);
+        for _ in 0..max_failures() {
+            s.report_failure("a", UpstreamErrorKind::ServerError);
+        }
+        assert!(s.entries.lock()["a"].disabled);
+        assert_eq!(anchored_id(&s, "s").await, "a");
+    }
+
+
+    #[tokio::test]
+    async fn dario_new_session_does_not_bind_before_lease_and_takes_first_ready_account() {
+        let s = Arc::new(sched(vec![acct("a", 1, Some(0)), acct("b", 1, Some(0))]));
+        let hold_a = s.try_lease("a").unwrap();
+        let hold_b = s.try_lease("b").unwrap();
+
+        // 1) 取消等待前从未拿到 lease → 不得写死锚点。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), anchored(&s, "cancel-me", soon(5_000)))
+                .await
+                .is_err()
+        );
+        assert!(s.dario_anchors.lock().is_empty(), "未拿到租约前取消不得遗留假锚点");
+
+        // 2) a、b 都满载时启动新会话;随后先释放 b → 应立刻拿 b 并锚定 b(不死等 a)。
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move { anchored(&s2, "s-new", soon(5_000)).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(s.dario_anchors.lock().is_empty(), "等待期间不提前写死锚点");
+        drop(hold_b);
+        let lease = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id(), "b", "b 先空出应立刻拿 b 而不是死等 a");
+        drop(hold_a);
+        drop(lease);
+        // 锚定后粘住 b。
+        assert_eq!(anchored(&s, "s-new", soon(1_000)).await.unwrap().account_id(), "b");
+
+        // 3) 复审回归#2:高优 A 并发满且长期占着,低优 B 仅 RPM 剩 ~120ms 恢复 →
+        //    新 Dario 会话必须按 B 的恢复时间醒来拿到 B,不能睡满 60s 超时。
+        let s_rpm = sched(vec![acct("a", 1, Some(0)), racct("b", 1, 100, 1)]);
+        let _hold_a2 = s_rpm.try_lease("a").unwrap();
+        let soon_open = Instant::now() - RPM_WINDOW + Duration::from_millis(120);
+        s_rpm
+            .entries
+            .lock()
+            .get_mut("b")
+            .unwrap()
+            .rpm_note_selected(soon_open, Some(1));
+        let t_rpm = Instant::now();
+        let got_b = anchored(&s_rpm, "s-rpm", soon(1_000)).await.unwrap();
+        assert_eq!(got_b.account_id(), "b", "应按 B 的 RPM 恢复定时醒来拿到 B");
+        assert!(t_rpm.elapsed() < Duration::from_millis(500), "等待过久: {:?}", t_rpm.elapsed());
+    }
+
+    /// ksk_ 主推理凭据失效类错误:未达门槛只短冷却(到期自愈、不判死);
+    /// 连续 ≥3 次且跨越 ≥10 分钟才按 InvalidApiKey 持久禁用。
+    #[test]
+    fn ksk主推理凭据失效未达门槛只短冷却_达到门槛才判死() {
+        let a = Arc::new(Account {
+            account_id: "ksk-acct".into(),
+            provider: "kiro".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([(
+                "kiro_api_key".into(),
+                serde_json::json!("ksk_unit_test_placeholder_value"),
+            )]),
+        });
+        let sched = AccountScheduler::new(vec![a], &SchedulerConfig::default());
+
+        sched.report_failure("ksk-acct", UpstreamErrorKind::TokenInvalid);
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("ksk-acct").unwrap();
+            assert!(e.disabled, "未达门槛也要短冷却,避免观察期内连续派单");
+            assert_eq!(e.disabled_reason, Some(DisabledReason::ApiKeyInvalidCooldown));
+            assert!(e.disabled_until.is_some(), "短冷却必须带到期时间(自愈)");
+            assert_eq!(e.api_key_invalid_streak, 1);
+        }
+
+        // 模拟冷却到期 + 已连续失败 2 次、首次在 11 分钟前:第 3 次才判死。
+        {
+            let mut entries = sched.entries.lock();
+            let e = entries.get_mut("ksk-acct").unwrap();
+            e.disabled = false;
+            e.disabled_reason = None;
+            e.disabled_until = None;
+            e.api_key_invalid_streak = 2;
+            e.api_key_invalid_since = Some(Instant::now() - Duration::from_secs(11 * 60));
+        }
+        sched.report_failure("ksk-acct", UpstreamErrorKind::TokenInvalid);
+        let entries = sched.entries.lock();
+        let e = entries.get("ksk-acct").unwrap();
+        assert!(e.disabled);
+        assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidApiKey));
+        assert!(e.disabled_until.is_none(), "达到门槛后是持久禁用");
     }
 }

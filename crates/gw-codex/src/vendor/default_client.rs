@@ -4,7 +4,7 @@
 /// openai/codex 未设置产品 originator 时使用的值。
 pub const DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
 
-/// 按 Codex 0.170.0 的顺序构造 User-Agent。
+/// 按 Codex 0.177.3 的顺序构造 User-Agent。
 pub fn codex_user_agent(
     originator: &str,
     client_version: &str,
@@ -33,12 +33,13 @@ fn sanitize_user_agent(candidate: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::codex_user_agent;
+    use crate::identity::CODEX_CLIENT_VERSION;
 
     #[test]
     fn ua_matches_codex_layout_and_optional_suffix() {
         let base = codex_user_agent(
             "codex-tui",
-            "0.170.0",
+            CODEX_CLIENT_VERSION,
             "Ubuntu",
             "24.04",
             "x86_64",
@@ -47,19 +48,19 @@ mod tests {
         );
         assert_eq!(
             base,
-            "codex-tui/0.170.0 (Ubuntu 24.04; x86_64) xterm-256color"
+            format!("codex-tui/{CODEX_CLIENT_VERSION} (Ubuntu 24.04; x86_64) xterm-256color")
         );
         assert_eq!(
             codex_user_agent(
                 "codex-tui",
-                "0.170.0",
+                CODEX_CLIENT_VERSION,
                 "Ubuntu",
                 "24.04",
                 "x86_64",
                 "xterm-256color",
-                Some(("codex-tui", "0.170.0")),
+                Some(("codex-tui", CODEX_CLIENT_VERSION)),
             ),
-            format!("{base} (codex-tui; 0.170.0)")
+            format!("{base} (codex-tui; {CODEX_CLIENT_VERSION})")
         );
     }
 
@@ -67,7 +68,7 @@ mod tests {
     fn ua_replaces_non_ascii_terminal_characters() {
         let ua = codex_user_agent(
             "codex-tui",
-            "0.170.0",
+            CODEX_CLIENT_VERSION,
             "Ubuntu",
             "24.04",
             "x86_64",

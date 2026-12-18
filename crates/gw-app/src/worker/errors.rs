@@ -41,6 +41,8 @@ pub(super) fn upstream_status(kind: UpstreamErrorKind) -> StatusCode {
         UpstreamErrorKind::ContentFiltered => StatusCode::BAD_REQUEST,
         // 伪造/篡改的思考签名:请求本身有问题,400 止住下游换渠道重试。
         UpstreamErrorKind::SignatureInvalid => StatusCode::BAD_REQUEST,
+        // 3P 协议漂移守卫拦截:服务暂不可用(503),不得按普通 502 网关故障透出。
+        UpstreamErrorKind::GuardBlocked => StatusCode::SERVICE_UNAVAILABLE,
         UpstreamErrorKind::Overloaded => overloaded_status(),
         _ => StatusCode::BAD_GATEWAY,
     }
@@ -74,6 +76,8 @@ pub(super) fn anthropic_error_type(kind: UpstreamErrorKind) -> &'static str {
     error_type_for_status(upstream_status(kind))
 }
 
+/// 能服务该模型的号都因「此刻不可用」(子机离线/排空)被排除时,调度器只看到合格集为空、
+/// 报 NoModelSupport;对外那是 400「换模型」,语义不对 —— 改成 AllDisabled(503,稍后重试)。
 pub(super) fn remap_unroutable(e: scheduler::AcquireError, unroutable_seen: bool) -> scheduler::AcquireError {
     match e {
         scheduler::AcquireError::NoModelSupport if unroutable_seen => scheduler::AcquireError::AllDisabled,
@@ -90,6 +94,8 @@ pub(super) fn acquire_error_status(e: &scheduler::AcquireError) -> StatusCode {
     match e {
         // 客户侧可解(换模型/升级订阅),重试无用 → 400。
         scheduler::AcquireError::NoModelSupport => StatusCode::BAD_REQUEST,
+        // 锚定账号等满请求总预算 → 504,不报 429 限速。
+        scheduler::AcquireError::WaitTimeout => StatusCode::GATEWAY_TIMEOUT,
         // 容量类但**稍后自行恢复**:并发满 / RPM 窗口 → 429
         // (`rate_limit_error`,SDK/new-api 的标准退避重试信号;
         // 2026-08-24 用户报障:503 经网关转成 502,用户完全看不出是"忙",
@@ -97,8 +103,9 @@ pub(super) fn acquire_error_status(e: &scheduler::AcquireError) -> StatusCode {
         // 401 触发渠道禁用(status_code_ranges.go),429 与 503 一样走普通重试)。
         scheduler::AcquireError::AllBusy
         | scheduler::AcquireError::AllRpmLimited
-        // agy 每号会话上限:号都满了、排队超时 —— 同属「稍后再来」。
-        | scheduler::AcquireError::ThreadCapFull => StatusCode::TOO_MANY_REQUESTS,
+        // agy / codex 每号会话上限:号都满了 —— 同属「稍后再来」。
+        | scheduler::AcquireError::ThreadCapFull
+        | scheduler::AcquireError::CodexThreadCapFull => StatusCode::TOO_MANY_REQUESTS,
         // 池子/分组的配置或运行时状态(没号/全禁),与"忙"语义不同 → 503。
         scheduler::AcquireError::AllDisabled
         | scheduler::AcquireError::GroupEmpty

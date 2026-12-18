@@ -205,7 +205,7 @@ export function ResetCreditDialog({ open, row, current, onClose }: ResetCreditDi
           <Button
             size="sm"
             variant="destructive"
-            disabled={consume.isPending || !row || credits === 0}
+            disabled={consume.isPending || !row || (credits === 0 && !hasPending)}
             onClick={submit}
           >
             {consume.isPending ? t('accounts.resetCredit.using') : t('accounts.resetCredit.confirm')}

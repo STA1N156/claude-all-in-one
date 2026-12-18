@@ -80,13 +80,23 @@ impl RequestFacts {
 fn is_model_output(item: &Value) -> bool {
     match item["type"].as_str() {
         Some("message") => item["role"] == "assistant",
+        Some("agent_message") => true,
         Some(kind) => kind.ends_with("_call") || kind == "reasoning",
         None => false,
     }
 }
 
 fn is_tool_output(item: &Value) -> bool {
-    item["type"].as_str().is_some_and(|kind| kind.ends_with("_call_output"))
+    match item["type"].as_str() {
+        // Codex Desktop 应用内浏览器等环境上下文条目以无 `call_id`、仅带 `name + namespace` 的
+        // `function_call_output` 注入，不属于模型发起工具调用后的续轮结果。
+        Some("function_call_output") => item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        Some(kind) => kind.ends_with("_call_output"),
+        None => false,
+    }
 }
 
 /// 从 input 末尾往前数连续的 user 消息,统计其中的 `input_image`。
@@ -257,5 +267,33 @@ mod tests {
         assert!(!ToolCall::from_output_item_event(search).unwrap().needs_client());
         let message = r#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant"}}"#;
         assert!(ToolCall::from_output_item_event(message).is_none());
+    }
+
+    #[test]
+    fn ambient_function_call_output_without_call_id_does_not_continue_tool_loop() {
+        let ambient = json!([
+            user(json!([{"type": "input_text", "text": "check tabs"}])),
+            {
+                "type": "function_call_output",
+                "id": "fco_tabs_1",
+                "name": "browser_tabs",
+                "namespace": "agent",
+                "output": "<in-app-browser-context/>"
+            }
+        ]);
+        let facts = RequestFacts::from_body(&body(ambient, true), "gpt-6.3-astra").unwrap();
+        assert!(facts.no_prior_model_output);
+        assert!(
+            !facts.continues_tool_loop,
+            "无 call_id 的 ambient function_call_output 不应被误判为工具续轮"
+        );
+
+        let real_tool_out = json!([
+            user(json!([{"type": "input_text", "text": "check"}])),
+            {"type": "function_call", "call_id": "call_1", "name": "js", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+        ]);
+        let facts2 = RequestFacts::from_body(&body(real_tool_out, true), "gpt-6.3-astra").unwrap();
+        assert!(facts2.continues_tool_loop);
     }
 }

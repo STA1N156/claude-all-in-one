@@ -44,7 +44,8 @@ use std::sync::Arc;
 
 use gw_core::config::{CacheStrategy, CreditModelSpec};
 
-use crate::cache_sim::{PromptCacheProfile, SimResult};
+use crate::cache_sim::SimResult;
+use crate::prompt_cache::PromptCacheProfile;
 use crate::usage::{DEFAULT_CACHE_CAP_RATIO, DEFAULT_CACHE_FLOOR_RATIO, DEFAULT_CACHE_READ_MULTIPLIER};
 use crate::usage::reported_cache_read;
 

@@ -20,7 +20,8 @@ export function defaultTestModel(provider: string | undefined): string {
     case 'codex':
       return 'gpt-6.2-astra'
     case 'agy':
-      return 'gemini-4-carbon'
+    case 'google-plan':
+      return 'gemini-4-hydrogen'
     case 'kiro':
       return 'claude-haiku-5-5'
     default:

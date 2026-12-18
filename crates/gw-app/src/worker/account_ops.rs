@@ -92,7 +92,7 @@ pub(super) async fn reset_credit_account(
     let epoch = quota_epoch(&id);
     let quota = match st.try_fetch_quota(&id).await {
         Ok(q) => {
-            if q.as_ref().is_some_and(quota_has_headroom) {
+            if st.provider.family() != "google-plan" && q.as_ref().is_some_and(quota_has_headroom) {
                 st.scheduler.lift_quota_window(&id, started);
             }
             store_worker_quota_if_current(&st, &id, epoch, q.clone());
@@ -143,7 +143,7 @@ pub(super) fn store_worker_quota_if_current(
 }
 
 /// 作废该号的 worker 配额缓存:同一临界区内递增代际并删缓存。
-fn invalidate_worker_quota(st: &WorkerState, account_id: &str) {
+pub(super) fn invalidate_worker_quota(st: &WorkerState, account_id: &str) {
     let mut cache = st.quota_cache.lock();
     *quota_epochs().lock().unwrap_or_else(|p| p.into_inner()).entry(account_id.to_string()).or_insert(0) += 1;
     cache.remove(account_id);
@@ -268,8 +268,11 @@ pub(super) async fn test_chat_account(
     if body.prompt.chars().count() > TEST_CHAT_MAX_PROMPT_CHARS {
         return bad_request("prompt 过长(上限 20000 字符)");
     }
-    if st.scheduler.account(&id).is_none() {
+    let Some(account) = st.scheduler.account(&id) else {
         return not_found(&id);
+    };
+    if super::control::is_agy_disabled_fresh(&st, &account) {
+        return bad_request("AGY channel is disabled or has no AGY credentials");
     }
     let Some(_slot) = AccountSlot::try_take(test_chat_busy(), &id) else {
         return (
@@ -288,8 +291,11 @@ pub(super) async fn test_chat_account(
     )
     .await
     {
-        Ok(Some(r)) => r,
-        Ok(None) => return not_found(&id),
+        Ok(TestChatOutcome::Done(r)) => r,
+        Ok(TestChatOutcome::NotFound) => return not_found(&id),
+        Ok(TestChatOutcome::AgyDisabled) => {
+            return bad_request("AGY channel is disabled or has no AGY credentials")
+        }
         Err(_) => TestChatResult {
             stage: Some("timeout"),
             error_kind: Some("Timeout".into()),
@@ -306,7 +312,13 @@ pub(super) async fn test_chat_account(
     Json(result).into_response()
 }
 
-/// 对话测试主体。`None` = 账号在排队期间被移出本 worker。
+enum TestChatOutcome {
+    Done(TestChatResult),
+    NotFound,
+    AgyDisabled,
+}
+
+/// 对话测试主体。`NotFound` = 账号在排队期间被移出本 worker；`AgyDisabled` = 排队期间 AGY 通道被关闭。
 async fn run_test_chat(
     st: &Arc<WorkerState>,
     id: &str,
@@ -314,22 +326,41 @@ async fn run_test_chat(
     prompt: &str,
     started: Instant,
     mut result: TestChatResult,
-) -> Option<TestChatResult> {
+) -> TestChatOutcome {
     let Ok(_permit) = st.quota_sem.clone().acquire_owned().await else {
         result.stage = Some("busy");
         result.error = Some("worker 控制面繁忙".into());
-        return Some(result);
+        return TestChatOutcome::Done(result);
     };
-    let account = st.scheduler.account(id)?;
+    let Some(account) = st.scheduler.account(id) else {
+        return TestChatOutcome::NotFound;
+    };
+    if super::control::is_agy_disabled_fresh(st, &account) {
+        return TestChatOutcome::AgyDisabled;
+    }
+    if let Some(breaker) = &st.breaker {
+        if let Some(msg) = breaker.blocking_message() {
+            result.stage = Some("pool_breaker");
+            result.error_kind = Some("PoolBreaker".into());
+            result.error = Some(msg);
+            return TestChatOutcome::Done(result);
+        }
+    }
+    if !st.provider.account_supports_model(&account, model) {
+        result.stage = Some("unsupported_model");
+        result.error_kind = Some("ModelNotAvailable".into());
+        result.error = Some(format!("该账号不支持模型 {model}（未报名或已下架）"));
+        return TestChatOutcome::Done(result);
+    }
     let account = match st.ensure_credentialed(account).await {
         Ok(a) => a,
-        Err(e) => return Some(failed(result, "credential", &e)),
+        Err(e) => return TestChatOutcome::Done(failed(result, "credential", &e)),
     };
     let account = st.ensure_profile_arn(account).await;
-    if !st.scheduler.note_upstream_call(&account.account_id, None) {
+    if !st.scheduler.note_manual_upstream_call(&account.account_id) {
         result.stage = Some("rpm_limited");
         result.error = Some("该号已达有效 RPM 上限(含暖机),测试未发出".into());
-        return Some(result);
+        return TestChatOutcome::Done(result);
     }
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let ctx = CallCtx {
@@ -344,7 +375,7 @@ async fn run_test_chat(
     };
     let collected = match collected {
         Ok(c) => c,
-        Err(e) => return Some(failed(result, "connect", &e)),
+        Err(e) => return TestChatOutcome::Done(failed(result, "connect", &e)),
     };
     result.ttfb_ms = collected.first_at.map(|t| t.duration_since(started).as_millis() as u64);
     result.input_tokens = collected.input_tokens;
@@ -365,7 +396,7 @@ async fn run_test_chat(
         }
         None => result.ok = true,
     }
-    Some(result)
+    TestChatOutcome::Done(result)
 }
 
 fn failed(mut r: TestChatResult, stage: &'static str, e: &gw_core::error::UpstreamError) -> TestChatResult {

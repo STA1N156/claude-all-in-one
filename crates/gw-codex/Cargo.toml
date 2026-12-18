@@ -18,9 +18,13 @@ bytes.workspace = true
 base64.workspace = true
 url.workspace = true
 http.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
+flate2 = "1"
+psl = "2"
+socket2 = "0.6"
+parking_lot.workspace = true
 tokio-tungstenite.workspace = true
 tungstenite.workspace = true
 rustls-aws.workspace = true
@@ -28,10 +32,12 @@ tokio-rustls-aws.workspace = true
 rustls-native-certs.workspace = true
 rustls-webpki.workspace = true
 rustls-pemfile.workspace = true
-native-tls.workspace = true
-tokio-native-tls.workspace = true
 gw-core.workspace = true
 async-trait.workspace = true
 async-stream.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

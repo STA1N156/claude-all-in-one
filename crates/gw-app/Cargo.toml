@@ -17,6 +17,7 @@ codex = ["dep:gw-codex", "dep:flate2", "dep:zstd"]
 quick = ["dep:gw-quick"]
 
 [dependencies]
+async-stream.workspace = true
 async-trait.workspace = true
 gw-core.workspace = true
 gw-kiro.workspace = true
@@ -25,8 +26,10 @@ gw-claude-subprocess.workspace = true
 gw-dario.workspace = true
 gw-cursor.workspace = true
 gw-agy.workspace = true
+gw-google-plan.workspace = true
 gw-codex = { workspace = true, optional = true }
 gw-quick = { workspace = true, optional = true }
+gw-node.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
@@ -43,7 +46,10 @@ tracing-subscriber.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+# 安装包下载用 ReaderStream 流式发文件(只在 /node-bundle 用)。
+tokio-util = { version = "0.7", features = ["io"] }
 regex.workspace = true
+rand.workspace = true
 # 号池熔断邮件告警(worker/alert_email.rs)。
 lettre.workspace = true
 rust-embed = { version = "8", optional = true }

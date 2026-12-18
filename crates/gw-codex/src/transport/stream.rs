@@ -27,6 +27,122 @@ impl SseEvent {
     pub fn to_sse(&self) -> String {
         sse_frame(&self.event_type, &self.json)
     }
+
+    /// 大小写无关地从事件 JSON 中所有已知头容器（顶层 `headers`、`response.headers`、
+    /// `metadata.headers`）提取 `x-codex-turn-state`，并严格按精确下行响应头白名单全新重建
+    /// 该头容器（零黑名单、零未知头透传），兼容 JSON Unicode 转义键名。
+    pub fn sanitize_turn_state_headers(&mut self) -> Option<String> {
+        if !may_contain_turn_state_header(&self.json) {
+            return None;
+        }
+        let mut value: Value = serde_json::from_str(&self.json).ok()?;
+        let (extracted, mutated) = sanitize_headers_containers_in_value(&mut value);
+        if mutated {
+            self.json = value.to_string();
+        }
+        extracted
+    }
+}
+
+/// 从任意事件 JSON 的 `headers` / `response.headers` / `metadata.headers` 中只读提取
+/// `x-codex-turn-state`（不依赖事件名，兼容 JSON Unicode 转义键名）。
+pub fn extract_turn_state_from_json(json: &str) -> Option<String> {
+    if !may_contain_turn_state_header(json) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(json).ok()?;
+    sanitize_headers_containers_in_value(&mut value).0
+}
+
+/// 只有确定既不包含字面量 `x-codex-turn-state`、也不包含 `"headers"` 键、
+/// 且不含任何 `\u` Unicode 转义序列时才跳过 JSON 解析，避免 `\u0078-codex-turn-state`
+/// 或转义容器键名绕过预筛。
+fn may_contain_turn_state_header(raw: &str) -> bool {
+    contains_ascii_ignore_case(raw, "x-codex-turn-state")
+        || contains_ascii_ignore_case(raw, "\"headers\"")
+        || raw.contains("\\u")
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || haystack.len() < needle_bytes.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn first_non_empty_header_str(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Array(items) => items.iter().find_map(first_non_empty_header_str),
+        _ => None,
+    }
+}
+
+fn rebuild_allowed_headers_obj(container: &mut Value) -> (Option<String>, bool) {
+    let Some(map) = container.as_object() else {
+        return (None, false);
+    };
+    let mut extracted = None;
+    let mut clean = serde_json::Map::new();
+    let mut changed = false;
+    for (key, val) in map {
+        if key.eq_ignore_ascii_case("x-codex-turn-state") {
+            if extracted.is_none() {
+                extracted = first_non_empty_header_str(val);
+            }
+            changed = true;
+            continue;
+        }
+        if crate::vendor::headers::is_allowed_downstream_responses_header(key) {
+            clean.insert(key.clone(), val.clone());
+        } else {
+            changed = true;
+        }
+    }
+    if changed {
+        *container = Value::Object(clean);
+    }
+    (extracted, changed)
+}
+
+fn sanitize_headers_containers_in_value(value: &mut Value) -> (Option<String>, bool) {
+    let mut extracted = None;
+    let mut mutated = false;
+    if let Some(headers) = value.get_mut("headers") {
+        let (found, changed) = rebuild_allowed_headers_obj(headers);
+        if extracted.is_none() {
+            extracted = found;
+        }
+        mutated |= changed;
+    }
+    if let Some(headers) = value
+        .get_mut("response")
+        .and_then(|resp| resp.get_mut("headers"))
+    {
+        let (found, changed) = rebuild_allowed_headers_obj(headers);
+        if extracted.is_none() {
+            extracted = found;
+        }
+        mutated |= changed;
+    }
+    if let Some(headers) = value
+        .get_mut("metadata")
+        .and_then(|meta| meta.get_mut("headers"))
+    {
+        let (found, changed) = rebuild_allowed_headers_obj(headers);
+        if extracted.is_none() {
+            extracted = found;
+        }
+        mutated |= changed;
+    }
+    (extracted, mutated)
 }
 
 pub fn sse_frame(event_type: &str, json: &str) -> String {
@@ -84,7 +200,10 @@ fn parse_sse_event(raw: &str) -> Result<Option<SseEvent>, TransportError> {
             continue;
         }
         if let Some(value) = line.strip_prefix("event:") {
-            event_type = Some(value.trim_start().to_owned());
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                event_type = Some(trimmed.to_owned());
+            }
         } else if let Some(value) = line.strip_prefix("data:") {
             data.push(value.strip_prefix(' ').unwrap_or(value));
         }
@@ -105,7 +224,9 @@ pub struct Usage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
-    pub reasoning_output_tokens: u64,
+    /// `None` 表示上游回包未携带 `output_tokens_details.reasoning_tokens`；
+    /// `Some(0)` 表示上游显式回报了 `reasoning_tokens: 0`。
+    pub reasoning_output_tokens: Option<u64>,
 }
 
 pub fn usage_from_completed(event_json: &str) -> Result<Option<Usage>, TransportError> {
@@ -123,9 +244,7 @@ pub fn usage_from_completed(event_json: &str) -> Result<Option<Usage>, Transport
             .as_u64()
             .unwrap_or_default(),
         output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
-        reasoning_output_tokens: usage["output_tokens_details"]["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or_default(),
+        reasoning_output_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
     }))
 }
 
@@ -295,7 +414,7 @@ mod tests {
                 input_tokens: 10,
                 cached_input_tokens: 4,
                 output_tokens: 3,
-                reasoning_output_tokens: 2,
+                reasoning_output_tokens: Some(2),
             })
         );
         let headers = vec![
@@ -335,5 +454,93 @@ mod tests {
             structured_error_status(r#"{"error":{"message":"token count 1401"}}"#),
             None
         );
+    }
+
+    #[test]
+    fn usage_distinguishes_missing_and_explicit_zero_reasoning_tokens() {
+        let missing = r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let parsed_missing = usage_from_completed(missing).unwrap().unwrap();
+        assert_eq!(parsed_missing.output_tokens, 5);
+        assert_eq!(parsed_missing.reasoning_output_tokens, None);
+
+        let missing_field = r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{}}}}"#;
+        assert_eq!(
+            usage_from_completed(missing_field)
+                .unwrap()
+                .unwrap()
+                .reasoning_output_tokens,
+            None
+        );
+
+        let explicit_zero = r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}"#;
+        assert_eq!(
+            usage_from_completed(explicit_zero)
+                .unwrap()
+                .unwrap()
+                .reasoning_output_tokens,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn sanitize_turn_state_handles_response_headers_and_mismatched_sse_event_name() {
+        // SSE event 名与 JSON type 不同时，依然必须提取票据并按精确白名单重建 headers 容器。
+        let mut decoder = SseDecoder::default();
+        let mut events = decoder
+            .push(
+                b"event: custom.alias\ndata: {\"type\":\"response.metadata\",\"headers\":{\"X-Codex-Turn-State\":\"top-ticket\",\"openai-model\":\"gpt-6.3-astra\",\"x-unknown\":\"drop-me\"},\"response\":{\"headers\":{\"x-codex-turn-state\":\"nested-ticket\",\"x-codex-plan-type\":\"plus\"}}}\n\n",
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "custom.alias");
+        let extracted = events[0].sanitize_turn_state_headers();
+        assert_eq!(extracted.as_deref(), Some("top-ticket"));
+        assert!(!events[0].json.to_ascii_lowercase().contains("x-codex-turn-state"));
+        assert!(!events[0].json.contains("x-unknown"), "未知事件头必须被白名单丢弃");
+        assert!(events[0].json.contains("\"openai-model\":\"gpt-6.3-astra\""));
+        assert!(events[0].json.contains("\"x-codex-plan-type\":\"plus\""));
+
+        // 普通事件（非 response.metadata）内嵌 response.headers 也必须按白名单重建。
+        let mut other = SseEvent::from_json(
+            r#"{"type":"response.created","response":{"headers":{"X-CODEX-TURN-STATE":["arr-ticket"],"openai-model":"gpt-6.2-astra","x-internal":"drop"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_turn_state_from_json(&other.json).as_deref(),
+            Some("arr-ticket")
+        );
+        assert_eq!(
+            other.sanitize_turn_state_headers().as_deref(),
+            Some("arr-ticket")
+        );
+        assert!(!other.json.to_ascii_lowercase().contains("x-codex-turn-state"));
+        assert!(!other.json.contains("x-internal"));
+        assert!(other.json.contains("gpt-6.2-astra"));
+    }
+
+    #[test]
+    fn sanitize_turn_state_strips_unicode_escaped_header_and_container_keys() {
+        let raw_escaped_key = r#"{"type":"response.metadata","headers":{"\u0078-codex-turn-state":"secret-ticket","x-request-id":"rid-1","x-keep":"drop-me"}}"#;
+        assert_eq!(
+            extract_turn_state_from_json(raw_escaped_key).as_deref(),
+            Some("secret-ticket")
+        );
+        let mut event = SseEvent::from_json(raw_escaped_key).unwrap();
+        let extracted = event.sanitize_turn_state_headers();
+        assert_eq!(extracted.as_deref(), Some("secret-ticket"));
+        assert!(!event.json.to_ascii_lowercase().contains("x-codex-turn-state"));
+        assert!(!event.json.contains("secret-ticket"));
+        assert!(!event.json.contains("x-keep"), "非白名单头必须丢弃");
+        assert!(event.json.contains("\"x-request-id\":\"rid-1\""));
+
+        let raw_escaped_container = r#"{"type":"response.created","\u0072esponse":{"\u0068eaders":{"\u0058-Codex-Turn-State":"nested-escaped","openai-model":"gpt-6.2-astra"}}}"#;
+        let mut nested = SseEvent::from_json(raw_escaped_container).unwrap();
+        assert_eq!(
+            nested.sanitize_turn_state_headers().as_deref(),
+            Some("nested-escaped")
+        );
+        assert!(!nested.json.contains("nested-escaped"));
+        assert!(!nested.json.to_ascii_lowercase().contains("x-codex-turn-state"));
+        assert!(nested.json.contains("gpt-6.2-astra"));
     }
 }

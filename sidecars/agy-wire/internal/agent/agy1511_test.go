@@ -52,12 +52,23 @@ func TestSwarmNameDescriptionMatches1511(t *testing.T) {
 	}
 }
 
-func TestUserAgentIs1518(t *testing.T) {
+func TestUserAgentIs160(t *testing.T) {
 	ua := transport.UserAgent
-	for _, want := range []string{"antigravity/cli/1.5.22 (", "cl=1034017464;", "host_path=acp-client/1.0.0)"} {
+	for _, want := range []string{"antigravity/cli/1.6.0 (", "cl=1046865824;", "host_path=acp-client/1.0.0)"} {
 		if !strings.Contains(ua, want) {
 			t.Fatalf("UA 缺 %q: %s", want, ua)
 		}
+	}
+	var init struct {
+		AgentInfo struct {
+			Version string `json:"version"`
+		} `json:"agentInfo"`
+	}
+	if err := json.Unmarshal(initializeResult, &init); err != nil {
+		t.Fatal(err)
+	}
+	if init.AgentInfo.Version != "1.6.0" {
+		t.Fatalf("ACP initialize 版本 = %q", init.AgentInfo.Version)
 	}
 }
 
@@ -76,18 +87,6 @@ func TestWireMCPServerNameAlwaysHashed(t *testing.T) {
 	}
 }
 
-func TestUntilIdleRefreshTargetsExactly360s(t *testing.T) {
-	now := time.Now()
-	cs := &ctrlState{lastRefresh: now.Add(-100 * time.Second)}
-	if got := cs.untilIdleRefresh(now); got != 260*time.Second {
-		t.Fatalf("上次刷新 100s 前,应再等 260s,得到 %v", got)
-	}
-	cs.lastRefresh = now.Add(-time.Hour)
-	if got := cs.untilIdleRefresh(now); got != minRefreshWait {
-		t.Fatalf("早已到期时应立即(最短 %v)刷新,得到 %v", minRefreshWait, got)
-	}
-}
-
 // 额度缓存新鲜时直接回缓存,不打上游(测试 daemon 没有任何网络能力,打上游必然报错)。
 func TestWireQuotaServesFreshCache(t *testing.T) {
 	d := &Daemon{ctx: context.Background()}
@@ -100,9 +99,14 @@ func TestWireQuotaServesFreshCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wireQuota: %v", err)
 	}
-	m := res.(map[string]json.RawMessage)
-	if string(m["loadCodeAssist"]) != `{"paidTier":{"id":"g1-pro-tier"}}` || string(m["summary"]) != `{"groups":[]}` {
-		t.Fatalf("回包不对: %s / %s", m["loadCodeAssist"], m["summary"])
+	m := res.(map[string]any)
+	lca, _ := m["loadCodeAssist"].(json.RawMessage)
+	sum, _ := m["summary"].(json.RawMessage)
+	if string(lca) != `{"paidTier":{"id":"g1-pro-tier"}}` || string(sum) != `{"groups":[]}` {
+		t.Fatalf("回包不对: %s / %s", lca, sum)
+	}
+	if at, _ := m["fetchedAtUnixMs"].(int64); at != d.ctrl.quotaAt.UnixMilli() {
+		t.Fatalf("fetchedAtUnixMs = %v,应为快照获取时刻 %d", m["fetchedAtUnixMs"], d.ctrl.quotaAt.UnixMilli())
 	}
 }
 
@@ -114,5 +118,29 @@ func TestWireQuotaNeedsLoadCodeAssist(t *testing.T) {
 	d.ctrl.quotaAt = time.Now()
 	if _, err := d.wireQuota(context.Background()); err == nil {
 		t.Fatal("还没有 loadCodeAssist 时应报错,而不是回半份数据")
+	}
+}
+
+// 官方无追加段时系统提示以 </user_information> 收尾、不带换行;有追加段时用一个换行接上。
+func TestSystemPromptTailMatchesOfficial(t *testing.T) {
+	bare := RenderSystemPrompt("/h", "/w", "c", "", nil, "", "")
+	if !strings.HasSuffix(bare, "\n</user_information>") {
+		t.Fatalf("无追加段应以 </user_information> 收尾,实际结尾 %q", bare[len(bare)-30:])
+	}
+	withAppend := RenderSystemPrompt("/h", "/w", "c", "", nil, "APPEND", "")
+	if !strings.HasSuffix(withAppend, "</user_information>\nAPPEND") {
+		t.Fatalf("追加段应以一个换行接在 </user_information> 后,实际结尾 %q", withAppend[len(withAppend)-30:])
+	}
+}
+
+// 1.5.28 的两处内置文本变化(官方 12-10 抓包原文):image-generator 描述加了 Nano Banana,
+// read_file 描述写明单次读取上限。工具表其余部分与官方逐字节一致(抓包比对)。
+func TestAssetsTextAt1528(t *testing.T) {
+	sys := RenderSystemPrompt("/h", "/w", "c", "", nil, "", "")
+	if !strings.Contains(sys, "- image-generator: Generates or edits images from a brief (powered by Nano Banana) and replies with the saved file paths.") {
+		t.Fatal("系统提示缺 1.5.28 的 image-generator 原文")
+	}
+	if !strings.Contains(string(builtinToolsRaw), `"Read the contents of a text, image, pdf, video, or audio file. Each read returns at most 800 lines or 46080 bytes.`) {
+		t.Fatal("read_file 描述不是 1.5.28 原文")
 	}
 }

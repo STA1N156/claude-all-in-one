@@ -1,11 +1,17 @@
 //! 历史构建、user/assistant 合并、thinking 前缀与结构化输出指令。
 
+use super::{
+    ContentBlock, ConversionError, EMPTY_CONTENT_PLACEHOLDER, EMPTY_USER_CONTENT_PLACEHOLDER,
+    MEDIA_ONLY_PLACEHOLDER, MessagesRequest,
+};
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
-use super::{ContentBlock, ConversionError, MessagesRequest, EMPTY_CONTENT_PLACEHOLDER, EMPTY_USER_CONTENT_PLACEHOLDER, MEDIA_ONLY_PLACEHOLDER};
 // 跨子模块调用(经 mod.rs 的 `use <sub>::*` 提升到 converter 根,故走 super::)
-use super::{normalized_client_system, process_message_content, map_tool_name};
-use crate::kiro_types::conversation::{AssistantMessage, HistoryAssistantMessage, HistoryUserMessage, Message, ReasoningContent, ReasoningText, UserInputMessageContext, UserMessage};
+use super::{map_tool_name, normalized_client_system, process_message_content};
+use crate::kiro_types::conversation::{
+    AssistantMessage, HistoryAssistantMessage, HistoryUserMessage, Message, ReasoningContent,
+    ReasoningText, UserInputMessageContext, UserMessage,
+};
 use crate::kiro_types::tool::{ToolResult, ToolUseEntry};
 
 /// 生成 thinking 标签前缀 —— **已随 Kiro 1.0.212 退役,默认不再注入**。
@@ -29,8 +35,11 @@ use crate::kiro_types::tool::{ToolResult, ToolUseEntry};
 /// 下一轮从第一个 token 起全部 miss(500k 上下文约 5-6 积分 vs 命中 2-3)。
 /// 所以这个切换必须**低峰单独做**,见 [`warn_if_prefix_breaking`]。反向切换
 /// (无标签 → 有标签,例如打开 legacy 总开关)同理,也是一次性全量 miss。
-pub(super) fn generate_thinking_prefix(req: &MessagesRequest, wire: super::ConvertWire) -> Option<String> {
-    // 走 /v1/responses 的号是 1.4.121 形态:思考强度只走结构化 `reasoning` 字段,
+pub(super) fn generate_thinking_prefix(
+    req: &MessagesRequest,
+    wire: super::ConvertWire,
+) -> Option<String> {
+    // 走 /v1/responses 的号是 1.6.42 形态:思考强度只走结构化 `reasoning` 字段,
     // 真客户端正文里没有这段标签。
     if wire == super::ConvertWire::Responses {
         return None;
@@ -158,7 +167,7 @@ fn ephemeral_history_tags() -> &'static [String] {
 
 /// 从**历史** user 文本剥离所有临时提醒块,稳定跨轮前缀字节。**纯手写扫描(无 regex 依赖)**,
 /// 确定性:同输入恒同输出。只用于历史(`merge_user_messages`),当前轮原样保留(模型仍看得到本轮提醒)。
-pub(super) fn strip_ephemeral_blocks(text: &str) -> String {
+pub(crate) fn strip_ephemeral_blocks(text: &str) -> String {
     let mut s = text.to_string();
     let mut changed = false;
     for tag in ephemeral_history_tags() {
@@ -171,11 +180,7 @@ pub(super) fn strip_ephemeral_blocks(text: &str) -> String {
     // 仅当确有剥离时才 trim:抹平提醒被删后残留的首尾空白(如 `正文\n` → `正文`),使
     // "带提醒"与"不带提醒"两版同一轮逐字节相等。无提醒的历史**原样返回**(零改动,不引入
     // cold-start;它本就跨轮稳定)。
-    if changed {
-        s.trim().to_string()
-    } else {
-        s
-    }
+    if changed { s.trim().to_string() } else { s }
 }
 
 /// 历史 **tool_result** 内容也剥临时提醒块。实测(线上 log 2099)Claude Code 把
@@ -245,7 +250,11 @@ fn strip_one_tag(text: &str, tag: &str) -> String {
 /// 我方 conversationId 锚点本就只取 client_system(不含 thinking),与此一致(零锚点抖动)。
 ///
 /// `has_thinking_tags` 守卫:content 已含标签则不重复注入。空 content 直接用前缀。
-pub(super) fn apply_thinking_prefix_to_current_turn(req: &MessagesRequest, content: &mut String, wire: super::ConvertWire) {
+pub(super) fn apply_thinking_prefix_to_current_turn(
+    req: &MessagesRequest,
+    content: &mut String,
+    wire: super::ConvertWire,
+) {
     let Some(prefix) = generate_thinking_prefix(req, wire) else {
         return;
     };
@@ -360,17 +369,139 @@ pub(super) fn keep_thinking_for_unit(turns: i64, from_end: i64) -> bool {
 /// * `model_id` - 已映射的 Kiro 模型 ID
 /// * `promoted_system` - 块1a 三级分流从 messages 数组提升上来的稳定 system 文本,
 ///   追加到 top-level system 之后一起折叠进 history[0]。
-pub(super) fn build_history(req: &MessagesRequest, messages: &[crate::anthropic_types::Message], model_id: &str, promoted_system: &[String], tool_name_map: &mut HashMap<String, String>, wire: super::ConvertWire) -> Result<Vec<Message>, ConversionError> {
+/// * `keep_client_system` - false = 不折进客户端系统提示(认不出的客户端,见 `ClientSystemPolicy`);
+///   网关自己的追加文字与结构化输出指令照常。
+pub(super) fn build_history(
+    req: &MessagesRequest,
+    messages: &[crate::anthropic_types::Message],
+    model_id: &str,
+    promoted_system: &[String],
+    keep_client_system: bool,
+    tool_name_map: &mut HashMap<String, String>,
+    wire: super::ConvertWire,
+) -> Result<Vec<Message>, ConversionError> {
     // 保留轮数在此读一次进程级全局,本体拆成显式传参的 build_history_with_turns ——
     // 与 normalize_effort/normalize_effort_with 同款拆分:测试可以直接钉死轮数,
     // 不碰进程级全局(lib 单测同进程并行,改全局会污染其它用例)。
     let thinking_turns = history_thinking_turns();
-    build_history_with_turns(req, messages, model_id, promoted_system, tool_name_map, thinking_turns, wire)
+    let promoted_system: &[String] = if keep_client_system {
+        promoted_system
+    } else {
+        &[]
+    };
+    build_history_with_turns(
+        req,
+        messages,
+        model_id,
+        promoted_system,
+        keep_client_system,
+        tool_name_map,
+        thinking_turns,
+        wire,
+    )
 }
 
 /// [`build_history`] 的显式传参本体。`thinking_turns`:历史 thinking 保留轮数
 /// (0=全丢;N>0=保留倒数最近 N 个 assistant 合并单元;<0=全保留)。
-pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate::anthropic_types::Message], model_id: &str, promoted_system: &[String], tool_name_map: &mut HashMap<String, String>, thinking_turns: i64, wire: super::ConvertWire) -> Result<Vec<Message>, ConversionError> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_history_with_turns(
+    req: &MessagesRequest,
+    messages: &[crate::anthropic_types::Message],
+    model_id: &str,
+    promoted_system: &[String],
+    keep_client_system: bool,
+    tool_name_map: &mut HashMap<String, String>,
+    thinking_turns: i64,
+    wire: super::ConvertWire,
+) -> Result<Vec<Message>, ConversionError> {
+    build_history_inner(
+        req,
+        messages,
+        model_id,
+        promoted_system,
+        keep_client_system,
+        tool_name_map,
+        thinking_turns,
+        wire,
+        None,
+    )
+    .map(|built| built.history)
+}
+
+/// 新模式的历史构建结果。
+pub(super) struct AdaptedHistory {
+    pub history: Vec<Message>,
+    pub client_system_prefix: Option<String>,
+}
+
+/// 新模式历史布局上下文（主对话 / 标题 / 子代理）。
+pub(super) struct AdaptedHistoryLayout<'a> {
+    pub profile: &'a crate::client_adapter::ProfileRender,
+    pub client: crate::client_adapter::AdapterClient,
+    pub session_title: bool,
+    pub subagent: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_history_adapted(
+    req: &MessagesRequest,
+    messages: &[crate::anthropic_types::Message],
+    model_id: &str,
+    promoted_system: &[String],
+    keep_client_system: bool,
+    tool_name_map: &mut HashMap<String, String>,
+    wire: super::ConvertWire,
+    layout: AdaptedHistoryLayout<'_>,
+) -> Result<AdaptedHistory, ConversionError> {
+    let promoted_system: &[String] = if keep_client_system {
+        promoted_system
+    } else {
+        &[]
+    };
+    let mut built = build_history_inner(
+        req,
+        messages,
+        model_id,
+        promoted_system,
+        keep_client_system,
+        tool_name_map,
+        history_thinking_turns(),
+        wire,
+        Some(layout),
+    )?;
+    for assistant in built
+        .history
+        .iter_mut()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
+            Message::User(_) => None,
+        })
+    {
+        let message = &mut assistant.assistant_response_message;
+        if message.content == super::EMPTY_CONTENT_PLACEHOLDER
+            && message
+                .tool_uses
+                .as_ref()
+                .is_some_and(|uses| !uses.is_empty())
+        {
+            message.content.clear();
+        }
+    }
+    Ok(built)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_history_inner(
+    req: &MessagesRequest,
+    messages: &[crate::anthropic_types::Message],
+    model_id: &str,
+    promoted_system: &[String],
+    keep_client_system: bool,
+    tool_name_map: &mut HashMap<String, String>,
+    thinking_turns: i64,
+    wire: super::ConvertWire,
+    adapted: Option<AdaptedHistoryLayout<'_>>,
+) -> Result<AdaptedHistory, ConversionError> {
     let mut history = Vec::new();
 
     // 结构化输出指令（客户端请求 json_schema 时；与 thinking 互斥）
@@ -385,7 +516,11 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
     // is_empty 判断，避免"空 system 但有结构化指令"时整块被跳过（漏注入）。
     // v55：抽成 normalized_client_system，与 conversationId 身份哈希同口径复用。
     // 块1a:追加三级分流提升上来的稳定 system 文本(SessionStart/身份行),再做 model identity 规范化。
-    let mut client_system = normalized_client_system(req);
+    let mut client_system = if keep_client_system {
+        normalized_client_system(req)
+    } else {
+        String::new()
+    };
     for promoted in promoted_system {
         client_system = if client_system.is_empty() {
             promoted.clone()
@@ -393,32 +528,71 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
             format!("{}\n{}", client_system, promoted)
         };
     }
-    if !client_system.is_empty() {
+    if adapted.is_none() && !client_system.is_empty() {
         client_system = super::normalize::normalize_model_identity(client_system, &req.model);
     }
 
-    // 仅转换客户端提供的系统消息与显式请求的输出格式。
-    {
+    let adapted_mode = adapted.is_some();
+    let adapted_client = adapted.as_ref().map(|layout| layout.client);
+    let mut client_system_prefix = None;
+    if let Some(layout) = adapted {
+        let mut content = crate::client_adapter::rewrite_client_system_for_client(
+            &client_system,
+            layout.client,
+            layout.profile.drop_system_on_identity_leak,
+        );
+        if let Some(instruction) = &structured_instruction {
+            content = if content.is_empty() {
+                instruction.clone()
+            } else {
+                format!("{content}\n\n{instruction}")
+            };
+        }
+        if !layout.session_title {
+            let system_block = if layout.subagent {
+                layout.profile.subagent_system_block()
+            } else {
+                layout.profile.system_block().to_string()
+            };
+            history.push(Message::User(HistoryUserMessage::new(
+                &system_block,
+                model_id,
+            )));
+            history.push(Message::Assistant(HistoryAssistantMessage::new(
+                "I will follow these instructions.",
+            )));
+            client_system_prefix = (!content.trim().is_empty()).then_some(content);
+        }
+    } else {
+        // legacy 的系统消息块保持原有构造顺序与字节。
         let mut system_content = client_system;
-        // [EXP] thinking 前缀注入 history[0] 最前(kiro.rs 对齐),env 开关。
-        // history[0] = 缓存前缀第一块,这里的字节一变,整条前缀作废 —— 故先查危险组合。
         warn_if_prefix_breaking();
         if gw_core::env_flag("KIRO_THINKING_IN_HISTORY0") {
             if let Some(prefix) = generate_thinking_prefix(req, wire) {
                 if !has_thinking_tags(&system_content) {
-                    system_content = if system_content.is_empty() { prefix } else { format!("{}\n{}", prefix, system_content) };
+                    system_content = if system_content.is_empty() {
+                        prefix
+                    } else {
+                        format!("{}\n{}", prefix, system_content)
+                    };
                 }
             }
         }
-        // 追加结构化输出指令（如有）
-        let final_content = if let Some(ref instr) = structured_instruction {
-            format!("{}\n\n{}", system_content, instr)
-        } else {
-            system_content
+        if req.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            if let Some(sfx) = super::system_suffix::current().text() {
+                system_content = if system_content.is_empty() {
+                    sfx.to_string()
+                } else {
+                    format!("{system_content}\n{sfx}")
+                };
+            }
+        }
+        let final_content = match (&structured_instruction, system_content.is_empty()) {
+            (Some(instr), true) => instr.clone(),
+            (Some(instr), false) => format!("{}\n\n{}", system_content, instr),
+            (None, _) => system_content,
         };
-
-        // 无系统内容时不生成空的历史消息。
-        if !final_content.is_empty() {
+        if !final_content.trim().is_empty() {
             let user_msg = HistoryUserMessage::new(final_content, model_id);
             history.push(Message::User(user_msg));
 
@@ -445,7 +619,12 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
         if msg.role == "user" {
             // 先处理累积的 assistant 消息
             if !assistant_buffer.is_empty() {
-                let merged = merge_assistant_messages(&assistant_buffer, tool_name_map, keep_unit_thinking, model_id)?;
+                let merged = merge_assistant_messages(
+                    &assistant_buffer,
+                    tool_name_map,
+                    keep_unit_thinking,
+                    model_id,
+                )?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
             }
@@ -453,7 +632,18 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let merged_user = merge_user_messages(&user_buffer, model_id)?;
+                let suppress_placeholder = adapted_mode
+                    && client_system_prefix.is_some()
+                    && !history
+                        .iter()
+                        .skip(2)
+                        .any(|message| matches!(message, Message::User(_)));
+                let merged_user = merge_user_messages_with_policy(
+                    &user_buffer,
+                    model_id,
+                    adapted_client,
+                    suppress_placeholder,
+                )?;
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
@@ -471,13 +661,29 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
 
     // 处理末尾累积的 assistant 消息
     if !assistant_buffer.is_empty() {
-        let merged = merge_assistant_messages(&assistant_buffer, tool_name_map, keep_unit_thinking, model_id)?;
+        let merged = merge_assistant_messages(
+            &assistant_buffer,
+            tool_name_map,
+            keep_unit_thinking,
+            model_id,
+        )?;
         history.push(Message::Assistant(merged));
     }
 
     // 处理结尾的孤立 user 消息
     if !user_buffer.is_empty() {
-        let merged_user = merge_user_messages(&user_buffer, model_id)?;
+        let suppress_placeholder = adapted_mode
+            && client_system_prefix.is_some()
+            && !history
+                .iter()
+                .skip(2)
+                .any(|message| matches!(message, Message::User(_)));
+        let merged_user = merge_user_messages_with_policy(
+            &user_buffer,
+            model_id,
+            adapted_client,
+            suppress_placeholder,
+        )?;
         history.push(Message::User(merged_user));
 
         // 自动配对一个 "OK" 的 assistant 响应
@@ -485,13 +691,26 @@ pub(super) fn build_history_with_turns(req: &MessagesRequest, messages: &[crate:
         history.push(Message::Assistant(auto_assistant));
     }
 
-    Ok(history)
+    Ok(AdaptedHistory {
+        history,
+        client_system_prefix,
+    })
 }
 
 /// 合并多个 user 消息
+#[cfg(test)]
 pub(super) fn merge_user_messages(
     messages: &[&crate::anthropic_types::Message],
     model_id: &str,
+) -> Result<HistoryUserMessage, ConversionError> {
+    merge_user_messages_with_policy(messages, model_id, None, false)
+}
+
+fn merge_user_messages_with_policy(
+    messages: &[&crate::anthropic_types::Message],
+    model_id: &str,
+    adapted_client: Option<crate::client_adapter::AdapterClient>,
+    suppress_placeholder: bool,
 ) -> Result<HistoryUserMessage, ConversionError> {
     let mut content_parts = Vec::new();
     let mut all_images = Vec::new();
@@ -503,6 +722,11 @@ pub(super) fn merge_user_messages(
         // 历史专用:剥掉客户端逐轮增删的临时提醒块(system-reminder/internal_reminder),
         // 让历史前缀跨轮字节恒定 → Kiro prefix cache 命中(降积分)。当前轮不经本函数,保留提醒。
         let text = strip_ephemeral_blocks(&text);
+        let text = if let Some(client) = adapted_client {
+            crate::client_adapter::sanitize_user_reminders_for_client(&text, client)
+        } else {
+            text
+        };
         if !text.trim().is_empty() {
             content_parts.push(text);
         }
@@ -522,7 +746,7 @@ pub(super) fn merge_user_messages(
     // 兜底（与当前消息同规则）：带 image/document 无文本必须补引导语（Kiro 400）；
     // 全空补 user 专用占位符(纯空白 user content 会被 Kiro 确定性 400,见
     // EMPTY_USER_CONTENT_PLACEHOLDER)；仅 tool_results（无媒体）保留空文本。
-    let content = if !content.is_empty() {
+    let content = if !content.is_empty() || suppress_placeholder {
         content
     } else if !all_images.is_empty() || !all_documents.is_empty() {
         tracing::warn!(
@@ -635,7 +859,8 @@ pub(super) fn convert_assistant_message(
                             if let (Some(id), Some(name)) = (block.id, block.name) {
                                 let input = block.input.unwrap_or(serde_json::json!({}));
                                 let mapped_name = map_tool_name(&name, tool_name_map);
-                                tool_uses.push(ToolUseEntry::new(id, mapped_name).with_input(input));
+                                tool_uses
+                                    .push(ToolUseEntry::new(id, mapped_name).with_input(input));
                             }
                         }
                         _ => {}
@@ -845,7 +1070,8 @@ mod strip_tests {
 
     #[test]
     fn removes_multiple_blocks() {
-        let t = "<system-reminder>one</system-reminder>keep<system-reminder>two</system-reminder>end";
+        let t =
+            "<system-reminder>one</system-reminder>keep<system-reminder>two</system-reminder>end";
         assert_eq!(strip_ephemeral_blocks(t), "keepend");
     }
 
@@ -873,8 +1099,7 @@ mod strip_tests {
     fn cache_stability_same_turn_with_and_without_reminder_match() {
         // 复刻线上真凶(conv 1dc6d7de history[28]):同一历史轮,早期快照带 internal_reminder、
         // 后期快照被客户端删掉。剥离后两者必须**逐字节相同** → Kiro prefix cache 才能命中。
-        let with_reminder =
-            "再看方兴师兄怎么做的\n<internal_reminder>!IMPORTANT! Recall the workflow rules:\nUnderstand → choose the best path</internal_reminder>";
+        let with_reminder = "再看方兴师兄怎么做的\n<internal_reminder>!IMPORTANT! Recall the workflow rules:\nUnderstand → choose the best path</internal_reminder>";
         let without_reminder = "再看方兴师兄怎么做的";
         assert_eq!(
             strip_ephemeral_blocks(with_reminder),
@@ -893,7 +1118,10 @@ mod strip_tests {
 
     #[test]
     fn empty_when_only_reminder() {
-        assert_eq!(strip_ephemeral_blocks("<system-reminder>all of it</system-reminder>"), "");
+        assert_eq!(
+            strip_ephemeral_blocks("<system-reminder>all of it</system-reminder>"),
+            ""
+        );
     }
 
     #[test]
@@ -905,8 +1133,14 @@ mod strip_tests {
             "- total 89 lines)\n</content>\n\n<internal_reminder>\n!IMPORTANT! rules\n</internal_reminder>",
         )];
         super::strip_ephemeral_from_tool_results(&mut trs);
-        let txt = trs[0].content[0].get("text").and_then(|v| v.as_str()).unwrap();
-        assert!(!txt.contains("internal_reminder"), "tool_result 里的提醒必须剥掉: {txt:?}");
+        let txt = trs[0].content[0]
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            !txt.contains("internal_reminder"),
+            "tool_result 里的提醒必须剥掉: {txt:?}"
+        );
         assert_eq!(txt, "- total 89 lines)\n</content>");
     }
 
@@ -921,9 +1155,18 @@ mod strip_tests {
         let mut without = vec![ToolResult::success("tu_1", body)];
         super::strip_ephemeral_from_tool_results(&mut with);
         super::strip_ephemeral_from_tool_results(&mut without);
-        let a = with[0].content[0].get("text").and_then(|v| v.as_str()).unwrap();
-        let b = without[0].content[0].get("text").and_then(|v| v.as_str()).unwrap();
-        assert_eq!(a, b, "带提醒/不带提醒的同一 tool_result,剥离后必须逐字节相同");
+        let a = with[0].content[0]
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let b = without[0].content[0]
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(
+            a, b,
+            "带提醒/不带提醒的同一 tool_result,剥离后必须逐字节相同"
+        );
     }
 }
 
@@ -992,7 +1235,10 @@ mod thinking_prefix_tests {
     fn reasoning_schema_models_get_no_anthropic_text_tags() {
         assert_eq!(generate_thinking_prefix(&req_for("kimi-k3")), None);
         assert_eq!(generate_thinking_prefix_legacy(&req_for("kimi-k3")), None);
-        assert_eq!(generate_thinking_prefix_legacy(&req_for("kimi-k3-thinking")), None);
+        assert_eq!(
+            generate_thinking_prefix_legacy(&req_for("kimi-k3-thinking")),
+            None
+        );
     }
 
     /// 与上一条配对:claude 的字节**一个都不能变**。history[0] 是缓存前缀的第一块,
@@ -1011,7 +1257,10 @@ mod thinking_prefix_tests {
             );
             assert_eq!(
                 generate_thinking_prefix(&req_for(m.advertised_id)),
-                Some("<thinking_mode>adaptive</thinking_mode><thinking_effort>max</thinking_effort>".to_string()),
+                Some(
+                    "<thinking_mode>adaptive</thinking_mode><thinking_effort>max</thinking_effort>"
+                        .to_string()
+                ),
                 "{} 的混搭形态字节变了",
                 m.advertised_id
             );
@@ -1021,24 +1270,34 @@ mod thinking_prefix_tests {
     #[test]
     fn valid_effort_passes_through_to_wire() {
         let p = generate_thinking_prefix(&adaptive_req(Some("low"))).unwrap();
-        assert!(p.contains("<thinking_effort>low</thinking_effort>"), "实际={p}");
+        assert!(
+            p.contains("<thinking_effort>low</thinking_effort>"),
+            "实际={p}"
+        );
     }
 
     #[test]
     fn illegal_effort_falls_back_to_default_on_wire() {
         // 脏 effort 串不得透传到 Kiro,统一回退策略默认档(防 400)。
         let p = generate_thinking_prefix(&adaptive_req(Some("ultra-mega"))).unwrap();
-        let want = format!("<thinking_effort>{}</thinking_effort>",
-                           crate::anthropic_types::DEFAULT_EFFORT);
+        let want = format!(
+            "<thinking_effort>{}</thinking_effort>",
+            crate::anthropic_types::DEFAULT_EFFORT
+        );
         assert!(p.contains(&want), "实际={p}");
-        assert!(!p.contains("ultra-mega"), "非法 effort 不应出现在 wire 上:{p}");
+        assert!(
+            !p.contains("ultra-mega"),
+            "非法 effort 不应出现在 wire 上:{p}"
+        );
     }
 
     #[test]
     fn absent_effort_defaults_to_policy_default() {
         let p = generate_thinking_prefix(&adaptive_req(None)).unwrap();
-        let want = format!("<thinking_effort>{}</thinking_effort>",
-                           crate::anthropic_types::DEFAULT_EFFORT);
+        let want = format!(
+            "<thinking_effort>{}</thinking_effort>",
+            crate::anthropic_types::DEFAULT_EFFORT
+        );
         assert!(p.contains(&want), "实际={p}");
     }
 
@@ -1047,7 +1306,10 @@ mod thinking_prefix_tests {
         // 旧文本标签词表没有 max(1.0.212 才进 enum):整体 legacy 形态把 max 写回 xhigh,
         // 与 07-28 前生产实际发出的字节一致。结构化字段路径不受影响(thinking_policy 有对应用例)。
         let p = generate_thinking_prefix_legacy(&adaptive_req(Some("max"))).unwrap();
-        assert!(p.contains("<thinking_effort>xhigh</thinking_effort>"), "实际={p}");
+        assert!(
+            p.contains("<thinking_effort>xhigh</thinking_effort>"),
+            "实际={p}"
+        );
         assert!(!p.contains("max"), "max 不该出现在旧标签里:{p}");
     }
 
@@ -1056,6 +1318,9 @@ mod thinking_prefix_tests {
         // 只开 KIRO_LEGACY_THINKING_TAGS 的混搭形态:保持 58b6f27 以来的既有行为,
         // max 原样进标签 —— 总开关关掉时任何路径都不许有字节变化。
         let p = generate_thinking_prefix(&adaptive_req(Some("max"))).unwrap();
-        assert!(p.contains("<thinking_effort>max</thinking_effort>"), "实际={p}");
+        assert!(
+            p.contains("<thinking_effort>max</thinking_effort>"),
+            "实际={p}"
+        );
     }
 }

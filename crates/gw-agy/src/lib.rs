@@ -14,11 +14,13 @@
 pub mod acp;
 pub mod builtin_xlate;
 pub mod cache_sim;
+pub(crate) mod cli_refresh;
 pub mod context;
 pub mod ctx_calib;
 pub mod import;
 pub mod keyring_stub;
 pub mod mcp_bridge;
+pub(crate) mod pace;
 pub mod models;
 pub mod prompt_rewrite;
 pub mod prompt_suspect;

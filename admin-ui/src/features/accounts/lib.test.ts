@@ -4,9 +4,11 @@ import {
   accountStatusBucket,
   buildCursorExtra,
   buildProviderTabs,
+  countAccountHealth,
   creditGap,
   decideCursorLoginPoll,
   deriveAccountStatus,
+  deriveConcurrency,
   deriveModelAvailability,
   diffMemberships,
   formatMarkTtl,
@@ -24,7 +26,7 @@ import {
   RPM_WARN,
   sortAccounts,
 } from './lib'
-import type { AccountGroupMembership, AccountModelEntry, AccountRow, AccountRuntimeEntry } from './types'
+import type { AccountGroupMembership, AccountModelEntry, AccountRow, AccountRuntimeEntry, GooglePlanLaneStatus } from './types'
 import type { AccountUnavailableReason, OnDemandQuota } from './types'
 
 /** 只填排序用得到的字段，其余给最小合法值。 */
@@ -84,6 +86,7 @@ describe('provider 展示标签(筛选器选项与表格 provider 列共用)', (
     expect(providerTabLabel('cursor')).toBe('Cursor')
     expect(providerTabLabel('agy')).toBe('Antigravity')
     expect(providerTabLabel('codex')).toBe('Codex')
+    expect(providerTabLabel('google-plan')).toBe('Ultra 3P')
   })
 
   it('空 provider 显示占位符,未知 provider 原样返回', () => {
@@ -93,12 +96,13 @@ describe('provider 展示标签(筛选器选项与表格 provider 列共用)', (
 })
 
 describe('provider 配额口径(决定账号页配额列语义)', () => {
-  it('kiro = 积分,claude-dario = 5h/7d 窗口,cursor = 官方美元额度(同 credits 列),agy = none', () => {
+  it('kiro = 积分,claude-dario = 5h/7d 窗口,cursor = 官方美元额度(同 credits 列),agy/codex/google-plan = 窗口', () => {
     expect(quotaKindForProvider('kiro')).toBe('credits')
     expect(quotaKindForProvider('claude-dario')).toBe('windows')
     expect(quotaKindForProvider('cursor')).toBe('credits')
     expect(quotaKindForProvider('agy')).toBe('windows')
     expect(quotaKindForProvider('codex')).toBe('windows')
+    expect(quotaKindForProvider('google-plan')).toBe('windows')
   })
 
   it('未知 provider 回落积分口径(历史行为)', () => {
@@ -281,7 +285,7 @@ describe('provider 筛选项', () => {
     return { ...row(account_id, 1), provider }
   }
 
-  it('库里一个 cursor/agy 号都没有时，常驻标签仍然出现（计数 0）', () => {
+  it('库里一个 cursor/agy 号都没有时，独立常驻标签仍然出现（计数 0），但不生成空的 google-plan tab', () => {
     const tabs = buildProviderTabs([pRow('k1', 'kiro'), pRow('d1', 'claude-dario')])
     expect(tabs).toEqual([
       { provider: 'kiro', count: 1 },
@@ -292,7 +296,7 @@ describe('provider 筛选项', () => {
     ])
   })
 
-  it('库里完全没有账号时，五个已知 provider 全部常驻', () => {
+  it('库里完全没有账号时，所有独立已知 provider 全部常驻', () => {
     expect(buildProviderTabs([]).map((t) => t.provider)).toEqual([
       'kiro',
       'claude-dario',
@@ -303,7 +307,7 @@ describe('provider 筛选项', () => {
     expect(buildProviderTabs(undefined).every((t) => t.count === 0)).toBe(true)
   })
 
-  it('顺序固定 kiro→ccmax→cursor→agy，与输入顺序无关', () => {
+  it('顺序固定 kiro→ccmax→cursor→agy→codex，与输入顺序无关', () => {
     const tabs = buildProviderTabs([pRow('a1', 'agy'), pRow('c1', 'cursor'), pRow('k1', 'kiro')])
     expect(tabs.map((t) => t.provider)).toEqual(['kiro', 'claude-dario', 'cursor', 'agy', 'codex'])
   })
@@ -430,6 +434,216 @@ describe('状态推导（配置 × 运行态 merge）', () => {
 
   it('runtime 直接报退役(配置未停用) → 退役', () => {
     expect(deriveAccountStatus(row('a', 1), rt('suspended_retired'))).toEqual({ kind: 'retired' })
+  })
+
+  it('AGY 原生通道停用或无凭证时，按 3P 通道准确推导主状态（健康/停用/异常/冷却/耗尽）', () => {
+    const agyRow = (overrides: Partial<AccountRow> = {}): AccountRow => ({
+      ...row('agy-1', 1, 'AGY'),
+      provider: 'agy',
+      agy_disabled: true,
+      ...overrides,
+    })
+    const agyRt = (
+      gp: GooglePlanLaneStatus | null,
+      statusOverrides: Partial<AccountRuntimeEntry['status']> = {},
+    ): AccountRuntimeEntry => ({
+      online: true,
+      status: {
+        ...rt('').status,
+        account_id: 'agy-1',
+        google_plan: gp,
+        ...statusOverrides,
+      },
+    })
+    const makeGp = (overrides: Partial<GooglePlanLaneStatus> = {}): GooglePlanLaneStatus => ({
+      bound: true,
+      enabled: true,
+      priority: 'inherit',
+      agy_disabled: true,
+      disabled: false,
+      reason: '',
+      cooldown_remaining_secs: 0,
+      in_flight: 0,
+      quota: null,
+      ...overrides,
+    })
+
+    // 1) AGY 关闭 + 3P 绑定且健康 -> ok（即使原生 AGY 曾被封禁）
+    expect(
+      deriveAccountStatus(
+        agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+        agyRt(makeGp(), { disabled: true, reason: 'temporarily_suspended' }),
+      ),
+    ).toEqual({ kind: 'ok' })
+
+    // 仅 3P（无原生 AGY 凭证）+ 3P 健康 -> ok
+    expect(
+      deriveAccountStatus(
+        agyRow({ agy_disabled: false, agy_has_credentials: false, google_plan_bound: true, google_plan_enabled: true }),
+        agyRt(makeGp()),
+      ),
+    ).toEqual({ kind: 'ok' })
+
+    // 2) AGY 关闭 + 3P 未绑定 / 已关 / reason='config' -> disabled（不得算 ok）
+    const offUnbound = agyRow({ account_id: 'agy-unbound', google_plan_bound: false })
+    const offDisabled = agyRow({ account_id: 'agy-off', google_plan_bound: true, google_plan_enabled: false })
+    const offGpConfig = agyRow({ account_id: 'agy-cfg', google_plan_bound: true, google_plan_enabled: true })
+    expect(deriveAccountStatus(offUnbound, agyRt(makeGp({ bound: false, enabled: false })))).toEqual({ kind: 'disabled' })
+    expect(deriveAccountStatus(offDisabled, agyRt(makeGp({ enabled: false, disabled: true, reason: 'config' })))).toEqual({ kind: 'disabled' })
+    expect(deriveAccountStatus(offGpConfig, agyRt(makeGp({ disabled: true, reason: 'config' })))).toEqual({ kind: 'disabled' })
+    expect(deriveAccountStatus(offGpConfig, agyRt(makeGp({ enabled: false, disabled: false })))).toEqual({ kind: 'disabled' })
+
+    // 3) AGY 关闭 + 3P 过期/报错/耗尽/冷却 -> 对应异常/耗尽/冷却状态
+    const expired = deriveAccountStatus(
+      agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+      agyRt(makeGp({ disabled: true, reason: 'invalid_refresh_token' })),
+    )
+    expect(expired).toEqual({ kind: 'invalid_refresh_token' })
+    expect(accountStatusBucket(expired)).toBe('abnormal')
+
+    const reauth = deriveAccountStatus(
+      agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+      agyRt(makeGp({ disabled: true, reason: 'reauth_required' })),
+    )
+    expect(reauth).toEqual({ kind: 'invalid_refresh_token' })
+    expect(accountStatusBucket(reauth)).toBe('abnormal')
+
+    const invalidCfg = deriveAccountStatus(
+      agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+      agyRt(makeGp({ disabled: true, reason: 'invalid_config' })),
+    )
+    expect(invalidCfg).toEqual({ kind: 'too_many_failures' })
+    expect(accountStatusBucket(invalidCfg)).toBe('abnormal')
+
+    expect(
+      deriveAccountStatus(
+        agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+        agyRt(makeGp({ disabled: true, reason: 'quota_exhausted' })),
+      ),
+    ).toEqual({ kind: 'quota_exhausted' })
+
+    expect(
+      deriveAccountStatus(
+        agyRow({ google_plan_bound: true, google_plan_enabled: true }),
+        agyRt(makeGp({ disabled: true, reason: 'cooldown', cooldown_remaining_secs: 90 })),
+      ),
+    ).toEqual({ kind: 'rate_limited', secs: 90 })
+
+    // 4) 健康计数验证：双通道皆停的 AGY 号计入 disabled 而非 ok
+    const rows = [
+      agyRow({ account_id: 'a-ok', google_plan_bound: true, google_plan_enabled: true }),
+      offUnbound,
+      offDisabled,
+      agyRow({ account_id: 'a-err', google_plan_bound: true, google_plan_enabled: true }),
+    ]
+    const runtimes = new Map<string, AccountRuntimeEntry>([
+      ['a-ok', agyRt(makeGp(), { account_id: 'a-ok' })],
+      ['agy-unbound', agyRt(makeGp({ bound: false, enabled: false }), { account_id: 'agy-unbound' })],
+      ['agy-off', agyRt(makeGp({ enabled: false, disabled: true, reason: 'config' }), { account_id: 'agy-off' })],
+      ['a-err', agyRt(makeGp({ disabled: true, reason: 'invalid_refresh_token' }), { account_id: 'a-err' })],
+    ])
+    const health = countAccountHealth(rows, runtimes)
+    expect(health.ok).toBe(1)
+    expect(health.disabled).toBe(2)
+    expect(health.abnormal).toBe(1)
+
+    // 5) 全局 3P 关闭 / 池熔断 / 协议守卫拦截 / effective_routable === false 时，纯 3P 账号绝不计为 ok
+    const pure3p = (id: string) =>
+      agyRow({
+        account_id: id,
+        agy_disabled: false,
+        agy_has_credentials: false,
+        google_plan_bound: true,
+        google_plan_enabled: true,
+      })
+
+    expect(
+      deriveAccountStatus(
+        pure3p('p-global-off'),
+        agyRt(makeGp({ blocked_reason: 'global_disabled', effective_routable: false })),
+      ),
+    ).toEqual({ kind: 'disabled' })
+    expect(
+      deriveAccountStatus(
+        pure3p('p-breaker'),
+        agyRt(makeGp({ blocked_reason: 'pool_breaker', effective_routable: false })),
+      ),
+    ).toEqual({ kind: 'lane_blocked', reason: 'pool_breaker' })
+    expect(
+      deriveAccountStatus(
+        pure3p('p-guard'),
+        agyRt(makeGp({ blocked_reason: 'protocol_guard', effective_routable: false })),
+      ),
+    ).toEqual({ kind: 'lane_blocked', reason: 'protocol_guard' })
+    expect(
+      deriveAccountStatus(
+        pure3p('p-not-routable'),
+        agyRt(makeGp({ blocked_reason: null, effective_routable: false })),
+      ),
+    ).toEqual({ kind: 'lane_blocked', reason: 'not_routable' })
+
+    const blockedRows = [
+      pure3p('p-global-off'),
+      pure3p('p-breaker'),
+      pure3p('p-guard'),
+      pure3p('p-not-routable'),
+    ]
+    const blockedRuntimes = new Map<string, AccountRuntimeEntry>([
+      ['p-global-off', agyRt(makeGp({ blocked_reason: 'global_disabled', effective_routable: false }), { account_id: 'p-global-off' })],
+      ['p-breaker', agyRt(makeGp({ blocked_reason: 'pool_breaker', effective_routable: false }), { account_id: 'p-breaker' })],
+      ['p-guard', agyRt(makeGp({ blocked_reason: 'protocol_guard', effective_routable: false }), { account_id: 'p-guard' })],
+      ['p-not-routable', agyRt(makeGp({ blocked_reason: null, effective_routable: false }), { account_id: 'p-not-routable' })],
+    ])
+    const blockedHealth = countAccountHealth(blockedRows, blockedRuntimes)
+    expect(blockedHealth.ok).toBe(0)
+    expect(blockedHealth.disabled).toBe(1)
+    expect(blockedHealth.abnormal).toBe(3)
+
+    // 6) 7 天授权到期（google_plan_auth_issued_at 超过 7 天）：即使 runtime 尚未标 disabled 也不得显示 ok
+    const eightDaysAgoIso = new Date(Date.now() - 8 * 86_400 * 1000).toISOString()
+    expect(
+      deriveAccountStatus(
+        agyRow({
+          account_id: 'p-expired-7d',
+          agy_disabled: true,
+          google_plan_bound: true,
+          google_plan_enabled: true,
+          google_plan_auth_issued_at: eightDaysAgoIso,
+        }),
+        agyRt(makeGp({ disabled: false, reason: '' }), { account_id: 'p-expired-7d' }),
+      ),
+    ).toEqual({ kind: 'invalid_refresh_token' })
+
+    // 7) AGY 通道非活跃时，deriveConcurrency 必须按 google_plan.in_flight 计算在途并发，而非宿主 AGY permits
+    const gpBusyRow = agyRow({
+      account_id: 'p-gp-conc',
+      max_concurrency: 4,
+      agy_disabled: true,
+      agy_has_credentials: false,
+      google_plan_bound: true,
+      google_plan_enabled: true,
+    })
+    const gpBusyRt = agyRt(makeGp({ in_flight: 3 }), {
+      account_id: 'p-gp-conc',
+      max_concurrency: 4,
+      available_permits: 4, // 宿主 AGY 通道空闲 4/4，但 3P 通道在途 3
+    })
+    const conc = deriveConcurrency(gpBusyRow, gpBusyRt)
+    expect(conc.inFlight).toBe(3)
+    expect(conc.availablePermits).toBe(1)
+    expect(conc.max).toBe(4)
+    expect(conc.full).toBe(false)
+
+    // 8) deriveModelAvailability：supported=true && mark_remaining_secs=null && available=false -> 'blocked'
+    expect(
+      deriveModelAvailability({
+        id: 'gemini-4-carbon',
+        display_name: 'Gemini 4 Carbon',
+        supported: true,
+        mark_remaining_secs: null,
+        available: false,
+      }),
+    ).toBe('blocked')
   })
 })
 

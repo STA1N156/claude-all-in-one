@@ -45,7 +45,7 @@ const tick = () => act(async () => { await new Promise((r) => setTimeout(r, 0)) 
 const button = (text: string) =>
   Array.from(document.querySelectorAll('button')).find((b) => b.textContent === text)
 
-function render(onClose = vi.fn()) {
+function render(onClose = vi.fn(), quota: AccountQuota = current) {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -54,7 +54,7 @@ function render(onClose = vi.fn()) {
   act(() => root!.render(
     <QueryClientProvider client={qc}>
       <I18nProvider>
-        <ResetCreditDialog open row={row} current={current} onClose={onClose} />
+        <ResetCreditDialog open row={row} current={quota} onClose={onClose} />
       </I18nProvider>
     </QueryClientProvider>,
   ))
@@ -163,6 +163,26 @@ describe('ResetCreditDialog', () => {
     await tick()
     const id = consume.mock.calls[0][1] as string
     expect(pendingRedeemIdOf('codex-rc')).toBe(id)
+  })
+
+  it('剩余卡数为 0 但存在未确认的待定幂等键时仍允许重试确认', async () => {
+    window.localStorage.setItem('caio.pendingRedeemIds', JSON.stringify({ 'codex-rc': 'pending-retry-key' }))
+    __dropPendingCacheForTest()
+    consume.mockResolvedValueOnce({
+      ok: true,
+      account_id: 'codex-rc',
+      code: 'already_redeemed',
+      windows_reset: 0,
+      quota: { reset_credits: 0, windows: [] },
+    })
+    render(vi.fn(), { ...current, reset_credits: 0, windows: [] })
+    const confirmBtn = button('确认使用一张')
+    expect(confirmBtn).toBeTruthy()
+    expect(confirmBtn!.disabled).toBe(false)
+    await act(async () => { confirmBtn!.click() })
+    await tick()
+    expect(consume).toHaveBeenCalledWith('codex-rc', 'pending-retry-key')
+    expect(pendingRedeemIdOf('codex-rc')).toBeUndefined()
   })
 
   it('请求在途时 Esc 不能关闭弹窗', async () => {

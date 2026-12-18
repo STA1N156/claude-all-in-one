@@ -15,6 +15,12 @@ import {
 import { Button } from '@/components/ui/button'
 import { Modal } from '@/components/ui/modal'
 import { Select } from '@/components/ui/select'
+import {
+  EgressPoolSidePanel,
+  EgressPoolTriggerCard,
+} from '@/features/egress-pool/components/EgressPoolPicker'
+import { useEgressPoolStatus } from '@/features/egress-pool/hooks'
+import { deriveEgressPoolMode } from '@/features/egress-pool/mode'
 import { useGroups } from '@/features/groups/hooks'
 import { useSettings } from '@/features/settings/hooks'
 import { extractErrorMessage, getErrorStatus } from '@/lib/api'
@@ -24,7 +30,7 @@ import { queryKeys } from '@/lib/query-keys'
 import { deleteAccount, fetchAccountQuotaNow } from '../api'
 import { useImportAccounts, useImportApiKeys } from '../hooks'
 import { formatCredits } from '../lib'
-import type { AccountQuota, ImportAccountsResult } from '../types'
+import type { AccountQuota, ImportAccountsItem, ImportAccountsResult } from '../types'
 
 const inputClass =
   'w-full rounded-2xl border bg-input px-4 py-2.5 text-sm outline-none transition-colors placeholder:text-muted-foreground'
@@ -47,6 +53,15 @@ const TERMINAL_PHASES = new Set(['ok', 'noQuota', 'failed'])
 
 /** 本次真写过库的动作 —— 只有这些号值得验活(duplicate/skipped 什么都没改)。 */
 const WRITTEN_ACTIONS = new Set(['created', 'merged'])
+
+function isGooglePlanImportItem(item: ImportAccountsItem): boolean {
+  return item.import_lane === 'google-plan'
+}
+
+/** 3P (google-plan) 导入的账号没有原生 AGY 凭证，不能走 AGY `/quota` 验活，也不应进失败删号列表。 */
+function isVerifiableImportItem(item: ImportAccountsItem): boolean {
+  return WRITTEN_ACTIONS.has(item.action) && !isGooglePlanImportItem(item)
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -79,6 +94,8 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
   const { t } = useI18n()
   const groupsQuery = useGroups()
   const settingsQuery = useSettings()
+  const egressPoolStatus = useEgressPoolStatus()
+  const egressPoolMode = deriveEgressPoolMode(egressPoolStatus)
   const gateways = settingsQuery.data?.egress_pool ?? []
   const mutation = useImportAccounts()
   const apiKeysMutation = useImportApiKeys()
@@ -94,6 +111,7 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
   const [json, setJson] = useState('')
   const [keys, setKeys] = useState('')
   const [egress, setEgress] = useState('auto')
+  const [poolPanelOpen, setPoolPanelOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<ImportAccountsResult | null>(null)
 
@@ -111,7 +129,9 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
       setGroup('')
       setJson('')
       setKeys('')
-      setEgress('auto')
+      // 仅在明确未接入外部 gw-egress 时默认 'auto'；其余状态严禁静默自动分配。
+      setEgress(egressPoolMode === 'unconfigured' ? 'auto' : '')
+      setPoolPanelOpen(false)
       setError(null)
       setResult(null)
       setVerifyStates({})
@@ -120,7 +140,24 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
       setRemoving(false)
       setRemovedIds(new Set())
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
+
+  // 随外部 gw-egress 状态收敛 egress 值：仅 unconfigured 允许 'auto'，绝不回落静默自动分配。
+  useEffect(() => {
+    if (!open) return
+    if (egressPoolMode === 'unconfigured') {
+      if (egress === '') setEgress('auto')
+    } else if (egressPoolMode === 'online') {
+      if (egress !== '' && egress !== 'direct' && !egress.startsWith('pool:')) {
+        setEgress('')
+      }
+    } else if (egressPoolMode === 'loading') {
+      if (egress !== '') setEgress('')
+    } else if (egress !== '' && egress !== 'direct') {
+      setEgress('')
+    }
+  }, [open, egressPoolMode, egress])
 
   const handleFile = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
@@ -140,7 +177,7 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
   const runVerification = async (items: ImportAccountsResult['items']) => {
     const run = runSeqRef.current
     const stale = () => runSeqRef.current !== run
-    const targets = items.filter((i) => WRITTEN_ACTIONS.has(i.action))
+    const targets = items.filter(isVerifiableImportItem)
     if (targets.length === 0) return
     setVerifying(true)
     setVerifyStates(
@@ -192,13 +229,27 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
-    if (submitting) return
-    // 立刻出结果,不自动验活(见文件头注释)。导入本身已经刷新了账号表格。
+    if (submitting || egressPoolMode === 'loading') return
+    if (egressPoolMode === 'online' && egress !== 'direct' && !egress.startsWith('pool:')) {
+      setError(t('egressPool.pickRequired'))
+      return
+    }
+    if ((egressPoolMode === 'offline' || egressPoolMode === 'error') && egress !== 'direct') {
+      setError(t('egressPool.offlinePickRequired'))
+      return
+    }
+    // 立刻出结果,不自动验活(见文件头注释)。导入本身已经刷新了账号表格；用 runSeqRef 防关窗重开串台。
+    const seq = runSeqRef.current
     const onSuccess = (data: ImportAccountsResult) => {
+      if (runSeqRef.current !== seq) return
+      setPoolPanelOpen(false)
       setResult(data)
       invalidateAccountDomains()
     }
-    const onError = (err: unknown) => setError(extractErrorMessage(err))
+    const onError = (err: unknown) => {
+      if (runSeqRef.current !== seq) return
+      setError(extractErrorMessage(err))
+    }
 
     if (mode === 'apikeys') {
       if (keys.trim() === '') {
@@ -247,7 +298,7 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
   const existingCount = existingItems.length
   const failedCount = failedItems.length
 
-  const targets = (result?.items ?? []).filter((i) => WRITTEN_ACTIONS.has(i.action))
+  const targets = (result?.items ?? []).filter(isVerifiableImportItem)
   const terminalCount = targets.filter((i) =>
     TERMINAL_PHASES.has(verifyStates[i.account_id]?.phase ?? ''),
   ).length
@@ -369,8 +420,28 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
     }
   }
 
+  const sidePanel =
+    egressPoolMode === 'online' && result === null && poolPanelOpen ? (
+      <EgressPoolSidePanel
+        title={t('egressPool.panelTitle')}
+        selectedProxyId={egress.startsWith('pool:') ? egress.slice(5) : null}
+        directSelected={egress === 'direct'}
+        testIdPrefix="import-egress"
+        onClose={() => setPoolPanelOpen(false)}
+        onSelectProxy={(proxyId) => setEgress(`pool:${proxyId}`)}
+        onSelectDirect={() => setEgress('direct')}
+      />
+    ) : null
+
   return (
-    <Modal open={open} onClose={safeClose} title={t('accounts.import.title')} className="md:max-w-xl">
+    <Modal
+      open={open}
+      onClose={safeClose}
+      title={t('accounts.import.title')}
+      className="md:max-w-xl"
+      sidePanel={sidePanel}
+      onCloseSidePanel={() => setPoolPanelOpen(false)}
+    >
       {result !== null ? (
         // 导入结果:三个数醒目摊开,验活改成按需点。
         <div className="mt-4 space-y-4">
@@ -502,9 +573,19 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
                   )}
                 </span>
                 <span className="shrink-0">
-                  {WRITTEN_ACTIONS.has(item.action)
-                    ? verifyBadge(verifyStates[item.account_id], removedIds.has(item.account_id))
-                    : null}
+                  {WRITTEN_ACTIONS.has(item.action) ? (
+                    isGooglePlanImportItem(item) ? (
+                      <span
+                        data-import-gp-badge
+                        className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {t('accounts.import.googlePlanImported')}
+                      </span>
+                    ) : (
+                      verifyBadge(verifyStates[item.account_id], removedIds.has(item.account_id))
+                    )
+                  ) : null}
                 </span>
               </li>
             ))}
@@ -608,25 +689,65 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
             </Select>
           </div>
 
-          {/* 出口网关（上号时选：直连 / 自动均衡 / 指定网关） */}
+          {/* 出口网关：按五态状态机渲染，仅明确未配置代理池时保留原下拉，加载/离线均禁止静默 auto */}
           <div className="space-y-1.5">
             <label htmlFor="import-egress" className="text-xs font-medium text-muted-foreground">
-              {t('accounts.field.egress')}
+              {egressPoolMode !== 'unconfigured' ? t('egressPool.title') : t('accounts.field.egress')}
             </label>
-            <Select
-              id="import-egress"
-              value={egress}
-              onChange={(event) => setEgress(event.target.value)}
-              className="w-full"
-            >
-              <option value="direct">{t('accounts.egress.direct')}</option>
-              <option value="auto">{t('accounts.egress.auto')}</option>
-              {gateways.map((url, i) => (
-                <option key={i} value={String(i)}>
-                  {gatewayLabel(url, i)}
-                </option>
-              ))}
-            </Select>
+            {egressPoolMode === 'online' ? (
+              <EgressPoolTriggerCard
+                selectedProxyId={egress.startsWith('pool:') ? egress.slice(5) : null}
+                directSelected={egress === 'direct'}
+                panelOpen={poolPanelOpen}
+                testIdPrefix="import-egress"
+                onTogglePanel={() => setPoolPanelOpen((prev) => !prev)}
+                onSelectDirect={() => setEgress('direct')}
+              />
+            ) : egressPoolMode === 'loading' ? (
+              <div
+                data-testid="import-egress-loading"
+                className="flex items-center gap-2 rounded-2xl border p-3 text-xs text-muted-foreground"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {t('egressPool.statusLoading')}
+              </div>
+            ) : egressPoolMode === 'offline' || egressPoolMode === 'error' ? (
+              <div
+                data-testid="import-egress-offline"
+                className="space-y-2 rounded-2xl border border-amber-300/80 bg-amber-50/70 p-3 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-100"
+              >
+                <p>{t('egressPool.offlineManualHint')}</p>
+                <button
+                  type="button"
+                  data-testid="import-egress-direct"
+                  aria-pressed={egress === 'direct'}
+                  onClick={() => setEgress('direct')}
+                  className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors ${
+                    egress === 'direct'
+                      ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
+                      : 'border-border bg-background/70 text-foreground hover:bg-muted/70'
+                  }`}
+                >
+                  <span>{t('egressPool.directOption')}</span>
+                  {egress === 'direct' && <CheckCircle2 className="h-3.5 w-3.5 text-primary" />}
+                </button>
+              </div>
+            ) : (
+              <Select
+                id="import-egress"
+                value={egress}
+                onChange={(event) => setEgress(event.target.value)}
+                className="w-full"
+              >
+                <option value="direct">{t('accounts.egress.direct')}</option>
+                <option value="auto">{t('accounts.egress.auto')}</option>
+                {gateways.map((url, i) => (
+                  <option key={i} value={String(i)}>
+                    {gatewayLabel(url, i)}
+                  </option>
+                ))}
+              </Select>
+            )}
           </div>
 
           {mode === 'json' ? (
@@ -693,7 +814,7 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
             <Button variant="ghost" onClick={safeClose}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={submitting}>
+            <Button type="submit" disabled={submitting || egressPoolMode === 'loading'}>
               {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
               {submitting ? t('accounts.import.importing') : t('accounts.import.submit')}
             </Button>

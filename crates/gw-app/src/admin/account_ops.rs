@@ -48,7 +48,12 @@ async fn fan_out(
     if let Err(msg) = validate_account_id(id) {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
-    let http = match reqwest::Client::builder().timeout(timeout).build() {
+    let http = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+    {
         Ok(c) => c,
         Err(e) => return super::internal_error(anyhow::anyhow!("扇出 http 客户端构造失败: {e}")),
     };

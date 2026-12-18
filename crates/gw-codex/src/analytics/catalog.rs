@@ -49,6 +49,9 @@ mod tests {
 
     #[test]
     fn vendored_catalog_has_lite_model_defaults() {
+        let astra63 = defaults("gpt-6.3-astra");
+        assert_eq!(astra63.default_effort.as_deref(), Some("low"));
+        assert_eq!(astra63.multi_agent_version.as_deref(), Some("v2"));
         let sol = defaults("gpt-6.2-sol");
         assert_eq!(sol.default_effort.as_deref(), Some("low"));
         assert_eq!(sol.multi_agent_version.as_deref(), Some("v2"));

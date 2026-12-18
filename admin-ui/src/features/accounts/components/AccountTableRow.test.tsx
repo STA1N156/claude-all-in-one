@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/lib/i18n'
 
+import { formatQuotaTime } from '../quota'
 import type { AccountRow, AccountRuntimeEntry } from '../types'
 import { AccountTableRow } from './AccountTableRow'
 
@@ -147,5 +148,118 @@ describe('重置卡与对话测试入口', () => {
     expect(btn).not.toBeNull()
     act(() => btn.click())
     expect(onTestChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('google-plan 桌面行展示 ULTRA 3P 档位、7d 授权寿命进度条与到期文案', () => {
+    const exp = 1_794_441_600
+    const gpRow: AccountRow = {
+      account_id: 'gp-desktop-1', group_name: 'GOOGLE_PLAN', provider: 'google-plan',
+      max_concurrency: 2, priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+    }
+    const gpRuntime: AccountRuntimeEntry = {
+      online: true,
+      status: {
+        account_id: gpRow.account_id, priority: 100, disabled: false, reason: '',
+        cooldown_remaining_secs: 0, failure_count: 0, available_permits: 2, max_concurrency: 2,
+        quota: {
+          used: 72, limit: 168, remaining: 96, percent_used: 42.857,
+          plan_tier: 'Ultra 3P',
+          windows: [{ label: '7d 授权寿命', percent_used: 42.857, reset_at: exp, window_secs: 604800 }],
+        },
+      },
+    }
+    renderRow(gpRow, gpRuntime)
+    expect(container!.textContent).toContain('ULTRA 3P')
+    expect(container!.textContent).toContain('7d 授权寿命')
+    expect(container!.textContent).toContain('43%')
+    expect(container!.textContent).toContain(`到期：${formatQuotaTime(exp, 'zh')}`)
+    expect(container!.textContent).not.toContain('重置：')
+    const bar = container!.querySelector('[role="progressbar"]')
+    expect(bar).not.toBeNull()
+    expect(bar!.getAttribute('aria-label')).toBe('7d 授权寿命')
+    expect(container!.innerHTML).toContain('到期于')
+    expect(container!.innerHTML).not.toContain('重置于')
+  })
+
+  it('L1: 纯 3P AGY 与 agy_disabled 账号隐藏必报 400 的 AGY 刷新与对话测试按钮；正常 AGY 与独立 google-plan 保留', () => {
+    const baseRuntime = (id: string): AccountRuntimeEntry => ({
+      online: true,
+      status: {
+        account_id: id, priority: 100, disabled: false, reason: '',
+        cooldown_remaining_secs: 0, failure_count: 0, available_permits: 2, max_concurrency: 2,
+      },
+    })
+
+    // 1) 纯 3P AGY（agy_has_credentials === false）：同时隐藏对话测试与刷新 token
+    const pure3p: AccountRow = {
+      account_id: 'agy-pure-3p', group_name: 'AGY', provider: 'agy', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+      agy_has_credentials: false, agy_disabled: true, google_plan_bound: true, google_plan_enabled: true,
+    }
+    renderRow(pure3p, baseRuntime(pure3p.account_id))
+    expect(container!.querySelector('button[title^="对话测试"]')).toBeNull()
+    expect(container!.querySelector('button[title^="强制刷新"]')).toBeNull()
+
+    // 2) 有 AGY 凭据但手动关闭 AGY 通道（agy_disabled === true）：同样隐藏对话测试与刷新 token
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    const agyDisabledRow: AccountRow = {
+      account_id: 'agy-off-1', group_name: 'AGY', provider: 'agy', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+      agy_has_credentials: true, agy_disabled: true, google_plan_bound: true, google_plan_enabled: true,
+    }
+    renderRow(agyDisabledRow, baseRuntime(agyDisabledRow.account_id))
+    expect(container!.querySelector('button[title^="对话测试"]')).toBeNull()
+    expect(container!.querySelector('button[title^="强制刷新"]')).toBeNull()
+
+    // 3) 正常 AGY 账号：两者均可见
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    const normalAgy: AccountRow = {
+      account_id: 'agy-normal', group_name: 'AGY', provider: 'agy', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+      agy_has_credentials: true, agy_disabled: false,
+    }
+    renderRow(normalAgy, baseRuntime(normalAgy.account_id))
+    expect(container!.querySelector('button[title^="对话测试"]')).not.toBeNull()
+    expect(container!.querySelector('button[title^="强制刷新"]')).not.toBeNull()
+
+    // 4) 独立 google-plan 账号（走 google-plan worker，非 AGY）：两者均可见
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    const standaloneGp: AccountRow = {
+      account_id: 'gp-standalone', group_name: 'GOOGLE_PLAN', provider: 'google-plan', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+    }
+    renderRow(standaloneGp, baseRuntime(standaloneGp.account_id))
+    expect(container!.querySelector('button[title^="对话测试"]')).not.toBeNull()
+    expect(container!.querySelector('button[title^="强制刷新"]')).not.toBeNull()
+  })
+
+  it('AGY 已关且 3P 月度额度耗尽时，主状态列标明「3P 额度耗尽」且不展示窗口恢复倒计时', () => {
+    const row: AccountRow = {
+      account_id: 'agy-gp-monthly-empty', group_name: 'AGY', provider: 'agy', max_concurrency: 5,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [],
+      agy_has_credentials: true, agy_disabled: true, google_plan_bound: true, google_plan_enabled: true,
+    }
+    const runtime: AccountRuntimeEntry = {
+      online: true,
+      status: {
+        account_id: row.account_id, priority: 100, disabled: false, reason: '',
+        cooldown_remaining_secs: 0, failure_count: 0, available_permits: 5, max_concurrency: 5,
+        google_plan: {
+          bound: true, enabled: true, priority: 'inherit', agy_disabled: true,
+          disabled: true, reason: 'quota_exhausted', cooldown_remaining_secs: 0,
+          in_flight: 0, effective_routable: false, blocked_reason: null, quota: null,
+        },
+      },
+    }
+    renderRow(row, runtime)
+    expect(container!.textContent).toContain('3P 额度耗尽')
+    expect(container!.textContent).toContain('3P 已耗尽 · 双通道停用')
+    expect(container!.textContent).not.toContain('窗口额度用完')
   })
 })

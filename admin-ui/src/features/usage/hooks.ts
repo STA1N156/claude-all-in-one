@@ -1,5 +1,10 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 
+import {
+  MAX_WINDOW_LOOKBACK_SECS,
+  refreshWindowCostRequests,
+  type WindowCostPlan,
+} from '@/features/accounts/window-cost'
 import { queryKeys } from '@/lib/query-keys'
 
 import {
@@ -75,17 +80,38 @@ export function useAccountCreditTotals(ids: string[]) {
 /**
  * Quota-window spend at official API price for the given windows (accounts page).
  * Like credit totals: 60s cadence, not tied to the 15s runtime poll. The request
- * list only changes when a window resets, so the query key stays stable between polls.
- * Returns a Map keyed by `keys[i]` (same order as `items`), so placeholder data from a
- * previous key set still maps to the right windows.
+ * Claude and legacy wire AGY keys include the quota snapshot and its cutoff. Placeholder results
+ * keep their old keys, so a newer snapshot cannot read an older snapshot's cost.
+ *
+ * Every fetch recomputes a fresh `nowSec` (via `buildPlan` or `refreshWindowCostRequests`)
+ * so pages left open >24h never send a stale 30d `since` past the backend's 31-day cap.
  */
-export function useWindowCosts(keys: string[], items: WindowCostRequest[]) {
+export function useWindowCosts(
+  keys: string[],
+  items: WindowCostRequest[],
+  buildPlan?: (nowSec: number) => WindowCostPlan,
+) {
   return useQuery({
     queryKey: queryKeys.usage.windowCost(keys, items),
     queryFn: async (): Promise<Map<string, WindowCost>> => {
-      const costs = await fetchWindowCosts(items)
+      const nowSec = Math.floor(Date.now() / 1000)
+      const fresh = buildPlan
+        ? buildPlan(nowSec)
+        : { keys, requests: refreshWindowCostRequests(items, nowSec) }
+      // 后端硬上限 31 天；留 60s 缓冲剔除超龄旧快照，避免单条 400 拖垮整批查询。
+      const minSince = nowSec - MAX_WINDOW_LOOKBACK_SECS + 60
+      const validKeys: string[] = []
+      const validRequests: WindowCostRequest[] = []
+      fresh.requests.forEach((req, i) => {
+        if (req.since >= minSince) {
+          validKeys.push(fresh.keys[i])
+          validRequests.push(req)
+        }
+      })
+      if (validRequests.length === 0) return new Map<string, WindowCost>()
+      const costs = await fetchWindowCosts(validRequests)
       const out = new Map<string, WindowCost>()
-      keys.forEach((k, i) => {
+      validKeys.forEach((k, i) => {
         const c = costs[i]
         if (c) out.set(k, c)
       })

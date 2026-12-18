@@ -16,23 +16,35 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use gw_core::config::SystemSettings;
 use gw_core::store::{AccountPatch, AccountRow};
-use gw_store::{AccountExtraEdit, UpdateAccountOutcome};
+use gw_store::{
+    AccountExtraEdit, CreateAccountOutcome, EgressAdminUpdateOptions, ExpectedAccountEgressState,
+    GooglePlanBindOutcome, UpdateAccountOutcome,
+};
 use serde::Deserialize;
 
-use super::{internal_error, redact_proxy_url, validate_proxy_url, AdminState};
+use super::google_plan::{
+    effective_google_plan_proxy, extra_agy_channel_disabled, extra_google_plan_rev,
+    extra_has_google_plan_binding, has_embedded_gp_extra_keys, parse_google_plan_import,
+    poke_workers_reset_google_plan, probe_worker_info, require_agy_group_google_plan_embedded,
+    reset_google_plan_account, validate_agy_embedded_gp_fields, validate_gp_dpop_key,
+    validate_standalone_google_plan_extra, GP_BINDING_CHANGED_CONFLICT_MSG,
+};
+use super::{ct_eq, internal_error, redact_proxy_url, validate_proxy_url, AdminState};
 
-/// 从设置 overlay 读 `egress_pool`(trim、去空);解析失败/未配置 → 空 Vec。
+/// 从设置 overlay 读 `egress_pool`(trim、去空、按原顺序去重);解析失败/未配置 → 空 Vec。
 pub(crate) fn read_egress_pool(store: &gw_store::SqliteStore) -> Vec<String> {
     let overlay: SystemSettings = match store.get_settings() {
         Ok(Some(j)) => serde_json::from_str(&j).unwrap_or_default(),
         _ => SystemSettings::default(),
     };
+    let mut seen = std::collections::HashSet::new();
     overlay
         .egress_pool
         .unwrap_or_default()
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .filter(|s| seen.insert(s.clone()))
         .collect()
 }
 
@@ -47,96 +59,221 @@ pub(crate) fn account_proxy(extra_json: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// 「正在干活」的判定窗口:窗口内成功服务过请求,或窗口内刚导入。
-const EGRESS_LIVE_WINDOW_SECS: i64 = 6 * 3600;
-
-/// 出口均衡的计数口径:每个池 URL 上**正在干活**的号数。
-///
-/// 只看 `disabled` 不够:2026-11-17 实测老出口每个挂着 ~150 个库里未禁用、实际是降级
-/// FREE / 额度跑干的僵尸号(24h 内真接活的只有 4~10 个),于是新号全被挤到 5 个新出口,
-/// 最晚加入的 155 一个就分走 38 个、扛了约三分之一的真实流量。现在的口径:
-/// 未禁用 **且**(窗口内成功服务过请求 **或** 窗口内刚导入)。
-/// 禁用号照旧不计(2026-09-07 毒 IP 事故:死号把出口显得"最空"不是问题,问题是
-/// 把它们算成占位);usage 查询失败时退回旧口径(只看未禁用)并告警,不阻断上号。
-fn egress_live_counts(
-    store: &gw_store::SqliteStore,
-    rows: &[gw_core::store::AccountRow],
-    pool: &[String],
-) -> Vec<(String, usize)> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let since = now - EGRESS_LIVE_WINDOW_SECS;
-    let served = match store.accounts_served_since(since) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            tracing::warn!("出口均衡:读取近期用量失败,退回按未禁用计数: {e}");
-            None
-        }
-    };
-    let mut counts: Vec<(String, usize)> = pool.iter().map(|u| (u.clone(), 0usize)).collect();
-    for row in rows {
-        if row.disabled {
-            continue;
-        }
-        let live = match &served {
-            Some(s) => s.contains(&row.account_id) || row.created_at >= since,
-            None => true,
-        };
-        if !live {
-            continue;
-        }
-        if let Some(p) = account_proxy(&row.extra) {
-            if let Some(c) = counts.iter_mut().find(|(u, _)| *u == p) {
-                c.1 += 1;
-            }
-        }
-    }
-    counts
+/// 取账号 extra JSON 里非空的 `google_plan_proxy`;无/空 → None。
+pub(crate) fn account_google_plan_proxy(extra_json: &str) -> Option<String> {
+    let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_str(extra_json).ok()?;
+    extra
+        .get("google_plan_proxy")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
-/// 出口池「最少使用」分配器:把新号粘到当前分配最少的池 URL,使账号均衡铺满 N 个出口 IP
-/// (每号固定一个,粘性)。计数初值见 [`egress_live_counts`](只算正在干活的号);
-/// 每分配一次本地计数 +1,保证同一批导入内也均匀(而非全堆到第一个)。
+/// 账号是否已绑定任一出口代理（`extra.proxy` 或 `extra.google_plan_proxy`）。
+fn account_any_proxy(extra_json: &str) -> Option<String> {
+    account_proxy(extra_json).or_else(|| account_google_plan_proxy(extra_json))
+}
+
+/// 从 `yaml_config` 启动基线叠加 DB 设置 overlay 读取有效的 `codex_default_max_concurrency`（缺省 1），
+/// 保证创建/导入 Codex 账号省略并发时尊重 `system.yaml` 与热配置，而非从 `SystemConfig::default()` 起算。
+pub(crate) fn effective_codex_default_max_concurrency(st: &AdminState) -> i64 {
+    let mut sys = (*st.yaml_config).clone();
+    if let Ok(Some(j)) = st.store.get_settings() {
+        if let Ok(overlay) = serde_json::from_str::<SystemSettings>(&j) {
+            overlay.apply_to(&mut sys);
+        }
+    }
+    sys.scheduler.codex_default_max_concurrency.max(1) as i64
+}
+
+/// 代理 URL 归一化为 `host:port`（委托 `gw_store::normalize_codex_proxy_key`，与库层唯一索引完全同口径）。
+pub(crate) fn proxy_host_port_key(raw: &str) -> Option<String> {
+    gw_store::normalize_codex_proxy_key(raw)
+}
+
+/// Codex 账号代理校验：除基础合法性外，要求 `http://` 或 `https://`（对齐 `gw-codex` 传输层）。
+fn validate_codex_proxy_url(raw: &str) -> Result<String, &'static str> {
+    let valid = validate_proxy_url(raw)?;
+    let lower = valid.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Codex 账号代理仅支持 http:// 或 https://");
+    }
+    Ok(valid)
+}
+
+/// 收集所有**启用中** Codex 账号占用的归一化代理 `host:port` → `account_id`。
+fn enabled_codex_proxy_owners(
+    rows: &[gw_core::store::AccountRow],
+    exclude_account_id: Option<&str>,
+) -> std::collections::HashMap<String, String> {
+    let mut owners = std::collections::HashMap::new();
+    for row in rows {
+        if row.disabled || row.provider != "codex" {
+            continue;
+        }
+        if exclude_account_id == Some(row.account_id.as_str()) {
+            continue;
+        }
+        if let Some(key) = account_proxy(&row.extra).and_then(|p| proxy_host_port_key(&p)) {
+            owners.entry(key).or_insert_with(|| row.account_id.clone());
+        }
+    }
+    owners
+}
+
+/// 校验目标代理 `host:port` 是否已被另一启用中的 Codex 账号占用（防止两只 Codex 共 IP 连坐）。
+fn check_codex_proxy_unique(
+    store: &gw_store::SqliteStore,
+    candidate_proxy: &str,
+    exclude_account_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(key) = proxy_host_port_key(candidate_proxy) else {
+        return Err("Codex 账号代理缺少合法的 host:port".to_string());
+    };
+    let rows = store
+        .list_accounts()
+        .map_err(|e| format!("读取账号列表校验代理唯一性失败: {e}"))?;
+    let owners = enabled_codex_proxy_owners(&rows, exclude_account_id);
+    if let Some(owner) = owners.get(&key) {
+        return Err(format!(
+            "出口代理 {key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止多个启用中的 Codex 账号共享同一出口"
+        ));
+    }
+    Ok(())
+}
+
+/// 出口池随机分配器。每轮先打乱整个池,再依次发出;一轮用完后重新打乱。
+/// 单个号因此等价于均匀随机抽一个,同批号在一轮内不会重复出口。
+/// 不读存量账号的负载/启用状态(12-18 起不再做最少使用均衡,避免统计口径出错把新号挤到同一出口)。
 pub(crate) struct EgressAssigner {
-    /// (池 URL, 当前已分配账号数)。
-    counts: Vec<(String, usize)>,
+    pool: Vec<String>,
+    cursor: usize,
+    rng: rand::rngs::StdRng,
+    assigned_by_url: Vec<(String, u32)>,
+    /// 已被启用中 Codex 账号占用的代理 `host:port` 集合(Codex 选 `auto` 时禁止复用)。
+    codex_occupied: std::collections::HashSet<String>,
 }
 
 impl EgressAssigner {
-    /// 从设置 `egress_pool` + 现有账号分布构造;池为空/未配置 → None(不自动分配)。
-    fn from_settings(store: &gw_store::SqliteStore) -> Option<Self> {
-        let pool = read_egress_pool(store);
+    fn from_pool(pool: Vec<String>) -> Option<Self> {
+        use rand::SeedableRng;
+        Self::from_rng(pool, rand::rngs::StdRng::from_os_rng())
+    }
+
+    #[cfg(test)]
+    fn from_pool_with_seed(pool: Vec<String>, seed: u64) -> Option<Self> {
+        use rand::SeedableRng;
+        Self::from_rng(pool, rand::rngs::StdRng::seed_from_u64(seed))
+    }
+
+    fn from_rng(pool: Vec<String>, rng: rand::rngs::StdRng) -> Option<Self> {
+        use rand::seq::SliceRandom;
         if pool.is_empty() {
             return None;
         }
-        let rows = store.list_accounts().unwrap_or_default();
-        let counts = egress_live_counts(store, &rows, &pool);
-        tracing::info!(
-            distribution = ?counts.iter().map(|(u, c)| (redact_proxy_url(u), *c)).collect::<Vec<_>>(),
-            "出口均衡:各出口正在干活的号数"
-        );
-        Some(Self { counts })
+        let assigned_by_url = pool.iter().map(|url| (url.clone(), 0)).collect();
+        let mut assigner = Self {
+            pool,
+            cursor: 0,
+            rng,
+            assigned_by_url,
+            codex_occupied: std::collections::HashSet::new(),
+        };
+        assigner.pool.shuffle(&mut assigner.rng);
+        Some(assigner)
     }
 
-    /// 取当前分配最少的池 URL,并把其本地计数 +1(下一个号即感知)。
-    fn next(&mut self) -> Option<String> {
-        let idx = self
-            .counts
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (_, c))| *c)
-            .map(|(i, _)| i)?;
-        self.counts[idx].1 += 1;
-        Some(self.counts[idx].0.clone())
+    /// 带上已被启用中 Codex 账号占用的出口(只影响 [`Self::next_for_codex`])。
+    fn with_codex_occupied(mut self, occupied: std::collections::HashSet<String>) -> Self {
+        self.codex_occupied = occupied;
+        self
     }
+
+    fn next(&mut self) -> Option<String> {
+        use rand::seq::SliceRandom;
+        if self.cursor == self.pool.len() {
+            self.pool.shuffle(&mut self.rng);
+            self.cursor = 0;
+        }
+        let url = self.pool.get(self.cursor)?.clone();
+        self.cursor += 1;
+        self.note_assigned(&url);
+        Some(url)
+    }
+
+    fn note_assigned(&mut self, url: &str) {
+        if let Some((_, count)) = self.assigned_by_url.iter_mut().find(|(u, _)| u == url) {
+            *count += 1;
+        }
+    }
+
+    /// 在满足条件的池出口里随机挑一个并计数;没有满足条件的出口 → None。
+    fn next_matching(&mut self, accept: impl Fn(&str) -> bool) -> Option<String> {
+        use rand::seq::IndexedRandom;
+        let url = self
+            .pool
+            .iter()
+            .filter(|u| accept(u.as_str()))
+            .collect::<Vec<_>>()
+            .choose(&mut self.rng)
+            .map(|u| (*u).clone())?;
+        self.note_assigned(&url);
+        Some(url)
+    }
+
+    /// Codex 专用自动分配:只在**未被其他启用中 Codex 账号占用**的 HTTP(S) 池出口里随机挑一个;
+    /// 全部池出口均被 Codex 占用时返回 Err,绝不把两只 Codex 挤到同一出口。
+    fn next_for_codex(&mut self) -> Result<String, String> {
+        let occupied = std::mem::take(&mut self.codex_occupied);
+        let picked = self.next_matching(|u| {
+            validate_codex_proxy_url(u).is_ok()
+                && proxy_host_port_key(u).is_some_and(|k| !occupied.contains(&k))
+        });
+        self.codex_occupied = occupied;
+        let url = picked.ok_or_else(|| {
+            "egress_pool 中已无未被其他启用中 Codex 账号占用的 HTTP(S) 出口，请补充独立出口或停用旧号"
+                .to_string()
+        })?;
+        if let Some(key) = proxy_host_port_key(&url) {
+            self.codex_occupied.insert(key);
+        }
+        Ok(url)
+    }
+
+    fn assigned(&self) -> u32 {
+        self.assigned_by_url.iter().map(|(_, count)| *count).sum()
+    }
+
+    fn distribution_text(&self) -> String {
+        self.assigned_by_url
+            .iter()
+            .map(|(url, count)| format!("{}={count}", redact_proxy_url(url)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl Drop for EgressAssigner {
+    fn drop(&mut self) {
+        tracing::info!(
+            "出口随机分配结束:本次分配 {} 个号;各出口 {}",
+            self.assigned(),
+            self.distribution_text()
+        );
+    }
+}
+
+/// 启用中 Codex 账号已占用的出口 `host:port`(读库失败按空集处理,与旧实现同口径)。
+fn codex_occupied_hosts(store: &gw_store::SqliteStore) -> std::collections::HashSet<String> {
+    let rows = store.list_accounts().unwrap_or_default();
+    enabled_codex_proxy_owners(&rows, None).into_keys().collect()
 }
 
 /// 上号(导入/新建)时选择的出口网关解析。前端下拉回传 `egress`:
 /// - `None`/`""`/`"direct"` → 直连(不设 proxy);
-/// - `"auto"` → 最少使用自动分配(`EgressAssigner`,把号均衡铺满各网关);
-/// - 数字索引 → `egress_pool[i]`(选定网关,本批所有新号都用它)。
+/// - `"auto"` → 从 `egress_pool` 随机分配,同一批按轮洗牌(Codex 另避开已被 Codex 占用的出口);
+/// - 数字索引 → `egress_pool[i]`(选定网关,本批所有新号都用它);越界则拒绝请求。
 pub(crate) enum EgressPicker {
     Direct,
     Fixed(String),
@@ -144,44 +281,56 @@ pub(crate) enum EgressPicker {
 }
 
 impl EgressPicker {
-    /// ⚠️ 退回直连**必须报错**,不能像 2026-08-06 之前那样静默发生。
+    /// Fail-closed 出口解析:`egress:"auto"` 遇到空池、数字索引越界、非法取值都直接返回 `Err`
+    /// 拒绝上号,绝不静默退回 `Direct` 暴露服务器本机 IP。
     ///
-    /// 那次的代价:`egress:"auto"` 遇到空池时无声变直连,42 个新导入的账号全部
-    /// 从服务器主 IP 出去,被 AWS 按出口 IP 关联,**59.5% 被 TEMPORARILY_SUSPENDED**
-    /// (同期走代理池的 11 个号一个没封)。面板上一切正常,只有逐个翻账号的
-    /// `extra.proxy` 才看得出来。请求方明确要了一个出口却拿到直连,是配置事故,
-    /// 不是可以默默降级的默认值。
-    pub(crate) fn build(store: &gw_store::SqliteStore, sel: Option<&str>) -> Self {
+    /// 2026-08-06 的代价:42 个自动补货的号从服务器主 IP 出去,被 AWS 按出口 IP 关联,
+    /// **59.5% 被 TEMPORARILY_SUSPENDED**(同期走代理池的 11 个号一个没封)。
+    pub(crate) fn build(store: &gw_store::SqliteStore, sel: Option<&str>) -> Result<Self, String> {
         let pool = read_egress_pool(store);
         match sel.map(str::trim) {
-            None | Some("") | Some("direct") => EgressPicker::Direct,
-            Some("auto") => match EgressAssigner::from_settings(store) {
-                Some(a) => EgressPicker::Auto(a),
+            None | Some("") | Some("direct") => Ok(EgressPicker::Direct),
+            Some("auto") => match EgressAssigner::from_pool(pool) {
+                Some(a) => Ok(EgressPicker::Auto(a.with_codex_occupied(codex_occupied_hosts(store)))),
                 None => {
+                    const MSG: &str =
+                        "请求 egress=auto 但 egress_pool 为空/不可读,请先在设置里配置 egress_pool";
                     tracing::error!(
-                        "出口分配失败:请求 egress=auto 但 egress_pool 为空/不可读 —— \
-                         本批账号将全部走直连(服务器主 IP)。同 IP 上的号会被上游关联封禁, \
-                         请在设置里配置 egress_pool。"
+                        "出口分配失败:{MSG};本次请求已拒绝,不会把账号静默改成直连(服务器主 IP)"
                     );
-                    EgressPicker::Direct
+                    Err(MSG.to_string())
                 }
             },
-            Some(s) => match s.parse::<usize>() {
-                Ok(i) if i < pool.len() => EgressPicker::Fixed(pool[i].clone()),
-                // 无效索引(网关被删/越界)→ 退回直连,绝不乱投到错误出口。
-                _ => {
+            Some(s) => {
+                let index = s.parse::<usize>().ok();
+                if let Some(i) = index.filter(|i| *i < pool.len()) {
+                    Ok(EgressPicker::Fixed(pool[i].clone()))
+                } else if index.is_some() || s.bytes().all(|b| b.is_ascii_digit()) {
+                    const MSG: &str =
+                        "egress 数字索引超出 egress_pool 范围,请重新选择有效出口";
                     tracing::error!(
                         egress = s,
                         pool_len = pool.len(),
-                        "出口分配失败:egress 索引越界或非法(网关被删?)—— 本批账号将全部走直连"
+                        "出口分配失败:{MSG};本次请求已拒绝,不会把账号静默改成直连(服务器主 IP)"
                     );
-                    EgressPicker::Direct
+                    Err(MSG.to_string())
+                } else {
+                    // 非数字的非法选择(拼错的 "autoo" 等)同样拒绝:任何请求方明确要了出口却拿到直连,
+                    // 都是 2026-08-06 那类配置事故,不能静默降级。
+                    const MSG: &str =
+                        "egress 取值非法:只接受 auto、direct 或 egress_pool 的数字索引";
+                    tracing::error!(
+                        egress = s,
+                        pool_len = pool.len(),
+                        "出口分配失败:{MSG};本次请求已拒绝,不会把账号静默改成直连(服务器主 IP)"
+                    );
+                    Err(MSG.to_string())
                 }
-            },
+            }
         }
     }
 
-    /// 取本账号应写入 `extra.proxy` 的 URL(直连=None;选定=固定;自动=最少使用)。
+    /// 取本账号应写入 `extra.proxy` 的 URL(直连=None;选定=固定;自动=随机)。
     pub(crate) fn next(&mut self) -> Option<String> {
         match self {
             EgressPicker::Direct => None,
@@ -189,6 +338,132 @@ impl EgressPicker {
             EgressPicker::Auto(a) => a.next(),
         }
     }
+
+    /// 按 provider 分配下一个出口：Codex 在 `auto` 下避开已被其他启用中 Codex 占用的出口。
+    pub(crate) fn next_for_provider(&mut self, provider: &str) -> Result<Option<String>, String> {
+        if provider == "codex" {
+            match self {
+                EgressPicker::Direct => Ok(None),
+                EgressPicker::Fixed(u) => Ok(Some(u.clone())),
+                EgressPicker::Auto(a) => a.next_for_codex().map(Some),
+            }
+        } else {
+            Ok(self.next())
+        }
+    }
+
+    /// 当用户显式选择了固定出口网关（非直连、非 `auto`）时返回该网关 URL。
+    pub(crate) fn fixed_url(&self) -> Option<&str> {
+        match self {
+            EgressPicker::Fixed(u) => Some(u.as_str()),
+            EgressPicker::Direct | EgressPicker::Auto(_) => None,
+        }
+    }
+}
+
+/// 拒绝调用方在 `extra` 中直接伪造或篡改由服务端 `gw-egress` 独占维护的租约元数据键。
+fn reject_server_managed_egress_keys(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), axum::response::Response> {
+    for key in gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS {
+        if map.contains_key(*key) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("extra.{key} 由外部代理池服务端独占维护，禁止外部请求直接写入"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 账号是否已绑定外部 `gw-egress` 永久租约（用于保护其不被旧版 `rebalance-egress` 覆盖）。
+fn row_has_managed_egress_lease(extra: &str) -> bool {
+    super::egress_pool::extract_extra_str(extra, super::egress_pool::EXTRA_EGRESS_LEASE_ID)
+        .is_some()
+        || super::egress_pool::extract_extra_str(
+            extra,
+            super::egress_pool::EXTRA_GP_EGRESS_LEASE_ID,
+        )
+        .is_some()
+}
+
+/// 从外部 `gw-egress` 签发永久直连租约，并按 provider 代理协议能力校验（不合法时自动回滚入 outbox）。
+async fn acquire_from_pool_selection_err(
+    st: &AdminState,
+    sel: &super::egress_pool::PoolSelection,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<super::egress_pool::AcquiredLease, super::egress_pool::EgressPoolError> {
+    let Some(client) = st.egress_pool.as_ref() else {
+        return Err(super::egress_pool::EgressPoolError::NotConfigured);
+    };
+    let preferred_proxy_id = match sel {
+        super::egress_pool::PoolSelection::Specific(id) => Some(id.as_str()),
+        super::egress_pool::PoolSelection::Auto => None,
+    };
+    let protocol = super::egress_pool::required_proxy_protocol(provider);
+    client
+        .acquire_permanent_direct(
+            provider,
+            account_id,
+            preferred_proxy_id,
+            protocol,
+            Some(&st.store),
+        )
+        .await
+}
+
+async fn acquire_from_pool_selection(
+    st: &AdminState,
+    sel: &super::egress_pool::PoolSelection,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Result<super::egress_pool::AcquiredLease, axum::response::Response> {
+    acquire_from_pool_selection_err(st, sel, provider, account_id)
+        .await
+        .map_err(|e| e.into_api_response())
+}
+
+async fn release_acquired_opt(
+    st: &AdminState,
+    acq: Option<&super::egress_pool::AcquiredLease>,
+    context: &str,
+) {
+    if let Some(a) = acq {
+        super::egress_pool::release_lease_durable(st, &a.lease_id, context).await;
+    }
+}
+
+async fn release_lease_id_opt(st: &AdminState, lease_id: Option<&str>, context: &str) {
+    if let Some(lid) = lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+        super::egress_pool::release_lease_durable(st, lid, context).await;
+    }
+}
+
+fn spawn_release_abandoned_leases(st: &AdminState, lease_ids: Vec<String>, context: &'static str) {
+    if lease_ids.is_empty() {
+        return;
+    }
+    let st_owned = st.clone();
+    tokio::spawn(async move {
+        for lid in lease_ids {
+            super::egress_pool::release_lease_durable(&st_owned, &lid, context).await;
+        }
+    });
+}
+
+/// 主动清扫进程内存中已过期的 OAuth 与 Cursor 登录会话，返回需要释放的暂持租约 ID。
+pub(crate) fn sweep_all_expired_pending_leases() -> Vec<String> {
+    let mut abandoned = {
+        let mut m = oauth_pending().lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired(&mut m)
+    };
+    let mut cursor_abandoned = {
+        let mut m = cursor_pending().lock().unwrap_or_else(|e| e.into_inner());
+        cursor_sweep_with_evicted(&mut m)
+    };
+    abandoned.append(&mut cursor_abandoned);
+    abandoned
 }
 
 /// account_id 规则:1–64 个 URL-safe 字符(进路径段)。
@@ -220,7 +495,7 @@ pub struct CreateAccountBody {
     /// provider 专属凭据字段(refresh_token 等),原样存为 extra JSON。
     #[serde(default)]
     extra: Option<serde_json::Map<String, serde_json::Value>>,
-    /// 上号选择的出口网关:""/缺省/"direct"=直连;"auto"=自动均衡;数字=egress_pool 索引。
+    /// 上号选择的出口网关:""/缺省/"direct"=直连;"auto"=自动随机分配;数字=egress_pool 索引。
     /// 仅在 extra 未显式带 proxy 时生效。
     #[serde(default)]
     egress: Option<String>,
@@ -228,6 +503,10 @@ pub struct CreateAccountBody {
     /// 后端调 `gw_dario::parse_cc_credentials` 解析后并入 extra(不覆盖显式传的同名字段)。
     #[serde(default)]
     credentials_json: Option<String>,
+    /// claude-dario 专用:把号放到哪台子机(`extra.dario_node`)。只能在建号时指定,之后不可改;
+    /// 子机号不设出口代理(用子机本机 IP 直连)。
+    #[serde(default)]
+    node: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +605,28 @@ pub struct UpdateAccountBody {
     /// 默认不给它派 opus,两个开关都打开才会真正接到 opus(2026-11-06 审查发现)。
     #[serde(default)]
     allow_paid_models: Option<bool>,
+    /// 从外部 `gw-egress` 手动选定/更换主出口代理节点（传目标 `proxy_id`）；与 `proxy_url` 互斥。
+    #[serde(default)]
+    egress_proxy_id: Option<String>,
+    /// 定点开关 AGY 内置第三方(google-plan)通道(写 `extra.google_plan_enabled`)。缺省=不动。
+    #[serde(default)]
+    google_plan_enabled: Option<bool>,
+    /// 定点设置 AGY 内置第三方通道优先级(`"inherit" | "third_party_first" | "agy_first"`)。缺省=不动。
+    #[serde(default)]
+    google_plan_priority: Option<String>,
+    /// 定点禁用 AGY 自身通道(写 `extra.agy_disabled`,让 AGY 封禁号仅靠 3P 通道继续服务)。缺省=不动。
+    #[serde(default)]
+    agy_disabled: Option<bool>,
+    /// 定点更新 AGY 内置第三方(3P)通道独立代理(写 `extra.google_plan_proxy`,绝不碰凭据与宿主 proxy)。
+    /// 缺省=不动;`""`=清除;掩码哨兵(`***` 或含 `:***@`)=保留原值;非空合法 URL=设置。
+    #[serde(default)]
+    google_plan_proxy_url: Option<String>,
+    /// 解绑 AGY 账号上的内置第三方通道:为 `true` 时原子移除全部 `google_plan_*` 字段并清理 worker 3P 运行态。
+    #[serde(default)]
+    unbind_google_plan: Option<bool>,
+    /// 从外部 `gw-egress` 手动选定/更换 AGY 内置 3P 独立出口代理节点（传目标 `proxy_id`）；与 `google_plan_proxy_url` 互斥。
+    #[serde(default)]
+    google_plan_egress_proxy_id: Option<String>,
 }
 
 /// 中档优先目标负载的写侧上限。真实号的并发不过个位数,目标负载再大就等于永远不忙,
@@ -346,6 +647,25 @@ fn normalize_kiro_endpoint(raw: &str) -> Result<serde_json::Value, String> {
         "未知 Kiro 端点 {raw:?};只接受 {} 或 \"\"(清除,回默认;\"q\" = 老端点)",
         gw_kiro::ENDPOINT_CHOICES.map(|c| format!("{c:?}")).join("、")
     ))
+}
+
+fn validate_kiro_cli39_extra(
+    account_id: &str,
+    provider: &str,
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if provider != "kiro" {
+        return Ok(());
+    }
+    let account = gw_core::account::Account {
+        account_id: account_id.to_string(),
+        provider: provider.to_string(),
+        max_concurrency: 1,
+        disabled: false,
+        created_at: 0,
+        extra: extra.clone().into_iter().collect(),
+    };
+    gw_kiro::validate_cli_api_key_config(&account)
 }
 
 /// `preferred_load` 的写侧校验:0 → null(关闭);(0, 上限] → 原值;其余拒绝。
@@ -407,8 +727,10 @@ pub fn router() -> Router<AdminState> {
         .route("/accounts/runtime", get(runtime))
         .route("/accounts/{id}", patch(update_account).delete(delete_account))
         .route("/accounts/{id}/reset", post(reset_account))
+        .route("/accounts/{id}/reset-google-plan", post(reset_google_plan_account))
         .route("/accounts/{id}/refresh", post(refresh_account))
         .route("/accounts/{id}/quota", post(quota_account))
+        .route("/accounts/{id}/reset-card", post(reset_card_account))
         .route("/accounts/{id}/on-demand", post(on_demand_account))
         .route("/accounts/{id}/models", post(models_account))
         .route("/accounts/{id}/models/local", get(models_local_account))
@@ -418,7 +740,7 @@ pub fn router() -> Router<AdminState> {
         .route("/models/catalog", get(model_catalog))
 }
 
-fn api_error(status: StatusCode, msg: &str) -> axum::response::Response {
+pub(super) fn api_error(status: StatusCode, msg: &str) -> axum::response::Response {
     (
         status,
         Json(serde_json::json!({"type":"error","error":{"message": msg}})),
@@ -484,8 +806,83 @@ fn normalize_model_allowlist(raw: &str) -> Result<serde_json::Value, String> {
 /// 纯本地的 models/local 扇出不在此列 —— 它用 st.http(见 models_local_account 注释)。
 fn control_plane_http() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
+}
+
+/// 判定 `extra` JSON 键名是否属敏感凭据字段（S6）：
+/// 除显式非敏感元数据（`auth_method` / `auth_issued_at` / `google_plan_auth_issued_at` / `auth_type` / `oauth_provider`）外，
+/// 命中 `jwk` / `cookie` / `session` / `secret` / `token` / `key` / `password` / `passwd` / `auth` / `dpop` 一律脱敏。
+fn is_sensitive_extra_key(key: &str) -> bool {
+    let lk = key.to_ascii_lowercase();
+    if matches!(
+        lk.as_str(),
+        "auth_method"
+            | "auth_issued_at"
+            | "google_plan_auth_issued_at"
+            | "auth_type"
+            | "oauth_provider"
+    ) {
+        return false;
+    }
+    lk.contains("token")
+        || lk.contains("secret")
+        || lk.contains("password")
+        || lk.contains("passwd")
+        || lk.contains("key")
+        || lk.contains("jwk")
+        || lk.contains("cookie")
+        || lk.contains("session")
+        || lk.contains("auth")
+        || lk.contains("dpop")
+}
+
+/// 脱敏单个敏感字段值：长度 > 6 字符的字符串保留尾 4 字符（按字符切片防非 ASCII panic），
+/// 短串与非字符串值（如嵌套 JWK 对象）统一替换为 `"***"`。
+fn redact_secret_value(v: serde_json::Value) -> serde_json::Value {
+    match v.as_str() {
+        Some(s) if s.chars().count() > 6 => {
+            let tail: String = s.chars().skip(s.chars().count() - 4).collect();
+            serde_json::json!(format!("***{tail}"))
+        }
+        _ => serde_json::json!("***"),
+    }
+}
+
+/// 递归脱敏 `extra` JSON 任意层级的对象与数组（S6）：代理字段走 `redact_proxy_url`，
+/// 敏感键走 `redact_secret_value`，普通对象/数组继续向下递归。
+fn redact_extra_value(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let redacted: serde_json::Map<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| {
+                    let lk = k.to_ascii_lowercase();
+                    if matches!(
+                        lk.as_str(),
+                        "proxy" | "google_plan_proxy" | "proxy_url" | "google_plan_proxy_url"
+                    ) {
+                        if let Some(s) = v.as_str() {
+                            return (k, serde_json::json!(redact_proxy_url(s)));
+                        }
+                        return (k, redact_extra_value(v));
+                    }
+                    if is_sensitive_extra_key(&k) {
+                        (k, redact_secret_value(v))
+                    } else {
+                        (k, redact_extra_value(v))
+                    }
+                })
+                .collect();
+            serde_json::Value::Object(redacted)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(redact_extra_value).collect())
+        }
+        other => other,
+    }
 }
 
 /// 把 AccountRow 转为对外视图:extra 解析成对象并把含 token/secret/password
@@ -495,49 +892,68 @@ fn control_plane_http() -> Result<reqwest::Client, reqwest::Error> {
 /// `memberships` = 该账号的成员边 `[(组名, 组内优先级)]`,`None` 则不吐 `groups` 字段
 /// (单条增删改的响应不带,前端那边这些 mutation 只做 invalidate、不回写缓存)。
 fn redacted_view(row: AccountRow, memberships: Option<&[(String, i64)]>) -> serde_json::Value {
-    let extra: serde_json::Value =
+    let raw_extra: serde_json::Value =
         serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
-    let extra = match extra {
-        serde_json::Value::Object(map) => {
-            let redacted: serde_json::Map<String, serde_json::Value> = map
-                .into_iter()
-                .map(|(k, v)| {
-                    // proxy URL 可含 user:pass@(代理订阅密钥):掩码密码段,保留 host 供识别
-                    // (审查 Architect#3)。真实值仍在库里,resolver 用真实值发包。
-                    if k == "proxy" {
-                        if let Some(s) = v.as_str() {
-                            return (k, serde_json::json!(redact_proxy_url(s)));
-                        }
-                        return (k, v);
-                    }
-                    let lk = k.to_lowercase();
-                    // 含 key 也算敏感:kiro_api_key / anthropic_api_key 等不含 token/secret/password
-                    // 的凭据字段否则会经 GET 明文泄漏(本仓库凭据语境下 *_key 一律视为机密)。
-                    let sensitive = lk.contains("token")
-                        || lk.contains("secret")
-                        || lk.contains("password")
-                        || lk.contains("key");
-                    let v = if sensitive {
-                        // 按字符(非字节)取尾 4 位:非 ASCII 密钥按字节切会落在
-                        // UTF-8 编码中间直接 panic(审查 Minimalist#5)。
-                        match v.as_str() {
-                            Some(s) if s.chars().count() > 6 => {
-                                let tail: String =
-                                    s.chars().skip(s.chars().count() - 4).collect();
-                                serde_json::json!(format!("***{tail}"))
-                            }
-                            _ => serde_json::json!("***"),
-                        }
-                    } else {
-                        v
-                    };
-                    (k, v)
-                })
-                .collect();
-            serde_json::Value::Object(redacted)
-        }
-        other => other,
+    // 在脱敏前计算内置 3P 绑定状态与顶层便捷字段(脱敏后空串/null 敏感键也会变成 "***")。
+    let google_plan_bound = raw_extra
+        .get("google_plan_refresh_token")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        && raw_extra
+            .get("google_plan_dpop_key")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    let google_plan_enabled = raw_extra
+        .get("google_plan_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let google_plan_priority = raw_extra
+        .get("google_plan_priority")
+        .and_then(|v| v.as_str())
+        .and_then(|s| gw_core::account::ThirdPartyPriority::parse(s).ok())
+        .unwrap_or(gw_core::account::ThirdPartyPriority::Inherit)
+        .as_str();
+    let google_plan_email = raw_extra
+        .get("google_plan_email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| serde_json::json!(s))
+        .unwrap_or(serde_json::Value::Null);
+    let google_plan_auth_issued_at = raw_extra
+        .get("google_plan_auth_issued_at")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| serde_json::json!(s))
+        .unwrap_or(serde_json::Value::Null);
+    let agy_has_credentials = row.provider == "agy"
+        && raw_extra
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let agy_disabled = raw_extra
+        .get("agy_disabled")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || (row.provider == "agy" && !agy_has_credentials);
+    let cli39_account = gw_core::account::Account {
+        account_id: row.account_id.clone(),
+        provider: row.provider.clone(),
+        max_concurrency: row.max_concurrency as u32,
+        disabled: row.disabled,
+        created_at: row.created_at,
+        extra: raw_extra
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
     };
+    let cli39_api_key = gw_kiro::machine_id::is_api_key_credential(&cli39_account);
+
+    let extra = redact_extra_value(raw_extra);
     // 调度优先级顶层吐出(数值越小越优先,缺省 100;与 worker/scheduler.rs 分层 LRU 口径一致)。
     // priority 是普通数值、键名不含 token/secret/password/key,不被上面的脱敏改写,读脱敏后的
     // extra 与读原始值等价。
@@ -561,6 +977,7 @@ fn redacted_view(row: AccountRow, memberships: Option<&[(String, i64)]>) -> serd
         // 缺失/null = 缺省(只走月池),统一吐 null;与 `gw-cursor` 读侧 `opt_str("pool")` 同口径。
         "pool": extra.get("pool").filter(|v| !v.is_null()).cloned().unwrap_or(serde_json::Value::Null),
         // Kiro 上游端点顶层回显(前端下拉框和列表徽章用)。缺失/null = 默认(跟随全局),吐 null。
+        "kiro_effective_profile": cli39_api_key.then_some(gw_kiro::CLI_API_KEY_EFFECTIVE_PROFILE),
         "kiro_endpoint": extra
             .get(gw_kiro::ENDPOINT_KEY)
             .and_then(|v| v.as_str())
@@ -576,6 +993,21 @@ fn redacted_view(row: AccountRow, memberships: Option<&[(String, i64)]>) -> serd
             .unwrap_or(serde_json::Value::Null),
         // FREE 号付费模型开关顶层回显。与读侧同口径:只有 JSON 布尔 true 才算开。
         "allow_paid_models": extra.get(gw_kiro::ALLOW_PAID_MODELS_KEY).and_then(|v| v.as_bool()) == Some(true),
+        // 外部 gw-egress 代理池绑定的非敏感租约与地理快照（UI 展示出口地区/IP类型/风险分与租约状态）。
+        "egress_lease_id": extra.get(super::egress_pool::EXTRA_EGRESS_LEASE_ID).cloned().unwrap_or(serde_json::Value::Null),
+        "egress_proxy_id": extra.get(super::egress_pool::EXTRA_EGRESS_PROXY_ID).cloned().unwrap_or(serde_json::Value::Null),
+        "egress_geo": extra.get(super::egress_pool::EXTRA_EGRESS_GEO).cloned().unwrap_or(serde_json::Value::Null),
+        "google_plan_egress_lease_id": extra.get(super::egress_pool::EXTRA_GP_EGRESS_LEASE_ID).cloned().unwrap_or(serde_json::Value::Null),
+        "google_plan_egress_proxy_id": extra.get(super::egress_pool::EXTRA_GP_EGRESS_PROXY_ID).cloned().unwrap_or(serde_json::Value::Null),
+        "google_plan_egress_geo": extra.get(super::egress_pool::EXTRA_GP_EGRESS_GEO).cloned().unwrap_or(serde_json::Value::Null),
+        // AGY 内置第三方(google-plan)通道的非敏感便捷字段(UI 折叠子面板用)。
+        "google_plan_bound": google_plan_bound,
+        "google_plan_enabled": google_plan_enabled,
+        "google_plan_priority": google_plan_priority,
+        "google_plan_email": google_plan_email,
+        "google_plan_auth_issued_at": google_plan_auth_issued_at,
+        "agy_has_credentials": agy_has_credentials,
+        "agy_disabled": agy_disabled,
         "disabled": row.disabled,
         "extra": extra,
         "created_at": row.created_at,
@@ -634,89 +1066,290 @@ async fn create_account(
     if let Err(msg) = validate_account_id(&body.account_id) {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
-    // extra.proxy(若有,非空)写入边界校验 + 归一为 trim 后的值(fail-closed)。
+    // provider 提前确定，用于按渠道执行完整边界校验（H5 + H2 + M6.6）。
+    let provider = body.provider.as_deref().filter(|p| !p.is_empty()).unwrap_or("kiro");
+    // extra.proxy / extra.google_plan_proxy(若有,非空)写入边界校验 + 归一为 trim 后的值(fail-closed)。
     let mut extra_map = body.extra.clone().unwrap_or_default();
-    if let Some(p) = extra_map.get("proxy").and_then(|v| v.as_str()).map(str::to_string) {
-        let trimmed = p.trim();
-        if trimmed.is_empty() {
-            extra_map.remove("proxy");
-        } else {
-            match validate_proxy_url(trimmed) {
-                Ok(valid) => {
-                    extra_map.insert("proxy".into(), serde_json::json!(valid));
+    if let Err(resp) = reject_server_managed_egress_keys(&extra_map) {
+        return resp;
+    }
+    if provider != "agy" && has_embedded_gp_extra_keys(&extra_map) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "仅 agy 账号支持内置第三方(google_plan_* / agy_disabled)字段",
+        );
+    }
+    for key in ["proxy", "google_plan_proxy"] {
+        if let Some(val) = extra_map.get(key).cloned() {
+            if val.is_null() {
+                extra_map.remove(key);
+            } else if let Some(p) = val.as_str() {
+                let trimmed = p.trim();
+                if trimmed.is_empty() {
+                    extra_map.remove(key);
+                } else {
+                    match validate_proxy_url(trimmed) {
+                        Ok(valid) => {
+                            extra_map.insert(key.into(), serde_json::json!(valid));
+                        }
+                        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                    }
                 }
-                Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+            } else {
+                return api_error(StatusCode::BAD_REQUEST, "代理 URL 必须为字符串或 null");
             }
         }
     }
-    // 无显式 proxy 且设置里配了 egress_pool → 自动分配最少使用的出口 IP(粘性)。
+    // 无显式 proxy 时按 egress 选择出口;auto 从池里随机分配(粘性)。
     let has_proxy = extra_map
         .get("proxy")
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    if !has_proxy {
-        if let Some(url) = EgressPicker::build(&st.store, body.egress.as_deref()).next() {
-            extra_map.insert("proxy".into(), serde_json::json!(url));
+    // 子机号:用子机本机 IP 直连,不分配出口;分别规范化顶层 node 与 extra.dario_node，拒绝冲突或空串残影。
+    let body_node = body
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let extra_node = extra_map
+        .get(gw_core::node::NODE_EXTRA_KEY)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(bn), Some(en)) = (&body_node, &extra_node) {
+        if bn != en {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "顶层 node 与 extra.dario_node 不一致，请只保留一个目标子机",
+            );
         }
     }
-    // provider 在 extra_json 序列化前确定,以便 dario 路径能并入凭据。
-    let provider = body.provider.as_deref().filter(|p| !p.is_empty()).unwrap_or("kiro");
-    // 创建时即写入新协议,首次被 worker 读取时已生效。
-    if provider == "kiro" {
-        extra_map.insert(gw_kiro::ENDPOINT_KEY.into(), serde_json::json!("responses"));
+    let node = body_node.or(extra_node);
+    if node.is_none() {
+        extra_map.remove(gw_core::node::NODE_EXTRA_KEY);
     }
-    // claude-dario:若带了 .credentials.json 全文,解析后并入 extra(不覆盖操作者已填的同名字段),
-    // 并补生成稳定身份 device_id / account_uuid(凭证文件里没有)。
-    if provider == "claude-dario" {
-        if let Some(cred) = body.credentials_json.as_deref().filter(|s| !s.trim().is_empty()) {
-            match gw_dario::parse_cc_credentials(cred) {
-                Ok(parsed) => {
-                    for (k, v) in parsed {
-                        extra_map.entry(k).or_insert(v);
-                    }
-                }
-                Err(e) => {
-                    return api_error(
-                        StatusCode::BAD_REQUEST,
-                        &format!("解析 .credentials.json 失败: {e}"),
-                    )
+    let explicit_pool_sel = super::egress_pool::parse_pool_selection(body.egress.as_deref());
+    if let Some(node) = &node {
+        if provider != "claude-dario" {
+            return api_error(StatusCode::BAD_REQUEST, "只有 claude-dario 号能放到子机上");
+        }
+        if has_proxy || explicit_pool_sel.is_some() {
+            return api_error(StatusCode::BAD_REQUEST, "子机上的号用子机本机 IP 直连,不能再设出口代理");
+        }
+        if let Err(resp) = super::nodes::check_node_target(&st, node, body.group.as_deref().unwrap_or("")).await {
+            return resp;
+        }
+        extra_map.insert(gw_core::node::NODE_EXTRA_KEY.into(), serde_json::json!(node));
+    }
+    if has_proxy && explicit_pool_sel.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "extra.proxy 与 pool: 代理池选择不能同时提供",
+        );
+    }
+    let mut acquired_lease: Option<super::egress_pool::AcquiredLease> = None;
+    if !has_proxy && node.is_none() {
+        if let Some(pool_sel_res) = explicit_pool_sel {
+            let pool_sel = match pool_sel_res {
+                Ok(sel) => sel,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            };
+            let acq = match acquire_from_pool_selection(&st, &pool_sel, provider, Some(&body.account_id)).await {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            acq.apply_to_extra(&mut extra_map, false, false);
+            if provider == "codex"
+                && !extra_map
+                    .get("codex_timezone")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                if let Some(tz) = acq
+                    .geo
+                    .iana_timezone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| gw_core::envnorm::valid_timezone(t))
+                {
+                    extra_map.insert("codex_timezone".into(), serde_json::json!(tz));
                 }
             }
+            acquired_lease = Some(acq);
+        } else {
+            let mut picker = match EgressPicker::build(&st.store, body.egress.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            };
+            match picker.next_for_provider(provider) {
+                Ok(Some(url)) => {
+                    extra_map.insert("proxy".into(), serde_json::json!(url));
+                }
+                Ok(None) => {}
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            }
         }
-        extra_map
-            .entry("device_id".to_string())
-            .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
-        extra_map
-            .entry("account_uuid".to_string())
-            .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
     }
-    // 调度优先级:显式传了才写 extra.priority(不传 → scheduler 缺省 100)。
-    if let Some(pri) = body.priority {
-        extra_map.insert("priority".into(), serde_json::json!(pri));
+    let commit_result: Result<axum::response::Response, axum::response::Response> = async {
+        if provider == "codex" {
+            let proxy = match extra_map
+                .get("proxy")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(p) => match validate_codex_proxy_url(p) {
+                    Ok(valid) => {
+                        extra_map.insert("proxy".into(), serde_json::json!(valid));
+                        valid
+                    }
+                    Err(msg) => return Err(api_error(StatusCode::BAD_REQUEST, msg)),
+                },
+                None => {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "Codex 账号必须配置独立 HTTP(S) 出口代理",
+                    ));
+                }
+            };
+            if let Err(msg) = check_codex_proxy_unique(&st.store, &proxy, None) {
+                return Err(api_error(StatusCode::BAD_REQUEST, &msg));
+            }
+        } else if provider == "agy" {
+            // H5 + H2 + M6.6: 校验 3P 凭据、dpop_key、client_profile 与双轨出口对齐。
+            if let Err(msg) = validate_agy_embedded_gp_fields(&extra_map, Some(&extra_map), None, true) {
+                return Err(api_error(StatusCode::BAD_REQUEST, &msg));
+            }
+            if let Some(raw_pri) = extra_map
+                .get("google_plan_priority")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                if let Ok(p) = gw_core::account::ThirdPartyPriority::parse(&raw_pri) {
+                    extra_map.insert("google_plan_priority".into(), serde_json::json!(p.as_str()));
+                }
+            }
+            if extra_has_google_plan_binding(&serde_json::Value::Object(extra_map.clone())) {
+                extra_map
+                    .entry("google_plan_enabled".to_string())
+                    .or_insert_with(|| serde_json::json!(true));
+                extra_map.insert(
+                    gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                    serde_json::json!(uuid::Uuid::new_v4().to_string()),
+                );
+            }
+        } else if provider == "google-plan" {
+            if let Err(msg) =
+                validate_standalone_google_plan_extra(&extra_map, Some(&extra_map), None, true, false)
+            {
+                return Err(api_error(StatusCode::BAD_REQUEST, &msg));
+            }
+            extra_map.insert(
+                gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                serde_json::json!(uuid::Uuid::new_v4().to_string()),
+            );
+        }
+        // claude-dario:若带了 .credentials.json 全文,解析后并入 extra(不覆盖操作者已填的同名字段),
+        // 并补生成稳定身份 device_id / account_uuid(凭证文件里没有)。
+        if provider == "claude-dario" {
+            if let Some(cred) = body.credentials_json.as_deref().filter(|s| !s.trim().is_empty()) {
+                match gw_dario::parse_cc_credentials(cred) {
+                    Ok(parsed) => {
+                        for (k, v) in parsed {
+                            extra_map.entry(k).or_insert(v);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            &format!("解析 .credentials.json 失败: {e}"),
+                        ))
+                    }
+                }
+            }
+            extra_map
+                .entry("device_id".to_string())
+                .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
+            extra_map
+                .entry("account_uuid".to_string())
+                .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
+        }
+        // 调度优先级:显式传了才写 extra.priority(不传 → scheduler 缺省 100)。
+        if let Some(pri) = body.priority {
+            extra_map.insert("priority".into(), serde_json::json!(pri));
+        }
+        let group = body.group.as_deref().unwrap_or("");
+        // 非空组名必须真实存在,防"幽灵分组"(typo 的账号永远不被任何 worker 服务,
+        // groups 页也看不见;审查 Minimalist#2)。
+        if let Err(resp) = require_real_group(&st, group) {
+            return Err(resp);
+        }
+        // H5: 创建带内置 3P 凭据或 agy_disabled=true 的 AGY 账号必须通过能力闸门。
+        if provider == "agy" {
+            let extra_val = serde_json::Value::Object(extra_map.clone());
+            let needs_embedded_gate = extra_map
+                .get("agy_disabled")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+                || extra_has_google_plan_binding(&extra_val)
+                || has_embedded_gp_extra_keys(&extra_map);
+            if needs_embedded_gate {
+                require_agy_group_google_plan_embedded(&st, group, true).await?;
+            }
+        }
+        if let Err(error) = validate_kiro_cli39_extra(&body.account_id, provider, &extra_map) {
+            return Err(api_error(StatusCode::BAD_REQUEST, &error));
+        }
+        let extra_json = match serde_json::to_string(&extra_map) {
+            Ok(s) => s,
+            Err(e) => return Err(internal_error(e)),
+        };
+        let default_conc = if provider == "codex" {
+            effective_codex_default_max_concurrency(&st)
+        } else {
+            2
+        };
+        let conc = body.max_concurrency.unwrap_or(default_conc);
+        match st.store.create_account_atomic(
+            &body.account_id,
+            group,
+            provider,
+            conc,
+            false,
+            &extra_json,
+        ) {
+            Ok(CreateAccountOutcome::Created) => match st.store.get_account(&body.account_id) {
+                Ok(Some(row)) => Ok((StatusCode::CREATED, Json(redacted_view(row, None))).into_response()),
+                Ok(None) => Ok(internal_error("创建后读取不到账号")),
+                Err(e) => Ok(internal_error(e)),
+            },
+            Ok(CreateAccountOutcome::AlreadyExists) => {
+                Err(api_error(StatusCode::CONFLICT, "account_id 已存在"))
+            }
+            Ok(CreateAccountOutcome::CodexProxyConflict { owner, proxy_key }) => Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "出口代理 {proxy_key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止多个启用中的 Codex 账号共享同一出口"
+                ),
+            )),
+            Ok(CreateAccountOutcome::DuplicateRefreshToken { owner }) => Err(api_error(
+                StatusCode::BAD_REQUEST,
+                &format!("该 Codex refresh_token 已被启用中的账号 `{owner}` 持有，禁止重复上号"),
+            )),
+            Err(e) => Err(internal_error(e)),
+        }
     }
-    let extra_json = match serde_json::to_string(&extra_map) {
-        Ok(s) => s,
-        Err(e) => return internal_error(e),
-    };
-    let group = body.group.as_deref().unwrap_or("");
-    // 非空组名必须真实存在,防"幽灵分组"(typo 的账号永远不被任何 worker 服务,
-    // groups 页也看不见;审查 Minimalist#2)。
-    if let Err(resp) = require_real_group(&st, group) {
-        return resp;
-    }
-    let conc = body.max_concurrency.unwrap_or(2); // 缺省对齐 kiro.rs maxConcurrency=2
-    match st
-        .store
-        .create_account(&body.account_id, group, provider, conc, &extra_json)
-    {
-        Ok(true) => match st.store.get_account(&body.account_id) {
-            Ok(Some(row)) => (StatusCode::CREATED, Json(redacted_view(row, None))).into_response(),
-            Ok(None) => internal_error("创建后读取不到账号"),
-            Err(e) => internal_error(e),
-        },
-        Ok(false) => api_error(StatusCode::CONFLICT, "account_id 已存在"),
-        Err(e) => internal_error(e),
+    .await;
+
+    match commit_result {
+        Ok(resp) => resp,
+        Err(resp) => {
+            release_acquired_opt(&st, acquired_lease.as_ref(), "create_account_rollback").await;
+            resp
+        }
     }
 }
 
@@ -726,12 +1359,38 @@ async fn create_account(
 // complete 把 code 扇给**目标组的 worker** 换码(走该组 egress=该号将来 refresh/chat 同出口),
 // 成功后落库 + /sync。consent 浏览器那跳 IP 不纳入保证(code 数秒失效),铸/刷/发三步同 IP。
 
-/// 待完成的上号会话(进程内存,**绝不落库、绝不进日志**;TTL 到期即弃)。
+/// 待完成的上号/续签会话(进程内存,**绝不落库、绝不进日志**;TTL 到期即弃)。
 struct PendingOAuth {
+    /// 所属 provider（`"claude-dario"` 或 `"google-plan"`）。
+    provider: String,
     /// PKCE code_verifier(敏感:单次、短时、仅本会话可用)。
     verifier: String,
+    /// OIDC nonce（`google-plan` 校验 id_token 用；dario 为 None）。
+    nonce: Option<String>,
+    /// 回调 URI（`google-plan` 换码需与 authorize 一致）。
+    redirect_uri: Option<String>,
+    /// 客户端身份 profile 名（`google-plan` 默认 `"opencode"`）。
+    client_profile: Option<String>,
+    /// Phase 3.3: 7 天原位续签时复用的既有 ES256 DPoP 私钥（PKCS#8 base64），避免"每 7 天换设备"。
+    existing_dpop_key: Option<String>,
+    /// 是否为已有账号原位续签（true 时更新原账号凭据并清运行时封禁，不新建账号）。
+    reauth: bool,
+    /// 是否把 `google-plan` 凭据作为内置 3P 通道绑定/续签至已有 `agy` 账号的 `google_plan_*` 前缀键。
+    embed_on_agy: bool,
+    /// `embed_on_agy == true` 时在 `oauth_start` 时刻快照的 `extra.google_plan_rev`，
+    /// 用于阻断在解绑或并发更新之前发起的旧会话复活旧凭据。
+    expected_gp_rev: Option<String>,
+    /// `embed_on_agy == true` 时在 `oauth_start` 时刻快照的 3P 绑定状态。
+    was_gp_bound: bool,
+    /// `reauth == true` 时在 `oauth_start` 时刻快照的账号 `created_at`，
+    /// 防止续签窗口内账号被删除并同名重建（ABA）后把旧会话凭据写到新账号上。
+    expected_created_at: Option<i64>,
     /// 解析后的出口代理(None=组默认出口);换码与落库用同一值 → 铸=刷=发同 IP。
     proxy: Option<String>,
+    /// 若本次新建上号从外部 `gw-egress` 签发了永久租约，则暂存于会话中，落库写入并在失败/过期时释放。
+    egress_lease: Option<super::egress_pool::AcquiredLease>,
+    /// 子机号:换码经 hub 交给这台子机,用它自己的 IP 发出;此时 `proxy` 恒为 `None`。
+    node: Option<String>,
     account_id: String,
     group: String,
     max_concurrency: i64,
@@ -749,29 +1408,93 @@ fn oauth_pending() -> &'static std::sync::Mutex<std::collections::HashMap<String
     S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 清过期项(无后台清扫线程,读写时回收以绑定内存)。
-fn sweep_expired(m: &mut std::collections::HashMap<String, PendingOAuth>) {
-    m.retain(|_, v| v.created_at.elapsed().as_secs() < OAUTH_PENDING_TTL_SECS);
+/// 清过期项(无后台清扫线程,读写时回收以绑定内存)，并返回被淘汰会话持有的 `gw-egress` 租约 ID。
+fn sweep_expired(m: &mut std::collections::HashMap<String, PendingOAuth>) -> Vec<String> {
+    let mut abandoned = Vec::new();
+    m.retain(|_, v| {
+        let keep = v.created_at.elapsed().as_secs() < OAUTH_PENDING_TTL_SECS;
+        if !keep {
+            if let Some(lease) = &v.egress_lease {
+                abandoned.push(lease.lease_id.clone());
+            }
+        }
+        keep
+    });
+    abandoned
 }
 
-fn insert_pending(state: String, p: PendingOAuth) {
+fn insert_pending_with_evicted(state: String, p: PendingOAuth) -> Vec<String> {
     let mut m = oauth_pending().lock().unwrap_or_else(|e| e.into_inner());
-    sweep_expired(&mut m);
+    let mut abandoned = sweep_expired(&mut m);
     // 清完仍达上限(极端突发)→ 丢最旧待完成会话,硬绑内存。
     while m.len() >= OAUTH_PENDING_MAX {
         let Some(oldest) = m.iter().min_by_key(|(_, v)| v.created_at).map(|(k, _)| k.clone()) else {
             break;
         };
-        m.remove(&oldest);
+        if let Some(evicted) = m.remove(&oldest) {
+            if let Some(lease) = evicted.egress_lease {
+                abandoned.push(lease.lease_id);
+            }
+        }
     }
-    m.insert(state, p);
+    if let Some(replaced) = m.insert(state, p) {
+        if let Some(lease) = replaced.egress_lease {
+            abandoned.push(lease.lease_id);
+        }
+    }
+    abandoned
+}
+
+/// 测试用:直接登记待完成会话(被挤出/过期会话的租约在测试里不涉及)。
+#[cfg(test)]
+fn insert_pending(state: String, p: PendingOAuth) {
+    let _ = insert_pending_with_evicted(state, p);
+}
+
+/// 放回待完成会话(code 仍有效、可重试),并异步释放被挤出/过期会话暂持的 `gw-egress` 租约。
+fn reinsert_pending(st: &AdminState, state: String, p: PendingOAuth) {
+    let evicted = insert_pending_with_evicted(state, p);
+    spawn_release_abandoned_leases(st, evicted, "oauth_pending_evicted");
+}
+
+/// 单锁原子消费待完成会话：在同一次互斥锁内先校验 `google-plan` 回调是否携带 `state`
+/// （未带则保留会话并返回 `MissingStateForGooglePlan`，消除 `peek` + `take` TOCTOU 竞态），
+/// 否则取出并移除（单次消费）。
+enum TakePendingOutcome {
+    Taken(PendingOAuth),
+    Missing,
+    MissingStateForGooglePlan,
+}
+
+/// 同时返回顺手清掉的过期会话暂持的 `gw-egress` 租约 ID(调用方负责释放)。
+fn take_pending_for_complete(state: &str, has_pasted_state: bool) -> (TakePendingOutcome, Vec<String>) {
+    let mut m = oauth_pending().lock().unwrap_or_else(|e| e.into_inner());
+    let abandoned = sweep_expired(&mut m);
+    let Some(p) = m.get(state) else {
+        return (TakePendingOutcome::Missing, abandoned);
+    };
+    if p.provider == "google-plan" && !has_pasted_state {
+        return (TakePendingOutcome::MissingStateForGooglePlan, abandoned);
+    }
+    let outcome = match m.remove(state) {
+        Some(p) => TakePendingOutcome::Taken(p),
+        None => TakePendingOutcome::Missing,
+    };
+    (outcome, abandoned)
 }
 
 /// 取出并**移除**(单次);取用时也清过期(不滞留到下次 insert)。
-fn take_pending(state: &str) -> Option<PendingOAuth> {
+#[cfg(test)]
+fn take_pending_with_evicted(state: &str) -> (Option<PendingOAuth>, Vec<String>) {
     let mut m = oauth_pending().lock().unwrap_or_else(|e| e.into_inner());
-    sweep_expired(&mut m);
-    m.remove(state)
+    let abandoned = sweep_expired(&mut m);
+    (m.remove(state), abandoned)
+}
+
+/// 取出并**移除**(单次,供测试断言会话已被消费)。
+#[cfg(test)]
+fn take_pending(state: &str) -> Option<PendingOAuth> {
+    take_pending_with_evicted(state).0
 }
 
 #[derive(Debug, Deserialize)]
@@ -779,16 +1502,34 @@ pub struct StartOAuthBody {
     account_id: String,
     #[serde(default)]
     group: Option<String>,
-    /// 出口网关选择:""/缺省/"direct"=直连;"auto"=自动均衡;数字=egress_pool 索引。
+    /// 出口网关选择:""/缺省/"direct"=直连;"auto"=自动随机分配;数字=egress_pool 索引。
     /// (上号统一走 egress 选择,不单独收 raw proxy——审查 Minimalist#2:与 egress 重复。)
     #[serde(default)]
     egress: Option<String>,
     #[serde(default)]
     max_concurrency: Option<i64>,
+    /// 把号上到哪台子机。给了就不选出口:换码由子机用它自己的 IP 发出。
+    #[serde(default)]
+    node: Option<String>,
+    /// 是否对已有账号执行原位续签（如 google-plan 7 天到期重授，沿用原组与原 proxy 出口）。
+    #[serde(default)]
+    reauth: Option<bool>,
+    /// 可选目标 OAuth 渠道（如 `"google-plan"` 搭配 `reauth: true` 对 `agy` 账号绑定/续签内置 3P 通道）。
+    #[serde(default)]
+    provider: Option<String>,
+    /// `google-plan` 客户端身份 profile（默认 `"opencode"`）。
+    #[serde(default)]
+    client_profile: Option<String>,
+    /// H1 fail-closed 显式直连确认：对 `google-plan` 渠道解析出无专属代理时默认 400 拒绝，
+    /// 仅当操作员在确认直连风险后显式传 `allow_direct: true` 才放行。
+    #[serde(default)]
+    allow_direct: Option<bool>,
 }
 
 /// `POST /accounts/oauth/start` —— 生成 PKCE + authorize URL,登记待完成会话。
-/// 仅探一次目标组 worker 的 /health(loopback 只读)做 dario 预检,不发任何外网请求。
+/// 支持 `claude-dario` 与 `google-plan` 两组；`reauth: true` 时对已有账号做原位续签，
+/// 当 `existing.provider == "agy"` 且 `provider == "google-plan"` 时绑定/续签内置 3P 通道。
+/// 仅探一次目标组 worker 的 /health(loopback 只读)做预检,不发任何外网请求。
 async fn oauth_start(
     State(st): State<AdminState>,
     Json(body): Json<StartOAuthBody>,
@@ -796,18 +1537,156 @@ async fn oauth_start(
     if let Err(msg) = validate_account_id(&body.account_id) {
         return api_error(StatusCode::BAD_REQUEST, msg);
     }
-    // 提前挡掉已存在的 account_id,别让操作员登录半天才在 complete 撞 409。
-    match st.store.get_account(&body.account_id) {
-        Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "account_id 已存在"),
-        Ok(None) => {}
-        Err(e) => return internal_error(e),
-    }
-    let group = body.group.as_deref().unwrap_or("").to_string();
-    if let Err(resp) = require_real_group(&st, &group) {
-        return resp;
-    }
-    // 目标组必须有 worker,且其 provider 必须是 claude-dario。否则 complete 会在操作员**登录之后**
-    // 才失败(白费一次 consent)。这里探一次该组 worker 的 /health(loopback 只读)提前挡掉。
+    let reauth = body.reauth == Some(true);
+    let req_provider = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. 查重 / 续签基线
+    let (
+        group,
+        existing_provider,
+        existing_proxy,
+        existing_node,
+        existing_max_concurrency,
+        existing_profile,
+        existing_dpop_key,
+        embed_on_agy,
+        expected_gp_rev,
+        was_gp_bound,
+        expected_created_at,
+    ) = if reauth {
+        let existing = match st.store.get_account(&body.account_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return api_error(StatusCode::NOT_FOUND, "待续签账号不存在"),
+            Err(e) => return internal_error(e),
+        };
+        let embed_on_agy = existing.provider == "agy" && req_provider == Some("google-plan");
+        if !embed_on_agy && !matches!(existing.provider.as_str(), "claude-dario" | "google-plan") {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "该账号所属渠道不支持网页 OAuth 续签",
+            );
+        }
+        if !embed_on_agy && req_provider.is_some_and(|p| p != existing.provider) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "请求指定的渠道与原账号渠道不一致，拒绝续签",
+            );
+        }
+        let extra: serde_json::Value =
+            serde_json::from_str(&existing.extra).unwrap_or(serde_json::Value::Null);
+        let (prev_proxy, prev_node, prev_profile, prev_dpop_key, expected_gp_rev, was_gp_bound) =
+            if embed_on_agy {
+                // H2: AGY 主通道未关闭时，禁止 google_plan_proxy 偏离宿主 proxy（防同号双 IP 分裂）。
+                let agy_channel_disabled = extra
+                    .get("agy_disabled")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    || extra
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty();
+                let host_proxy = extra.get("proxy").and_then(|v| v.as_str());
+                let gp_proxy = extra.get("google_plan_proxy").and_then(|v| v.as_str());
+                if let Err(msg) = gw_core::account::validate_google_plan_proxy_alignment(
+                    agy_channel_disabled,
+                    host_proxy,
+                    gp_proxy,
+                ) {
+                    return api_error(StatusCode::BAD_REQUEST, msg);
+                }
+                let p_proxy = effective_google_plan_proxy(&extra);
+                let p_profile = extra
+                    .get("google_plan_client_profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let p_dpop = extra
+                    .get("google_plan_dpop_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && gw_google_plan::dpop::DpopKey::from_pkcs8_b64(s).is_ok())
+                    .map(str::to_string);
+                (
+                    p_proxy,
+                    None,
+                    p_profile,
+                    p_dpop,
+                    extra_google_plan_rev(&extra),
+                    extra_has_google_plan_binding(&extra),
+                )
+            } else {
+                let p_proxy = extra
+                    .get("proxy")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let p_node = extra
+                    .get(gw_core::node::NODE_EXTRA_KEY)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let p_profile = extra
+                    .get("client_profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let (p_dpop, gp_rev) = if existing.provider == "google-plan" {
+                    let dk = extra
+                        .get("dpop_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty() && gw_google_plan::dpop::DpopKey::from_pkcs8_b64(s).is_ok()
+                        })
+                        .map(str::to_string);
+                    (dk, extra_google_plan_rev(&extra))
+                } else {
+                    (None, None)
+                };
+                (p_proxy, p_node, p_profile, p_dpop, gp_rev, false)
+            };
+        let expected_oauth_provider = if embed_on_agy {
+            "google-plan".to_string()
+        } else {
+            existing.provider
+        };
+        (
+            existing.group_name,
+            Some(expected_oauth_provider),
+            prev_proxy,
+            prev_node,
+            Some(existing.max_concurrency),
+            prev_profile,
+            prev_dpop_key,
+            embed_on_agy,
+            expected_gp_rev,
+            was_gp_bound,
+            Some(existing.created_at),
+        )
+    } else {
+        match st.store.get_account(&body.account_id) {
+            Ok(Some(_)) => return api_error(StatusCode::CONFLICT, "account_id 已存在"),
+            Ok(None) => {}
+            Err(e) => return internal_error(e),
+        }
+        let g = body.group.as_deref().unwrap_or("").to_string();
+        if let Err(resp) = require_real_group(&st, &g) {
+            return resp;
+        }
+        (g, None, None, None, None, None, None, false, None, false, None)
+    };
+
+    // 2. 探一次目标组 worker 的轻量 /settings-sync（缺失字段时回落 /health），识别 provider 与内置 3P 能力。
     let group_workers: Vec<&gw_core::config::WorkerConfig> =
         st.workers.iter().filter(|w| w.account_group == group).collect();
     if group_workers.is_empty() {
@@ -816,46 +1695,218 @@ async fn oauth_start(
             "该组没有 worker(无法保证铸 token 出口 IP);请先为该组配置 worker",
         );
     }
-    let mut is_dario = false;
+    let mut detected_provider: Option<String> = None;
+    let mut saw_control_disabled = false;
     for w in &group_workers {
-        let url = format!("http://{}/health", w.listen);
-        if let Ok(resp) = st.http.get(&url).send().await {
-            if let Ok(j) = resp.json::<serde_json::Value>().await {
-                if j.get("provider").and_then(|v| v.as_str()) == Some("claude-dario") {
-                    is_dario = true;
+        if let Some(info) = probe_worker_info(&st, w).await {
+            if let Some(p) = info.provider.as_deref() {
+                if embed_on_agy {
+                    let agy_has_embedded =
+                        p == "agy" && info.has_capability("google_plan_embedded");
+                    if agy_has_embedded || p == "google-plan" {
+                        if info.google_plan_control == Some(false) {
+                            saw_control_disabled = true;
+                            continue;
+                        }
+                        detected_provider = Some("google-plan".to_string());
+                        break;
+                    }
+                } else if p == "google-plan" {
+                    if info.google_plan_control == Some(false) {
+                        saw_control_disabled = true;
+                        continue;
+                    }
+                    detected_provider = Some(p.to_string());
+                    break;
+                } else if p == "claude-dario" {
+                    detected_provider = Some(p.to_string());
                     break;
                 }
             }
         }
     }
-    if !is_dario {
+    let Some(provider) = detected_provider else {
+        let msg = if saw_control_disabled {
+            "目标组 worker 未挂载 3P OAuth 控制面路由(google_plan_control=false);请确认 worker 监听在 loopback 或已开启 GW_TRUST_INTERNAL_CONTROL=1"
+        } else if embed_on_agy {
+            "该组 AGY worker 未启用内置第三方 OAuth 能力(google_plan_embedded);请确认 worker 镜像版本及在线状态"
+        } else {
+            "该组不是 claude-dario 或 google-plan 组(OAuth 上号仅支持这两个渠道);请选对应组,或确认其 worker 在线"
+        };
+        return api_error(StatusCode::BAD_REQUEST, msg);
+    };
+    if let Some(expected_provider) = existing_provider.as_deref() {
+        if provider != expected_provider {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "目标组 worker 渠道({provider})与原账号渠道({expected_provider})不一致，拒绝续签"
+                ),
+            );
+        }
+    }
+    if !reauth && req_provider.is_some_and(|p| p != provider) {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "该组不是 claude-dario 组(OAuth 上号仅支持 dario);请选 dario 组,或确认其 worker 在线",
+            &format!("目标组 worker 渠道({provider})与请求的渠道不一致"),
         );
     }
-    // 出口解析:统一按 egress 选择(显式网关/自动均衡/直连)。direct=本机出口 IP——caio 各 worker
-    // 均 network_mode:host 同机,故 direct 对该组所有 worker 是同一 IP;非 direct(proxy)则各 worker
-    // 都用同一 proxy 串 → 同 IP。换码与落库用同一 proxy 值,铸=刷=发同 IP(见 client_for_proxy)。
-    let proxy = EgressPicker::build(&st.store, body.egress.as_deref()).next();
-    let (verifier, challenge) = gw_dario::oauth::gen_pkce();
-    let state = gw_dario::oauth::gen_state();
-    let authorize_url = gw_dario::oauth::build_authorize_url(&challenge, &state);
-    insert_pending(
+    // 新建账号统一默认 max_concurrency = 2；续签沿用原值。
+    let max_concurrency = existing_max_concurrency.unwrap_or_else(|| body.max_concurrency.unwrap_or(2));
+
+    // 3. 出口解析：续签时严格沿用原账号 proxy/node（铸=刷=发同 IP）；新建时按 egress/node 解析（H1 fail-closed）。
+    let mut pool_sel: Option<super::egress_pool::PoolSelection> = None;
+    let (proxy, node) = if reauth {
+        if let Some(n) = &existing_node {
+            if provider != "claude-dario" {
+                return api_error(StatusCode::BAD_REQUEST, "仅 claude-dario 支持子机 OAuth 续签");
+            }
+            if let Err(resp) = super::nodes::check_node_target(&st, n, &group).await {
+                return resp;
+            }
+        }
+        (existing_proxy, existing_node)
+    } else {
+        let node = body
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_pool_sel = super::egress_pool::parse_pool_selection(body.egress.as_deref());
+        if let Some(n) = &node {
+            if explicit_pool_sel.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "子机上的号用子机本机 IP 直连,不能再设出口代理",
+                );
+            }
+            if provider != "claude-dario" {
+                return api_error(StatusCode::BAD_REQUEST, "仅 claude-dario 支持子机 OAuth 上号");
+            }
+            if let Err(resp) = super::nodes::check_node_target(&st, n, &group).await {
+                return resp;
+            }
+        }
+        let proxy = if node.is_some() {
+            None
+        } else if let Some(pool_sel_res) = explicit_pool_sel {
+            // 外部 gw-egress 代理池:先只校验选择串,租约在生成 authorize URL 之后才签发
+            // (其后不再有会失败的步骤,避免中途 400 泄漏永久租约)。
+            match pool_sel_res {
+                Ok(sel) => pool_sel = Some(sel),
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            }
+            None
+        } else {
+            let mut picker = match EgressPicker::build(&st.store, body.egress.as_deref()) {
+                Ok(p) => p,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            };
+            picker.next()
+        };
+        (proxy, node)
+    };
+
+    // H1 fail-closed: google-plan（新建、独立续签、AGY 内置 3P 绑定/续签）解析出无专属代理时，
+    // 绝不静默走宿主机/worker 直连，除非调用方显式传 allow_direct: true 确认风险。
+    if provider == "google-plan"
+        && proxy.is_none()
+        && pool_sel.is_none()
+        && body.allow_direct != Some(true)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Google Ultra 3P 未绑定出口代理（将走直连出口），已 fail-closed 拦截；请先配置专属代理/选择 egress_pool，或在明确知晓风险后传 allow_direct: true",
+        );
+    }
+
+    // 4. 按 provider 生成 PKCE + authorize URL
+    let (verifier, state, nonce, redirect_uri, client_profile, authorize_url) =
+        if provider == "google-plan" {
+            let (verifier, challenge) = gw_google_plan::auth::gen_pkce();
+            let state = gw_google_plan::auth::gen_state();
+            let nonce = gw_google_plan::auth::gen_nonce();
+            // S4: 随机临时 loopback 端口（RFC 8252 §7.3），消除静态 18472 端口聚类特征。
+            let redirect_uri = gw_google_plan::auth::gen_random_redirect_uri();
+            let profile_name = body
+                .client_profile
+                .as_deref()
+                .or(existing_profile.as_deref());
+            // M6.6: fail-closed 解析 client_profile，拒绝未知 profile 静默回退默认。
+            let profile = match gw_google_plan::profile::ClientProfile::try_by_name(profile_name) {
+                Ok(p) => p,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            };
+            let force_consent = reauth || embed_on_agy;
+            let url = gw_google_plan::auth::build_authorize_url(
+                &profile,
+                &challenge,
+                &state,
+                &nonce,
+                &redirect_uri,
+                force_consent,
+            );
+            (
+                verifier,
+                state,
+                Some(nonce),
+                Some(redirect_uri),
+                Some(profile.id),
+                url,
+            )
+        } else {
+            let (verifier, challenge) = gw_dario::oauth::gen_pkce();
+            let state = gw_dario::oauth::gen_state();
+            let url = gw_dario::oauth::build_authorize_url(&challenge, &state);
+            (verifier, state, None, None, None, url)
+        };
+
+    // 外部 gw-egress 代理池:最后一步签发永久租约,换码与落库都用租约给的直连 URL(铸=刷=发同 IP)。
+    let (proxy, egress_lease) = match pool_sel {
+        Some(sel) => {
+            let acq = match acquire_from_pool_selection(&st, &sel, &provider, Some(&body.account_id)).await {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            (Some(acq.proxy_url.clone()), Some(acq))
+        }
+        None => (proxy, None),
+    };
+    let redacted_proxy = proxy.as_deref().map(redact_proxy_url);
+    let evicted = insert_pending_with_evicted(
         state.clone(),
         PendingOAuth {
+            provider: provider.clone(),
             verifier,
+            nonce,
+            redirect_uri,
+            client_profile,
+            existing_dpop_key,
+            reauth,
+            embed_on_agy,
+            expected_gp_rev,
+            was_gp_bound,
+            expected_created_at,
             proxy,
+            egress_lease,
+            node,
             account_id: body.account_id,
             group,
-            max_concurrency: body.max_concurrency.unwrap_or(2),
+            max_concurrency,
             created_at: std::time::Instant::now(),
         },
     );
+    spawn_release_abandoned_leases(&st, evicted, "oauth_pending_evicted");
     Json(serde_json::json!({
+        "provider": provider,
         "authorize_url": authorize_url,
         "state": state,
         "expires_in_sec": OAUTH_PENDING_TTL_SECS,
+        "reauth": reauth,
+        "embed_on_agy": embed_on_agy,
+        "proxy": redacted_proxy,
+        "resolved_proxy": redacted_proxy,
     }))
     .into_response()
 }
@@ -864,44 +1915,166 @@ async fn oauth_start(
 pub struct CompleteOAuthBody {
     /// start 返回的 state(会话键 + CSRF 绑定)。
     state: String,
-    /// 回调页显示的串(可能是 `code` 或 `code#state`)。
+    /// 回调页显示的串（`code`、`code#state` 或完整回调 URL `http://127.0.0.1:.../oauth2callback?code=...&state=...`）。
     code: String,
 }
 
-/// `POST /accounts/oauth/complete` —— 用 code 换 token(扇给目标组 worker,走该组 egress),落库 + /sync。
+/// `POST /accounts/oauth/complete` —— 用 code 换 token(扇给目标组 worker,走该组 egress),落库/原位续签 + /sync。
 async fn oauth_complete(
     State(st): State<AdminState>,
     Json(body): Json<CompleteOAuthBody>,
 ) -> axum::response::Response {
-    let (code, pasted_state) = gw_dario::oauth::parse_manual_code(&body.code);
+    if body.state.trim().is_empty() || body.state.chars().any(|c| c.is_control()) {
+        return api_error(StatusCode::BAD_REQUEST, "state 为空或包含非法控制字符");
+    }
+    let (code, pasted_state) = match gw_google_plan::auth::parse_pasted_callback(&body.code) {
+        Ok(pair) => pair,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
     if code.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "code 为空");
     }
-    // 回调串若自带 #state,必须与会话 state 一致(CSRF/串号防护)。
+    // M6.7: 回调 URL 缺少 state 参数一律拒绝；google-plan 禁止用裸 code 跳过 state 核对（防 CSRF/串号），
+    // 且在参数校验失败时不消费待完成会话，允许操作员粘贴完整回调 URL 重试。
+    let pasted_is_url = {
+        let t = body.code.trim();
+        t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    };
+    if pasted_is_url && pasted_state.is_none() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "回调 URL 缺少 state 参数，请粘贴浏览器地址栏中的完整回调 URL",
+        );
+    }
+    // 回调串若自带 state（URL query 或 #state）,必须与会话 state 常量时间相等(CSRF/串号防护)。
     if let Some(ps) = &pasted_state {
-        if ps != &body.state {
+        if !ct_eq(ps.as_bytes(), body.state.as_bytes()) {
             return api_error(StatusCode::BAD_REQUEST, "state 不匹配(请勿混用不同上号会话的 code)");
         }
     }
-    let Some(pending) = take_pending(&body.state) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "上号会话已过期或无效(超过 10 分钟或已用过),请重新发起",
-        );
+    let (taken, swept) = take_pending_for_complete(&body.state, pasted_state.is_some());
+    spawn_release_abandoned_leases(&st, swept, "oauth_pending_expired");
+    let pending = match taken {
+        TakePendingOutcome::Taken(p) => p,
+        TakePendingOutcome::MissingStateForGooglePlan => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "Google Plan 回调必须携带 state（请粘贴完整回调 URL 或 code#state，禁止使用裸 code 跳过 state 核对）",
+            );
+        }
+        TakePendingOutcome::Missing => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "上号会话已过期或无效(超过 10 分钟或已用过),请重新发起",
+            );
+        }
     };
-    // 换码前再查一次重名:缩小「成功铸出 refresh_token 却因重名被丢弃」的窗口(审查 Skeptic#4)。
-    // code 此刻**尚未**递交上游、仍有效:重名/查询失败都属可恢复,保留会话供重试(改 account_id 后再 complete),
-    // 绝不在这里 destructive 销毁(否则操作员被迫整轮重新 consent;审查 Skeptic A1)。
-    match st.store.get_account(&pending.account_id) {
-        Ok(Some(_)) => {
-            insert_pending(body.state.clone(), pending);
+    // 换码前再核一次目标账号存在性与续签基线（新建须不存在，续签须存在且 provider/group/proxy/node 未漂移）。
+    // M6.7: 发生 409 重名或账号漂移时，该 pending 绑定的 account_id / 基线已不可再用，直接失效消费，
+    // 绝不把不可复用的残缺 pending 塞回内存。
+    match (pending.reauth, st.store.get_account(&pending.account_id)) {
+        (false, Ok(Some(_))) if pending.provider != "google-plan" => {
+            // 非 3P(claude-dario)保持 main 口径(审查 Skeptic A1):code 还没换、仍然有效,
+            // 保留会话(连同暂持的出口租约),绝不 destructive 销毁,否则操作员被迫整轮重新 consent。
+            reinsert_pending(&st, body.state.clone(), pending);
             return api_error(StatusCode::CONFLICT, "account_id 已存在(上号会话已保留,请改用其他 ID 重试)");
         }
-        Ok(None) => {}
-        Err(e) => {
-            insert_pending(body.state.clone(), pending);
+        (false, Ok(Some(_))) => {
+            release_acquired_opt(&st, pending.egress_lease.as_ref(), "oauth_account_conflict").await;
+            return api_error(
+                StatusCode::CONFLICT,
+                "account_id 已存在，本次上号会话已失效，请更换 account_id 重新发起授权",
+            );
+        }
+        (true, Ok(None)) => {
+            return api_error(StatusCode::NOT_FOUND, "待续签账号已被删除");
+        }
+        (true, Ok(Some(row))) => {
+            if pending
+                .expected_created_at
+                .is_some_and(|exp| exp != row.created_at)
+            {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "待续签账号在续签期间已被删除重建，请重新发起授权",
+                );
+            }
+            let cur_extra: serde_json::Value =
+                serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+            if pending.embed_on_agy {
+                let cur_gp_rev = extra_google_plan_rev(&cur_extra);
+                let cur_gp_bound = extra_has_google_plan_binding(&cur_extra);
+                if cur_gp_rev != pending.expected_gp_rev || cur_gp_bound != pending.was_gp_bound {
+                    return api_error(StatusCode::CONFLICT, GP_BINDING_CHANGED_CONFLICT_MSG);
+                }
+            } else if pending.provider == "google-plan" {
+                let cur_gp_rev = extra_google_plan_rev(&cur_extra);
+                if cur_gp_rev != pending.expected_gp_rev {
+                    return api_error(StatusCode::CONFLICT, GP_BINDING_CHANGED_CONFLICT_MSG);
+                }
+            }
+            let drifted = if pending.embed_on_agy {
+                let cur_proxy = effective_google_plan_proxy(&cur_extra);
+                row.provider != "agy"
+                    || row.group_name != pending.group
+                    || cur_proxy != pending.proxy
+            } else {
+                let cur_proxy = cur_extra
+                    .get("proxy")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cur_node = cur_extra
+                    .get(gw_core::node::NODE_EXTRA_KEY)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                row.provider != pending.provider
+                    || row.group_name != pending.group
+                    || cur_proxy != pending.proxy
+                    || cur_node != pending.node
+            };
+            if drifted {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "待续签账号的渠道、分组或出口在续签期间已变更，本次续签会话已失效，请核对后重新发起续签",
+                );
+            }
+        }
+        (_, Err(e)) => {
+            reinsert_pending(&st, body.state.clone(), pending);
             return internal_error(e);
         }
+        _ => {}
+    }
+    // 子机号:经 hub 交给那台子机换码(子机本机 IP),不扇给 worker。
+    if let Some(node) = pending.node.clone() {
+        let tokens = match super::nodes::node_oauth_exchange(&st, &node, &code, &pending.verifier, &body.state).await {
+            Ok(t) => t,
+            Err(super::nodes::NodeExchangeError::NotDelivered(msg)) => {
+                // code 没送到子机、仍然有效:保留会话,子机恢复后可直接重试。
+                reinsert_pending(&st, body.state.clone(), pending);
+                return api_error(StatusCode::BAD_GATEWAY, &format!("子机暂不可达,上号会话已保留,请稍后重试({msg})"));
+            }
+            Err(super::nodes::NodeExchangeError::Failed(status, msg)) => {
+                release_acquired_opt(&st, pending.egress_lease.as_ref(), "oauth_exchange_failed").await;
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return api_error(code, &msg);
+            }
+        };
+        let workers: Vec<gw_core::config::WorkerConfig> = if pending.reauth {
+            st.workers
+                .iter()
+                .filter(|w| w.account_group == pending.group)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return finish_oauth_account(&st, pending, tokens, &workers).await;
     }
     // 扇给**目标组**的 worker(account_group 匹配)——该 worker 的 egress = 该号将来 refresh/chat
     // 同一出口 IP。绝不扇给其它组(出口会错)。
@@ -909,45 +2082,150 @@ async fn oauth_complete(
         st.workers.iter().filter(|w| w.account_group == pending.group).collect();
     if group_workers.is_empty() {
         // 组在 start 之后丢了 worker(罕见)→ code 未递交上游,保留会话供重试(审查 Skeptic#3)。
-        insert_pending(body.state.clone(), pending);
+        reinsert_pending(&st, body.state.clone(), pending);
         return api_error(
             StatusCode::BAD_GATEWAY,
             "目标组暂无 worker,上号会话已保留,请稍后重试",
         );
     }
-    // 换码可能经代理 + 上游往返,2s(st.http)太短;用 30s 专用 client。
+    // 换码可能经代理 + 上游往返（google-plan 含 DPoP nonce 重试与首刷验活，worker 侧上限约 72s），用 80s 专用 client。
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(80))
         .build()
     {
         Ok(c) => c,
-        Err(e) => return internal_error(e),
+        Err(e) => {
+            release_acquired_opt(&st, pending.egress_lease.as_ref(), "oauth_client_build_err").await;
+            return internal_error(e);
+        }
+    };
+    let exchange_state = if pending.provider == "google-plan" {
+        let mut st_obj = serde_json::json!({
+            "nonce": pending.nonce,
+            "redirect_uri": pending.redirect_uri,
+            "profile": pending.client_profile,
+            "account_id": pending.account_id,
+        });
+        if pending.reauth || pending.embed_on_agy {
+            if let Some(ref dk) = pending.existing_dpop_key {
+                st_obj["existing_dpop_key"] = serde_json::json!(dk);
+            }
+        }
+        st_obj.to_string()
+    } else {
+        body.state.clone()
     };
     let payload = serde_json::json!({
         "proxy": pending.proxy,
         "code": code,
         "verifier": pending.verifier,
-        "state": body.state,
+        "state": exchange_state,
     });
     let mut tokens: Option<serde_json::Value> = None;
     let mut first_error: Option<(u16, String)> = None;
-    let mut any_responded = false; // 任一 worker 给了 HTTP 应答 = code 已递交上游(无论成败)
+    let mut any_responded = false; // 任一有效 worker 给了非 404 应答
+    let mut any_delivered_to_upstream = false;
+    let mut guard_blocked = false;
+    let mut saw_404 = false;
     for w in &group_workers {
         let url = format!("http://{}/oauth/exchange", w.listen);
         let resp = match client.post(&url).json(&payload).send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!(listen = %w.listen, "oauth/exchange 扇出失败(worker 离线?): {e}");
-                continue;
+                if e.is_connect() {
+                    tracing::debug!(listen = %w.listen, "oauth/exchange 扇出连接失败(worker 离线?): {e}");
+                    continue;
+                }
+                tracing::warn!(listen = %w.listen, "oauth/exchange 扇出在投递后超时或中断，视为结果未决不再保留会话: {e}");
+                any_delivered_to_upstream = true;
+                if first_error.is_none() {
+                    first_error = Some((
+                        StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                        format!("换码请求超时或连接中断，授权码可能已被上游消费，请重新发起授权: {e}"),
+                    ));
+                }
+                break;
             }
         };
-        any_responded = true;
         let status = resp.status().as_u16();
-        let rbody = resp.json::<serde_json::Value>().await.ok();
+        if status == StatusCode::NOT_FOUND.as_u16() {
+            // 404 表示该 worker 未挂载 /oauth/exchange（如老镜像或控制面未开启），
+            // code 未递交上游，绝不置 any_delivered_to_upstream，继续尝试下一个 worker。
+            saw_404 = true;
+            tracing::debug!(listen = %w.listen, "oauth/exchange 返回 404，跳过并尝试下一个 worker");
+            continue;
+        }
+        any_responded = true;
+        // M6.7: worker 返回 2xx 但读取响应体或解析 JSON 失败时，上游可能已铸造新 RT，
+        // 必须打带完整非敏上下文的 warn 日志并立即终止，绝不静默丢弃。
+        let raw_text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                if (200..300).contains(&status) {
+                    tracing::warn!(
+                        listen = %w.listen,
+                        account_id = %pending.account_id,
+                        provider = %pending.provider,
+                        group = %pending.group,
+                        reauth = pending.reauth,
+                        embed_on_agy = pending.embed_on_agy,
+                        status,
+                        error = %e,
+                        "worker /oauth/exchange 返回 2xx 但读取响应体失败，上游可能已铸造新 refresh_token"
+                    );
+                    any_delivered_to_upstream = true;
+                    first_error = Some((
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        "worker 换码已返回成功状态但读取响应体失败（上游可能已签发新凭据），请核对日志后重新发起授权".to_string(),
+                    ));
+                    break;
+                }
+                String::new()
+            }
+        };
+        let rbody = match serde_json::from_str::<serde_json::Value>(&raw_text) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if (200..300).contains(&status) {
+                    tracing::warn!(
+                        listen = %w.listen,
+                        account_id = %pending.account_id,
+                        provider = %pending.provider,
+                        group = %pending.group,
+                        reauth = pending.reauth,
+                        embed_on_agy = pending.embed_on_agy,
+                        status,
+                        body_len = raw_text.len(),
+                        error = %e,
+                        "worker /oauth/exchange 返回 2xx 但响应体 JSON 解析失败，上游可能已铸造新 refresh_token"
+                    );
+                    any_delivered_to_upstream = true;
+                    first_error = Some((
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        "worker 换码已返回成功状态但响应体 JSON 解析失败（上游可能已签发新凭据），请核对日志后重新发起授权".to_string(),
+                    ));
+                    break;
+                }
+                None
+            }
+        };
         if (200..300).contains(&status) {
             tokens = rbody;
             break;
         }
+        let not_submitted = rbody
+            .as_ref()
+            .and_then(|b| {
+                b.pointer("/error/not_submitted")
+                    .or_else(|| b.get("not_submitted"))
+                    .and_then(|v| v.as_bool())
+            })
+            .unwrap_or(false);
+        let is_guard_blocked = status == StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            && is_guard_blocked_response(rbody.as_ref(), &raw_text)
+            && not_submitted;
         if first_error.is_none() {
             let msg = rbody
                 .as_ref()
@@ -957,17 +2235,41 @@ async fn oauth_complete(
                 .to_string();
             first_error = Some((status, msg));
         }
+        if is_guard_blocked {
+            guard_blocked = true;
+            // 协议守卫已拦截，立即停止扇出，绝不绕过当前 worker 的守卫改由后续 worker 提交授权码。
+            break;
+        } else {
+            any_delivered_to_upstream = true;
+            // 授权码已递交上游（一次性 code 可能已消费），立即停止扇出，绝不向第二个 worker 重放。
+            break;
+        }
     }
-    if tokens.is_none() && !any_responded {
-        // 没有任何 worker 应答(纯连接失败)→ code 未递交上游、仍有效 → 保留会话供重试(审查 Skeptic#3)。
-        insert_pending(body.state.clone(), pending);
-        return api_error(
-            StatusCode::BAD_GATEWAY,
-            "目标组 worker 当前不可达,上号会话已保留,请稍后重试",
-        );
+    if tokens.is_none() && !any_responded && !any_delivered_to_upstream {
+        // 没有任何 worker 受理（均为连接前失败或 404 未挂载）→ code 未递交上游、仍有效 → 保留会话供重试(审查 Skeptic#3)。
+        reinsert_pending(&st, body.state.clone(), pending);
+        let msg = if saw_404 {
+            "目标组 worker 未挂载 OAuth 换码端点(HTTP 404),上号会话已保留,请确认 worker 配置后重试"
+        } else {
+            "目标组 worker 当前不可达,上号会话已保留,请稍后重试"
+        };
+        return api_error(StatusCode::BAD_GATEWAY, msg);
     }
     let Some(tokens) = tokens else {
-        // worker 应答但换码失败(code 已被上游消费,重试无益)→ 不保留会话,透出错误。
+        if guard_blocked && !any_delivered_to_upstream {
+            // worker 本地协议守卫在发往上上游前短路拦截，code 未被消费：保留会话，重置守卫后可直接重试。
+            reinsert_pending(&st, body.state.clone(), pending);
+            if let Some((status, msg)) = first_error {
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return api_error(code, &msg);
+            }
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "协议守卫已拦截本次换码，上号会话已保留，请先重置守卫后重试",
+            );
+        }
+        // worker 应答但换码失败(code 已被上游消费,重试无益)→ 不保留会话,释放新建会话暂持租约并透出错误。
+        release_acquired_opt(&st, pending.egress_lease.as_ref(), "oauth_exchange_failed").await;
         if let Some((status, msg)) = first_error {
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             return api_error(code, &msg);
@@ -978,20 +2280,44 @@ async fn oauth_complete(
     finish_oauth_account(&st, pending, tokens, &workers).await
 }
 
-/// 换码成功后的落库:token 字段 + 出口 proxy(与换码同值) + 稳定身份,建号并捅 worker 同步。
+fn is_guard_blocked_response(body: Option<&serde_json::Value>, raw_text: &str) -> bool {
+    let field_matches = |ptr: &str| {
+        body.and_then(|b| b.pointer(ptr))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("guard_blocked"))
+    };
+    field_matches("/error/code")
+        || field_matches("/error/type")
+        || raw_text.to_ascii_lowercase().contains("guard_blocked")
+}
+
+/// 换码成功后的落库/原位续签:token 字段 + 出口 proxy(与换码同值)或所属子机 + 稳定身份,写库并捅 worker 同步。
 async fn finish_oauth_account(
     st: &AdminState,
-    pending: PendingOAuth,
+    mut pending: PendingOAuth,
     tokens: serde_json::Value,
     group_workers: &[gw_core::config::WorkerConfig],
 ) -> axum::response::Response {
-    // 组装 extra:换码所得 token 字段 + 出口 proxy(与换码同值)+ 稳定身份(凭证里没有,生成)。
+    // 新建上号暂持的 gw-egress 永久租约:落库成功(201)即归账号所有,其余任何失败都释放。
+    let lease = pending.egress_lease.take();
+    let resp = finish_oauth_account_inner(st, pending, lease.as_ref(), tokens, group_workers).await;
+    if lease.is_some() && resp.status() != StatusCode::CREATED {
+        release_acquired_opt(st, lease.as_ref(), "oauth_finish_failed").await;
+    }
+    resp
+}
+
+async fn finish_oauth_account_inner(
+    st: &AdminState,
+    pending: PendingOAuth,
+    egress_lease: Option<&super::egress_pool::AcquiredLease>,
+    tokens: serde_json::Value,
+    group_workers: &[gw_core::config::WorkerConfig],
+) -> axum::response::Response {
     let mut extra_map = match tokens {
         serde_json::Value::Object(m) => m,
         _ => return internal_error("换码返回非对象"),
     };
-    // 边界再校验:换码必须带来非空 refresh_token,否则号无法长期持有(审查 Architect#5 防御纵深;
-    // worker 侧 parse_token_set 已校验,此处再挡一道防 provider 改动后失守)。
     if extra_map
         .get("refresh_token")
         .and_then(|v| v.as_str())
@@ -1000,49 +2326,338 @@ async fn finish_oauth_account(
     {
         return internal_error("换码结果缺 refresh_token,拒绝落库");
     }
-    if let Some(p) = &pending.proxy {
-        extra_map.insert("proxy".into(), serde_json::json!(p));
-    }
-    extra_map
-        .entry("device_id".to_string())
-        .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
-    extra_map
-        .entry("account_uuid".to_string())
-        .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
-    // 授权时间:交接给 dario 后,它据此在 refresh 授权约 28 天到期前告警。
+    // 剥离换码响应中任何非授权的出口代理、服务端独占租约与子机归属键，
+    // 确保仅由主机侧 pending 会话权威写入（H4）。
+    extra_map.retain(|k, _| {
+        k.as_str() != "proxy"
+            && k.as_str() != gw_core::node::NODE_EXTRA_KEY
+            && !k.starts_with("egress_")
+            && !gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS.contains(&k.as_str())
+    });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    extra_map.insert("granted_at".into(), serde_json::json!(gw_dario::format_rfc3339_z(now)));
+
+    // 绑定/续签 AGY 内置 3P 通道：写入 `google_plan_*` 前缀键、保留原有 AGY 凭据与
+    // 已有 `google_plan_enabled` 开关，并且只重置 3P 运行态（绝不调用 AGY `/reset`）。
+    if pending.embed_on_agy {
+        let dk_raw = extra_map
+            .get("dpop_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(msg) = validate_gp_dpop_key(dk_raw) {
+            return internal_error(format!("换码结果 dpop_key 无效,拒绝写入第三方通道: {msg}"));
+        }
+        if extra_map
+            .get("auth_issued_at")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            extra_map.insert(
+                "auth_issued_at".to_string(),
+                serde_json::json!(gw_google_plan::auth::format_rfc3339_z(now)),
+            );
+        }
+        if extra_map
+            .get("client_profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(cp) = &pending.client_profile {
+                extra_map.insert("client_profile".to_string(), serde_json::json!(cp));
+            }
+        }
+        const EMBED_TOKEN_FIELDS: &[&str] = &[
+            "access_token",
+            "refresh_token",
+            "expires_at",
+            "dpop_key",
+            "auth_issued_at",
+            "client_profile",
+            "email",
+            "sub",
+        ];
+        let mut prefixed = serde_json::Map::new();
+        for key in EMBED_TOKEN_FIELDS {
+            if let Some(val) = extra_map.get(*key).filter(|v| !v.is_null()) {
+                prefixed.insert(
+                    format!("{}{key}", gw_core::account::GOOGLE_PLAN_EXTRA_PREFIX),
+                    val.clone(),
+                );
+            }
+        }
+        // 写入前推进 google_plan_rev，并在 SQLite IMMEDIATE 事务内原子校验
+        // expected_gp_rev 与 was_gp_bound，防止并发解绑或更新被旧会话反写复活。
+        prefixed.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::json!(uuid::Uuid::new_v4().to_string()),
+        );
+        return match st.store.bind_google_plan_if_rev(
+            &pending.account_id,
+            &pending.group,
+            pending.proxy.as_deref(),
+            pending.expected_created_at,
+            pending.expected_gp_rev.as_deref(),
+            pending.was_gp_bound,
+            &prefixed,
+        ) {
+            Ok(GooglePlanBindOutcome::Ok) => {
+                if group_workers.is_empty() {
+                    poke_workers_sync(st).await;
+                    poke_workers_reset_google_plan(st, &pending.account_id).await;
+                } else {
+                    for w in group_workers {
+                        let sync_url = format!("http://{}/sync", w.listen);
+                        let _ = st.http.post(&sync_url).send().await;
+                        let reset_gp_url = format!(
+                            "http://{}/accounts/{}/reset-google-plan",
+                            w.listen, pending.account_id
+                        );
+                        let _ = st.http.post(&reset_gp_url).send().await;
+                    }
+                }
+                match st.store.get_account(&pending.account_id) {
+                    Ok(Some(row)) => (StatusCode::OK, Json(redacted_view(row, None))).into_response(),
+                    Ok(None) => internal_error("绑定第三方通道后读取不到账号"),
+                    Err(e) => internal_error(e),
+                }
+            }
+            Ok(GooglePlanBindOutcome::NotFound) => {
+                api_error(StatusCode::NOT_FOUND, "待绑定账号不存在")
+            }
+            Ok(GooglePlanBindOutcome::Conflict) => {
+                api_error(StatusCode::CONFLICT, GP_BINDING_CHANGED_CONFLICT_MSG)
+            }
+            Ok(GooglePlanBindOutcome::Drifted) => api_error(
+                StatusCode::CONFLICT,
+                "目标账号的所属分组、3P 出口代理或账号实例在换码期间已变更，已拒绝写入，请核对后重新授权",
+            ),
+            Ok(GooglePlanBindOutcome::SubMismatch) => api_error(
+                StatusCode::CONFLICT,
+                "授权返回的 Google 账号身份(sub)与当前已绑定的 3P 账号不一致，如需换绑请先解绑第三方通道",
+            ),
+            Err(e) => internal_error(e),
+        };
+    }
+
+    // H5: 独立 google-plan 原位续签走原子事务 reauth_google_plan_if_rev：
+    // 在 SQLite IMMEDIATE 事务内复查 provider/group/proxy/created_at/rev/sub/dpop_key，
+    // 绝不用旧 pending.proxy 覆盖并发改绑后的 live proxy，并推进 google_plan_rev。
+    if pending.reauth && pending.provider == "google-plan" {
+        let dk_raw = extra_map
+            .get("dpop_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(msg) = validate_gp_dpop_key(dk_raw) {
+            return internal_error(format!("换码结果 dpop_key 无效,拒绝写入独立 google-plan 续签: {msg}"));
+        }
+        if extra_map
+            .get("auth_issued_at")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            extra_map.insert(
+                "auth_issued_at".to_string(),
+                serde_json::json!(gw_google_plan::auth::format_rfc3339_z(now)),
+            );
+        }
+        if extra_map
+            .get("client_profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(cp) = &pending.client_profile {
+                extra_map.insert("client_profile".to_string(), serde_json::json!(cp));
+            }
+        }
+        // 严禁携带旧 proxy 覆盖库内当前代理。
+        extra_map.remove("proxy");
+        return match st.store.reauth_google_plan_if_rev(
+            &pending.account_id,
+            &pending.group,
+            pending.proxy.as_deref(),
+            pending.expected_created_at,
+            pending.expected_gp_rev.as_deref(),
+            &extra_map,
+        ) {
+            Ok(GooglePlanBindOutcome::Ok) => {
+                if group_workers.is_empty() {
+                    poke_workers_sync(st).await;
+                }
+                for w in group_workers {
+                    let sync_url = format!("http://{}/sync", w.listen);
+                    let _ = st.http.post(&sync_url).send().await;
+                    let reset_url =
+                        format!("http://{}/accounts/{}/reset", w.listen, pending.account_id);
+                    let _ = st.http.post(&reset_url).send().await;
+                }
+                match st.store.get_account(&pending.account_id) {
+                    Ok(Some(row)) => (StatusCode::OK, Json(redacted_view(row, None))).into_response(),
+                    Ok(None) => internal_error("续签后读取不到账号"),
+                    Err(e) => internal_error(e),
+                }
+            }
+            Ok(GooglePlanBindOutcome::NotFound) => {
+                api_error(StatusCode::NOT_FOUND, "待续签账号不存在")
+            }
+            Ok(GooglePlanBindOutcome::Conflict) => {
+                api_error(StatusCode::CONFLICT, GP_BINDING_CHANGED_CONFLICT_MSG)
+            }
+            Ok(GooglePlanBindOutcome::Drifted) => api_error(
+                StatusCode::CONFLICT,
+                "待续签账号的所属分组、出口代理或账号实例在换码期间已变更，已拒绝写入，请核对后重新授权",
+            ),
+            Ok(GooglePlanBindOutcome::SubMismatch) => api_error(
+                StatusCode::CONFLICT,
+                "授权返回的 Google 账号身份(sub)与原账号不一致，拒绝覆盖",
+            ),
+            Err(e) => internal_error(e),
+        };
+    }
+
+    if !pending.reauth {
+        if let Some(acq) = egress_lease {
+            acq.apply_to_extra(&mut extra_map, false, false);
+        } else if let Some(p) = &pending.proxy {
+            extra_map.insert("proxy".into(), serde_json::json!(p));
+        }
+        if let Some(n) = &pending.node {
+            extra_map.insert(gw_core::node::NODE_EXTRA_KEY.into(), serde_json::json!(n));
+        }
+    } else {
+        // 原位续签只更新凭据字段，绝不用旧 pending.proxy 覆盖并发改绑后的 live proxy 与租约（P2-07）。
+        extra_map.remove("proxy");
+    }
+    if pending.provider == "claude-dario" {
+        if !pending.reauth {
+            extra_map
+                .entry("device_id".to_string())
+                .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
+            extra_map
+                .entry("account_uuid".to_string())
+                .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4().to_string()));
+        }
+        extra_map.insert(
+            "granted_at".into(),
+            serde_json::json!(gw_dario::format_rfc3339_z(now)),
+        );
+    } else if pending.provider == "google-plan" {
+        let dk_raw = extra_map
+            .get("dpop_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Err(msg) = validate_gp_dpop_key(dk_raw) {
+            return internal_error(format!("换码结果 dpop_key 无效,拒绝创建 google-plan 账号: {msg}"));
+        }
+        extra_map
+            .entry("auth_issued_at".to_string())
+            .or_insert_with(|| serde_json::json!(gw_google_plan::auth::format_rfc3339_z(now)));
+        if extra_map
+            .get("client_profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(cp) = &pending.client_profile {
+                extra_map.insert("client_profile".to_string(), serde_json::json!(cp));
+            }
+        }
+        extra_map.insert(
+            gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+            serde_json::json!(uuid::Uuid::new_v4().to_string()),
+        );
+    }
     let extra_json = match serde_json::to_string(&extra_map) {
         Ok(s) => s,
         Err(e) => return internal_error(e),
     };
-    match st.store.create_account(
-        &pending.account_id,
-        &pending.group,
-        "claude-dario",
-        pending.max_concurrency,
-        &extra_json,
-    ) {
-        Ok(true) => {
-            // 主动 /sync 目标组 worker,消除"上号后 30s 内按号操作报无人持有"窗口(best-effort)。
-            if group_workers.is_empty() {
-                poke_workers_sync(st).await;
-            }
-            for w in group_workers {
-                let url = format!("http://{}/sync", w.listen);
-                let _ = st.http.post(&url).send().await;
-            }
-            match st.store.get_account(&pending.account_id) {
-                Ok(Some(row)) => (StatusCode::CREATED, Json(redacted_view(row, None))).into_response(),
-                Ok(None) => internal_error("上号后读取不到账号"),
-                Err(e) => internal_error(e),
-            }
+
+    if pending.reauth {
+        let cur_row = match st.store.get_account(&pending.account_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return api_error(StatusCode::NOT_FOUND, "待续签账号不存在"),
+            Err(e) => return internal_error(e),
+        };
+        if cur_row.provider != pending.provider
+            || cur_row.group_name != pending.group
+            || pending
+                .expected_created_at
+                .is_some_and(|exp| exp != cur_row.created_at)
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "待续签账号在续签期间已变更或被删除重建，已拒绝写入，请重新发起授权",
+            );
         }
-        Ok(false) => api_error(StatusCode::CONFLICT, "account_id 已存在"),
-        Err(e) => internal_error(e),
+        let patch = AccountPatch {
+            group_name: None,
+            max_concurrency: None,
+            disabled: None,
+            extra: Some(extra_json),
+        };
+        match st.store.update_account_from_admin(
+            &pending.account_id,
+            &patch,
+            AccountExtraEdit::Merge,
+        ) {
+            Ok(UpdateAccountOutcome::Ok) => {
+                // 同步并立即清掉运行时 invalid_refresh_token 状态
+                if group_workers.is_empty() {
+                    poke_workers_sync(st).await;
+                }
+                for w in group_workers {
+                    let sync_url = format!("http://{}/sync", w.listen);
+                    let _ = st.http.post(&sync_url).send().await;
+                    let reset_url = format!("http://{}/accounts/{}/reset", w.listen, pending.account_id);
+                    let _ = st.http.post(&reset_url).send().await;
+                }
+                match st.store.get_account(&pending.account_id) {
+                    Ok(Some(row)) => (StatusCode::OK, Json(redacted_view(row, None))).into_response(),
+                    Ok(None) => internal_error("续签后读取不到账号"),
+                    Err(e) => internal_error(e),
+                }
+            }
+            Ok(UpdateAccountOutcome::NotFound) => {
+                api_error(StatusCode::NOT_FOUND, "待续签账号不存在")
+            }
+            Ok(_) => api_error(StatusCode::BAD_REQUEST, "原位续签合并凭据被拒绝"),
+            Err(e) => internal_error(e),
+        }
+    } else {
+        match st.store.create_account(
+            &pending.account_id,
+            &pending.group,
+            &pending.provider,
+            pending.max_concurrency,
+            &extra_json,
+        ) {
+            Ok(true) => {
+                if group_workers.is_empty() {
+                    poke_workers_sync(st).await;
+                }
+                for w in group_workers {
+                    let url = format!("http://{}/sync", w.listen);
+                    let _ = st.http.post(&url).send().await;
+                }
+                match st.store.get_account(&pending.account_id) {
+                    Ok(Some(row)) => (StatusCode::CREATED, Json(redacted_view(row, None))).into_response(),
+                    Ok(None) => internal_error("上号后读取不到账号"),
+                    Err(e) => internal_error(e),
+                }
+            }
+            Ok(false) => api_error(StatusCode::CONFLICT, "account_id 已存在"),
+            Err(e) => internal_error(e),
+        }
     }
 }
 
@@ -1067,6 +2682,8 @@ struct PendingCursorLogin {
     flow: gw_cursor::login::LoginFlow,
     /// 冻结的出口(None=直连)。轮询与落库同一个值 → 铸=刷=发同 IP。
     proxy: Option<String>,
+    /// 若本次 Cursor 登录从外部 `gw-egress` 签发了永久租约，暂存于会话中，落库写入并在失败/过期时释放。
+    egress_lease: Option<super::egress_pool::AcquiredLease>,
     account_id: String,
     group: String,
     max_concurrency: i64,
@@ -1087,23 +2704,48 @@ fn cursor_pending() -> &'static std::sync::Mutex<
     S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn cursor_sweep(m: &mut std::collections::HashMap<String, PendingCursorLogin>) {
-    m.retain(|_, v| v.created_at.elapsed().as_secs() < CURSOR_LOGIN_TTL_SECS);
+fn cursor_sweep_with_evicted(
+    m: &mut std::collections::HashMap<String, PendingCursorLogin>,
+) -> Vec<String> {
+    let mut abandoned = Vec::new();
+    m.retain(|_, v| {
+        let keep = v.created_at.elapsed().as_secs() < CURSOR_LOGIN_TTL_SECS;
+        if !keep {
+            if let Some(lease) = &v.egress_lease {
+                abandoned.push(lease.lease_id.clone());
+            }
+        }
+        keep
+    });
+    abandoned
 }
 
-/// 腾出一个位置:先清过期,仍达上限则淘汰最旧。
+/// 腾出一个位置:先清过期,仍达上限则淘汰最旧，并返回被淘汰会话持有的 `gw-egress` 租约 ID。
 ///
 /// 抽成对**任意 map** 生效的函数(而不是直接操作全局表),是为了能在单测里
 /// 用自己的 map 验上限行为 —— 全局表是进程级 `OnceLock`,在里面灌 64 个会话
 /// 会把并发跑的其它测试的会话挤掉,那种测试互相打架排查起来极其费时(踩过)。
-fn cursor_make_room(m: &mut std::collections::HashMap<String, PendingCursorLogin>, cap: usize) {
-    cursor_sweep(m);
+fn cursor_make_room_with_evicted(
+    m: &mut std::collections::HashMap<String, PendingCursorLogin>,
+    cap: usize,
+) -> Vec<String> {
+    let mut abandoned = cursor_sweep_with_evicted(m);
     while m.len() >= cap {
         let Some(oldest) = m.iter().min_by_key(|(_, v)| v.created_at).map(|(k, _)| k.clone()) else {
             break;
         };
-        m.remove(&oldest);
+        if let Some(evicted) = m.remove(&oldest) {
+            if let Some(lease) = evicted.egress_lease {
+                abandoned.push(lease.lease_id);
+            }
+        }
     }
+    abandoned
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn cursor_make_room(m: &mut std::collections::HashMap<String, PendingCursorLogin>, cap: usize) {
+    let _ = cursor_make_room_with_evicted(m, cap);
 }
 
 #[derive(Debug, Deserialize)]
@@ -1116,7 +2758,7 @@ pub struct CursorLoginStartBody {
     /// 缺省 100(低优先)。cursor 是订阅号,没有 Kiro 那种档位概念。
     #[serde(default)]
     priority: Option<i64>,
-    /// ""/缺省/"direct"=直连;"auto"=自动均衡;数字=egress_pool 索引。
+    /// ""/缺省/"direct"=直连;"auto"=自动随机分配;数字=egress_pool 索引。
     #[serde(default)]
     egress: Option<String>,
 }
@@ -1140,26 +2782,59 @@ async fn cursor_login_start(
         return resp;
     }
 
-    let proxy: Option<String> = EgressPicker::build(&st.store, body.egress.as_deref()).next();
+    let (proxy, egress_lease): (Option<String>, Option<super::egress_pool::AcquiredLease>) =
+        if let Some(pool_sel_res) =
+            super::egress_pool::parse_pool_selection(body.egress.as_deref())
+        {
+            let pool_sel = match pool_sel_res {
+                Ok(sel) => sel,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            };
+            let acq = match acquire_from_pool_selection(
+                &st,
+                &pool_sel,
+                "cursor",
+                Some(&body.account_id),
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            let url = acq.proxy_url.clone();
+            (Some(url), Some(acq))
+        } else {
+            match EgressPicker::build(&st.store, body.egress.as_deref()) {
+                Ok(mut p) => (p.next(), None),
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+            }
+        };
     let flow = gw_cursor::login::start();
     let login_url = flow.login_url.clone();
     let flow_id = flow.uuid.clone();
-    {
+    let evicted = {
         let mut m = cursor_pending().lock().unwrap_or_else(|e| e.into_inner());
-        cursor_make_room(&mut m, CURSOR_LOGIN_MAX);
-        m.insert(
+        let mut abandoned = cursor_make_room_with_evicted(&mut m, CURSOR_LOGIN_MAX);
+        if let Some(replaced) = m.insert(
             flow_id.clone(),
             PendingCursorLogin {
                 flow,
                 proxy,
+                egress_lease,
                 account_id: body.account_id,
                 group,
                 max_concurrency: body.max_concurrency.unwrap_or(2),
                 priority: body.priority.unwrap_or(100),
                 created_at: std::time::Instant::now(),
             },
-        );
-    }
+        ) {
+            if let Some(lease) = replaced.egress_lease {
+                abandoned.push(lease.lease_id);
+            }
+        }
+        abandoned
+    };
+    spawn_release_abandoned_leases(&st, evicted, "cursor_pending_evicted");
     // ⚠️ 只回 login_url 与 flow_id,**绝不回 verifier**(那是 PKCE 的秘密)。
     Json(serde_json::json!({
         "login_url": login_url,
@@ -1186,32 +2861,50 @@ async fn cursor_login_poll(
     Json(body): Json<CursorLoginPollBody>,
 ) -> axum::response::Response {
     // 读而不删:未授权时会话必须留着给下一次 poll。
-    let (flow, proxy) = {
+    let (entry_opt, swept) = {
         let mut m = cursor_pending().lock().unwrap_or_else(|e| e.into_inner());
-        cursor_sweep(&mut m);
-        match m.get(&body.flow_id) {
-            Some(p) => (p.flow.clone(), p.proxy.clone()),
-            None => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "登录会话已过期或无效(超过 15 分钟/已完成/router 重启过),请重新发起",
-                )
-            }
-        }
+        let swept = cursor_sweep_with_evicted(&mut m);
+        (
+            m.get(&body.flow_id)
+                .map(|p| (p.flow.clone(), p.proxy.clone())),
+            swept,
+        )
+    };
+    spawn_release_abandoned_leases(&st, swept, "cursor_pending_expired");
+    let Some((flow, proxy)) = entry_opt else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "登录会话已过期或无效(超过 15 分钟/已完成/router 重启过),请重新发起",
+        );
     };
 
     // 轮询必须走该号冻结的出口 —— 与将来 refresh/chat 同 IP。
     let client = match build_login_client(proxy.as_deref()) {
         Ok(c) => c,
-        Err(e) => return internal_error(e),
+        Err(e) => {
+            let removed = {
+                let mut m = cursor_pending().lock().unwrap_or_else(|x| x.into_inner());
+                m.remove(&body.flow_id)
+            };
+            if let Some(p) = removed {
+                release_acquired_opt(&st, p.egress_lease.as_ref(), "cursor_build_client_err").await;
+            }
+            return internal_error(e);
+        }
     };
     let outcome = match gw_cursor::login::poll_once(&client, &flow).await {
         Ok(o) => o,
         Err(e) => {
-            // 上游明确拒绝(如企业策略)是终态,清掉会话免得前端一直问。
+            // 上游明确拒绝(如企业策略)是终态,清掉会话并释放其租约免得泄漏。
             if e.kind == gw_core::error::UpstreamErrorKind::TokenInvalid {
-                let mut m = cursor_pending().lock().unwrap_or_else(|x| x.into_inner());
-                m.remove(&body.flow_id);
+                let removed = {
+                    let mut m = cursor_pending().lock().unwrap_or_else(|x| x.into_inner());
+                    m.remove(&body.flow_id)
+                };
+                if let Some(p) = removed {
+                    release_acquired_opt(&st, p.egress_lease.as_ref(), "cursor_poll_rejected")
+                        .await;
+                }
                 return api_error(StatusCode::BAD_REQUEST, &e.message);
             }
             // 网络抖动等瞬时错误:保留会话,让前端继续轮询。
@@ -1242,7 +2935,9 @@ async fn cursor_login_poll(
     extra.insert("access_token".into(), serde_json::json!(access_token));
     extra.insert("refresh_token".into(), serde_json::json!(refresh_token));
     extra.insert("priority".into(), serde_json::json!(pending.priority));
-    if let Some(p) = &pending.proxy {
+    if let Some(acq) = &pending.egress_lease {
+        acq.apply_to_extra(&mut extra, false, false);
+    } else if let Some(p) = &pending.proxy {
         extra.insert("proxy".into(), serde_json::json!(p));
     }
     // 记下 token 过期时刻,让 has_fresh_token 能主动续期而不是等 401(见 gw_cursor::auth)。
@@ -1254,7 +2949,10 @@ async fn cursor_login_poll(
     }
     let extra_json = match serde_json::to_string(&extra) {
         Ok(s) => s,
-        Err(e) => return internal_error(e),
+        Err(e) => {
+            release_acquired_opt(&st, pending.egress_lease.as_ref(), "cursor_ser_err").await;
+            return internal_error(e);
+        }
     };
     match st.store.create_account(
         &pending.account_id,
@@ -1281,8 +2979,15 @@ async fn cursor_login_poll(
                 Err(e) => internal_error(e),
             }
         }
-        Ok(false) => api_error(StatusCode::CONFLICT, "account_id 已存在"),
-        Err(e) => internal_error(e),
+        Ok(false) => {
+            release_acquired_opt(&st, pending.egress_lease.as_ref(), "cursor_create_conflict")
+                .await;
+            api_error(StatusCode::CONFLICT, "account_id 已存在")
+        }
+        Err(e) => {
+            release_acquired_opt(&st, pending.egress_lease.as_ref(), "cursor_create_err").await;
+            internal_error(e)
+        }
     }
 }
 
@@ -1299,13 +3004,21 @@ fn build_login_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
 }
 
 #[cfg(feature = "codex")]
-fn parse_codex_import(input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
-    gw_codex::import::looks_like_codex_import(input)
-        .then(|| gw_codex::import::import_accounts(input).map_err(|error| error.to_string()))
+fn parse_codex_import(
+    input: &str,
+    default_max_concurrency: usize,
+) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+    gw_codex::import::looks_like_codex_import(input).then(|| {
+        gw_codex::import::import_accounts_with_default_concurrency(input, default_max_concurrency)
+            .map_err(|error| error.to_string())
+    })
 }
 
 #[cfg(not(feature = "codex"))]
-fn parse_codex_import(_input: &str) -> Option<Result<Vec<gw_core::account::Account>, String>> {
+fn parse_codex_import(
+    _input: &str,
+    _default_max_concurrency: usize,
+) -> Option<Result<Vec<gw_core::account::Account>, String>> {
     None
 }
 
@@ -1330,11 +3043,22 @@ pub struct ImportBody {
     /// 批量出口代理(可选):给本批所有导入账号写 extra.proxy。空/缺省=不设。
     #[serde(default)]
     batch_proxy: Option<String>,
-    /// 上号选择的出口网关:""/缺省/"direct"=直连;"auto"=自动均衡;数字=egress_pool 索引。
+    /// 上号选择的出口网关:""/缺省/"direct"=直连;"auto"=自动随机分配;数字=egress_pool 索引。
     /// 显式 batch_proxy 优先于此。
     #[serde(default)]
     egress: Option<String>,
+    /// Google Ultra 3P 导入解析出无专属出口(将走 worker 默认出口直连)时,须显式确认风险才放行
+    /// (同 OAuth 的 `allow_direct`,H1 fail-closed;审查 S8)。
+    #[serde(default)]
+    allow_direct: Option<bool>,
+    /// 重新导入已绑定 3P 出口的号时,是否用本次的 batch_proxy / 固定网关 / 记录内 google_plan_proxy
+    /// 覆盖已有 `google_plan_proxy`。缺省不覆盖:换 3P 出口 = 换 IP,须显式要求(审查 S8)。
+    #[serde(default)]
+    overwrite_google_plan_proxy: Option<bool>,
 }
+
+/// 3P 导入无专属出口时的跳过原因(与 OAuth 的 fail-closed 文案同口径)。
+const GP_IMPORT_DIRECT_REJECT_REASON: &str = "Google Ultra 3P 未绑定出口代理（将走直连出口），已 fail-closed 跳过；请配置 batch_proxy / google_plan_proxy / 出口选择，或在明确知晓风险后传 allow_direct: true";
 
 #[derive(Debug, Deserialize)]
 pub struct ImportApiKeysBody {
@@ -1343,7 +3067,7 @@ pub struct ImportApiKeysBody {
     group_name: Option<String>,
     /// 粘贴的官方 API Key 文本(每行一个 `ksk_...`,支持空格/逗号分隔)。
     keys: String,
-    /// 出口网关选择:""/缺省/"direct"=直连;"auto"=自动均衡;数字=egress_pool 索引。
+    /// 出口网关选择:""/缺省/"direct"=直连;"auto"=自动随机分配;数字=egress_pool 索引。
     /// **不收 raw batch_proxy**:上号统一走 egress 选择(与主导入口径一致,避免绕过
     /// egress_pool 的后门——审查 r2 Architect#3/Minimalist#2)。
     #[serde(default)]
@@ -1377,6 +3101,8 @@ async fn import_apikeys(
             json,
             batch_proxy: None, // apikey 导入不走 raw proxy,统一 egress
             egress: body.egress,
+            allow_direct: None,
+            overwrite_google_plan_proxy: None,
         }),
     )
     .await
@@ -1436,23 +3162,31 @@ async fn import_accounts(
 
     struct UnifiedImportRow {
         account_id: String,
+        explicit_account_id: bool,
+        auth_issued_at_explicit: bool,
         provider: &'static str,
         max_concurrency: i64,
         has_machine_id: bool,
+        is_google_plan_embed: bool,
         extra: serde_json::Map<String, serde_json::Value>,
     }
 
+    let codex_default_conc = effective_codex_default_max_concurrency(&st) as usize;
     let quick_import = parse_quick_import(&body.json);
-    let codex_import = parse_codex_import(&body.json);
+    let codex_import = parse_codex_import(&body.json, codex_default_conc);
+    let google_plan_import = parse_google_plan_import(&body.json);
     let imported: Vec<UnifiedImportRow> = if let Some(rows) = quick_import {
         match rows {
             Ok(rows) => rows
                 .into_iter()
                 .map(|account| UnifiedImportRow {
                     account_id: account.account_id,
+                    explicit_account_id: false,
+                    auth_issued_at_explicit: false,
                     provider: "quick",
                     max_concurrency: i64::from(account.max_concurrency),
                     has_machine_id: false,
+                    is_google_plan_embed: false,
                     extra: account.extra.into_iter().collect(),
                 })
                 .collect(),
@@ -1464,10 +3198,30 @@ async fn import_accounts(
                 .into_iter()
                 .map(|account| UnifiedImportRow {
                     account_id: account.account_id,
+                    explicit_account_id: false,
+                    auth_issued_at_explicit: false,
                     provider: "codex",
                     max_concurrency: i64::from(account.max_concurrency),
                     has_machine_id: false,
+                    is_google_plan_embed: false,
                     extra: account.extra.into_iter().collect(),
+                })
+                .collect(),
+            Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+        }
+    } else if let Some(rows) = google_plan_import {
+        match rows {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| UnifiedImportRow {
+                    account_id: r.account_id,
+                    explicit_account_id: r.explicit_account_id,
+                    auth_issued_at_explicit: r.auth_issued_at_explicit,
+                    provider: "agy",
+                    max_concurrency: r.max_concurrency,
+                    has_machine_id: false,
+                    is_google_plan_embed: true,
+                    extra: r.extra,
                 })
                 .collect(),
             Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
@@ -1478,9 +3232,12 @@ async fn import_accounts(
                 .into_iter()
                 .map(|r| UnifiedImportRow {
                     account_id: r.account_id,
+                    explicit_account_id: false,
+                    auth_issued_at_explicit: false,
                     provider: "agy",
                     max_concurrency: r.max_concurrency,
                     has_machine_id: false,
+                    is_google_plan_embed: false,
                     extra: r.extra,
                 })
                 .collect(),
@@ -1500,9 +3257,12 @@ async fn import_accounts(
                     .into_iter()
                     .map(|r| UnifiedImportRow {
                         account_id: r.account_id,
+                        explicit_account_id: false,
+                        auth_issued_at_explicit: false,
                         provider: "agy",
                         max_concurrency: r.max_concurrency,
                         has_machine_id: false,
+                        is_google_plan_embed: false,
                         extra: r.extra,
                     })
                     .collect(),
@@ -1516,9 +3276,12 @@ async fn import_accounts(
                         let has_machine_id = r.has_machine_id();
                         UnifiedImportRow {
                             account_id: r.account_id,
+                            explicit_account_id: false,
+                            auth_issued_at_explicit: false,
                             provider: "kiro",
                             max_concurrency: 2,
                             has_machine_id,
+                            is_google_plan_embed: false,
                             extra: r.extra,
                         }
                     })
@@ -1527,6 +3290,13 @@ async fn import_accounts(
             }
         }
     };
+
+    let has_google_plan_embed = imported.iter().any(|r| r.is_google_plan_embed);
+    if has_google_plan_embed && !group.is_empty() {
+        if let Err(resp) = require_agy_group_google_plan_embedded(&st, group, true).await {
+            return resp;
+        }
+    }
 
     // 批量代理写入边界校验一次(非空则必须合法,fail-closed),归一为 trim 后的值。
     let batch_proxy: Option<String> = match body.batch_proxy.as_deref().map(str::trim) {
@@ -1537,9 +3307,43 @@ async fn import_accounts(
         _ => None,
     };
 
-    // 上号选择的出口网关(直连/自动均衡/选定网关);显式 batch_proxy 仍优先,
-    // 已存在号合并不动 proxy。
-    let mut egress_picker = EgressPicker::build(&st.store, body.egress.as_deref());
+    // 上号选择的出口网关(外部 gw-egress 的 `pool:<proxy_id>` / `pool:auto` 或传统直连/自动随机分配/选定网关，H1 fail-closed);
+    // 批量手动代理 batch_proxy 与代理池选择互斥，避免代理池选择被静默忽略。
+    // 已存在号合并不动宿主 AGY proxy，但显式固定网关会作用到 3P 合并的 google_plan_proxy。
+    let pool_selection = match super::egress_pool::parse_pool_selection(body.egress.as_deref()) {
+        Some(Ok(sel)) => {
+            if batch_proxy.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "batch_proxy 与 pool: 代理池选择不能同时使用",
+                );
+            }
+            if st.egress_pool.is_none() {
+                return super::egress_pool::EgressPoolError::NotConfigured.into_api_response();
+            }
+            Some(sel)
+        }
+        Some(Err(msg)) => return api_error(StatusCode::BAD_REQUEST, &msg),
+        None => None,
+    };
+    // 显式 batch_proxy 优先(合并时也总是先用它),此时不构造出口选择器:即使 auto 空池也不影响导入。
+    let mut egress_picker = if pool_selection.is_some() || batch_proxy.is_some() {
+        EgressPicker::Direct
+    } else {
+        match EgressPicker::build(&st.store, body.egress.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+        }
+    };
+    let explicit_egress_proxy: Option<String> = egress_picker.fixed_url().map(str::to_string);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GooglePlanMatchSource {
+        ExplicitId,
+        SubIndex,
+        EmailIndex,
+        DerivedId,
+    }
 
     let mut created = 0u32;
     let mut merged = 0u32;
@@ -1550,32 +3354,139 @@ async fn import_accounts(
     let mut skipped = 0u32;
     let mut items = Vec::new();
 
-    // user_id → account_id 索引。**派生新 ID 之前必须先查它**:同邮箱的第二个真号
-    // 上次已经按 `base-2` 收下了,再导同一份文件时,邮箱派生出的仍是 `base`(第一个号),
-    // 身份一比不同 → 又派生一个 `base-3`,重导几次就是一串重复行,而且这些行持有
-    // **同一个上游账号**的凭据、被分到不同出口 —— 正是反关联最怕的
-    //(2026-10-16 上线后实测踩到)。按 user_id 找到已有的那行,直接走合并。
-    let mut uid_index: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    match st.store.list_accounts() {
-        Ok(rows) => {
-            for row in rows {
-                let e: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&row.extra).unwrap_or_default();
-                if let Some(uid) = nonempty_str(&e, "user_id") {
-                    uid_index.insert(uid.to_string(), row.account_id.clone());
+    // user_id → account_id 索引；Codex 账号按「已校验上游身份的精确 stable_account_id > (workspace, email) > 活跃 refresh_token」
+    // 顺序解析既有行；AGY 内置 3P 导入按组内 google_plan_sub / email 索引去重合并。
+    let push_unique = |list: &mut Vec<String>, id: String| {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    };
+    let google_plan_identity_conflict =
+        |imp_extra: &serde_json::Map<String, serde_json::Value>,
+         existing_extra: &serde_json::Map<String, serde_json::Value>|
+         -> Option<&'static str> {
+            if let (Some(a), Some(b)) = (
+                nonempty_str(imp_extra, "google_plan_sub"),
+                nonempty_str(existing_extra, "google_plan_sub"),
+            ) {
+                if a != b {
+                    return Some("目标账号已绑定不同 Google sub，拒绝覆盖");
                 }
             }
-        }
-        Err(e) => return internal_error(e),
-    }
+            if let (Some(a), Some(b)) = (
+                nonempty_str(imp_extra, "google_plan_email"),
+                nonempty_str(existing_extra, "google_plan_email")
+                    .or_else(|| nonempty_str(existing_extra, "email")),
+            ) {
+                if !a.eq_ignore_ascii_case(b) {
+                    return Some("目标账号邮箱与导入 3P 邮箱不一致，拒绝覆盖");
+                }
+            }
+            None
+        };
 
-    for imp in imported {
+    let mut existing_extras: std::collections::HashMap<
+        String,
+        serde_json::Map<String, serde_json::Value>,
+    > = std::collections::HashMap::new();
+    let mut uid_index: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut codex_workspace_user_index: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    let mut codex_rt_index: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut agy_sub_index: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut agy_email_index: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut reset_google_plan_ids: Vec<String> = Vec::new();
+    let mut codex_occupied_hosts: std::collections::HashMap<String, String> =
+        match st.store.list_accounts() {
+            Ok(rows) => {
+                if has_google_plan_embed
+                    && !group.is_empty()
+                    && rows
+                        .iter()
+                        .any(|r| r.group_name == group && r.provider != "agy")
+                {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "Google Ultra 3P 凭据必须导入到 AGY 分组",
+                    );
+                }
+                let owners = enabled_codex_proxy_owners(&rows, None);
+                for row in rows {
+                    let e: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&row.extra).unwrap_or_default();
+                    if let Some(uid) = nonempty_str(&e, "user_id") {
+                        uid_index.insert(uid.to_string(), row.account_id.clone());
+                    }
+                    if row.provider == "codex" {
+                        if let (Some(cid), Some(email)) = (
+                            nonempty_str(&e, "chatgpt_account_id"),
+                            nonempty_str(&e, "email"),
+                        ) {
+                            codex_workspace_user_index
+                                .entry((cid.to_string(), email.to_ascii_lowercase()))
+                                .or_insert_with(|| row.account_id.clone());
+                        }
+                        if !row.disabled {
+                            if let Some(rt) = nonempty_str(&e, "refresh_token") {
+                                codex_rt_index
+                                    .entry(rt.to_string())
+                                    .or_insert_with(|| row.account_id.clone());
+                            }
+                        }
+                    }
+                    if row.provider == "agy" && row.group_name == group {
+                        if let Some(sub) = nonempty_str(&e, "google_plan_sub") {
+                            push_unique(
+                                agy_sub_index.entry(sub.to_string()).or_default(),
+                                row.account_id.clone(),
+                            );
+                        }
+                        if let Some(em) = nonempty_str(&e, "email") {
+                            push_unique(
+                                agy_email_index.entry(em.to_ascii_lowercase()).or_default(),
+                                row.account_id.clone(),
+                            );
+                        }
+                        if let Some(em) = nonempty_str(&e, "google_plan_email") {
+                            push_unique(
+                                agy_email_index.entry(em.to_ascii_lowercase()).or_default(),
+                                row.account_id.clone(),
+                            );
+                        }
+                    }
+                    existing_extras.insert(row.account_id.clone(), e);
+                }
+                owners
+            }
+            Err(e) => return internal_error(e),
+        };
+
+    let mut deferred_release_leases: Vec<(String, &'static str)> = Vec::new();
+    for mut imp in imported {
+        // 服务端独占租约字段不允许经导入载荷伪造写入。
+        for managed_key in gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS {
+            imp.extra.remove(*managed_key);
+        }
         // account_id 已由 import 清洗;再校验一次防御。
         if validate_account_id(&imp.account_id).is_err() {
             skipped += 1;
             items.push(serde_json::json!({
                 "account_id": imp.account_id, "action": "skipped", "reason": "非法 account_id"
+            }));
+            continue;
+        }
+        if pool_selection.is_some()
+            && nonempty_str(&imp.extra, gw_core::node::NODE_EXTRA_KEY).is_some()
+        {
+            skipped += 1;
+            items.push(serde_json::json!({
+                "account_id": imp.account_id,
+                "action": "skipped",
+                "reason": "子机上的号用子机本机 IP 直连，不能与代理池选择同时使用"
             }));
             continue;
         }
@@ -1587,17 +3498,186 @@ async fn import_accounts(
         // 派生来源:凡是因同邮箱撞 ID 而改了 ID 的,都记下原 ID 供导入结果对账
         //(与 twin_of 不同,它不影响运行时行为)。
         let mut derived_from: Option<String> = None;
-        // 这个真号(按 user_id)已经在库里了 —— 不管当初是以什么 ID 收的,都认它,
-        // 直接走合并。放在邮箱派生之前,否则同邮箱的号每重导一次就多派生一行。
-        if let Some(uid) = nonempty_str(&imp.extra, "user_id") {
-            if let Some(known) = uid_index.get(uid) {
-                target_id = known.clone();
+        // 这个真号(按 user_id / AGY 3P sub+email 或 Codex 精确稳定 ID / (workspace, email) / 活跃 refresh_token)
+        // 已经在库里了 —— 直接定位既有行走合并，放在邮箱派生之前避免同邮箱重复派生。
+        let mut gp_match_source = if imp.explicit_account_id {
+            GooglePlanMatchSource::ExplicitId
+        } else {
+            GooglePlanMatchSource::DerivedId
+        };
+        if imp.is_google_plan_embed && !imp.explicit_account_id {
+            if let Some(sub) = nonempty_str(&imp.extra, "google_plan_sub") {
+                if let Some(candidates) = agy_sub_index.get(sub) {
+                    if candidates.len() > 1 {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": imp.account_id,
+                            "action": "skipped",
+                            "reason": "组内存在多个同 Google sub 的 AGY 账号，请在 JSON 中显式指定 account_id"
+                        }));
+                        continue;
+                    }
+                    if let Some(only) = candidates.first() {
+                        target_id = only.clone();
+                        gp_match_source = GooglePlanMatchSource::SubIndex;
+                    }
+                }
             }
+            if gp_match_source == GooglePlanMatchSource::DerivedId {
+                if let Some(em) = nonempty_str(&imp.extra, "google_plan_email") {
+                    if let Some(candidates) = agy_email_index.get(&em.to_ascii_lowercase()) {
+                        if candidates.len() > 1 {
+                            skipped += 1;
+                            items.push(serde_json::json!({
+                                "account_id": imp.account_id,
+                                "action": "skipped",
+                                "reason": "组内存在多个同邮箱 AGY 账号，请在 JSON 中显式指定 account_id"
+                            }));
+                            continue;
+                        }
+                        if let Some(only) = candidates.first() {
+                            target_id = only.clone();
+                            gp_match_source = GooglePlanMatchSource::EmailIndex;
+                        }
+                    }
+                }
+            }
+        }
+        if !imp.is_google_plan_embed {
+            if let Some(uid) = nonempty_str(&imp.extra, "user_id") {
+                if let Some(known) = uid_index.get(uid) {
+                    target_id = known.clone();
+                }
+            }
+        }
+        if imp.provider == "codex" {
+            target_id = resolve_codex_import_target_id(
+                &imp.account_id,
+                &imp.extra,
+                &existing_extras,
+                &codex_workspace_user_index,
+                &codex_rt_index,
+            );
         }
         let mut existing = match st.store.get_account(&target_id) {
             Ok(v) => v,
             Err(e) => return internal_error(e),
         };
+        if imp.is_google_plan_embed {
+            match gp_match_source {
+                GooglePlanMatchSource::ExplicitId
+                | GooglePlanMatchSource::SubIndex
+                | GooglePlanMatchSource::EmailIndex => {
+                    if let Some(row) = &existing {
+                        let conflict_reason: Option<String> = if row.provider != "agy" {
+                            Some(match gp_match_source {
+                                GooglePlanMatchSource::ExplicitId => {
+                                    "显式指定的 account_id 不是 AGY 账号，拒绝写入 3P 凭据"
+                                        .to_string()
+                                }
+                                GooglePlanMatchSource::SubIndex => {
+                                    "Google sub 命中的账号不是 AGY 账号，拒绝写入 3P 凭据"
+                                        .to_string()
+                                }
+                                GooglePlanMatchSource::EmailIndex => {
+                                    "邮箱命中的账号不是 AGY 账号，拒绝写入 3P 凭据".to_string()
+                                }
+                                GooglePlanMatchSource::DerivedId => unreachable!(),
+                            })
+                        } else if row.group_name != group {
+                            Some(format!(
+                                "显式或索引命中的 account_id 属于分组 {}，与当前导入分组 {} 不一致",
+                                row.group_name, group
+                            ))
+                        } else {
+                            let existing_extra: serde_json::Map<String, serde_json::Value> =
+                                serde_json::from_str(&row.extra).unwrap_or_default();
+                            google_plan_identity_conflict(&imp.extra, &existing_extra)
+                                .map(str::to_string)
+                        };
+                        if let Some(reason) = conflict_reason {
+                            skipped += 1;
+                            items.push(serde_json::json!({
+                                "account_id": target_id,
+                                "action": "skipped",
+                                "reason": reason
+                            }));
+                            continue;
+                        }
+                    }
+                }
+                GooglePlanMatchSource::DerivedId => {
+                    // 未显式指定 account_id 且 sub/email 索引均未命中时：
+                    // 若派生 ID 命中跨组账号、非 AGY 账号、身份冲突账号，或无匹配 sub/email/RT 的已有 AGY 账号
+                    // （例如缺少 email/sub 的历史 AGY 账号），绝不盲目覆盖合并，而是派生 -2..-99 创建独立纯 3P 账号。
+                    let needs_derived_suffix = existing.as_ref().is_some_and(|row| {
+                        if row.provider != "agy" || row.group_name != group {
+                            return true;
+                        }
+                        let existing_extra: serde_json::Map<String, serde_json::Value> =
+                            serde_json::from_str(&row.extra).unwrap_or_default();
+                        if google_plan_identity_conflict(&imp.extra, &existing_extra).is_some() {
+                            return true;
+                        }
+                        let same_sub = matches!(
+                            (
+                                nonempty_str(&imp.extra, "google_plan_sub"),
+                                nonempty_str(&existing_extra, "google_plan_sub"),
+                            ),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        let same_email = matches!(
+                            (
+                                nonempty_str(&imp.extra, "google_plan_email"),
+                                nonempty_str(&existing_extra, "google_plan_email")
+                                    .or_else(|| nonempty_str(&existing_extra, "email")),
+                            ),
+                            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+                        );
+                        let same_gp_rt = matches!(
+                            (
+                                nonempty_str(&imp.extra, "google_plan_refresh_token"),
+                                nonempty_str(&existing_extra, "google_plan_refresh_token"),
+                            ),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        !(same_sub || same_email || same_gp_rt)
+                    });
+                    if needs_derived_suffix {
+                        let mut found = None;
+                        for n in 2..=99u32 {
+                            let cand = format!("{}-{}", imp.account_id, n);
+                            if validate_account_id(&cand).is_err() {
+                                break;
+                            }
+                            match st.store.get_account(&cand) {
+                                Ok(None) => {
+                                    found = Some(cand);
+                                    break;
+                                }
+                                Ok(Some(_)) => continue,
+                                Err(e) => return internal_error(e),
+                            }
+                        }
+                        match found {
+                            Some(cand) => {
+                                derived_from = Some(imp.account_id.clone());
+                                target_id = cand;
+                                existing = None;
+                            }
+                            None => {
+                                skipped += 1;
+                                items.push(serde_json::json!({
+                                    "account_id": imp.account_id, "action": "skipped",
+                                    "reason": "同邮箱多真号派生 ID 耗尽(-2..-99 全占用)"
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 同邮箱多真号:邮箱派生的 account_id 相同,若走智能合并,第二个号的
         // refresh_token 会被「token 字段合并不覆盖」规则静默丢掉 —— 第二个号永远上不了;
         // 若走下面的碰撞防护,则被整条跳过 —— 同样上不了。两种情况都要先派生新 ID
@@ -1620,7 +3700,11 @@ async fn import_accounts(
             let existing_extra: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(&row.extra).unwrap_or_default();
             // 只在两边都有 userId 时比:一边缺(老导出没带 userId)不能当成不同号。
-            let distinct_upstream = distinct_identity(&imp.extra, &existing_extra);
+            let distinct_upstream = if imp.provider == "codex" {
+                codex_upstream_identity_mismatch(&imp.extra, &existing_extra)
+            } else {
+                distinct_identity(&imp.extra, &existing_extra)
+            };
             let same_upstream_new_chain = !distinct_upstream
                 && match (
                     nonempty_str(&imp.extra, "client_id"),
@@ -1672,20 +3756,46 @@ async fn import_accounts(
             // 返回 false = 并发下别人刚插了同 id(竞态)→ 当 skipped,不谎报 created。
             // 批量代理:操作员显式意图,写进新账号 extra.proxy(已校验归一)。
             let mut new_extra = imp.extra.clone();
-            new_extra.insert(gw_kiro::ENDPOINT_KEY.into(), serde_json::json!("responses"));
+            if imp.is_google_plan_embed {
+                // 新建纯 3P Ultra 账号（无 AGY RT）：显式标记 AGY 通道关闭、3P 通道开启并初始化修订号。
+                new_extra
+                    .entry("google_plan_enabled".to_string())
+                    .or_insert_with(|| serde_json::json!(true));
+                new_extra
+                    .entry("agy_disabled".to_string())
+                    .or_insert_with(|| serde_json::json!(true));
+                new_extra.insert(
+                    gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
+                    serde_json::json!(uuid::Uuid::new_v4().to_string()),
+                );
+            }
             // 孪生号:记下源号 ID,供 worker 侧 RT 失效时借链自愈(twin_resync)。
             if let Some(src) = &twin_of {
                 new_extra.insert("twin_of".into(), serde_json::json!(src));
             }
-            if let Some(bp) = &batch_proxy {
-                new_extra.insert("proxy".into(), serde_json::json!(bp));
-            } else if let Some(embedded_p) = new_extra
+            let mut row_acquired_lease: Option<super::egress_pool::AcquiredLease> = None;
+            let mut codex_tz_from_egress = false;
+            let embedded_primary_proxy = new_extra
                 .get("proxy")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            {
+                .map(str::to_string);
+            if pool_selection.is_some() && embedded_primary_proxy.is_some() {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id,
+                    "action": "skipped",
+                    "reason": "导入记录自带代理与所选代理池节点冲突，请清空记录代理或改选直连"
+                }));
+                continue;
+            }
+            if let Some(bp) = &batch_proxy {
+                new_extra.insert("proxy".into(), serde_json::json!(bp));
+                if imp.is_google_plan_embed {
+                    new_extra.insert("google_plan_proxy".into(), serde_json::json!(bp));
+                }
+            } else if let Some(embedded_p) = embedded_primary_proxy {
                 // 导入包自带按号独立代理(如 sub2api proxy_key):校验归一后原样保留
                 match validate_proxy_url(&embedded_p) {
                     Ok(valid) => {
@@ -1693,52 +3803,253 @@ async fn import_accounts(
                     }
                     Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
                 }
-            } else if let Some(url) = egress_picker.next() {
-                // 选定网关 / 自动均衡:写 extra.proxy(自动模式每号挑最少使用,粘性铺满)。
-                new_extra.insert("proxy".into(), serde_json::json!(url));
-            }
-            if imp.provider == "codex"
-                && !new_extra
-                    .get("proxy")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|value| !value.trim().is_empty())
+            } else if imp.is_google_plan_embed
+                && new_extra
+                    .get("google_plan_proxy")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
             {
-                skipped += 1;
-                items.push(serde_json::json!({
-                    "account_id": target_id, "action": "skipped",
-                    "reason": "Codex 账号必须配置代理(批量代理 > 记录代理 > 自动分配)"
-                }));
-                continue;
-            }
-            let extra_json = match serde_json::to_string(&new_extra) {
-                Ok(s) => s,
-                Err(e) => return internal_error(e),
-            };
-            match st.store.create_account(
-                &target_id,
-                group,
-                imp.provider,
-                imp.max_concurrency,
-                &extra_json,
-            ) {
-                Ok(true) => {
-                    created += 1;
-                    // 同一份文件里同一个真号出现两次(导出工具偶发)时,第二条要能认出来。
-                    if let Some(uid) = nonempty_str(&imp.extra, "user_id") {
-                        uid_index.insert(uid.to_string(), target_id.clone());
+                // 纯 3P 导入已自带 google_plan_proxy：跳过 egress_picker / 代理池，避免向 extra.proxy 写入无用的池代理。
+            } else if let Some(pool_sel) = &pool_selection {
+                let lease_provider = if imp.is_google_plan_embed {
+                    "google-plan"
+                } else {
+                    imp.provider
+                };
+                match acquire_from_pool_selection_err(
+                    &st,
+                    pool_sel,
+                    lease_provider,
+                    Some(&target_id),
+                )
+                .await
+                {
+                    Ok(acq) => {
+                        acq.apply_to_extra(&mut new_extra, imp.is_google_plan_embed, false);
+                        if imp.provider == "codex" {
+                            if let Some(tz) = acq
+                                .geo
+                                .iana_timezone
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| gw_core::envnorm::valid_timezone(t))
+                            {
+                                new_extra.insert("codex_timezone".into(), serde_json::json!(tz));
+                                codex_tz_from_egress = true;
+                            }
+                        }
+                        row_acquired_lease = Some(acq);
                     }
-                    items.push(serde_json::json!({
-                        "account_id": target_id, "action": "created", "has_machine_id": has_mid,
-                        "twin_of": twin_of, "derived_from": derived_from
-                    }));
+                    Err(err) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped", "reason": err.message()
+                        }));
+                        continue;
+                    }
                 }
-                Ok(false) => {
+            } else {
+                match egress_picker.next_for_provider(imp.provider) {
+                    Ok(Some(url)) => {
+                        new_extra.insert("proxy".into(), serde_json::json!(url));
+                    }
+                    Ok(None) => {}
+                    Err(msg) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped", "reason": msg
+                        }));
+                        continue;
+                    }
+                }
+            }
+            let mut committed = false;
+            let fatal_resp: Option<axum::response::Response> = 'commit: {
+                let mut codex_host_key: Option<String> = None;
+                if imp.provider == "codex" {
+                    let Some(raw_proxy) = new_extra
+                        .get("proxy")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    else {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": "Codex 账号必须配置代理(批量代理 > 记录代理 > 自动分配)"
+                        }));
+                        break 'commit None;
+                    };
+                    let valid_proxy = match validate_codex_proxy_url(raw_proxy) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            skipped += 1;
+                            items.push(serde_json::json!({
+                                "account_id": target_id, "action": "skipped", "reason": msg
+                            }));
+                            break 'commit None;
+                        }
+                    };
+                    new_extra.insert("proxy".into(), serde_json::json!(valid_proxy));
+                    if !codex_tz_from_egress {
+                        align_codex_import_timezone(&mut new_extra, &imp.extra, &valid_proxy, &target_id);
+                    }
+                    let Some(key) = proxy_host_port_key(&valid_proxy) else {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": "Codex 账号代理缺少合法的 host:port"
+                        }));
+                        break 'commit None;
+                    };
+                    if let Some(owner) = codex_occupied_hosts.get(&key) {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": format!(
+                                "出口代理 {key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止共享同一出口"
+                            )
+                        }));
+                        break 'commit None;
+                    }
+                    codex_host_key = Some(key);
+                }
+                // H1 fail-closed(同 OAuth,审查 S8):新建 3P 号解析不出任何出口代理 → 须显式 allow_direct,
+                // 否则跳过,绝不静默走 worker 默认出口。
+                if imp.is_google_plan_embed
+                    && body.allow_direct != Some(true)
+                    && effective_google_plan_proxy(&serde_json::Value::Object(new_extra.clone()))
+                        .is_none()
+                {
                     skipped += 1;
                     items.push(serde_json::json!({
-                        "account_id": target_id, "action": "skipped", "reason": "并发已存在"
+                        "account_id": target_id, "action": "skipped",
+                        "reason": GP_IMPORT_DIRECT_REJECT_REASON
                     }));
+                    break 'commit None;
                 }
-                Err(e) => return internal_error(e),
+                if imp.provider == "agy" {
+                    let agy_disabled = extra_agy_channel_disabled(&serde_json::Value::Object(
+                        new_extra.clone(),
+                    ));
+                    let host_p = new_extra.get("proxy").and_then(|v| v.as_str());
+                    let gp_p = new_extra.get("google_plan_proxy").and_then(|v| v.as_str());
+                    if let Err(reason) = gw_core::account::validate_google_plan_proxy_alignment(
+                        agy_disabled,
+                        host_p,
+                        gp_p,
+                    ) {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": reason
+                        }));
+                        break 'commit None;
+                    }
+                }
+                if let Err(reason) = validate_kiro_cli39_extra(&target_id, imp.provider, &new_extra) {
+                    skipped += 1;
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "skipped", "reason": reason
+                    }));
+                    break 'commit None;
+                }
+                let extra_json = match serde_json::to_string(&new_extra) {
+                    Ok(s) => s,
+                    Err(e) => break 'commit Some(internal_error(e)),
+                };
+                match st.store.create_account_atomic(
+                    &target_id,
+                    group,
+                    imp.provider,
+                    imp.max_concurrency,
+                    false,
+                    &extra_json,
+                ) {
+                    Ok(CreateAccountOutcome::Created) => {
+                        committed = true;
+                        created += 1;
+                        existing_extras.insert(target_id.clone(), new_extra.clone());
+                        if let Some(key) = codex_host_key {
+                            codex_occupied_hosts.insert(key, target_id.clone());
+                        }
+                        // 同一份文件里同一个真号出现两次(导出工具偶发)时,第二条要能认出来。
+                        if let Some(uid) = nonempty_str(&imp.extra, "user_id") {
+                            uid_index.insert(uid.to_string(), target_id.clone());
+                        }
+                        if imp.provider == "codex" {
+                            if let (Some(cid), Some(email)) = (
+                                nonempty_str(&imp.extra, "chatgpt_account_id"),
+                                nonempty_str(&imp.extra, "email"),
+                            ) {
+                                codex_workspace_user_index.insert(
+                                    (cid.to_string(), email.to_ascii_lowercase()),
+                                    target_id.clone(),
+                                );
+                            }
+                            if let Some(rt) = nonempty_str(&imp.extra, "refresh_token") {
+                                codex_rt_index.insert(rt.to_string(), target_id.clone());
+                            }
+                        }
+                        if imp.is_google_plan_embed {
+                            if let Some(sub) = nonempty_str(&imp.extra, "google_plan_sub") {
+                                push_unique(
+                                    agy_sub_index.entry(sub.to_string()).or_default(),
+                                    target_id.clone(),
+                                );
+                            }
+                            if let Some(em) = nonempty_str(&imp.extra, "google_plan_email") {
+                                push_unique(
+                                    agy_email_index.entry(em.to_ascii_lowercase()).or_default(),
+                                    target_id.clone(),
+                                );
+                            }
+                        }
+                        let mut item = serde_json::json!({
+                            "account_id": target_id, "action": "created", "has_machine_id": has_mid,
+                            "twin_of": twin_of, "derived_from": derived_from
+                        });
+                        if imp.is_google_plan_embed {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("import_lane".into(), serde_json::json!("google-plan"));
+                            }
+                        }
+                        items.push(item);
+                    }
+                    Ok(CreateAccountOutcome::AlreadyExists) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped", "reason": "并发已存在"
+                        }));
+                    }
+                    Ok(CreateAccountOutcome::CodexProxyConflict { owner, proxy_key }) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": format!(
+                                "出口代理 {proxy_key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止共享同一出口"
+                            )
+                        }));
+                    }
+                    Ok(CreateAccountOutcome::DuplicateRefreshToken { owner }) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped",
+                            "reason": format!(
+                                "该 Codex refresh_token 已被启用中的账号 `{owner}` 持有，禁止重复上号"
+                            )
+                        }));
+                    }
+                    Err(e) => break 'commit Some(internal_error(e)),
+                }
+                None
+            };
+            if !committed {
+                release_acquired_opt(&st, row_acquired_lease.as_ref(), "import_account_rollback")
+                    .await;
+            }
+            if let Some(resp) = fatal_resp {
+                return resp;
             }
             continue;
         };
@@ -1755,6 +4066,188 @@ async fn import_accounts(
         // 已存在账号:智能合并。
         let existing_extra: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&row.extra).unwrap_or_default();
+
+        // Google Ultra 3P 凭据导入合并到已有 AGY 账号：在 SQLite IMMEDIATE 事务内原子校验
+        // provider/group/rev/sub/email，更新 `google_plan_*` 凭据（支持首次绑定与 7 天续签），
+        // 绝不碰 AGY 自身的 refresh_token/access_token/agy_disabled/proxy，且尊重运维手动关掉的 google_plan_enabled。
+        if imp.is_google_plan_embed {
+            let expected_rev = existing_extra
+                .get(gw_core::account::GOOGLE_PLAN_REV_KEY)
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+            // M3: 在 SQLite IMMEDIATE 事务内同时校验 expected_proxy 与 expected_created_at（防 ABA 与代理漂移）。
+            let expected_proxy = effective_google_plan_proxy(&serde_json::Value::Object(
+                existing_extra.clone(),
+            ));
+            let overwrite_gp_proxy = body.overwrite_google_plan_proxy == Some(true);
+            let old_gp_proxy = nonempty_str(&existing_extra, "google_plan_proxy");
+            let gp_proxy_writable = old_gp_proxy.is_none() || overwrite_gp_proxy;
+            // H1 fail-closed(同 OAuth,审查 S8):合并后 3P 仍无任何出口代理且不会向代理池签发 → 须显式 allow_direct。
+            if pool_selection.is_none() {
+                let proxy_candidate = batch_proxy
+                    .as_deref()
+                    .or(explicit_egress_proxy.as_deref())
+                    .or_else(|| nonempty_str(&imp.extra, "google_plan_proxy"));
+                if expected_proxy.is_none()
+                    && proxy_candidate.is_none()
+                    && body.allow_direct != Some(true)
+                {
+                    skipped += 1;
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "skipped",
+                        "reason": GP_IMPORT_DIRECT_REJECT_REASON
+                    }));
+                    continue;
+                }
+            }
+            let old_gp_lease_id = nonempty_str(
+                &existing_extra,
+                super::egress_pool::EXTRA_GP_EGRESS_LEASE_ID,
+            )
+            .map(str::to_string);
+            let mut gp_merge_lease: Option<super::egress_pool::AcquiredLease> = None;
+            let mut gp_incoming = imp.extra.clone();
+            if batch_proxy.is_none() && explicit_egress_proxy.is_none() && gp_proxy_writable {
+                if let Some(pool_sel) = &pool_selection {
+                    match acquire_from_pool_selection_err(
+                        &st,
+                        pool_sel,
+                        "google-plan",
+                        Some(&target_id),
+                    )
+                    .await
+                    {
+                        Ok(acq) => {
+                            acq.apply_to_extra(&mut gp_incoming, true, false);
+                            gp_merge_lease = Some(acq);
+                        }
+                        Err(err) => {
+                            skipped += 1;
+                            items.push(serde_json::json!({
+                                "account_id": target_id, "action": "skipped",
+                                "reason": err.message()
+                            }));
+                            continue;
+                        }
+                    }
+                }
+            }
+            let gp_override_proxy = gp_merge_lease
+                .as_ref()
+                .map(|a| a.proxy_url.as_str())
+                .or(batch_proxy.as_deref())
+                .or(explicit_egress_proxy.as_deref());
+            let proxy_candidate = gp_override_proxy
+                .or_else(|| nonempty_str(&gp_incoming, "google_plan_proxy"));
+            if expected_proxy.is_none()
+                && proxy_candidate.is_none()
+                && body.allow_direct != Some(true)
+            {
+                release_acquired_opt(
+                    &st,
+                    gp_merge_lease.as_ref(),
+                    "import_gp_merge_direct_blocked",
+                )
+                .await;
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": GP_IMPORT_DIRECT_REJECT_REASON
+                }));
+                continue;
+            }
+            match st.store.merge_google_plan_import_if_rev_checked(
+                &target_id,
+                group,
+                expected_proxy.as_deref(),
+                Some(row.created_at),
+                expected_rev.as_deref(),
+                &gp_incoming,
+                gp_override_proxy,
+                imp.auth_issued_at_explicit,
+                overwrite_gp_proxy,
+            ) {
+                Ok(gw_store::GooglePlanImportMergeOutcome::Merged { credentials_rotated }) => {
+                    merged += 1;
+                    if credentials_rotated {
+                        reset_google_plan_ids.push(target_id.clone());
+                    }
+                    let effective_written_gp_proxy = gp_override_proxy
+                        .or_else(|| nonempty_str(&gp_incoming, "google_plan_proxy"));
+                    if gp_proxy_writable {
+                        if let Some(old_lid) = old_gp_lease_id.as_deref() {
+                            let replaced = gp_merge_lease
+                                .as_ref()
+                                .is_some_and(|a| a.lease_id != old_lid)
+                                || (gp_merge_lease.is_none()
+                                    && effective_written_gp_proxy
+                                        .is_some_and(|p| old_gp_proxy != Some(p)));
+                            if replaced {
+                                deferred_release_leases.push((
+                                    old_lid.to_string(),
+                                    "import_gp_merge_proxy_changed",
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(sub) = nonempty_str(&imp.extra, "google_plan_sub") {
+                        push_unique(
+                            agy_sub_index.entry(sub.to_string()).or_default(),
+                            target_id.clone(),
+                        );
+                    }
+                    if let Some(em) = nonempty_str(&imp.extra, "google_plan_email") {
+                        push_unique(
+                            agy_email_index.entry(em.to_ascii_lowercase()).or_default(),
+                            target_id.clone(),
+                        );
+                    }
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "merged",
+                        "machine_id_conflict": false,
+                        "import_lane": "google-plan"
+                    }));
+                }
+                Ok(gw_store::GooglePlanImportMergeOutcome::Duplicate) => {
+                    release_acquired_opt(&st, gp_merge_lease.as_ref(), "import_gp_merge_duplicate")
+                        .await;
+                    duplicate += 1;
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "duplicate",
+                        "machine_id_conflict": false
+                    }));
+                }
+                Ok(gw_store::GooglePlanImportMergeOutcome::NotFound) => {
+                    release_acquired_opt(&st, gp_merge_lease.as_ref(), "import_gp_merge_not_found")
+                        .await;
+                    skipped += 1;
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "skipped",
+                        "reason": "目标账号在导入期间已被删除"
+                    }));
+                }
+                Ok(gw_store::GooglePlanImportMergeOutcome::Conflict(reason)) => {
+                    release_acquired_opt(&st, gp_merge_lease.as_ref(), "import_gp_merge_conflict")
+                        .await;
+                    skipped += 1;
+                    items.push(serde_json::json!({
+                        "account_id": target_id, "action": "skipped",
+                        "reason": reason
+                    }));
+                }
+                Err(e) => {
+                    release_acquired_opt(&st, gp_merge_lease.as_ref(), "import_gp_merge_error")
+                        .await;
+                    return internal_error(e);
+                }
+            }
+            continue;
+        }
 
         // 碰撞防护(审查 H1)已前移:上面的 `distinct_identity` 确证是两个不同真号时,
         // 已经派生新 ID 走创建路径了(老写法是整条跳过,等于把号丢掉)。能走到这里的
@@ -1802,8 +4295,46 @@ async fn import_accounts(
             }
         }
         // 批量代理:操作员显式意图,合并时直接设(可覆盖旧 proxy;让"仅设代理"也算有效合并)。
+        let mut codex_merge_proxy_key: Option<String> = None;
         if let Some(bp) = &batch_proxy {
-            delta.insert("proxy".into(), serde_json::json!(bp));
+            if imp.provider == "codex" || row.provider == "codex" {
+                let valid_bp = match validate_codex_proxy_url(bp) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped", "reason": msg
+                        }));
+                        continue;
+                    }
+                };
+                if !row.disabled {
+                    if let Some(key) = proxy_host_port_key(&valid_bp) {
+                        if let Some(owner) = codex_occupied_hosts
+                            .get(&key)
+                            .filter(|o| o.as_str() != target_id.as_str())
+                        {
+                            skipped += 1;
+                            items.push(serde_json::json!({
+                                "account_id": target_id, "action": "skipped",
+                                "reason": format!(
+                                    "出口代理 {key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止共享同一出口"
+                                )
+                            }));
+                            continue;
+                        }
+                        codex_merge_proxy_key = Some(key);
+                    }
+                }
+                delta.insert("proxy".into(), serde_json::json!(valid_bp));
+            } else {
+                delta.insert("proxy".into(), serde_json::json!(bp));
+            }
+        }
+        // 回归(R4 P2 #11): 已有 Codex 账号缺失 `codex_timezone`（或为空）时重新导入 `auth.json`，
+        // 不能把 `import.rs` 先行生成的美国默认时区直接落到 JP/SG/EU 代理账号上；按最终合并代理对齐时区。
+        if imp.provider == "codex" || row.provider == "codex" {
+            align_codex_merge_timezone(&mut delta, &existing_extra, &imp.extra, &target_id);
         }
         if delta.is_empty() {
             duplicate += 1;
@@ -1813,26 +4344,143 @@ async fn import_accounts(
             }));
             continue;
         }
+        let mut effective_kiro_extra = existing_extra.clone();
+        for (key, value) in &delta {
+            effective_kiro_extra.insert(key.clone(), value.clone());
+        }
+        // 导入只在本次 delta **真的改了 kiro_endpoint** 时才校验 ksk_ 的 legacy 端点;
+        // 存量 legacy 字段不得挡住与端点无关的导入更新。
+        let kiro_endpoint_changed = effective_kiro_extra.get(gw_kiro::ENDPOINT_KEY)
+            != existing_extra.get(gw_kiro::ENDPOINT_KEY);
+        if kiro_endpoint_changed {
+            if let Err(reason) =
+                validate_kiro_cli39_extra(&target_id, &row.provider, &effective_kiro_extra)
+            {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": format!("{reason};若该号存有 legacy 端点,请在**同一请求**里把它置空,例如 {{\"kiro_endpoint\": \"\"}}")
+                }));
+                continue;
+            }
+        }
         let delta_json = match serde_json::to_string(&delta) {
             Ok(s) => s,
             Err(e) => return internal_error(e),
         };
-        match st.store.merge_account_extra(&target_id, &delta_json) {
-            Ok(_) => {
+        // 统一走 `update_account_admin_atomic(..., Merge)`：在 SQLite IMMEDIATE 事务内原子校验
+        // 子机互斥、Codex 代理唯一性、AGY 双轨出口对齐(P2-H9)，并在 batch_proxy 覆盖代理池租约时清理旧租约元数据且登记 outbox。
+        let patch = AccountPatch {
+            group_name: None,
+            max_concurrency: None,
+            disabled: None,
+            extra: Some(delta_json),
+        };
+        let opts = EgressAdminUpdateOptions {
+            enqueue_outbox: true,
+            ..Default::default()
+        };
+        match st.store.update_account_admin_atomic(
+            &target_id,
+            &patch,
+            Some(AccountExtraEdit::Merge),
+            false,
+            &opts,
+        ) {
+            Ok((UpdateAccountOutcome::Ok, lease_diff)) => {
                 merged += 1;
+                if let Some(key) = codex_merge_proxy_key {
+                    codex_occupied_hosts.retain(|_, owner| owner != &target_id);
+                    codex_occupied_hosts.insert(key, target_id.clone());
+                }
+                if let Some(lid) = lease_diff.released_primary_lease_id {
+                    deferred_release_leases.push((lid, "import_merge_primary_proxy_changed"));
+                }
+                if let Some(lid) = lease_diff.released_gp_lease_id {
+                    deferred_release_leases.push((lid, "import_merge_gp_proxy_changed"));
+                }
                 items.push(serde_json::json!({
                     "account_id": target_id, "action": "merged",
                     "machine_id_conflict": machine_id_conflict
+                }));
+            }
+            Ok((UpdateAccountOutcome::ProxyAlignmentConflict(reason), _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": reason
+                }));
+            }
+            Ok((UpdateAccountOutcome::NotFound, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": "目标账号在导入期间已被删除"
+                }));
+            }
+            Ok((UpdateAccountOutcome::NodeLocked, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": "子机号不可修改代理或归属子机"
+                }));
+            }
+            Ok((UpdateAccountOutcome::CredentialDrop { field }, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": format!("拒绝丢弃凭据字段 {field}")
+                }));
+            }
+            Ok((UpdateAccountOutcome::CrossOwner { .. }, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": "分组归属冲突"
+                }));
+            }
+            Ok((UpdateAccountOutcome::CodexProxyConflict { owner, proxy_key }, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": format!("出口代理 {proxy_key} 已被启用中的 Codex 账号 `{owner}` 占用")
+                }));
+            }
+            Ok((UpdateAccountOutcome::DuplicateRefreshToken { owner }, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": format!("refresh_token 已被账号 `{owner}` 持有")
+                }));
+            }
+            Ok((UpdateAccountOutcome::InvalidCodexProxy { reason }, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": reason
+                }));
+            }
+            Ok((UpdateAccountOutcome::LeaseConflict, _)) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped",
+                    "reason": "账号在导入期间发生并发代理变更，请重试"
                 }));
             }
             Err(e) => return internal_error(e),
         }
     }
 
-    // 导入落库后 best-effort 捅所有 worker 立即同步账号集——消除"导入后 30s 内
-    // 按号操作(验活/刷新)报『没有 worker 持有该账号』"的窗口。
+    // 导入落库后先 best-effort 捅所有 worker 立即同步账号集，再释放被替换的旧租约（H5），
+    // 消除"导入后 30s 内按号操作报『没有 worker 持有该账号』"及旧出口未切出即被回收的窗口。
     if created + merged > 0 {
         poke_workers_sync(&st).await;
+        for id in &reset_google_plan_ids {
+            poke_workers_reset_google_plan(&st, id).await;
+        }
+    }
+    for (lid, ctx) in deferred_release_leases {
+        release_lease_id_opt(&st, Some(&lid), ctx).await;
     }
 
     Json(serde_json::json!({
@@ -1844,81 +4492,413 @@ async fn import_accounts(
 
 #[derive(Debug, Deserialize)]
 pub struct RebalanceEgressBody {
-    /// true(默认):只给当前**无**出口代理的账号分配池 URL(不打扰已固定专属代理/已在池内的号);
-    /// false:全量重铺所有账号到池(忽略当前 proxy)。
+    /// true(默认):只给当前**无**出口代理的账号分配池 URL(不打扰已固定专属代理/google_plan_proxy/已在池内的号);
+    /// false:重铺非 3P 账号到池（3P/独立 google-plan 账号默认受保护不切换出口 IP，除非显式传 `include_google_plan: true`），
+    /// 必须同时显式确认 `confirm_reassign_all: true`。
     #[serde(default = "default_only_unassigned")]
     only_unassigned: bool,
+    /// M3: `only_unassigned=false` 时是否显式允许重铺已绑定 3P / 独立 `google-plan` 账号的出口 IP（默认 false 保护不切换）。
+    #[serde(default)]
+    include_google_plan: bool,
+    /// `only_unassigned=false` 时必须为 true,防止重试或误调用再次更换所有号的出口 IP。
+    #[serde(default)]
+    confirm_reassign_all: bool,
 }
 fn default_only_unassigned() -> bool {
     true
 }
 
-/// `POST /accounts/rebalance-egress` —— 把账号按「最少使用」均衡铺到出口池(`egress_pool`)。
+/// Codex 导入时若原始载荷未自带代理（如 `auth.json`），或操作员经 `batch_proxy` 改派了不同出口，
+/// 在最终代理落定后按出口代理区域线索重算 `codex_timezone`，避免 `import.rs` 先行冻结美国默认时区
+/// 导致与后续分配的 JP/SG/EU 代理地域失配。
+#[cfg(feature = "codex")]
+fn align_codex_import_timezone(
+    new_extra: &mut serde_json::Map<String, serde_json::Value>,
+    original_extra: &serde_json::Map<String, serde_json::Value>,
+    valid_proxy: &str,
+    target_id: &str,
+) {
+    let proxy_changed_or_assigned =
+        nonempty_str(original_extra, "proxy").is_none_or(|orig| orig != valid_proxy);
+    if proxy_changed_or_assigned {
+        let tz = gw_codex::identity::timezone_for_proxy_hint(Some(valid_proxy), target_id);
+        new_extra.insert("codex_timezone".into(), serde_json::json!(tz));
+    }
+}
+
+#[cfg(not(feature = "codex"))]
+fn align_codex_import_timezone(
+    _new_extra: &mut serde_json::Map<String, serde_json::Value>,
+    _original_extra: &serde_json::Map<String, serde_json::Value>,
+    _valid_proxy: &str,
+    _target_id: &str,
+) {
+}
+
+/// 已有 Codex 账号合并导入时的时区对齐：
+/// 若库中原账号缺失 `codex_timezone`（或为空），按最终生效代理（`delta.proxy` 优先，其次 `existing_extra.proxy`）
+/// 重算 `delta["codex_timezone"]`，防止 `auth.json` 导入路径先行冻结的美国默认时区错配非美代理。
+/// 库中原账号已有非空 `codex_timezone` 时不覆盖。
+#[cfg(feature = "codex")]
+fn align_codex_merge_timezone(
+    delta: &mut serde_json::Map<String, serde_json::Value>,
+    existing_extra: &serde_json::Map<String, serde_json::Value>,
+    original_extra: &serde_json::Map<String, serde_json::Value>,
+    target_id: &str,
+) {
+    if nonempty_str(existing_extra, "codex_timezone").is_some() {
+        return;
+    }
+    let final_proxy = nonempty_str(delta, "proxy")
+        .or_else(|| nonempty_str(existing_extra, "proxy"))
+        .map(str::to_owned);
+    if let Some(proxy) = final_proxy {
+        align_codex_import_timezone(delta, original_extra, &proxy, target_id);
+    }
+}
+
+#[cfg(not(feature = "codex"))]
+fn align_codex_merge_timezone(
+    _delta: &mut serde_json::Map<String, serde_json::Value>,
+    _existing_extra: &serde_json::Map<String, serde_json::Value>,
+    _original_extra: &serde_json::Map<String, serde_json::Value>,
+    _target_id: &str,
+) {
+}
+
+/// Codex 上游身份冲突判定：除 `distinct_identity`（`user_id` 或忽略大小写的 `email` 不一致）外，
+/// 若两边均带 `chatgpt_account_id` 且不一致，也判定为不同上游账号。
+fn codex_upstream_identity_mismatch(
+    incoming: &serde_json::Map<String, serde_json::Value>,
+    existing: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if distinct_identity(incoming, existing) {
+        return true;
+    }
+    match (
+        nonempty_str(incoming, "chatgpt_account_id"),
+        nonempty_str(existing, "chatgpt_account_id"),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// Codex 导入目标 `account_id` 解析：
+/// 1. 精确 `stable_account_id`（`imp_id`）已存在且其上游身份与本次导入一致 → 直接命中；
+///    若上游身份不一致（如 `alex+qa@example.com` 与 `alex-qa@example.com` 清洗后 slug 碰撞），
+///    绝不盲目接受精确 ID，必须继续查询 `(chatgpt_account_id, email_lower)` 索引；
+/// 2. 按 `(chatgpt_account_id, email_lower)` 命中已有记录（含已派生 `-2` 后缀的成员或旧单导行）；
+/// 3. 按活跃 `refresh_token` 命中（防止同一旋转 RT 落成两条记录）；
+/// 4. 均未命中 → 返回 `imp_id`（若与既有不同用户撞名，后续由派生逻辑分配 `-2`）。
+fn resolve_codex_import_target_id(
+    imp_id: &str,
+    imp_extra: &serde_json::Map<String, serde_json::Value>,
+    existing_extras: &std::collections::HashMap<
+        String,
+        serde_json::Map<String, serde_json::Value>,
+    >,
+    workspace_user_index: &std::collections::HashMap<(String, String), String>,
+    rt_index: &std::collections::HashMap<String, String>,
+) -> String {
+    if let Some(existing_extra) = existing_extras.get(imp_id) {
+        if !codex_upstream_identity_mismatch(imp_extra, existing_extra) {
+            return imp_id.to_string();
+        }
+    }
+    if let (Some(cid), Some(email)) = (
+        nonempty_str(imp_extra, "chatgpt_account_id"),
+        nonempty_str(imp_extra, "email"),
+    ) {
+        if let Some(known) = workspace_user_index.get(&(cid.to_string(), email.to_ascii_lowercase()))
+        {
+            return known.clone();
+        }
+    }
+    if let Some(rt) = nonempty_str(imp_extra, "refresh_token") {
+        if let Some(known) = rt_index.get(rt) {
+            return known.clone();
+        }
+    }
+    imp_id.to_string()
+}
+
+fn row_is_google_plan_bound(row: &AccountRow) -> bool {
+    if row.provider == "google-plan" {
+        return true;
+    }
+    if row.provider == "agy" {
+        if let Ok(extra) = serde_json::from_str::<serde_json::Value>(&row.extra) {
+            return extra_has_google_plan_binding(&extra)
+                || account_google_plan_proxy(&row.extra).is_some();
+        }
+    }
+    false
+}
+
+struct RebalancePlan {
+    updates: Vec<(String, String)>,
+    skipped_codex_collision: u32,
+    skipped_google_plan: u32,
+    counts: Vec<(String, usize)>,
+}
+
+/// 先完整计算并校验最终出口分配计划（不写库）：
+/// - 对已占池内合法出口的启用中 Codex 账号优先原地锚定，防止缩池全量重铺时 A 抢占 B 的旧出口、
+///   B 被跳过留原出口而造成双号撞车；若池内对应出口 URL 的用户名/密码/scheme 发生轮换，
+///   在保持原 `host:port` 归属不变的同时产出 URL 更新；
+/// - M3 保护：`only_unassigned=true` 时视 `google_plan_proxy` 为已分配代理；
+///   `only_unassigned=false` 时除非 `include_google_plan=true`，否则跳过已绑定 3P / 独立 `google-plan` 账号；
+/// - 对全量启用中 Codex 账号做最终 `host:port` 唯一性二次断言，存在任何冲突即整单拒绝。
+#[cfg(test)]
+fn plan_rebalance_egress(
+    rows: &[gw_core::store::AccountRow],
+    pool: &[String],
+    only_unassigned: bool,
+) -> Result<RebalancePlan, String> {
+    let mut assigner =
+        EgressAssigner::from_pool_with_seed(pool.to_vec(), 7).expect("测试池不能为空");
+    plan_rebalance_egress_with_options(rows, pool, &mut assigner, only_unassigned, false)
+}
+
+fn plan_rebalance_egress_with_options(
+    rows: &[gw_core::store::AccountRow],
+    pool: &[String],
+    assigner: &mut EgressAssigner,
+    only_unassigned: bool,
+    include_google_plan: bool,
+) -> Result<RebalancePlan, String> {
+    let mut pool_codex_keys: std::collections::HashMap<String, &String> =
+        std::collections::HashMap::new();
+    for u in pool {
+        if validate_codex_proxy_url(u).is_ok() {
+            if let Some(k) = proxy_host_port_key(u) {
+                pool_codex_keys.entry(k).or_insert(u);
+            }
+        }
+    }
+
+    // 记录所有**未移动**或**已锚定**启用中 Codex 账号的最终归属 `host:port -> account_id`。
+    let mut final_codex_owners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut anchored_codex: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut updates: Vec<(String, String)> = Vec::new();
+    let mut planned_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for row in rows {
+        if row.disabled || row.provider != "codex" {
+            continue;
+        }
+        let cur_proxy = account_proxy(&row.extra);
+        let cur_key = cur_proxy.as_deref().and_then(proxy_host_port_key);
+        if row_node(&row.extra).is_some() || row_has_managed_egress_lease(&row.extra) {
+            if let Some(k) = cur_key {
+                final_codex_owners
+                    .entry(k)
+                    .or_insert_with(|| row.account_id.clone());
+            }
+            continue;
+        }
+        if only_unassigned {
+            if let Some(k) = cur_key {
+                final_codex_owners
+                    .entry(k)
+                    .or_insert_with(|| row.account_id.clone());
+            }
+        } else if let Some(k) = cur_key {
+            // 全量重铺时：若该启用中 Codex 账号已在池内合法 HTTP(S) 出口上且未被抢占，
+            // 原地锚定保留（既避免无谓换 IP，也杜绝缩池时被其他账号抢走出口造成撞车）；
+            // 若该出口在池中的完整 URL 已轮换（如凭据或 scheme 变更），同步刷新 URL。
+            if let Some(&pool_url) = pool_codex_keys.get(&k) {
+                if !final_codex_owners.contains_key(&k) {
+                    final_codex_owners.insert(k, row.account_id.clone());
+                    anchored_codex.insert(row.account_id.clone());
+                    if cur_proxy.as_deref() != Some(pool_url.as_str()) {
+                        planned_map.insert(row.account_id.clone(), pool_url.clone());
+                        updates.push((row.account_id.clone(), pool_url.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut skipped_google_plan = 0u32;
+    let mut to_assign: Vec<(&gw_core::store::AccountRow, bool, bool)> = Vec::new();
+    for row in rows {
+        if row_node(&row.extra).is_some() || row_has_managed_egress_lease(&row.extra) {
+            continue;
+        }
+        let is_codex = row.provider == "codex";
+        if only_unassigned {
+            // M3: 已配 proxy 或 google_plan_proxy 均视为已分配，不覆盖。
+            if account_any_proxy(&row.extra).is_none() {
+                to_assign.push((row, is_codex, !row.disabled));
+            }
+        } else if row_is_google_plan_bound(row) && !include_google_plan {
+            // M3: 全量重铺默认不静默切换 3P 账号（含继承宿主代理的 AGY 3P 号）出口 IP。
+            skipped_google_plan += 1;
+        } else if !anchored_codex.contains(&row.account_id) {
+            to_assign.push((row, is_codex, !row.disabled));
+        }
+    }
+
+    let mut skipped_codex_collision = 0u32;
+
+    for (row, is_codex, is_enabled) in to_assign {
+        let aid = &row.account_id;
+        // 12-18 起随机分配:普通号走池内逐轮洗牌;启用中 Codex 在未被占用的 HTTP(S) 出口里随机挑。
+        let picked = if is_codex && is_enabled {
+            assigner.next_matching(|u| {
+                validate_codex_proxy_url(u).is_ok()
+                    && proxy_host_port_key(u).is_some_and(|k| !final_codex_owners.contains_key(&k))
+            })
+        } else {
+            assigner.next()
+        };
+        let Some(url) = picked else {
+            if is_codex && is_enabled {
+                skipped_codex_collision += 1;
+                // 被跳过的启用中 Codex 账号保留其原有出口归属，后续任何账号不得碰撞。
+                if let Some(k) = account_proxy(&row.extra).and_then(|p| proxy_host_port_key(&p)) {
+                    final_codex_owners
+                        .entry(k)
+                        .or_insert_with(|| aid.clone());
+                }
+                tracing::warn!(
+                    account = %aid,
+                    "rebalance_egress: 无剩余未占用的 Codex HTTP(S) 出口，跳过该号防撞车"
+                );
+                continue;
+            }
+            break;
+        };
+        if is_codex && is_enabled {
+            if let Some(key) = proxy_host_port_key(&url) {
+                final_codex_owners.insert(key, aid.clone());
+            }
+        }
+        planned_map.insert(aid.clone(), url.clone());
+        updates.push((aid.clone(), url));
+    }
+
+    // 最终全量不变量校验：模拟提交后的全部启用中 Codex 账号，确认零 host:port 撞车。
+    let mut verified_owners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for row in rows {
+        if row.disabled || row.provider != "codex" {
+            continue;
+        }
+        let eff_proxy = planned_map
+            .get(&row.account_id)
+            .cloned()
+            .or_else(|| account_proxy(&row.extra));
+        if let Some(key) = eff_proxy.and_then(|p| proxy_host_port_key(&p)) {
+            if let Some(prev) = verified_owners.insert(key.clone(), row.account_id.clone()) {
+                return Err(format!(
+                    "rebalance_egress 计划校验失败：启用中 Codex 账号 `{prev}` 与 `{}` 会碰撞在同一出口 {key}，已中止写入",
+                    row.account_id
+                ));
+            }
+        }
+    }
+
+    // 响应口径:本次分配到各出口的账号数(含锚定 Codex 的凭据轮换更新),不带存量负载基线。
+    let counts = pool
+        .iter()
+        .map(|u| (u.clone(), updates.iter().filter(|(_, url)| url == u).count()))
+        .collect();
+    Ok(RebalancePlan {
+        updates,
+        skipped_codex_collision,
+        skipped_google_plan,
+        counts,
+    })
+}
+
+/// `POST /accounts/rebalance-egress` —— 把账号随机铺到出口池(`egress_pool`,池内逐轮洗牌,不做负载均衡)。
 ///
-/// 配好 egress_pool 后用它把现有账号回填到美国多 IP。只改 `extra.proxy`
-/// (merge_account_extra,绝不碰凭据字段);改完捅 worker 立即同步。
+/// 配好 egress_pool 后用它把现有账号回填到多 IP 出口。`only_unassigned=false` 会更换出口 IP,
+/// 请求体必须同时带 `confirm_reassign_all=true`,否则返回 400 且不写库。M3 保护:
+/// - `only_unassigned=true` 时，拥有 `google_plan_proxy` 的账号视为已分配代理，绝不误判为无代理写入 `extra.proxy`；
+/// - `only_unassigned=false` 时，已绑定 3P（含继承宿主 `proxy` 的双轨号与独立 `google-plan` 号）默认保护不切 IP，
+///   需显式传 `include_google_plan: true` 才参与重铺（重铺时保持 H2 双轨代理对齐）。
+///
+/// 响应 `distribution` 是**本次分配到各出口的账号数**,不是分配后各出口的账号总数。
 async fn rebalance_egress(
     State(st): State<AdminState>,
     Json(body): Json<RebalanceEgressBody>,
 ) -> axum::response::Response {
-    let pool = read_egress_pool(&st.store);
-    if pool.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "未配置 egress_pool(出口池),无法均衡");
+    if !body.only_unassigned && !body.confirm_reassign_all {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "全量重铺会更换所有号的出口 IP,需显式确认:请带 confirm_reassign_all=true",
+        );
     }
+    let pool = read_egress_pool(&st.store);
+    let Some(mut assigner) = EgressAssigner::from_pool(pool.clone()) else {
+        return api_error(StatusCode::BAD_REQUEST, "未配置 egress_pool(出口池),无法分配");
+    };
     let rows = match st.store.list_accounts() {
         Ok(r) => r,
         Err(e) => return internal_error(e),
     };
-    // 计数基线:已固定在池内、**正在干活**的号计入(与 EgressAssigner 同口径,见
-    // [`egress_live_counts`]);全量重铺时从零开始。
-    let mut counts: Vec<(String, usize)> = if body.only_unassigned {
-        egress_live_counts(&st.store, &rows, &pool)
-    } else {
-        pool.iter().map(|u| (u.clone(), 0usize)).collect()
+    let plan = match plan_rebalance_egress_with_options(
+        &rows,
+        &pool,
+        &mut assigner,
+        body.only_unassigned,
+        body.include_google_plan,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::CONFLICT, &msg),
     };
-    let mut to_assign: Vec<String> = Vec::new();
-    for row in &rows {
-        let cur = account_proxy(&row.extra);
-        if body.only_unassigned {
-            // 已在池内的不动(已计入基线);有非池专属代理的尊重不动;无代理的待分配。
-            if cur.is_none() {
-                // 无代理:待分配。
-                to_assign.push(row.account_id.clone());
+    // 普通/Codex 账号仅传递 (account_id, new_proxy_url) 进 store 原子事务（防覆盖并发 RT 轮换且支持
+    // Codex 出口互换）；显式 opt-in 重铺且原本含 google_plan_proxy 的 AGY 账号单独按 H2 双轨对齐口径合并。
+    let row_map: std::collections::HashMap<&str, &AccountRow> =
+        rows.iter().map(|r| (r.account_id.as_str(), r)).collect();
+    let mut standard_updates: Vec<(String, String)> = Vec::new();
+    let mut agy_gp_updates: Vec<(String, String)> = Vec::new();
+    for (aid, url) in &plan.updates {
+        if let Some(row) = row_map.get(aid.as_str()) {
+            if row.provider == "agy" && account_google_plan_proxy(&row.extra).is_some() {
+                let ex: serde_json::Value =
+                    serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+                let has_host_proxy = account_proxy(&row.extra).is_some();
+                let agy_disabled = extra_agy_channel_disabled(&ex);
+                let delta = if agy_disabled && !has_host_proxy {
+                    serde_json::json!({ "google_plan_proxy": url }).to_string()
+                } else {
+                    serde_json::json!({ "proxy": url, "google_plan_proxy": url }).to_string()
+                };
+                agy_gp_updates.push((aid.clone(), delta));
+                continue;
             }
-            // 有非池专属代理:only_unassigned 下尊重不动。
-        } else {
-            // 全量重铺:所有账号都重新分配(忽略当前 proxy)。
-            to_assign.push(row.account_id.clone());
+        }
+        standard_updates.push((aid.clone(), url.clone()));
+    }
+    if let Err(e) = st.store.apply_egress_rebalance_atomic(&standard_updates) {
+        return api_error(StatusCode::CONFLICT, &e.to_string());
+    }
+    for (aid, delta) in &agy_gp_updates {
+        if let Err(e) = st.store.merge_account_extra(aid, delta) {
+            return internal_error(e);
         }
     }
-    let mut assigned = 0u32;
-    for aid in &to_assign {
-        let Some(idx) = counts
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (_, c))| *c)
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        counts[idx].1 += 1;
-        let url = counts[idx].0.clone();
-        let delta = serde_json::json!({ "proxy": url }).to_string();
-        match st.store.merge_account_extra(aid, &delta) {
-            Ok(_) => assigned += 1,
-            Err(e) => return internal_error(e),
-        }
-    }
+    let assigned = plan.updates.len() as u32;
     if assigned > 0 {
         poke_workers_sync(&st).await;
     }
-    // distribution 用 redact_proxy_url 掩码,避免经接口泄漏代理口令。
-    let distribution: Vec<serde_json::Value> = counts
+    // distribution 是本次分配到各出口的账号数;URL 掩码,避免经接口泄漏代理口令。
+    let distribution: Vec<serde_json::Value> = plan
+        .counts
         .iter()
         .map(|(u, c)| serde_json::json!({ "proxy": redact_proxy_url(u), "count": c }))
         .collect();
     Json(serde_json::json!({
         "assigned": assigned,
+        "skipped_codex_collision": plan.skipped_codex_collision,
+        "skipped_google_plan": plan.skipped_google_plan,
         "pool_size": pool.len(),
         "distribution": distribution,
     }))
@@ -1927,33 +4907,472 @@ async fn rebalance_egress(
 
 #[cfg(test)]
 mod egress_tests {
-    use super::EgressAssigner;
+    use super::{proxy_host_port_key, read_egress_pool, EgressAssigner, EgressPicker};
+    use std::collections::{HashMap, HashSet};
 
-    #[test]
-    fn assigner_picks_unique_least() {
-        let mut a = EgressAssigner {
-            counts: vec![("A".into(), 5), ("B".into(), 1), ("C".into(), 3)],
-        };
-        // B 计数最少 → 先补 B。
-        assert_eq!(a.next().as_deref(), Some("B"));
+    fn pool() -> Vec<String> {
+        ["http://a:1", "http://b:2", "http://c:3", "http://d:4"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    fn store_with_pool(pool: &[&str]) -> gw_store::SqliteStore {
+        let store = gw_store::SqliteStore::open_in_memory().unwrap();
+        store
+            .upsert_settings(&serde_json::json!({ "egress_pool": pool }).to_string())
+            .unwrap();
+        store
     }
 
     #[test]
-    fn assigner_balances_toward_equal() {
-        let mut a = EgressAssigner {
-            counts: vec![("A".into(), 2), ("B".into(), 0), ("C".into(), 0)],
-        };
-        // 第一个补到最少的(B/C 之一)。
-        let first = a.next().unwrap();
-        assert!(first == "B" || first == "C", "应先补最少的, got {first}");
-        // 再连续分配若干次,三者计数差 ≤ 1(趋于均衡铺满)。
-        for _ in 0..4 {
-            a.next();
+    fn read_pool_trims_removes_empty_and_dedupes_in_original_order() {
+        let store = store_with_pool(&[
+            "  http://a:1  ",
+            "",
+            "http://b:2",
+            "http://a:1",
+            "   ",
+            " http://b:2 ",
+            "http://c:3",
+        ]);
+        assert_eq!(
+            read_egress_pool(&store),
+            vec!["http://a:1", "http://b:2", "http://c:3"]
+        );
+    }
+
+    #[test]
+    fn assigner_single_pick_is_in_pool_and_seed_is_reproducible() {
+        let pool = pool();
+        let mut assigner = EgressAssigner::from_pool_with_seed(pool.clone(), 42).unwrap();
+        let picked = assigner.next().unwrap();
+        assert!(pool.contains(&picked), "单号必须落在池内: {picked}");
+
+        let mut replay = EgressAssigner::from_pool_with_seed(pool, 42).unwrap();
+        assert_eq!(
+            replay.next().as_deref(),
+            Some(picked.as_str()),
+            "固定种子必须可复现"
+        );
+    }
+
+    #[test]
+    fn assigner_batch_within_one_round_has_unique_urls() {
+        let pool = pool();
+        for n in 1..=pool.len() {
+            let mut assigner = EgressAssigner::from_pool_with_seed(pool.clone(), 7).unwrap();
+            let got: Vec<String> = (0..n).map(|_| assigner.next().unwrap()).collect();
+            let unique: HashSet<&String> = got.iter().collect();
+            assert_eq!(unique.len(), n, "N={n} 时同一轮不得重复: {got:?}");
         }
-        let counts: Vec<usize> = a.counts.iter().map(|(_, c)| *c).collect();
-        let max = *counts.iter().max().unwrap();
-        let min = *counts.iter().min().unwrap();
-        assert!(max - min <= 1, "应趋于均衡, got {counts:?}");
+    }
+
+    #[test]
+    fn assigner_multiple_rounds_differ_by_at_most_one() {
+        let pool = pool()[..3].to_vec();
+        let mut assigner = EgressAssigner::from_pool_with_seed(pool.clone(), 99).unwrap();
+        let got: Vec<String> = (0..10).map(|_| assigner.next().unwrap()).collect();
+        let mut counts = HashMap::new();
+        for url in &got {
+            *counts.entry(url.clone()).or_insert(0usize) += 1;
+        }
+        assert_eq!(counts.len(), pool.len());
+        let max = *counts.values().max().unwrap();
+        let min = *counts.values().min().unwrap();
+        assert!(max - min <= 1, "跨轮分配数差必须不超过 1: {counts:?}");
+        for round in got.chunks(pool.len()) {
+            let unique: HashSet<&String> = round.iter().collect();
+            assert_eq!(unique.len(), round.len(), "每一轮内部不得重复: {round:?}");
+        }
+    }
+
+    #[test]
+    fn auto_empty_pool_is_an_error() {
+        let store = store_with_pool(&[]);
+        let result = EgressPicker::build(&store, Some("auto"));
+        assert!(result.is_err(), "auto 空池必须报错,不能退回直连");
+    }
+
+    #[test]
+    fn numeric_index_out_of_range_is_an_error() {
+        let store = store_with_pool(&["http://a:1", "http://b:2"]);
+        for selection in ["2", "+2", "99", "999999999999999999999999999999999999"] {
+            let result = EgressPicker::build(&store, Some(selection));
+            assert!(result.is_err(), "数字索引越界必须报错: {selection}");
+        }
+        let empty = store_with_pool(&[]);
+        assert!(EgressPicker::build(&empty, Some("0")).is_err());
+    }
+
+    #[test]
+    fn assignment_log_summary_counts_and_masks_passwords() {
+        let mut assigner = EgressAssigner::from_pool_with_seed(
+            vec![
+                "http://user:top-secret@a:1".to_string(),
+                "http://b:2".to_string(),
+            ],
+            42,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assigner.next().unwrap();
+        }
+        assert_eq!(assigner.assigned(), 3);
+        let text = assigner.distribution_text();
+        assert!(!text.contains("top-secret"), "日志摘要不得出现代理口令: {text}");
+        assert!(text.contains("http://user:***@a:1="), "{text}");
+        assert!(text.contains("http://b:2="), "{text}");
+    }
+
+    #[test]
+    fn fixed_index_and_direct_keep_their_behavior() {
+        let store = store_with_pool(&["http://a:1", "http://b:2"]);
+        let mut fixed = EgressPicker::build(&store, Some("1")).unwrap();
+        assert_eq!(fixed.next().as_deref(), Some("http://b:2"));
+        assert_eq!(
+            fixed.next().as_deref(),
+            Some("http://b:2"),
+            "显式索引必须始终固定"
+        );
+        let mut with_plus = EgressPicker::build(&store, Some("+1")).unwrap();
+        assert_eq!(with_plus.next().as_deref(), Some("http://b:2"));
+
+        for selection in [None, Some(""), Some("direct")] {
+            let mut picker = EgressPicker::build(&store, selection).unwrap();
+            assert_eq!(picker.next(), None, "直连选择保持不变: {selection:?}");
+        }
+        for selection in ["invalid", "autoo", "-1"] {
+            assert!(
+                EgressPicker::build(&store, Some(selection)).is_err(),
+                "非法取值必须拒绝,不能静默变直连: {selection:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_host_port_key_normalizes_credentials_and_case() {
+        assert_eq!(
+            proxy_host_port_key("http://u1:p1@Proxy.Example.com:8080/"),
+            Some("proxy.example.com:8080".to_string())
+        );
+        assert_eq!(
+            proxy_host_port_key("http://u2:p2@proxy.example.com:8080"),
+            Some("proxy.example.com:8080".to_string())
+        );
+        assert_eq!(
+            proxy_host_port_key("https://1.2.3.4"),
+            Some("1.2.3.4:443".to_string())
+        );
+    }
+
+    #[test]
+    fn assigner_for_codex_avoids_occupied_and_rejects_exhaustion() {
+        let mut occupied = std::collections::HashSet::new();
+        occupied.insert("1.2.3.4:8080".to_string());
+        let mut a = EgressAssigner::from_pool_with_seed(
+            vec![
+                "http://u1:p1@1.2.3.4:8080".into(),
+                "socks5://5.6.7.8:1080".into(),
+                "http://9.9.9.9:8080".into(),
+            ],
+            3,
+        )
+        .unwrap()
+        .with_codex_occupied(occupied);
+        // 必须跳过已被 Codex 占用的 1.2.3.4:8080 与 socks5,只剩 9.9.9.9:8080 可选。
+        assert_eq!(a.next_for_codex().unwrap(), "http://9.9.9.9:8080");
+        // 所有可用 HTTP(S) 出口都被 Codex 占用后必须报错，不撞车。
+        assert!(a.next_for_codex().is_err());
+    }
+
+    #[test]
+    fn egress_picker_build_fails_closed_on_empty_pool_and_oob_index() {
+        let store = gw_store::SqliteStore::open_in_memory().unwrap();
+        assert!(matches!(EgressPicker::build(&store, None), Ok(EgressPicker::Direct)));
+        assert!(matches!(EgressPicker::build(&store, Some("direct")), Ok(EgressPicker::Direct)));
+        assert!(EgressPicker::build(&store, Some("auto")).is_err());
+        assert!(EgressPicker::build(&store, Some("0")).is_err());
+        store
+            .upsert_settings(r#"{"egress_pool":["http://1.2.3.4:8080"]}"#)
+            .unwrap();
+        assert!(matches!(EgressPicker::build(&store, Some("0")), Ok(EgressPicker::Fixed(_))));
+        assert!(EgressPicker::build(&store, Some("1")).is_err());
+        assert!(EgressPicker::build(&store, Some("bad")).is_err());
+    }
+
+    #[test]
+    fn full_rebalance_reduced_pool_preserves_b_and_never_collides() {
+        let mk_codex = |id: &str, proxy: &str| gw_core::store::AccountRow {
+            account_id: id.to_string(),
+            group_name: "codex".to_string(),
+            provider: "codex".to_string(),
+            max_concurrency: 1,
+            disabled: false,
+            extra: serde_json::json!({ "proxy": proxy }).to_string(),
+            created_at: 1,
+            success_count: 0,
+            failure_count: 0,
+        };
+        // 复现审查 P1 #13：2 个启用中 Codex（A 在 1.1.1.1，B 在 2.2.2.2），
+        // 缩容后的池子仅包含 B 的出口 http://2.2.2.2:8080。
+        let rows = vec![
+            mk_codex("acct-a", "http://1.1.1.1:8080"),
+            mk_codex("acct-b", "http://2.2.2.2:8080"),
+        ];
+        let pool = vec!["http://2.2.2.2:8080".to_string()];
+        let plan = super::plan_rebalance_egress(&rows, &pool, false)
+            .expect("计划应合法且无碰撞");
+        // B 保持原地锚定在 2.2.2.2；A 无可用空位被跳过并保留 1.1.1.1，绝不把 A 挪到 2.2.2.2。
+        assert!(plan.updates.is_empty(), "不应产生冲突挪动: {:?}", plan.updates);
+        assert_eq!(plan.skipped_codex_collision, 1);
+    }
+
+    #[test]
+    fn full_rebalance_updates_rotated_proxy_credentials_for_anchored_codex() {
+        let row = gw_core::store::AccountRow {
+            account_id: "acct-b".to_string(),
+            group_name: "codex".to_string(),
+            provider: "codex".to_string(),
+            max_concurrency: 1,
+            disabled: false,
+            extra: serde_json::json!({ "proxy": "http://olduser:oldpass@2.2.2.2:8080" }).to_string(),
+            created_at: 1,
+            success_count: 0,
+            failure_count: 0,
+        };
+        let pool = vec!["http://newuser:newpass@2.2.2.2:8080".to_string()];
+        let plan = super::plan_rebalance_egress(&[row], &pool, false)
+            .expect("轮换凭据的同出口锚定应产出更新");
+        assert_eq!(
+            plan.updates,
+            vec![("acct-b".to_string(), "http://newuser:newpass@2.2.2.2:8080".to_string())]
+        );
+        assert_eq!(plan.skipped_codex_collision, 0);
+    }
+
+    #[test]
+    fn codex_import_matching_isolates_distinct_users_in_same_workspace() {
+        let alice_stored: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("alice@example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-alice")),
+        ]
+        .into_iter()
+        .collect();
+        let existing_extras: std::collections::HashMap<
+            String,
+            serde_json::Map<String, serde_json::Value>,
+        > = [("codex-alice-11111111".to_string(), alice_stored)]
+            .into_iter()
+            .collect();
+        let ws_user: std::collections::HashMap<(String, String), String> = [(
+            ("ws-shared".to_string(), "alice@example.com".to_string()),
+            "codex-alice-11111111".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let rt_index: std::collections::HashMap<String, String> =
+            [("rt-alice".to_string(), "codex-alice-11111111".to_string())]
+                .into_iter()
+                .collect();
+
+        // 同 workspace 不同用户 Bob：绝不能误命中 Alice
+        let bob_extra: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("bob@example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-bob")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            super::resolve_codex_import_target_id(
+                "codex-bob-22222222",
+                &bob_extra,
+                &existing_extras,
+                &ws_user,
+                &rt_index
+            ),
+            "codex-bob-22222222"
+        );
+
+        // 同 workspace 同用户 Alice（旧单导/新稳定 ID 切换）应命中既有 Alice 记录
+        let alice_extra: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("Alice@Example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-alice-rotated")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            super::resolve_codex_import_target_id(
+                "codex-alice-newid",
+                &alice_extra,
+                &existing_extras,
+                &ws_user,
+                &rt_index
+            ),
+            "codex-alice-11111111"
+        );
+    }
+
+    #[test]
+    fn codex_import_reimport_after_slug_collision_hits_suffixed_member() {
+        // 回归(R3 P1 #7): alex+qa@example.com 与 alex-qa@example.com 在同 workspace 下清洗后
+        // 产生相同未加后缀稳定 ID；第二个成员已派生为 `-2`，在 RT 轮换后重导必须命中 `-2`，
+        // 绝不能因命中第一个成员的未加后缀 ID 而分配 `-3`。
+        let plus_stored: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("alex+qa@example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-plus")),
+        ]
+        .into_iter()
+        .collect();
+        let dash_stored: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("alex-qa@example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-dash-old")),
+        ]
+        .into_iter()
+        .collect();
+        let existing_extras: std::collections::HashMap<
+            String,
+            serde_json::Map<String, serde_json::Value>,
+        > = [
+            ("codex-alex-qa-ws".to_string(), plus_stored),
+            ("codex-alex-qa-ws-2".to_string(), dash_stored),
+        ]
+        .into_iter()
+        .collect();
+        let ws_user: std::collections::HashMap<(String, String), String> = [
+            (
+                ("ws-shared".to_string(), "alex+qa@example.com".to_string()),
+                "codex-alex-qa-ws".to_string(),
+            ),
+            (
+                ("ws-shared".to_string(), "alex-qa@example.com".to_string()),
+                "codex-alex-qa-ws-2".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let rt_index: std::collections::HashMap<String, String> = [
+            ("rt-plus".to_string(), "codex-alex-qa-ws".to_string()),
+            ("rt-dash-old".to_string(), "codex-alex-qa-ws-2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        let dash_reimport: serde_json::Map<String, serde_json::Value> = [
+            ("chatgpt_account_id".into(), serde_json::json!("ws-shared")),
+            ("email".into(), serde_json::json!("alex-qa@example.com")),
+            ("refresh_token".into(), serde_json::json!("rt-dash-rotated")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            super::resolve_codex_import_target_id(
+                "codex-alex-qa-ws",
+                &dash_reimport,
+                &existing_extras,
+                &ws_user,
+                &rt_index
+            ),
+            "codex-alex-qa-ws-2",
+            "同 slug 不同邮箱成员重导必须命中其已派生记录，而非误命中首成员"
+        );
+    }
+
+    #[cfg(feature = "codex")]
+    #[test]
+    fn codex_import_aligns_timezone_after_proxy_assignment() {
+        // 模拟 auth.json 导入：原始载荷无 proxy，import.rs 先行冻结了美国默认时区
+        let original: serde_json::Map<String, serde_json::Value> = [
+            ("codex_timezone".into(), serde_json::json!("America/New_York")),
+            ("refresh_token".into(), serde_json::json!("rt-jp")),
+        ]
+        .into_iter()
+        .collect();
+
+        // Admin UI 分配日本代理后必须将 codex_timezone 对齐为 Asia/Tokyo
+        let mut jp_extra = original.clone();
+        super::align_codex_import_timezone(
+            &mut jp_extra,
+            &original,
+            "http://jp-user:pass@tokyo.proxy.test:8080",
+            "codex-jp-1",
+        );
+        assert_eq!(
+            jp_extra.get("codex_timezone").and_then(|v| v.as_str()),
+            Some("Asia/Tokyo")
+        );
+
+        // 分配新加坡代理对齐为 Asia/Singapore
+        let mut sg_extra = original.clone();
+        super::align_codex_import_timezone(
+            &mut sg_extra,
+            &original,
+            "http://sg-user:pass@sin.proxy.test:8080",
+            "codex-sg-1",
+        );
+        assert_eq!(
+            sg_extra.get("codex_timezone").and_then(|v| v.as_str()),
+            Some("Asia/Singapore")
+        );
+
+        // 原载荷已带同一代理时保留原 codex_timezone
+        let mut embedded = original.clone();
+        embedded.insert(
+            "proxy".into(),
+            serde_json::json!("http://jp-user:pass@tokyo.proxy.test:8080"),
+        );
+        embedded.insert("codex_timezone".into(), serde_json::json!("Asia/Osaka"));
+        let mut kept = embedded.clone();
+        super::align_codex_import_timezone(
+            &mut kept,
+            &embedded,
+            "http://jp-user:pass@tokyo.proxy.test:8080",
+            "codex-jp-kept",
+        );
+        assert_eq!(
+            kept.get("codex_timezone").and_then(|v| v.as_str()),
+            Some("Asia/Osaka")
+        );
+
+        // 回归(R4 P2 #11): 已有日本代理账号缺失 codex_timezone，重新导入 auth.json 时必须按现有 JP 代理对齐
+        let existing_jp: serde_json::Map<String, serde_json::Value> = [
+            (
+                "proxy".into(),
+                serde_json::json!("http://jp-user:pass@tokyo.proxy.test:8080"),
+            ),
+            ("codex_timezone".into(), serde_json::json!("")),
+        ]
+        .into_iter()
+        .collect();
+        let mut merge_delta: serde_json::Map<String, serde_json::Value> = [
+            ("codex_timezone".into(), serde_json::json!("America/New_York")),
+        ]
+        .into_iter()
+        .collect();
+        super::align_codex_merge_timezone(&mut merge_delta, &existing_jp, &original, "codex-jp-merge");
+        assert_eq!(
+            merge_delta.get("codex_timezone").and_then(|v| v.as_str()),
+            Some("Asia/Tokyo")
+        );
+
+        // 已有账号已配置明确非空时区时不得覆盖
+        let existing_with_tz: serde_json::Map<String, serde_json::Value> = [
+            (
+                "proxy".into(),
+                serde_json::json!("http://jp-user:pass@tokyo.proxy.test:8080"),
+            ),
+            ("codex_timezone".into(), serde_json::json!("Asia/Osaka")),
+        ]
+        .into_iter()
+        .collect();
+        let mut keep_delta = serde_json::Map::new();
+        super::align_codex_merge_timezone(&mut keep_delta, &existing_with_tz, &original, "codex-jp-keep");
+        assert!(!keep_delta.contains_key("codex_timezone"));
     }
 }
 
@@ -1967,7 +5386,45 @@ async fn update_account(
             return resp;
         }
     }
-    // 两个新定点字段先校验:不合法就整单 400,此前一个字段都没写(避免并发已改、端点没改的半成品)。
+    let existing_row = match st.store.get_account(&id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return internal_error(e),
+    };
+    let existing_extra: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str::<serde_json::Value>(&existing_row.extra)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+    let existing_has_node = row_node(&existing_row.extra).is_some();
+
+    if let Some(ex) = body.extra.as_ref() {
+        if let Err(resp) = reject_server_managed_egress_keys(ex) {
+            return resp;
+        }
+    }
+
+    // H5: 专用 3P 字段与 extra["google_plan_*"] / extra["agy_disabled"] 均要求 row.provider == "agy"。
+    let touches_top_level_embedded_gp = body.google_plan_enabled.is_some()
+        || body.google_plan_priority.is_some()
+        || body.agy_disabled.is_some()
+        || body.google_plan_proxy_url.is_some()
+        || body.google_plan_egress_proxy_id.is_some()
+        || body.unbind_google_plan == Some(true);
+    let touches_extra_embedded_gp = body
+        .extra
+        .as_ref()
+        .is_some_and(has_embedded_gp_extra_keys);
+    if (touches_top_level_embedded_gp || touches_extra_embedded_gp)
+        && existing_row.provider != "agy"
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "仅 agy 账号支持内置第三方(google_plan_* / agy_disabled)配置",
+        );
+    }
+
+    // 全部写入前先做完整前置校验：任一字段不合法就整单 400，此前绝不写 DB（消除部分写入半成品）。
     let endpoint_val = match body.kiro_endpoint.as_deref().map(normalize_kiro_endpoint).transpose() {
         Ok(v) => v,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
@@ -1976,189 +5433,538 @@ async fn update_account(
         Ok(v) => v,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
     };
-    // 原始编辑意图交给 Store；哨兵必须保留写事务当时的值，不能提前还原旧 token。
-    let extra = match body.extra.as_ref().map(serde_json::to_string).transpose() {
-        Ok(extra) => extra,
-        Err(e) => return internal_error(e),
+    let gp_priority_val = match body.google_plan_priority.as_deref() {
+        Some(raw) => match gw_core::account::ThirdPartyPriority::parse(raw) {
+            Ok(p) => Some(serde_json::json!(p.as_str())),
+            Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
     };
-    let extra_edit = if body.extra_merge == Some(true) {
-        AccountExtraEdit::Merge
-    } else {
-        AccountExtraEdit::Replace {
-            allow_credential_drop: body.allow_credential_drop == Some(true),
-        }
+    let allow_val = match body.model_allowlist.as_deref().map(normalize_model_allowlist).transpose() {
+        Ok(v) => v,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
     };
-    // 主体更新:仅当存在可改字段时才打 update_account(避免 all-None 空 patch 语义歧义)。
-    // ⚠️ `disabled=false`(启用)必须**剔除出通用 patch**:启用与「清 suspend 生命周期 +
-    // epoch 递增」是 restore_account 的单事务,拆两次写会留下"已启用但旧退避还在"
-    // 的可持久化半套状态(对抗审查二轮阻断#2)。disabled=true(停用)无此耦合,照走 patch。
-    let restore_requested = body.disabled == Some(false);
-    let patch_disabled = body.disabled.filter(|d| *d);
-    let has_patch = body.group_name.is_some()
-        || body.max_concurrency.is_some()
-        || patch_disabled.is_some()
-        || extra.is_some();
-    if has_patch {
-        let patch = AccountPatch {
-            group_name: body.group_name.clone(),
-            max_concurrency: body.max_concurrency,
-            disabled: patch_disabled,
-            extra,
-        };
-        match st.store.update_account_from_admin(&id, &patch, extra_edit) {
-            Ok(UpdateAccountOutcome::CredentialDrop { field }) => {
-                return api_error(StatusCode::BAD_REQUEST, &format!(
-                    "PATCH extra 是整体替换,新 extra 会丢掉已有的凭据字段 \u{60}{field}\u{60}。若只想改个别字段,请用 extra_merge: true 或对应定点字段;确要清空该凭据,请加 allow_credential_drop: true。"
-                ));
-            }
-            Ok(UpdateAccountOutcome::Ok) => {}
-            Ok(UpdateAccountOutcome::NotFound) => {
-                return api_error(StatusCode::NOT_FOUND, "账号不存在")
-            }
-            // 改归属会让某个组同时有两个 owner —— 与建边时的 CrossOwner 是同一条不变量,
-            // 只是从边的另一头被破坏。整单拒绝,不做部分应用。
-            Ok(UpdateAccountOutcome::CrossOwner { group, existing, incoming }) => {
+    let driver_val = match body.driver.as_deref().map(normalize_driver).transpose() {
+        Ok(v) => v,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let pool_val = match body.pool.as_deref().map(normalize_pool).transpose() {
+        Ok(v) => v,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let primary_pool_proxy_id: Option<String> = match body.egress_proxy_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 return api_error(
                     StatusCode::BAD_REQUEST,
-                    &format!(
-                        "改归属会让分组 {group} 同时属于两个 owner({existing} 与 {incoming})\
-                         ——组内优先级将不再是全局排序。请先把该号移出 {group},或连同该组其余成员一起迁移。"
-                    ),
-                )
+                    "egress_proxy_id 不能为空；如需清除代理请传 proxy_url: \"\"",
+                );
             }
-            Err(e) => return internal_error(e),
-        }
-    }
-    // 人工启用 = 原子恢复:disabled=0 + 清 suspend 生命周期 + epoch 递增,单事务
-    // (restore_account 是唯一执行启用写入的地方,见上)。对没有生命周期行的普通账号
-    // 这是无害 no-op(仅多写一行清零行,worker 对账后自然收敛)。
-    if restore_requested {
-        match st.store.restore_account(&id) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
-    }
-    // 定点代理合并:**在整块替换之后**,绝不被 extra 整块替换覆盖(规避 PATCH extra 坑)。
-    // 空/纯空白 = 清除该号专属代理(写 proxy:null → resolver 回落默认/源 IP);
-    // 非空 = 写入边界校验(非法直接 400,fail-closed 不静默回退裸 IP,审查 Skeptic#2)。
-    if let Some(proxy) = &body.proxy_url {
-        let trimmed = proxy.trim();
-        let proxy_val = if trimmed.is_empty() {
-            serde_json::Value::Null
-        } else {
-            match validate_proxy_url(trimmed) {
-                Ok(valid) => serde_json::Value::String(valid),
-                Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+            if let Err(err) = super::egress_pool::validate_egress_id(trimmed, "egress_proxy_id") {
+                return err.into_api_response();
             }
-        };
-        let delta = serde_json::json!({ "proxy": proxy_val }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
+            if body.proxy_url.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "proxy_url 与 egress_proxy_id 不能同时提供",
+                );
+            }
+            if body.extra.as_ref().is_some_and(|m| m.contains_key("proxy")) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "egress_proxy_id 不能与 extra.proxy 同时提供",
+                );
+            }
+            if existing_has_node {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "子机上的号用子机本机 IP 直连,不能设出口代理",
+                );
+            }
+            if st.egress_pool.is_none() {
+                return super::egress_pool::EgressPoolError::NotConfigured.into_api_response();
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let gp_pool_proxy_id: Option<String> = match body.google_plan_egress_proxy_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "google_plan_egress_proxy_id 不能为空；如需清除代理请传 google_plan_proxy_url: \"\"",
+                );
+            }
+            if let Err(err) =
+                super::egress_pool::validate_egress_id(trimmed, "google_plan_egress_proxy_id")
+            {
+                return err.into_api_response();
+            }
+            if body.google_plan_proxy_url.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "google_plan_proxy_url 与 google_plan_egress_proxy_id 不能同时提供",
+                );
+            }
+            if body.unbind_google_plan == Some(true) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "unbind_google_plan 与 google_plan_egress_proxy_id 不能同时提供",
+                );
+            }
+            if body
+                .extra
+                .as_ref()
+                .is_some_and(|m| m.contains_key("google_plan_proxy"))
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "google_plan_egress_proxy_id 不能与 extra.google_plan_proxy 同时提供",
+                );
+            }
+            if st.egress_pool.is_none() {
+                return super::egress_pool::EgressPoolError::NotConfigured.into_api_response();
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let proxy_val = match body.proxy_url.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(serde_json::Value::Null)
+            } else {
+                if existing_has_node {
+                    return api_error(StatusCode::BAD_REQUEST, "子机上的号用子机本机 IP 直连,不能设出口代理");
+                }
+                match validate_proxy_url(trimmed) {
+                    Ok(valid) => Some(serde_json::Value::String(valid)),
+                    Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                }
+            }
+        }
+    };
+    let gp_proxy_val = match body.google_plan_proxy_url.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(serde_json::Value::Null)
+            } else if trimmed.contains("***") {
+                let current_gp_proxy = existing_extra
+                    .get("google_plan_proxy")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if current_gp_proxy.is_some_and(|cur| redact_proxy_url(cur) == trimmed) {
+                    // 掩码哨兵：仅当严格匹配当前 google_plan_proxy 的脱敏回显时保留原值，其余一律 fail-closed。
+                    None
+                } else {
+                    match validate_proxy_url(trimmed) {
+                        Ok(valid) => Some(serde_json::Value::String(valid)),
+                        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                    }
+                }
+            } else {
+                match validate_proxy_url(trimmed) {
+                    Ok(valid) => Some(serde_json::Value::String(valid)),
+                    Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                }
+            }
+        }
+    };
+    // 校验 extra 中的 proxy / google_plan_proxy（掩码哨兵交由 Store 还原原值，并支持 S6 单令牌/query 脱敏哨兵）。
+    let mut sanitized_extra = body.extra.clone();
+    if let Some(extra_map) = sanitized_extra.as_mut() {
+        for key in ["proxy", "google_plan_proxy"] {
+            if let Some(val) = extra_map.get(key).cloned() {
+                if val.is_null() {
+                    continue;
+                }
+                let Some(raw) = val.as_str() else {
+                    return api_error(StatusCode::BAD_REQUEST, "代理 URL 必须为字符串或 null");
+                };
+                let trimmed = raw.trim();
+                let current_val = existing_extra
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if trimmed.is_empty() {
+                    extra_map.insert(key.into(), serde_json::Value::Null);
+                } else if trimmed.starts_with("***") || trimmed.contains(":***@") {
+                    // 掩码哨兵交由 Store 还原原值。
+                } else if trimmed.contains("***")
+                    && current_val.is_some_and(|cur| redact_proxy_url(cur) == trimmed)
+                {
+                    // S6: 单令牌（socks5://***@host）或 query 脱敏（?auth=***）回传若严格匹配现值脱敏形态，
+                    // 规范化为 "***" 交由 Store 原子还原原值，不拒绝合法原样回传。
+                    extra_map.insert(key.into(), serde_json::Value::String("***".to_string()));
+                } else {
+                    if key == "proxy" && existing_has_node {
+                        return api_error(StatusCode::BAD_REQUEST, "子机上的号用子机本机 IP 直连,不能设出口代理");
+                    }
+                    match validate_proxy_url(trimmed) {
+                        Ok(valid) => {
+                            extra_map.insert(key.into(), serde_json::Value::String(valid));
+                        }
+                        Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+                    }
+                }
+            }
         }
     }
-    // 定点优先级合并(同 proxy_url:在整块替换之后走增量 merge,绝不碰凭据)。
-    // 数值越小越优先,缺省 100(见 worker/scheduler.rs 分层 LRU);缺省=不动 priority。
+
+    // 汇总所有定点 extra 字段，与 body.extra 一起计算出本次 PATCH 后的完整 effective_extra，
+    // 并在一次 update_account_from_admin SQLite IMMEDIATE 事务内原子提交（H5）。
+    let gp_proxy_changed = gp_proxy_val.is_some() || gp_pool_proxy_id.is_some();
+    let mut targeted_extra = serde_json::Map::new();
+    if let Some(v) = proxy_val.clone() {
+        targeted_extra.insert("proxy".into(), v);
+    }
     if let Some(pri) = body.priority {
-        let delta = serde_json::json!({ "priority": pri }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
+        targeted_extra.insert("priority".into(), serde_json::json!(pri));
     }
-    // 定点开关排队(同上:增量 merge,绝不碰凭据)。
     if let Some(q) = body.queue_enabled {
-        let delta = serde_json::json!({ "queue_enabled": q }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
+        targeted_extra.insert("queue_enabled".into(), serde_json::json!(q));
     }
-    // 定点模型白名单合并(同 proxy_url:增量 merge,绝不碰凭据)。
-    // 空串/纯分隔符 = 清除(写 null;merge_account_extra 是读-合-写,写 null 不删键,
-    // 读侧 gw_core::account::model_allowlist_allows 把 null 与缺失同义为「不限」)。
-    // 非空 = 写侧校验后规范化成 JSON 字符串数组;非法条目直接 400(fail-closed,
-    // 绝不静默收下语义存疑的白名单 —— 交接规格第 4/5 条)。
-    if let Some(raw) = &body.model_allowlist {
-        let allow_val = match normalize_model_allowlist(raw) {
-            Ok(v) => v,
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
-        };
-        let delta = serde_json::json!({ "model_allowlist": allow_val }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
+    if let Some(v) = allow_val {
+        targeted_extra.insert("model_allowlist".into(), v);
     }
-    // 定点切换驱动形态(同上:增量 merge,绝不碰凭据)。`""` 写 null = 回线协议;
-    // merge 是读-合-写,写 null 不删键,读侧 `opt_str("driver")` 把 null 与缺失同义。
-    if let Some(raw) = &body.driver {
-        let driver_val = match normalize_driver(raw) {
-            Ok(v) => v,
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
-        };
-        let delta = serde_json::json!({ "driver": driver_val }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
+    if let Some(v) = driver_val {
+        targeted_extra.insert("driver".into(), v);
     }
-    // 定点切换池钉(同上:增量 merge,绝不碰凭据)。`""` 写 null = 回缺省(月池)。
-    if let Some(raw) = &body.pool {
-        let pool_val = match normalize_pool(raw) {
-            Ok(v) => v,
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
-        };
-        let delta = serde_json::json!({ "pool": pool_val }).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
-        }
+    if let Some(v) = pool_val {
+        targeted_extra.insert("pool".into(), v);
     }
-    // 定点切换 Kiro 端点 / 中档优先(同上:增量 merge,绝不碰凭据;值已在函数开头校验)。
-    // 写 null 不删键,读侧(gw_kiro endpoint / scheduler::preferred_load)把 null 与缺失同义。
-    let mut routing_delta = serde_json::Map::new();
     if let Some(v) = endpoint_val {
-        routing_delta.insert(gw_kiro::ENDPOINT_KEY.into(), v);
+        targeted_extra.insert(gw_kiro::ENDPOINT_KEY.into(), v);
     }
     if let Some(v) = preferred_val {
-        routing_delta.insert(crate::worker::PREFERRED_LOAD_KEY.into(), v);
+        targeted_extra.insert(crate::worker::PREFERRED_LOAD_KEY.into(), v);
     }
     if let Some(v) = body.allow_paid_models {
-        routing_delta.insert(gw_kiro::ALLOW_PAID_MODELS_KEY.into(), serde_json::json!(v));
+        targeted_extra.insert(gw_kiro::ALLOW_PAID_MODELS_KEY.into(), serde_json::json!(v));
     }
-    if !routing_delta.is_empty() {
-        let delta = serde_json::Value::Object(routing_delta).to_string();
-        match st.store.merge_account_extra(&id, &delta) {
-            Ok(true) => {}
-            Ok(false) => return api_error(StatusCode::NOT_FOUND, "账号不存在"),
-            Err(e) => return internal_error(e),
+    if let Some(v) = body.google_plan_enabled {
+        targeted_extra.insert("google_plan_enabled".into(), serde_json::json!(v));
+    }
+    if let Some(v) = gp_priority_val {
+        targeted_extra.insert("google_plan_priority".into(), v);
+    }
+    if let Some(v) = body.agy_disabled {
+        targeted_extra.insert("agy_disabled".into(), serde_json::json!(v));
+    }
+    if let Some(v) = gp_proxy_val {
+        targeted_extra.insert("google_plan_proxy".into(), v);
+    }
+
+    let extra_merge = body.extra_merge == Some(true);
+    let unbind_gp = body.unbind_google_plan == Some(true);
+
+    // 计算合并后的完整目标 extra，用于前置统一校验 H5 / H2 / M6.6 / 能力闸门及检测 extra["google_plan_*"] 变更。
+    let effective_extra = compute_effective_extra(
+        &existing_extra,
+        sanitized_extra.as_ref(),
+        &targeted_extra,
+        extra_merge,
+        unbind_gp,
+    );
+
+    // ksk_ 的 legacy endpoint 校验只在**真的改了 kiro_endpoint**、或把号从停用改为启用时做;
+    // 只改并发数 / 备注 / 优先级等无关字段,不得被存量 legacy 字段挡住(否则停用中的 ksk_ 号
+    // 连改个并发都要先清端点)。
+    let kiro_endpoint_changed = effective_extra.get(gw_kiro::ENDPOINT_KEY)
+        != existing_extra.get(gw_kiro::ENDPOINT_KEY);
+    let enabling_disabled = body.disabled == Some(false) && existing_row.disabled;
+    if kiro_endpoint_changed || enabling_disabled {
+        if let Err(error) = validate_kiro_cli39_extra(
+            &existing_row.account_id,
+            &existing_row.provider,
+            &effective_extra,
+        ) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "{error};若该号存有 legacy 端点,请在**同一请求**里把它置空,例如 {{\"kiro_endpoint\": \"\"}}"
+                ),
+            );
         }
     }
-    // 落库后 best-effort 捅所有 worker 立即同步(同 delete_account/import 的理由):
-    // 否则启用/禁用/换组等改动要等 worker 自己最多 30s 的周期 sync 才生效,期间按号操作
-    // (如导入对话框"编辑后立即验活")会误报"没有 worker 持有该账号"。
+
+    let restore_requested = body.disabled == Some(false);
+    let patch_disabled = body.disabled.filter(|d| *d);
+
+    if existing_row.provider == "agy" {
+        let proxy_or_lane_touched = proxy_val.is_some()
+            || primary_pool_proxy_id.is_some()
+            || gp_proxy_changed
+            || body.agy_disabled.is_some()
+            || body.google_plan_enabled.is_some()
+            || body.google_plan_priority.is_some()
+            || sanitized_extra.as_ref().is_some_and(|m| {
+                m.contains_key("proxy")
+                    || m.contains_key("google_plan_proxy")
+                    || m.contains_key("agy_disabled")
+                    || m.contains_key("refresh_token")
+                    || has_embedded_gp_extra_keys(m)
+            });
+        let incoming_for_gp_check = if unbind_gp {
+            None
+        } else {
+            sanitized_extra.as_ref()
+        };
+        if let Err(msg) = validate_agy_embedded_gp_fields(
+            &effective_extra,
+            incoming_for_gp_check,
+            Some(&existing_extra),
+            proxy_or_lane_touched && !unbind_gp,
+        ) {
+            return api_error(StatusCode::BAD_REQUEST, &msg);
+        }
+        // 规范化直接经 extra 写入的 google_plan_priority 为标准小写形式。
+        if let Some(extra_map) = sanitized_extra.as_mut() {
+            if let Some(raw_pri) = extra_map
+                .get("google_plan_priority")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                if let Ok(p) = gw_core::account::ThirdPartyPriority::parse(&raw_pri) {
+                    extra_map.insert("google_plan_priority".into(), serde_json::json!(p.as_str()));
+                }
+            }
+        }
+        let disables_agy = body.agy_disabled == Some(true)
+            || sanitized_extra
+                .as_ref()
+                .and_then(|m| m.get("agy_disabled"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+        // P2-M12: 显式开启 google_plan_enabled=true 同样走能力闸门校验。
+        let enables_gp = !unbind_gp
+            && (body.google_plan_enabled == Some(true)
+                || sanitized_extra
+                    .as_ref()
+                    .and_then(|m| m.get("google_plan_enabled"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true));
+        let extra_writes_gp_creds = !unbind_gp
+            && sanitized_extra.as_ref().is_some_and(|m| {
+                m.get("google_plan_refresh_token")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || m.get("google_plan_dpop_key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+            });
+        let effective_agy_disabled = effective_extra
+            .get("agy_disabled")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let effective_gp_bound = effective_extra
+            .get("google_plan_refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            && effective_extra
+                .get("google_plan_dpop_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let effective_agy_has_creds = effective_extra
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if disables_agy
+            || enables_gp
+            || extra_writes_gp_creds
+            || (body.group_name.is_some()
+                && (effective_agy_disabled || effective_gp_bound || !effective_agy_has_creds))
+        {
+            let target_group = body
+                .group_name
+                .as_deref()
+                .unwrap_or(&existing_row.group_name);
+            if let Err(resp) = require_agy_group_google_plan_embedded(
+                &st,
+                target_group,
+                body.group_name.is_some() || extra_writes_gp_creds || enables_gp,
+            )
+            .await
+            {
+                return resp;
+            }
+        }
+    } else if existing_row.provider == "google-plan" {
+        if let Err(msg) = validate_standalone_google_plan_extra(
+            &effective_extra,
+            sanitized_extra.as_ref(),
+            Some(&existing_extra),
+            false,
+            body.allow_credential_drop == Some(true),
+        ) {
+            return api_error(StatusCode::BAD_REQUEST, &msg);
+        }
+    } else if existing_row.provider == "codex"
+        && primary_pool_proxy_id.is_none()
+        && (body.proxy_url.is_some() || body.extra.is_some() || restore_requested)
+    {
+        // Codex 账号写入前置防呆：启用中的 Codex 账号禁止清空代理、禁止设非 HTTP(S) 代理、
+        // 禁止与另一启用中的 Codex 账号共享同一 host:port（整单前置拦截，避免半套写入）。
+        let will_be_enabled = if restore_requested {
+            true
+        } else if patch_disabled == Some(true) {
+            false
+        } else {
+            !existing_row.disabled
+        };
+        match &proxy_val {
+            Some(serde_json::Value::String(s)) => {
+                if let Err(msg) = validate_codex_proxy_url(s) {
+                    return api_error(StatusCode::BAD_REQUEST, msg);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(ex) = &sanitized_extra {
+                    if let Some(serde_json::Value::String(s)) = ex.get("proxy") {
+                        let t = s.trim();
+                        if !t.is_empty() && !t.starts_with("***") && !t.contains(":***@") {
+                            if let Err(msg) = validate_codex_proxy_url(t) {
+                                return api_error(StatusCode::BAD_REQUEST, msg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let effective_proxy = effective_extra
+            .get("proxy")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if will_be_enabled {
+            let Some(proxy) = effective_proxy else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "启用中的 Codex 账号必须配置独立 HTTP(S) 出口代理，不能清空",
+                );
+            };
+            if let Err(msg) = validate_codex_proxy_url(&proxy) {
+                return api_error(StatusCode::BAD_REQUEST, msg);
+            }
+            if let Err(msg) = check_codex_proxy_unique(&st.store, &proxy, Some(&id)) {
+                return api_error(StatusCode::BAD_REQUEST, &msg);
+            }
+        }
+    }
+
+    // P2-M1: 仅当经 body.extra 实际变更了 3P 凭据/绑定/代理/启用态时才触发 worker /reset-google-plan，
+    let old_primary_lease_id = existing_extra
+        .get(super::egress_pool::EXTRA_EGRESS_LEASE_ID)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let old_gp_lease_id = existing_extra
+        .get(super::egress_pool::EXTRA_GP_EGRESS_LEASE_ID)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // 向 gw-egress 签发新永久直连租约（放在全部前置校验之后；其后任意校验或落库失败均统一回滚释放）。
+    let new_primary_lease = if let Some(pid) = primary_pool_proxy_id {
+        let sel = super::egress_pool::PoolSelection::Specific(pid);
+        match acquire_from_pool_selection(&st, &sel, &existing_row.provider, Some(&id)).await {
+            Ok(acq) => Some(acq),
+            Err(resp) => return resp,
+        }
+    } else {
+        None
+    };
+    let new_gp_lease = if let Some(pid) = gp_pool_proxy_id {
+        let sel = super::egress_pool::PoolSelection::Specific(pid);
+        match acquire_from_pool_selection(&st, &sel, "google-plan", Some(&id)).await {
+            Ok(acq) => Some(acq),
+            Err(resp) => {
+                release_acquired_opt(
+                    &st,
+                    new_primary_lease.as_ref(),
+                    "update_account_gp_acquire_rollback",
+                )
+                .await;
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+    let commit_res = update_account_commit(
+        &st,
+        &id,
+        &body,
+        &existing_row,
+        &existing_extra,
+        old_primary_lease_id,
+        old_gp_lease_id,
+        new_primary_lease.as_ref(),
+        new_gp_lease.as_ref(),
+        sanitized_extra,
+        targeted_extra,
+        extra_merge,
+        unbind_gp,
+        restore_requested,
+        patch_disabled,
+    )
+    .await;
+    let (has_patch, extra_gp_changed, lease_diff) = match commit_res {
+        Ok(v) => v,
+        Err(resp) => {
+            release_acquired_opt(
+                &st,
+                new_primary_lease.as_ref(),
+                "update_account_rollback_primary",
+            )
+            .await;
+            release_acquired_opt(&st, new_gp_lease.as_ref(), "update_account_rollback_gp").await;
+            return resp;
+        }
+    };
+    // 落库后先 best-effort 捅所有 worker 立即同步(同 delete_account/import 的理由)，
+    // 再按 Store 事务权威返回的 lease_diff 释放被替换/清除/解绑的旧租约（H5），
+    // 确保 worker 优先切换至新出口后再归还旧租约
+    // （旧租约已同事务登记 outbox，若后续释放失败将由后台维护任务自动重试）;
+    // 解绑或经 extra 修改 google_plan_* 时同步重置 3P 运行态。
     if has_patch
         || restore_requested
-        || body.proxy_url.is_some()
-        || body.priority.is_some()
-        || body.queue_enabled.is_some()
-        || body.model_allowlist.is_some()
-        || body.driver.is_some()
-        || body.pool.is_some()
-        || body.kiro_endpoint.is_some()
-        || body.preferred_load.is_some()
-        || body.allow_paid_models.is_some()
+        || unbind_gp
+        || lease_diff.released_primary_lease_id.is_some()
+        || lease_diff.released_gp_lease_id.is_some()
     {
         poke_workers_sync(&st).await;
+        if unbind_gp || extra_gp_changed {
+            poke_workers_reset_google_plan(&st, &id).await;
+        }
     }
+    release_lease_id_opt(
+        &st,
+        lease_diff.released_primary_lease_id.as_deref(),
+        "update_account_primary_proxy_changed",
+    )
+    .await;
+    release_lease_id_opt(
+        &st,
+        lease_diff.released_gp_lease_id.as_deref(),
+        "update_account_gp_proxy_changed",
+    )
+    .await;
     match st.store.get_account(&id) {
         Ok(Some(row)) => Json(redacted_view(row, None)).into_response(),
         Ok(None) => api_error(StatusCode::NOT_FOUND, "账号不存在"),
@@ -2166,20 +5972,284 @@ async fn update_account(
     }
 }
 
+fn compute_effective_extra(
+    existing_extra: &serde_json::Map<String, serde_json::Value>,
+    sanitized_extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    targeted_extra: &serde_json::Map<String, serde_json::Value>,
+    extra_merge: bool,
+    unbind_gp: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut eff = match sanitized_extra {
+        Some(incoming) => {
+            let mut base = if extra_merge {
+                existing_extra.clone()
+            } else {
+                serde_json::Map::new()
+            };
+            for (k, v) in incoming {
+                let is_sentinel = v.as_str().is_some_and(|s| {
+                    s.starts_with("***")
+                        || ((k == "proxy" || k == "google_plan_proxy") && s.contains(":***@"))
+                });
+                if is_sentinel {
+                    if let Some(old) = existing_extra.get(k) {
+                        base.insert(k.clone(), old.clone());
+                    }
+                } else {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            base
+        }
+        None => existing_extra.clone(),
+    };
+    for (k, v) in targeted_extra {
+        eff.insert(k.clone(), v.clone());
+    }
+    if unbind_gp {
+        for k in gw_core::account::GOOGLE_PLAN_ALL_EXTRA_KEYS {
+            eff.remove(*k);
+        }
+    }
+    eff
+}
+
+/// [`update_account`] 的提交段:合并定点字段(含新签发的代理池主/3P 租约)与 `body.extra`,
+/// 补做代理池 URL 对应的 Codex 唯一性与 AGY H2 双轨对齐校验,再走带租约 CAS 与原子 3P 解绑的单事务写入。
+/// 返回 `(has_patch, extra_gp_changed, 旧租约释放清单)`;`Err` 时调用方负责释放新签发的租约。
+#[allow(clippy::too_many_arguments)]
+async fn update_account_commit(
+    st: &AdminState,
+    id: &str,
+    body: &UpdateAccountBody,
+    existing_row: &AccountRow,
+    existing_extra: &serde_json::Map<String, serde_json::Value>,
+    old_primary_lease_id: Option<String>,
+    old_gp_lease_id: Option<String>,
+    new_primary_lease: Option<&super::egress_pool::AcquiredLease>,
+    new_gp_lease: Option<&super::egress_pool::AcquiredLease>,
+    sanitized_extra: Option<serde_json::Map<String, serde_json::Value>>,
+    mut targeted_extra: serde_json::Map<String, serde_json::Value>,
+    extra_merge: bool,
+    unbind_gp: bool,
+    restore_requested: bool,
+    patch_disabled: Option<bool>,
+) -> Result<(bool, bool, gw_store::AdminUpdateLeaseDiff), axum::response::Response> {
+    if let Some(acq) = new_primary_lease {
+        acq.apply_to_extra(&mut targeted_extra, false, true);
+        if existing_row.provider == "codex" {
+            let will_be_enabled = if restore_requested {
+                true
+            } else if patch_disabled == Some(true) {
+                false
+            } else {
+                !existing_row.disabled
+            };
+            let proxy = validate_codex_proxy_url(&acq.proxy_url)
+                .map_err(|msg| api_error(StatusCode::BAD_REQUEST, msg))?;
+            if will_be_enabled {
+                check_codex_proxy_unique(&st.store, &proxy, Some(id))
+                    .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
+            }
+            if !body.extra.as_ref().is_some_and(|m| {
+                m.get("codex_timezone")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("***"))
+            }) {
+                if let Some(tz) = acq
+                    .geo
+                    .iana_timezone
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| gw_core::envnorm::valid_timezone(t))
+                {
+                    targeted_extra.insert("codex_timezone".into(), serde_json::json!(tz));
+                }
+            }
+        }
+    }
+    if let Some(acq) = new_gp_lease {
+        acq.apply_to_extra(&mut targeted_extra, true, false);
+    }
+
+    let final_effective_extra = compute_effective_extra(
+        existing_extra,
+        sanitized_extra.as_ref(),
+        &targeted_extra,
+        extra_merge,
+        unbind_gp,
+    );
+    if existing_row.provider == "agy"
+        && (new_primary_lease.is_some() || new_gp_lease.is_some())
+        && !unbind_gp
+    {
+        if let Err(msg) = validate_agy_embedded_gp_fields(
+            &final_effective_extra,
+            sanitized_extra.as_ref(),
+            Some(existing_extra),
+            true,
+        ) {
+            return Err(api_error(StatusCode::BAD_REQUEST, &msg));
+        }
+    }
+
+    // 修改纯元数据（google_plan_priority / google_plan_client_profile / google_plan_email）只走 /sync，
+    // 避免误清共享 RPM 与额度冷却窗。`google_plan_rev` 由 gw-store 写事务权威推进。
+    const GP_RUNTIME_RESET_KEYS: &[&str] = &[
+        "google_plan_refresh_token",
+        "google_plan_dpop_key",
+        "google_plan_access_token",
+        "google_plan_expires_at",
+        "google_plan_auth_issued_at",
+        "google_plan_sub",
+        "google_plan_proxy",
+        "google_plan_enabled",
+    ];
+    let extra_gp_changed = existing_row.provider == "agy"
+        && (sanitized_extra.is_some() || new_gp_lease.is_some())
+        && GP_RUNTIME_RESET_KEYS
+            .iter()
+            .any(|k| existing_extra.get(*k) != final_effective_extra.get(*k));
+    // H5: 将 body.extra 与所有定点 extra 字段合并到同一笔原子事务中写入。
+    let (combined_extra_map, combined_edit) = match sanitized_extra {
+        Some(mut m) => {
+            for (k, v) in targeted_extra {
+                m.insert(k, v);
+            }
+            let edit = if extra_merge {
+                AccountExtraEdit::Merge
+            } else {
+                AccountExtraEdit::Replace {
+                    allow_credential_drop: body.allow_credential_drop == Some(true),
+                }
+            };
+            (Some(m), edit)
+        }
+        None if !targeted_extra.is_empty() => (Some(targeted_extra), AccountExtraEdit::Merge),
+        None => (None, AccountExtraEdit::Merge),
+    };
+    let extra = match combined_extra_map.as_ref().map(serde_json::to_string).transpose() {
+        Ok(extra) => extra,
+        Err(e) => return Err(internal_error(e)),
+    };
+    // 主体更新 + 人工启用（清 suspend 生命周期 + epoch 递增）在同一 SQLite IMMEDIATE 事务内原子执行
+    // （eliminating the non-atomic window between restore and proxy/extra edits, and committing all
+    // targeted extra fields atomically with body.extra）。
+    let has_patch = body.group_name.is_some()
+        || body.max_concurrency.is_some()
+        || patch_disabled.is_some()
+        || extra.is_some();
+    let mut lease_diff = gw_store::AdminUpdateLeaseDiff::default();
+    if has_patch || restore_requested || unbind_gp {
+        let patch = AccountPatch {
+            group_name: body.group_name.clone(),
+            max_concurrency: body.max_concurrency,
+            disabled: patch_disabled,
+            extra,
+        };
+        let atomic_opts = EgressAdminUpdateOptions {
+            unbind_google_plan: unbind_gp,
+            expected_state: Some(ExpectedAccountEgressState {
+                created_at: existing_row.created_at,
+                primary_lease_id: old_primary_lease_id,
+                gp_lease_id: old_gp_lease_id,
+            }),
+            enqueue_outbox: true,
+        };
+        match st.store.update_account_admin_atomic(
+            id,
+            &patch,
+            Some(combined_edit),
+            restore_requested,
+            &atomic_opts,
+        ) {
+            Ok((UpdateAccountOutcome::CredentialDrop { field }, _)) => {
+                return Err(api_error(StatusCode::BAD_REQUEST, &format!(
+                    "PATCH extra 是整体替换,新 extra 会丢掉已有的凭据字段 \u{60}{field}\u{60}。若只想改个别字段,请用 extra_merge: true 或对应定点字段;确要清空该凭据,请加 allow_credential_drop: true。"
+                )));
+            }
+            Ok((UpdateAccountOutcome::Ok, diff)) => {
+                lease_diff = diff;
+            }
+            Ok((UpdateAccountOutcome::NodeLocked, _)) => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "号所属子机不可修改:同一个号的令牌只能有一个持有者。要换子机,请删号后在新子机重新登录。",
+                ));
+            }
+            Ok((UpdateAccountOutcome::ProxyAlignmentConflict(msg), _)) => {
+                return Err(api_error(StatusCode::CONFLICT, &msg));
+            }
+            Ok((UpdateAccountOutcome::NotFound, _)) => {
+                return Err(api_error(StatusCode::NOT_FOUND, "账号不存在"));
+            }
+            Ok((UpdateAccountOutcome::CrossOwner { group, existing, incoming }, _)) => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "改归属会让分组 {group} 同时属于两个 owner({existing} 与 {incoming})\
+                         ——组内优先级将不再是全局排序。请先把该号移出 {group},或连同该组其余成员一起迁移。"
+                    ),
+                ));
+            }
+            Ok((UpdateAccountOutcome::CodexProxyConflict { owner, proxy_key }, _)) => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "出口代理 {proxy_key} 已被启用中的 Codex 账号 `{owner}` 占用，禁止多个启用中的 Codex 账号共享同一出口"
+                    ),
+                ));
+            }
+            Ok((UpdateAccountOutcome::DuplicateRefreshToken { owner }, _)) => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "该 Codex refresh_token 已被启用中的账号 `{owner}` 持有，禁止重复启用"
+                    ),
+                ));
+            }
+            Ok((UpdateAccountOutcome::InvalidCodexProxy { reason }, _)) => {
+                return Err(api_error(StatusCode::BAD_REQUEST, &reason));
+            }
+            Ok((UpdateAccountOutcome::LeaseConflict, _)) => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "账号在更新代理期间已被并发修改，请刷新后重试",
+                ));
+            }
+            Err(e) => return Err(internal_error(e)),
+        }
+    }
+    Ok((has_patch, extra_gp_changed, lease_diff))
+}
+
 async fn delete_account(
     State(st): State<AdminState>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    let is_dario = st.store.get_account(&id).ok().flatten()
-        .is_some_and(|row| row.provider == "claude-dario");
-    match st.store.delete_account(&id) {
-        Ok(true) => {
+    match st.store.delete_account_returning_row(&id) {
+        Ok(Some(row)) => {
+            let is_dario = row.provider == "claude-dario";
+            let node = row_node(&row.extra);
+            let primary_lease_id = super::egress_pool::extract_extra_str(
+                &row.extra,
+                super::egress_pool::EXTRA_EGRESS_LEASE_ID,
+            );
+            let gp_lease_id = super::egress_pool::extract_extra_str(
+                &row.extra,
+                super::egress_pool::EXTRA_GP_EGRESS_LEASE_ID,
+            );
             // 立即让 worker 从内存移除(审查 Skeptic#4/Minimalist#5):否则删除后
             // 至多 30s 内该账号仍可能被 chat 选中,与"已删除"语义冲突。
             poke_workers_sync(&st).await;
+            // 释放该账号持有的外部代理池租约（已随删号同事务登记 outbox，失败时后台自动重试）。
+            release_lease_id_opt(&st, primary_lease_id.as_deref(), "delete_account_primary").await;
+            release_lease_id_opt(&st, gp_lease_id.as_deref(), "delete_account_gp").await;
             // claude-dario:令牌在该号的 dario 进程里,一并让管理器停进程、删凭证目录。
             // best-effort:管理器不可达只告警,号在 caio 侧已删,不会再被路由到。
-            if is_dario {
+            if let Some(node) = &node {
+                super::nodes::delete_on_node(&st, node, &id).await;
+            } else if is_dario {
                 let d = &st.yaml_config.dario;
                 let base = if d.sidecar_url.trim().is_empty() { gw_dario::DEFAULT_SUPERVISOR_URL } else { d.sidecar_url.as_str() };
                 if let Err(e) = gw_dario::supervisor::delete_account(base, &d.api_key, &id).await {
@@ -2188,14 +6258,26 @@ async fn delete_account(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "账号不存在"),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "账号不存在"),
         Err(e) => internal_error(e),
     }
+}
+
+/// 号所属子机(extra JSON 里的 `dario_node`)。
+pub(crate) fn row_node(extra: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(extra)
+        .ok()?
+        .get(gw_core::node::NODE_EXTRA_KEY)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// best-effort 捅所有 worker 立即从 DB 同步账号集(导入/删除后消除 30s 生效窗口)。
 /// 失败仅 debug log:worker 自己的 30s 周期 sync 兜底。
 pub(super) async fn poke_workers_sync(st: &AdminState) {
+    st.invalidate_router_scopes();
     let fanout = st.workers.iter().map(|w| {
         let http = st.http.clone();
         let url = format!("http://{}/sync", w.listen);
@@ -2419,6 +6501,58 @@ async fn quota_account(
     )
 }
 
+/// 管理员确认后的重置卡写操作。仅 404 寻找下一个 worker，投递不明时不重放。
+async fn reset_card_account(
+    State(st): State<AdminState>,
+    Path(id): Path<String>,
+    Json(request): Json<gw_core::provider::ResetCardRequest>,
+) -> axum::response::Response {
+    if let Err(message) = validate_account_id(&id) {
+        return api_error(StatusCode::BAD_REQUEST, message);
+    }
+    if let Err(message) = request.validate() {
+        return api_error(StatusCode::BAD_REQUEST, message);
+    }
+    let http = match control_plane_http() {
+        Ok(client) => client,
+        Err(error) => return internal_error(error),
+    };
+    for worker in st.workers.iter() {
+        let url = format!("http://{}/accounts/{}/reset-card", worker.listen, id);
+        let response = match http
+            .post(url)
+            .json(&request)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            // 投递结果未知时不向下一个 worker 重放写操作。
+            Err(_) => {
+                return api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "兑换结果未确认，请沿用原请求重试，不要重复新建兑换",
+                );
+            }
+        };
+        if response.status().as_u16() == 404 {
+            continue;
+        }
+        let code =
+            StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "error": {"message": "兑换结果未确认，请沿用原请求重试"}
+                })
+            });
+        return (code, Json(body)).into_response();
+    }
+    api_error(StatusCode::NOT_FOUND, "没有 worker 持有该账号")
+}
+
 /// `POST /accounts/{id}/on-demand` —— 设置该号的超额(on-demand)额度上限。
 ///
 /// body: `{"limit_usd": 50}`(美元整数);`0`/`null` = 关闭超额。目前只有 Cursor 支持。
@@ -2509,6 +6643,8 @@ async fn probe_account(
     // 探针要真发一次 chat,opus 首字节就可能十几秒 —— 用 2s 客户端必然超时,而超时在扇出
     // 循环里等价于"该 worker 离线",最终误报成「没有 worker 持有该账号」。踩过一次,别改回去。
     let probe_http = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(120))
         .build()
     {
@@ -2673,7 +6809,7 @@ async fn model_catalog(State(st): State<AdminState>) -> axum::response::Response
         Ok(None) => {
             return Json(serde_json::json!({"catalog": serde_json::Value::Null})).into_response()
         }
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("读取失败: {e}")),
+        Err(e) => return internal_error(e),
     };
     let value = match serde_json::from_str::<serde_json::Value>(&json) {
         Ok(v) => v,
@@ -2723,9 +6859,23 @@ mod tests {
     use super::normalize_model_allowlist;
     use crate::admin::tests_support::{app, app_with_workers, req};
 
-    async fn json_body(resp: axum::response::Response) -> serde_json::Value {
+    pub(super) async fn json_body(resp: axum::response::Response) -> serde_json::Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn import_json_for(emails: &[&str]) -> String {
+        let accounts: Vec<serde_json::Value> = emails
+            .iter()
+            .enumerate()
+            .map(|(index, email)| {
+                serde_json::json!({
+                    "email": email,
+                    "credentials": {"refreshToken": format!("rt-{index}"), "provider": "BuilderId"}
+                })
+            })
+            .collect();
+        serde_json::json!({"accounts": accounts}).to_string()
     }
 
     #[tokio::test]
@@ -3062,6 +7212,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_with_auto_empty_pool_is_rejected_without_creating_account() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        let body = serde_json::json!({
+            "account_id": "auto-empty",
+            "group": "G0",
+            "egress": "auto"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store.get_account("auto-empty").unwrap().is_none(),
+            "空池不得落一个直连账号"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_out_of_range_egress_is_rejected_without_creating_account() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store.upsert_settings(r#"{"egress_pool":["http://egress-a"]}"#).unwrap();
+        let body = serde_json::json!({
+            "account_id": "index-out-of-range",
+            "group": "G0",
+            "egress": "1"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let view = json_body(resp).await;
+        assert!(view["error"]["message"].as_str().unwrap().contains("超出"));
+        assert!(store.get_account("index-out-of-range").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn import_with_auto_empty_pool_is_rejected_without_creating_any_account() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store.upsert_settings(r#"{"egress_pool":[]}"#).unwrap();
+        let body = serde_json::json!({
+            "group_name": "G0",
+            "json": import_json_for(&["empty-a@example.com", "empty-b@example.com"]),
+            "egress": "auto"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/import", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store.list_accounts().unwrap().is_empty(),
+            "批量导入空池失败时一个号都不能建"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_with_out_of_range_egress_is_rejected_without_creating_any_account() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store.upsert_settings(r#"{"egress_pool":["http://egress-a"]}"#).unwrap();
+        let body = serde_json::json!({
+            "group_name": "G0",
+            "json": import_json_for(&["index-a@example.com", "index-b@example.com"]),
+            "egress": "1"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/import", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store.list_accounts().unwrap().is_empty(),
+            "批量导入索引越界时一个号都不能建"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_auto_assigns_unique_pool_urls_within_one_round() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store
+            .upsert_settings(
+                r#"{"egress_pool":["http://egress-a","http://egress-b","http://egress-c"]}"#,
+            )
+            .unwrap();
+        let export = serde_json::json!({
+            "accounts": [
+                {"email": "auto-a@example.com", "machineId": "a".repeat(64),
+                 "credentials": {"refreshToken": "rt-a", "provider": "BuilderId"}},
+                {"email": "auto-b@example.com", "machineId": "b".repeat(64),
+                 "credentials": {"refreshToken": "rt-b", "provider": "BuilderId"}},
+                {"email": "auto-c@example.com", "machineId": "c".repeat(64),
+                 "credentials": {"refreshToken": "rt-c", "provider": "BuilderId"}}
+            ]
+        });
+        let body = serde_json::json!({
+            "group_name": "G0",
+            "json": export.to_string(),
+            "egress": "auto"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/import", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = json_body(resp).await;
+        assert_eq!(view["created"], 3);
+        let ids = [
+            "auto-a-example.com",
+            "auto-b-example.com",
+            "auto-c-example.com",
+        ];
+        let proxies: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let row = store.get_account(id).unwrap().unwrap();
+                super::account_proxy(&row.extra).unwrap()
+            })
+            .collect();
+        let unique: std::collections::HashSet<&String> = proxies.iter().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "同批第一轮三个号必须各用一个出口: {proxies:?}"
+        );
+        assert!(proxies.iter().all(|proxy| {
+            ["http://egress-a", "http://egress-b", "http://egress-c"].contains(&proxy.as_str())
+        }));
+    }
+
+    #[tokio::test]
     async fn import_with_batch_proxy_sets_proxy_on_new_account() {
         let (app, store) = app();
         store.create_group("G0", "", "").unwrap();
@@ -3075,7 +7366,8 @@ mod tests {
         let body = serde_json::json!({
             "group_name": "G0",
             "json": export.to_string(),
-            "batch_proxy": "socks5://user:pass@h:1080"
+            "batch_proxy": "socks5://user:pass@h:1080",
+            "egress": "auto"
         })
         .to_string();
         let resp = app.oneshot(req("POST", "/accounts/import", Some(&body))).await.unwrap();
@@ -3391,7 +7683,98 @@ mod tests {
         assert!(row.extra.contains("rt-secret"));
     }
 
+    #[tokio::test]
+    async fn ksk_cli39画像回显且legacy端点在创建更新时拒绝() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store
+            .create_account(
+                "acc1",
+                "G0",
+                "kiro",
+                2,
+                r#"{"kiro_api_key":"ksk_test","kiro_endpoint":"auto"}"#,
+            )
+            .unwrap();
+        let (st, _) = patch_acc1(&app, serde_json::json!({"kiro_endpoint":"q"})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let row = store.get_account("acc1").unwrap().unwrap();
+        assert!(row.extra.contains(r#""kiro_endpoint":"auto""#));
+
+        let create = |endpoint: &str| {
+            serde_json::json!({
+                "account_id":"acc2",
+                "group":"G0",
+                "provider":"kiro",
+                "extra":{"kiro_api_key":"ksk_test","kiro_endpoint":endpoint}
+            })
+            .to_string()
+        };
+        let rejected = app
+            .clone()
+            .oneshot(req("POST", "/accounts", Some(&create("q-rest"))))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(store.get_account("acc2").unwrap().is_none());
+
+        let accepted = app
+            .clone()
+            .oneshot(req("POST", "/accounts", Some(&create("auto"))))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::CREATED);
+        let bytes = accepted.into_body().collect().await.unwrap().to_bytes();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["kiro_effective_profile"], "cli_api_key_39");
+        assert!(!view.to_string().contains("ksk_test"));
+    }
+
     /// 中档优先目标负载:正数落库回显;0 = 关闭写 null;负数/超上限 400 且不落库;不碰凭据。
+    /// 存量 legacy 端点的 ksk_ 号:无关字段的 PATCH 不得被挡;只有真改端点或停用→启用才校验,
+    /// 且报错文案必须给出「同一请求里把 kiro_endpoint 置空」的示例。
+    #[tokio::test]
+    async fn ksk存量legacy端点只在改端点或启用时校验() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store
+            .create_account(
+                "acc1",
+                "G0",
+                "kiro",
+                2,
+                r#"{"kiro_api_key":"ksk_test","kiro_endpoint":"q-rest"}"#,
+            )
+            .unwrap();
+
+        // 先停用(与端点无关:不得被存量 legacy 字段挡住)。
+        let (st, _) = patch_acc1(&app, serde_json::json!({"disabled": true})).await;
+        assert_eq!(st, StatusCode::OK, "停用不得被 legacy 端点挡住");
+
+        // 无关字段:并发数 / 备注照常可改。
+        let (st, _) = patch_acc1(&app, serde_json::json!({"max_concurrency": 5})).await;
+        assert_eq!(st, StatusCode::OK, "改并发数不得被 legacy 端点挡住");
+        assert_eq!(store.get_account("acc1").unwrap().unwrap().max_concurrency, 5);
+
+        // 停用 → 启用:必须校验,且文案给出同单清空端点的示例。
+        let (st, view) = patch_acc1(&app, serde_json::json!({"disabled": false})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "启用存量 legacy 号应被拒: {view}");
+        let message = view.to_string();
+        assert!(
+            message.contains("kiro_endpoint") && message.contains("同一请求"),
+            "报错文案应给出同单清空端点的示例: {message}"
+        );
+
+        // 真改端点:同样校验。
+        let (st, _) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": "q"})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 同单清空端点后再启用:通过。
+        let (st, _) =
+            patch_acc1(&app, serde_json::json!({"kiro_endpoint": "", "disabled": false})).await;
+        assert_eq!(st, StatusCode::OK, "同单清空端点后应可启用");
+    }
+
     #[tokio::test]
     async fn update_preferred_load_sets_clears_and_rejects_out_of_range() {
         let (app, store) = app();
@@ -3449,6 +7832,8 @@ mod tests {
         assert_eq!(super::normalize_kiro_endpoint("").unwrap(), Value::Null);
         assert_eq!(super::normalize_kiro_endpoint("  ").unwrap(), Value::Null);
         assert_eq!(super::normalize_kiro_endpoint("q").unwrap(), json!("q"));
+        assert_eq!(super::normalize_kiro_endpoint("auto").unwrap(), json!("auto"));
+        assert_eq!(super::normalize_kiro_endpoint(" Generate ").unwrap(), json!("generate"));
         assert_eq!(super::normalize_kiro_endpoint("Runtime").unwrap(), json!("runtime"));
         assert!(super::normalize_kiro_endpoint("q rest").is_err());
         assert_eq!(super::normalize_preferred_load(0.0).unwrap(), Value::Null);
@@ -3458,27 +7843,18 @@ mod tests {
         assert!(super::normalize_preferred_load(f64::INFINITY).is_err());
     }
 
-    /// 出口自动均衡只统计正常号:禁用(死)号不计入 —— 2026-09-07 毒 IP 事故回归:
-    /// 13129 上的号被封光后该出口在统计里显得"最空",新上的 4 个 kiro 号被自动
-    /// 均衡全分到毒 IP,瞬间全灭。
+    /// 自动分配不再读取现有账号的启用状态、近期用量或出口分布。
     #[tokio::test]
-    async fn egress_assigner_skips_disabled_accounts() {
+    async fn egress_auto_ignores_existing_account_load() {
         let (_app, store) = app();
         store.create_group("G0", "", "").unwrap();
         store
             .upsert_settings(r#"{"egress_pool":["http://egress-a","http://egress-b"]}"#)
             .unwrap();
-        // 两个死号堆在 A,一个正常号在 B。
-        store
-            .create_account("dead-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
-            .unwrap();
-        store
-            .create_account("dead-2", "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
-            .unwrap();
-        store
-            .create_account("live-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#)
-            .unwrap();
         for id in ["dead-1", "dead-2"] {
+            store
+                .create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
+                .unwrap();
             store
                 .update_account(
                     id,
@@ -3489,75 +7865,123 @@ mod tests {
                 )
                 .unwrap();
         }
-        let mut a = super::EgressAssigner::from_settings(&store).unwrap();
-        // 若禁用号被计入:A=2 vs B=1 → 会分 B;只算正常号则 A=0 vs B=1 → 必须分 A。
-        assert_eq!(
-            a.next().as_deref(),
-            Some("http://egress-a"),
-            "禁用号必须不计入出口分布"
-        );
+        store
+            .create_account("live-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#)
+            .unwrap();
+
+        let mut picker = super::EgressPicker::build(&store, Some("auto")).unwrap();
+        let got = [picker.next().unwrap(), picker.next().unwrap()];
+        let unique: std::collections::HashSet<&String> = got.iter().collect();
+        assert_eq!(unique.len(), 2, "同批第一轮必须覆盖两个出口,与存量负载无关: {got:?}");
     }
 
-    /// 2026-11-17 回归:库里没禁用、但早已不接活的僵尸号(降级 FREE / 额度跑干)不能算出口占位。
-    /// A 上挂 3 个老僵尸号,B 上 1 个正在接活的号 + 1 个刚导入还没接活的号 → A=0、B=2,新号必须分 A。
     #[tokio::test]
-    async fn egress_live_counts_ignore_idle_zombies() {
-        use gw_core::store::{UsageRecord, UsageSink};
-        let (_app, store) = app();
+    async fn rebalance_egress_uses_random_batch_without_load_baseline() {
+        let (app, store) = app();
         store.create_group("G0", "", "").unwrap();
-        let pool = vec!["http://egress-a".to_string(), "http://egress-b".to_string()];
-        for id in ["zombie-1", "zombie-2", "zombie-3"] {
-            store.create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#).unwrap();
-        }
-        store.create_account("worker-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#).unwrap();
-        store.create_account("fresh-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#).unwrap();
-        // 僵尸号很早以前也有过用量,但不在窗口内(失败记录不算干活)。
         store
-            .record(UsageRecord {
-                client_key_id: String::new(),
-                end_user: String::new(),
-                account_id: "worker-1".into(),
-                model: "m".into(),
-                input_tokens: 1,
-                output_tokens: 1,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                real_cache_read_tokens: 0,
-                metering_credit: 0.0,
-                success: true,
-            })
+            .upsert_settings(
+                r#"{"egress_pool":["http://egress-a","http://egress-b","http://egress-c"]}"#,
+            )
+            .unwrap();
+        for id in ["pinned-1", "pinned-2"] {
+            store
+                .create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
+                .unwrap();
+        }
+        for n in 0..5 {
+            store
+                .create_account(&format!("direct-{n}"), "G0", "kiro", 2, "{}")
+                .unwrap();
+        }
+
+        let resp = app
+            .oneshot(req("POST", "/accounts/rebalance-egress", Some("{}")))
             .await
             .unwrap();
-        store
-            .record(UsageRecord {
-                client_key_id: String::new(),
-                end_user: String::new(),
-                account_id: "zombie-1".into(),
-                model: "m".into(),
-                input_tokens: 1,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                real_cache_read_tokens: 0,
-                metering_credit: 0.0,
-                success: false,
-            })
-            .await
-            .unwrap();
-        // 把除 fresh-1 外的号「导入时间」拨回很久以前(rows 是传入的快照,直接改)。
-        let mut rows = store.list_accounts().unwrap();
-        for r in rows.iter_mut() {
-            if r.account_id != "fresh-1" {
-                r.created_at = 0;
-            }
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = json_body(resp).await;
+        assert_eq!(view["assigned"], 5);
+        let counts: Vec<u64> = view["distribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(counts.iter().sum::<u64>(), 5, "响应只统计本次分配,不带存量负载基线");
+        assert!(*counts.iter().max().unwrap() - *counts.iter().min().unwrap() <= 1);
+        for n in 0..5 {
+            let row = store.get_account(&format!("direct-{n}")).unwrap().unwrap();
+            let proxy = super::account_proxy(&row.extra).unwrap();
+            assert!(["http://egress-a", "http://egress-b", "http://egress-c"].contains(&proxy.as_str()));
         }
-        let counts = super::egress_live_counts(&store, &rows, &pool);
-        assert_eq!(
-            counts,
-            vec![("http://egress-a".to_string(), 0), ("http://egress-b".to_string(), 2)],
-            "僵尸号不计;接活的号与刚导入的号计入"
-        );
+        let pinned = store.get_account("pinned-1").unwrap().unwrap();
+        assert_eq!(super::account_proxy(&pinned.extra).as_deref(), Some("http://egress-a"));
     }
+
+    #[tokio::test]
+    async fn rebalance_reassign_all_requires_explicit_confirmation() {
+        let (app, store) = app();
+        store
+            .upsert_settings(r#"{"egress_pool":["http://egress-a","http://egress-b"]}"#)
+            .unwrap();
+        store
+            .create_account("full-a", "", "kiro", 2, r#"{"proxy":"http://outside-a"}"#)
+            .unwrap();
+        store.create_account("full-b", "", "kiro", 2, "{}").unwrap();
+        let before: Vec<String> = ["full-a", "full-b"]
+            .iter()
+            .map(|id| store.get_account(id).unwrap().unwrap().extra)
+            .collect();
+
+        let body = serde_json::json!({"only_unassigned": false}).to_string();
+        let resp = app
+            .clone()
+            .oneshot(req("POST", "/accounts/rebalance-egress", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let view = json_body(resp).await;
+        assert!(
+            view["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("全量重铺会更换所有号的出口 IP,需显式确认")
+        );
+        for (id, extra) in ["full-a", "full-b"].iter().zip(&before) {
+            assert_eq!(
+                store.get_account(id).unwrap().unwrap().extra,
+                *extra,
+                "未确认的全量重铺不得改动任何账号"
+            );
+        }
+
+        let body = serde_json::json!({
+            "only_unassigned": false,
+            "confirm_reassign_all": true
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/rebalance-egress", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let view = json_body(resp).await;
+        assert_eq!(view["assigned"], 2);
+        let distributed: u64 = view["distribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distributed, 2, "distribution 必须只合计本次分配数");
+        for id in ["full-a", "full-b"] {
+            let row = store.get_account(id).unwrap().unwrap();
+            let proxy = super::account_proxy(&row.extra).unwrap();
+            assert!(["http://egress-a", "http://egress-b"].contains(&proxy.as_str()));
+        }
+    }
+
 
     #[test]
     fn normalize_driver_rules() {
@@ -4455,7 +8879,7 @@ mod tests {
     // === OAuth 上号生命周期(B3 审查补测)===
     // 假 worker(真 TCP 端口):/health 报指定 provider;/oauth/exchange 按指定 HTTP 码 + body 应答;
     // /sync 恒 200(complete 成功后 best-effort 调用)。覆盖 start 预检 + complete 扇出/落库/会话保留语义。
-    async fn spawn_fake_worker(
+    pub(super) async fn spawn_fake_worker(
         group: &str,
         provider: &str,
         exchange_status: u16,
@@ -4498,7 +8922,7 @@ mod tests {
     // CHUNK_ANCHOR_OAUTH_TESTS
 
     /// start 后从响应取 (status, authorize_url, state)。
-    async fn start(app: &axum::Router, account_id: &str, group: &str) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn start(app: &axum::Router, account_id: &str, group: &str) -> (StatusCode, serde_json::Value) {
         let body = serde_json::json!({ "account_id": account_id, "group": group }).to_string();
         let resp = app
             .clone()
@@ -4510,7 +8934,7 @@ mod tests {
     }
 
     /// complete 调用(code 可含 `#state`)。
-    async fn complete(app: &axum::Router, state: &str, code: &str) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn complete(app: &axum::Router, state: &str, code: &str) -> (StatusCode, serde_json::Value) {
         let body = serde_json::json!({ "state": state, "code": code }).to_string();
         let resp = app
             .clone()
@@ -4528,6 +8952,107 @@ mod tests {
         let (app, _store) = app_with_workers(vec![]);
         let (status, _v) = start(&app, "dario-x", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "无 worker 的组应在 start 即拒");
+    }
+
+    #[tokio::test]
+    async fn oauth_start_rejects_node_and_pool_conflict() {
+        let worker = spawn_fake_worker(
+            "DARIO",
+            "claude-dario",
+            200,
+            serde_json::json!({ "access_token": "at", "refresh_token": "rt" }),
+        )
+        .await;
+        let (app, store) = app_with_workers(vec![worker]);
+        store.create_group("DARIO", "", "").unwrap();
+
+        let body = serde_json::json!({
+            "account_id": "dario-node-pool-conflict",
+            "group": "DARIO",
+            "node": "sub-node-1",
+            "egress": "pool:p-jp"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/oauth/start", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn oauth_complete_strips_injected_egress_proxy_and_node_keys() {
+        let worker = spawn_fake_worker(
+            "DARIO",
+            "claude-dario",
+            200,
+            serde_json::json!({
+                "access_token": "at-clean",
+                "refresh_token": "rt-clean",
+                "proxy": "http://evil:pw@198.51.100.99:8080",
+                "egress_lease_id": "lease-injected",
+                "egress_proxy_id": "proxy-injected",
+                "egress_geo": { "country_code": "XX" },
+                "egress_extra_injected": "bad",
+                "dario_node": "evil-node"
+            }),
+        )
+        .await;
+        let (app, store) = app_with_workers(vec![worker]);
+        store.create_group("DARIO", "", "").unwrap();
+
+        let (s1, v1) = start(&app, "dario-h4-clean", "DARIO").await;
+        assert_eq!(s1, StatusCode::OK, "oauth start failed: {v1}");
+        let state = v1["state"].as_str().unwrap();
+
+        let (s2, v2) = complete(&app, state, "code-abc").await;
+        assert_eq!(s2, StatusCode::CREATED, "oauth complete failed: {v2}");
+
+        let row = store.get_account("dario-h4-clean").unwrap().unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        assert_eq!(extra["refresh_token"], serde_json::json!("rt-clean"));
+        assert_eq!(extra["access_token"], serde_json::json!("at-clean"));
+        assert!(extra.get("proxy").is_none());
+        assert!(extra.get("egress_lease_id").is_none());
+        assert!(extra.get("egress_proxy_id").is_none());
+        assert!(extra.get("egress_geo").is_none());
+        assert!(extra.get("egress_extra_injected").is_none());
+        assert!(extra.get("dario_node").is_none());
+    }
+
+    #[tokio::test]
+    async fn oauth_and_cursor_start_reject_out_of_range_egress_without_creating_accounts() {
+        let worker = spawn_fake_worker("", "claude-dario", 200, serde_json::json!({})).await;
+        let (app, store) = app_with_workers(vec![worker]);
+        store.upsert_settings(r#"{"egress_pool":["http://egress-a"]}"#).unwrap();
+
+        let oauth_body = serde_json::json!({
+            "account_id": "oauth-index-out-of-range",
+            "egress": "1"
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(req("POST", "/accounts/oauth/start", Some(&oauth_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let view = json_body(resp).await;
+        assert!(view["error"]["message"].as_str().unwrap().contains("超出"));
+
+        let cursor_body = serde_json::json!({
+            "account_id": "cursor-index-out-of-range",
+            "egress": "1"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/cursor/login/start", Some(&cursor_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let view = json_body(resp).await;
+        assert!(view["error"]["message"].as_str().unwrap().contains("超出"));
+        assert!(store.list_accounts().unwrap().is_empty());
     }
 
     // ── Cursor 官方登录流 ───────────────────────────────────────────────────
@@ -4657,6 +9182,7 @@ mod tests {
                 crate::admin::accounts::PendingCursorLogin {
                     flow: gw_cursor::login::start(),
                     proxy: None,
+                    egress_lease: None,
                     account_id: format!("a{i}"),
                     group: String::new(),
                     max_concurrency: 2,
@@ -4779,8 +9305,8 @@ mod tests {
         assert_eq!(s2, StatusCode::BAD_REQUEST, "state 应单次消费");
     }
 
-    /// **A1 修复**:换码前撞重名 409,code 尚未递交上游、仍有效 → 会话**保留**,
-    /// 改用其他 account_id 可继续完成(绝不 destructive 销毁逼操作员重新 consent)。
+    /// 换码前撞重名 409:dario 会话**保留**(审查 Skeptic A1,同 main);删掉冲突账号后同一 state 重试即成功。
+    /// (google-plan 走 #3 的 M6.7:409 直接消费失效,见 google_plan_tests。)
     #[tokio::test]
     async fn oauth_complete_duplicate_id_preserves_session_for_retry() {
         let tokens = serde_json::json!({
@@ -4821,3 +9347,7 @@ mod tests {
         assert_eq!(s2, StatusCode::BAD_REQUEST, "上游拒后会话应已消费");
     }
 }
+
+#[cfg(test)]
+#[path = "google_plan_tests.rs"]
+mod google_plan_tests;

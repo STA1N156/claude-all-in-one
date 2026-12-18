@@ -21,12 +21,9 @@ use serde_json::{json, Value};
 
 const CLOUDCODE_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-/// agy 1.5.22 在 ACP 模式下的原样 UA(含 `cl=` 构建号,与 agy-wire `transport.UserAgent` 一致)。
-/// 2026-12-03 随 agy-wire 从 1.5.18 升到 1.5.22。
-/// 2026-11-27 随 agy-wire 从 1.5.11 升到 1.5.18。
-/// 2026-11-19 前是 1.5.9 + `host_path=unknown/unknown`(单独跑 CLI 抓到的),与号上其余 ACP 流量不一致。
-/// 现在 wire 驱动的号已改由 agy-wire 代查([`crate::provider`]),这里只剩官方 agy 驱动的号在用。
-const USER_AGENT: &str = "antigravity/cli/1.5.22 (aidev_client; os_type=linux; arch=amd64; cl=1034017464; auth_method=consumer; datacollection_opt_in=false; host_path=acp-client/1.0.0)";
+/// agy 1.6.0 在 ACP 模式下的原样 UA(含 `cl=` 构建号,与 agy-wire `transport.UserAgent` 一致)。
+/// 2026-12-18 随 agy-wire 升到 1.6.0(cl=1046865824,官方抓包原文)。
+const USER_AGENT: &str = "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824; auth_method=consumer; datacollection_opt_in=false; host_path=acp-client/1.0.0)";
 /// agy 查模型目录 / 额度汇总时固定带的 project。
 const CONSUMER_PROJECT: &str = "aicode-consumers";
 
@@ -82,28 +79,44 @@ async fn post(
         .map_err(|e| format!("{method} 响应解析失败: {e}"))
 }
 
-/// 档位 id → 档位名(`ULTRA` / `PRO` / `FREE`;不认识的原样大写)。
+/// 档位 id → 档位名(`ULTRA 20X` / `ULTRA 5X` / `PRO` / `FREE`;不认识的原样大写)。
+/// `paidTier.name` 对 5x 与 20x 均返回 `"Google AI Ultra"`,必须按 `paidTier.id` 区分:
+/// - `g1-ultra-lite-tier` = Google AI Ultra 5x
+/// - `g1-ultra-tier`      = Google AI Ultra 20x
 fn tier_name(lca: &Value) -> (String, Option<String>) {
     let paid = lca.get("paidTier");
     let id = paid
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim();
     let display = paid
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let lower = id.to_ascii_lowercase();
-    let tier = if id.is_empty() || lower.contains("free") {
-        "FREE".to_string()
-    } else if lower.contains("ultra") {
-        "ULTRA".to_string()
-    } else if lower.contains("pro") {
-        "PRO".to_string()
+    if id.is_empty() || lower == "free-tier" || lower.contains("free") {
+        ("FREE".to_string(), display)
+    } else if lower == "g1-ultra-lite-tier" {
+        ("ULTRA 5X".to_string(), Some("Google AI Ultra 5x".to_string()))
+    } else if lower == "g1-ultra-tier" {
+        ("ULTRA 20X".to_string(), Some("Google AI Ultra 20x".to_string()))
+    } else if lower == "g1-pro-tier" {
+        ("PRO".to_string(), display)
     } else {
-        id.trim_end_matches("-tier").to_ascii_uppercase()
-    };
-    (tier, display)
+        (lower.trim_end_matches("-tier").to_ascii_uppercase(), display)
+    }
+}
+
+/// 档位名 → 等效 Pro 额度份数(供客户额度池加权汇总)。
+/// 未知档位或无法区分 5x/20x 的裸 `ULTRA` 返回 `None`,不猜测倍率。
+pub fn quota_share_for_tier(tier: &str) -> Option<f64> {
+    match tier.trim().to_ascii_uppercase().as_str() {
+        "PRO" => Some(1.0),
+        "ULTRA 5X" => Some(5.0),
+        "ULTRA 20X" => Some(20.0),
+        _ => None,
+    }
 }
 
 /// 额度组(池)。Pro 号有三组:`Gemini Models`、`Gemini 4 Argon`(只有周额度、独立计)、
@@ -206,6 +219,7 @@ pub fn build_quota(lca: &Value, summary: &Value) -> AccountQuota {
                     window_secs,
                     model_prefixes: model_prefixes.clone(),
                     exclude_prefixes: exclude_prefixes.clone(),
+                    observed_at: None,
                 },
             ));
         }
@@ -256,8 +270,9 @@ mod tests {
             ]}
         ]});
         let q = build_quota(&lca, &summary);
-        assert_eq!(q.plan_tier.as_deref(), Some("ULTRA"));
-        assert_eq!(q.currency.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(q.plan_tier.as_deref(), Some("ULTRA 20X"));
+        assert_eq!(q.currency.as_deref(), Some("Google AI Ultra 20x"));
+        assert_eq!(quota_share_for_tier(q.plan_tier.as_deref().unwrap()), Some(20.0));
         let labels: Vec<&str> = q.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(labels, vec!["Gemini 5h", "Gemini 周", "Claude/GPT 5h", "Claude/GPT 周"]);
         assert_eq!(q.windows[0].percent_used, 60.0);
@@ -281,7 +296,7 @@ mod tests {
             go.contains(&format!("const UserAgent = \"{USER_AGENT}\"")),
             "quota.rs 的 USER_AGENT 与 agy-wire transport.UserAgent 不一致"
         );
-        assert!(USER_AGENT.contains("antigravity/cli/1.5.22 ") && USER_AGENT.contains("host_path=acp-client/1.0.0"));
+        assert!(USER_AGENT.contains("antigravity/cli/1.6.0 ") && USER_AGENT.contains("cl=1046865824;") && USER_AGENT.contains("host_path=acp-client/1.0.0"));
     }
 
     #[test]
@@ -323,5 +338,49 @@ mod tests {
             &json!({}),
         );
         assert_eq!(pro.plan_tier.as_deref(), Some("PRO"));
+        assert_eq!(quota_share_for_tier("PRO"), Some(1.0));
+        assert_eq!(quota_share_for_tier("FREE"), None);
+    }
+
+    #[test]
+    fn ultra_5x_与_20x_按_paid_tier_id_精确区分_未知_ultra_不猜_20x() {
+        let u5 = build_quota(
+            &json!({ "paidTier": { "id": "g1-ultra-lite-tier", "name": "Google AI Ultra" } }),
+            &json!({}),
+        );
+        assert_eq!(u5.plan_tier.as_deref(), Some("ULTRA 5X"));
+        assert_eq!(u5.currency.as_deref(), Some("Google AI Ultra 5x"));
+        assert_eq!(quota_share_for_tier(u5.plan_tier.as_deref().unwrap()), Some(5.0));
+
+        let u20 = build_quota(
+            &json!({ "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" } }),
+            &json!({}),
+        );
+        assert_eq!(u20.plan_tier.as_deref(), Some("ULTRA 20X"));
+        assert_eq!(u20.currency.as_deref(), Some("Google AI Ultra 20x"));
+        assert_eq!(quota_share_for_tier(u20.plan_tier.as_deref().unwrap()), Some(20.0));
+
+        let unknown_ultra = build_quota(
+            &json!({ "paidTier": { "id": "g1-ultra-max-tier", "name": "Google AI Ultra" } }),
+            &json!({}),
+        );
+        assert_eq!(unknown_ultra.plan_tier.as_deref(), Some("G1-ULTRA-MAX"));
+        assert_eq!(quota_share_for_tier(unknown_ultra.plan_tier.as_deref().unwrap()), None);
+
+        let unknown_elite = build_quota(
+            &json!({ "paidTier": { "id": "g1-ultra-elite-tier", "name": "Google AI Ultra" } }),
+            &json!({}),
+        );
+        assert_eq!(unknown_elite.plan_tier.as_deref(), Some("G1-ULTRA-ELITE"));
+        assert_eq!(quota_share_for_tier(unknown_elite.plan_tier.as_deref().unwrap()), None);
+
+        let unknown_pro = build_quota(
+            &json!({ "paidTier": { "id": "g1-pro-max-tier", "name": "Google AI Pro Max" } }),
+            &json!({}),
+        );
+        assert_eq!(unknown_pro.plan_tier.as_deref(), Some("G1-PRO-MAX"));
+        assert_eq!(quota_share_for_tier(unknown_pro.plan_tier.as_deref().unwrap()), None);
+
+        assert_eq!(quota_share_for_tier("ULTRA"), None);
     }
 }

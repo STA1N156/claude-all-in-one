@@ -495,7 +495,6 @@ impl CiState {
     }
 
     /// 本线程在该号上是否仍在缓存 TTL 内(计数与测试用;选号看 [`warmth`])。
-    #[cfg(test)]
     pub fn is_warm(&self, key: &str, account: &str, now: Instant, ttl: Duration) -> bool {
         self.touch_age(key, account, now, ttl).is_some_and(|age| age <= ttl)
     }

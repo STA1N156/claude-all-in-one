@@ -130,6 +130,7 @@ export class ProcessManager {
     const rec = this.store.get(id);
     if (!rec) return { ok: false, code: 'not_found', message: '管理器里没有这个号' };
     if (rec.needsRelogin) return { ok: false, code: 'needs_relogin', message: 'dario 判定 refresh token 已失效，需要重新登录' };
+    if (rec.accountIssue) return { ok: false, code: 'needs_relogin', message: '账号存在明确异常，需要管理员处理' };
     const r = this.runtime(id);
     r.lastUsed = Date.now();
     if (r.state === 'running') return { ok: true, port: rec.port };
@@ -170,6 +171,11 @@ export class ProcessManager {
         DARIO_IGNORE_CC_CREDENTIALS: '1',
         DARIO_NO_LIVE_CAPTURE: '1',
         DARIO_MAX_BODY_MB: String(this.cfg.maxBodyMb),
+        // 心跳默认已按“近期有聊天”门控;这两个开关只用于运维显式关闭/调整窗口。
+        ...(process.env.DARIO_NO_PRESENCE
+          ? { DARIO_NO_PRESENCE: process.env.DARIO_NO_PRESENCE } : {}),
+        ...(process.env.DARIO_PRESENCE_IDLE_MS
+          ? { DARIO_PRESENCE_IDLE_MS: process.env.DARIO_PRESENCE_IDLE_MS } : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -295,6 +301,8 @@ export class ProcessManager {
         continue;
       }
       if (!st) continue;
+      const latest = this.store.get(id);
+      if (!latest || latest.rev !== rec.rev || latest.proxy !== rec.proxy || this.rt.get(id) !== r) continue;
       r.status = st;
       r.statusAt = now;
       const expired = st.expiresInMs !== null && st.expiresInMs < 0;
@@ -303,7 +311,9 @@ export class ProcessManager {
       const dead = st.action === 'regrant' || (r.expiredSince !== null && now - r.expiredSince >= EXPIRED_DEAD_AFTER_MS);
       if (dead) {
         this.log(`[supervisor] ${id}: 判定 refresh token 已失效（action=${st.action} expiresInMs=${st.expiresInMs}），标记需要重新登录并停止进程`);
-        this.store.update(id, { needsRelogin: true });
+        // 长期过期也会停止单号，但只有明确 regrant 才上报全局永久鉴权异常。
+        this.store.update(id, { needsRelogin: true,
+          ...(st.action === 'regrant' ? { accountIssue: { kind: 'credential_invalid', at: now } as const } : {}) });
         await this.stop(id);
       }
     }

@@ -84,7 +84,8 @@ pub(super) fn tools_in_prefix_enabled() -> bool {
 }
 
 /// 实验开关：将 Anthropic `cache_control` 翻译为 Kiro `cachePoint`。
-/// 默认关(env `KIRO_CACHE_POINT=1` 或设置面板启用)。
+/// 默认关(env `KIRO_CACHE_POINT=1` 或设置面板启用)。1.6.42 Generate 借用视图不再
+/// 序列化 cachePoint/clientCacheConfig；内部状态仍保留给 cache_sim 与历史协议。
 ///
 /// 【2026-05-24 实测结论 —— 已证实是 no-op，默认保持关闭】
 /// 用独立可写 DB 做 A/B（多轮对话 + 唯一 nonce 冷启动，每配置连发 3 次）：

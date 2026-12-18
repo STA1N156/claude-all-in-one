@@ -13,9 +13,22 @@
 pub mod anthropic_types;
 pub mod billing;
 pub mod cache_sim;
+pub mod prompt_cache;
+mod catalog_reasoning;
 pub mod chat;
+mod client_adapter;
+mod client_profile;
+mod cli_api_key;
 pub mod converter;
 mod endpoint;
+mod feature_config;
+mod generate_body;
+#[cfg(test)]
+mod legacy_wire_tests;
+mod protocol;
+mod wire_1642;
+#[cfg(test)]
+mod version_scan;
 pub use endpoint::{ENDPOINT_CHOICES, ENDPOINT_KEY};
 pub mod error_map;
 pub mod headers;
@@ -24,16 +37,24 @@ pub use gw_media::image;
 pub mod inline_thinking;
 pub mod kiro_types;
 pub mod machine_id;
+mod model_catalog;
+#[cfg(test)]
+mod non_api_key_baseline_tests;
 pub mod models_api;
 pub mod parser;
 pub mod redacted_probe;
+mod request_fingerprint;
 pub mod restriction_text;
+pub mod upstream_watch;
 pub mod poison_memo;
 pub mod profiles;
 pub mod resolver;
 pub mod responses;
+#[cfg(test)]
+mod responses_golden_tests;
 pub mod signature;
 pub mod stream;
+mod system_injection;
 pub mod text_tokens;
 pub mod thinking_policy;
 pub mod tool_repair;
@@ -63,7 +84,7 @@ const KIRO_ACCOUNT_SCHEMA: &[FieldSpec] = &[
     FieldSpec::new("refresh_token", "Refresh Token", FieldType::Password, false)
         .with_help("social/IdC 凭据必填;若用官方 API Key(kiro_api_key)则留空"),
     FieldSpec::new("kiro_api_key", "Kiro API Key", FieldType::Password, false)
-        .with_help("官方 Kiro API Key(ksk_ 开头,app.kiro.dev 生成)。填此则走 API_KEY 鉴权:无需 refresh_token / profileArn / 刷新,长期有效"),
+        .with_help("官方 Kiro API Key(ksk_ 开头,app.kiro.dev 生成)。填此则使用 CLI 3.9.0 headless 画像与 API_KEY 鉴权:无需 refresh_token / profileArn / 刷新；endpoint 仅支持 auto/generate/responses"),
     FieldSpec::new("access_token", "Access Token", FieldType::Password, false),
     FieldSpec::new("profile_arn", "Profile ARN", FieldType::String, false),
     FieldSpec::new("region", "区域", FieldType::String, false)
@@ -71,7 +92,9 @@ const KIRO_ACCOUNT_SCHEMA: &[FieldSpec] = &[
     FieldSpec::new("machine_id", "设备指纹 (machineId)", FieldType::String, false)
         .with_help("Social 号防封关键:填原始真机 machineId(64 hex 或 UUID);留空则按 refresh_token 派生,会随 token 刷新漂移"),
     FieldSpec::new("auth_method", "认证方式", FieldType::String, false)
-        .with_help("social / idc / external_idp;留空按 client_id+secret 自动判定 social/idc —— external_idp(Azure AD 企业 SSO)必须显式填写,无法从字段存在与否自动推断"),
+        .with_help("social / idc / external_idp / machine_token;留空按 client_id+secret 自动判定 social/idc —— external_idp(Azure AD 企业 SSO)必须显式填写,无法从字段存在与否自动推断"),
+    FieldSpec::new("kiro_optout", "退出内容收集", FieldType::Bool, false)
+        .with_help("1.6.42 Responses/Generate 的 optout 覆盖；未设置时按官方默认 false（收集内容）"),
     FieldSpec::new("kiro_provider", "身份来源", FieldType::String, false)
         .with_help("github / google / builderid / enterprise;用于缺失 profileArn 时取固定兜底"),
     FieldSpec::new("client_id", "IdC / External IdP Client ID", FieldType::String, false)
@@ -99,6 +122,10 @@ pub struct KiroProvider {
     cache_policy: parking_lot::RwLock<CachePolicy>,
     /// 图像压缩参数(system.yaml `image` 段 + 热调;chat 前对 body 内 base64 图瘦身 + OOM 护栏)。
     image_cfg: parking_lot::RwLock<gw_core::config::ImageConfig>,
+    /// 按需拉取的 1.6.42 feature 分组与按身份缓存。
+    feature_config: Arc<feature_config::FeatureConfigService>,
+    /// 聊天路径按需拉取的逐号模型目录。
+    model_catalog: Arc<model_catalog::ModelCatalogService>,
     /// 出站请求体体积上限(字节)。序列化后的 KiroRequest 超此值时,先从 history
     /// 剔最老媒体瘦身;仍超限则本地 BadRequest(不发上游)。🔵 搬运自 kiro.rs v63;
     /// 上限值 2026-09-29 重新定标,见 [`DEFAULT_MAX_BODY_BYTES`]。
@@ -130,6 +157,14 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 24_000_000;
 /// 运维用 `PATCH /admin/api/accounts/{id}` + `extra_merge: true` 热写,无需重启。
 pub const ALLOW_PAID_MODELS_KEY: &str = "allow_paid_models";
 
+/// 管理面只展示有效画像名，不回显 API Key 或其派生材料。
+pub const CLI_API_KEY_EFFECTIVE_PROFILE: &str = cli_api_key::EFFECTIVE_PROFILE;
+
+/// create/import/update 与 worker 加载共用的 ksk_ 配置冲突校验。
+pub fn validate_cli_api_key_config(account: &Account) -> Result<(), String> {
+    cli_api_key::validate_config(account)
+}
+
 impl KiroProvider {
     /// 用 worker 基础 egress client 构造(无默认代理)。测试与简单注入用。
     pub fn new(egress_client: reqwest::Client) -> Self {
@@ -138,6 +173,8 @@ impl KiroProvider {
             resolver: resolver::EgressResolver::new(egress_client, None),
             cache_policy: parking_lot::RwLock::new(CachePolicy::default()),
             image_cfg: parking_lot::RwLock::new(gw_core::config::ImageConfig::default()),
+            feature_config: feature_config::FeatureConfigService::new(),
+            model_catalog: model_catalog::ModelCatalogService::new(),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
@@ -182,6 +219,8 @@ impl KiroProvider {
             resolver: resolver::EgressResolver::new(egress_client, default_proxy),
             cache_policy: parking_lot::RwLock::new(CachePolicy::from_cfg(cfg)),
             image_cfg: parking_lot::RwLock::new(image_cfg),
+            feature_config: feature_config::FeatureConfigService::new(),
+            model_catalog: model_catalog::ModelCatalogService::new(),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }))
     }
@@ -193,14 +232,31 @@ impl KiroProvider {
     ///
     /// machineId 派生见 [`machine_id::generate_from_account`](crate::machine_id)
     /// (🔵 照搬旧公式:social/OAuth = sha256("KotlinNativeAPI/"+refreshToken))。
-    /// UA 把 machineId 嵌在末尾:`...KiroIDE-{version}-{machineId}`(封号根因点)。
+    /// OAuth UA 把 machineId 嵌在末尾:`...KiroIDE-{version}-{machineId}`；ksk_ 使用不含该值的 CLI39 UA。
     pub fn machine_identity(&self, account: &Account) -> MachineIdentity {
         let machine_id = machine_id::generate_from_account(account);
+        if machine_id::is_api_key_credential(account) {
+            let (x_amz_user_agent, user_agent) =
+                cli_api_key::profile::generate_user_agents(false);
+            return MachineIdentity {
+                user_agent,
+                x_amz_user_agent,
+                machine_id,
+                client_version: cli_api_key::profile::VERSION.into(),
+            };
+        }
         // 客户端版本:账号可显式覆盖,否则用默认。
         let client_version = headers::kiro_version(account);
         // UA 与实际发包(headers 模块)同源,避免版本号漂移(此前写死 1.0.0 是陷阱)。
-        let (x_amz_user_agent, user_agent) =
-            headers::streaming_user_agents(&client_version, &machine_id);
+        let (x_amz_user_agent, user_agent) = if crate::endpoint::account_uses_1_6_42(account) {
+            crate::client_profile::sdk_user_agents(
+                crate::client_profile::SdkService::KiroRuntime,
+                &machine_id,
+                self.feature_config.cached(account).ua_group(),
+            )
+        } else {
+            headers::streaming_user_agents(&client_version, &machine_id)
+        };
         MachineIdentity {
             user_agent,
             x_amz_user_agent,
@@ -241,7 +297,12 @@ impl Provider for KiroProvider {
 
     /// 请求日志落「转换后发给 Kiro 的报文」,排查转换问题用。
     fn render_upstream_payload(&self, req: &ChatRequest, account: &Account) -> Option<String> {
-        Some(chat::render_kiro_payload(req, account))
+        Some(chat::render_kiro_payload(
+            req,
+            account,
+            &self.feature_config,
+            &self.model_catalog,
+        ))
     }
 
     fn account_schema(&self) -> &'static [FieldSpec] {
@@ -262,6 +323,7 @@ impl Provider for KiroProvider {
                 "Kiro 账号的 account_id 为空 —— 空主键的号会让 conversationId 的账号隔离失效",
             ));
         }
+        cli_api_key::validate_config(account).map_err(UpstreamError::bad_request)?;
         let has_api_key = machine_id::is_api_key_credential(account);
         let has_refresh = account.extra_str("refresh_token").is_some_and(|s| !s.is_empty());
         if !has_api_key && !has_refresh {
@@ -275,7 +337,7 @@ impl Provider for KiroProvider {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, UpstreamError> {
         // 目录由 converter 权威表 `KIRO_MODELS` **生成**(`advertised_models`):每个基础模型
-        // 展开 plain / 两种 Thinking 后缀 / 日期快照变体,与 chat 实际可服务(map_model)+
+        // 展开 plain / -thinking / 日期快照 / 日期-thinking,与 chat 实际可服务(map_model)+
         // 身份规范化(requested_model_identity)同源、不漂移。context_length 由
         // get_context_window_size 统一推导。真实 ListAvailableModels(逐账号上游查询)留 P2。
         let models = converter::advertised_models()
@@ -305,7 +367,22 @@ impl Provider for KiroProvider {
         let machine_id = self.machine_identity(&ctx.account).machine_id;
         let client = self.resolver.client_for(&ctx.account);
         let cache_policy = self.cache_policy.read().clone();
-        chat::chat_stream(client, ctx.account.clone(), machine_id, req, cache_policy, self.max_body_bytes).await
+        chat::chat_stream(
+            client,
+            ctx.account.clone(),
+            machine_id,
+            req,
+            cache_policy,
+            self.max_body_bytes,
+            self.feature_config.clone(),
+            self.model_catalog.clone(),
+            ctx.session_id.clone(),
+        )
+        .await
+    }
+
+    fn feature_config_health(&self) -> Option<serde_json::Value> {
+        Some(self.feature_config.health_snapshot())
     }
 
     /// 会话亲和键 = 派生的 conversationId(与上游 prefix cache 的会话粒度同源)。
@@ -379,7 +456,8 @@ impl Provider for KiroProvider {
         account: &Account,
     ) -> Result<Option<serde_json::Value>, UpstreamError> {
         let client = self.resolver.client_for(account);
-        let catalog = models_api::list_available_models(&client, account).await?;
+        let feature = self.feature_config.cached(account);
+        let catalog = models_api::list_available_models(&client, account, &feature).await?;
         serde_json::to_value(&catalog)
             .map(Some)
             .map_err(|e| UpstreamError::network(format!("模型目录序列化失败: {e}")))
@@ -407,6 +485,9 @@ impl Provider for KiroProvider {
         &self,
         account: &Account,
     ) -> Result<Option<String>, UpstreamError> {
+        if machine_id::is_api_key_credential(account) {
+            return Ok(None);
+        }
         let client = self.resolver.client_for(account);
         profiles::force_discover_profile_arn(&client, account).await
     }
@@ -421,6 +502,10 @@ impl Provider for KiroProvider {
     fn settings_fingerprints(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("kiro_extra_models_active".into(), serde_json::json!(converter::active_extra_ids()));
+        m.insert(
+            "kiro_system_suffix_active".into(),
+            serde_json::json!(converter::system_suffix::current().fingerprint()),
+        );
         m
     }
 
@@ -456,6 +541,23 @@ impl Provider for KiroProvider {
                     }
                 },
                 Err(e) => extra_models_error = Some(format!("kiro_extra_models 形态不对,未生效: {e}")),
+            }
+        }
+
+        // 系统提示末尾网关文字(present 才处理;from_effective 总会带,空串 = 内置默认)。
+        let mut system_suffix_error: Option<String> = None;
+        match settings.get("kiro_system_suffix") {
+            None => {}
+            Some(serde_json::Value::String(raw)) => match converter::system_suffix::apply(raw) {
+                Ok(true) => tracing::info!(
+                    active = %converter::system_suffix::current().fingerprint(),
+                    "kiro_system_suffix 已生效"
+                ),
+                Ok(false) => {}
+                Err(e) => system_suffix_error = Some(e),
+            },
+            Some(other) => {
+                system_suffix_error = Some(format!("kiro_system_suffix 须为字符串,收到 {other},未生效"))
             }
         }
 
@@ -533,16 +635,16 @@ impl Provider for KiroProvider {
         // Kiro-Go 风格的本地前缀缓存开关 / TTL / 每分片容量。
         // present 字段才覆盖(from_effective 总会带上)。
         if let Some(v) = settings.get("cache_enabled").and_then(|v| v.as_bool()) {
-            cache_sim::set_enabled(v);
+            prompt_cache::set_enabled(v);
         }
         if let Some(v) = settings.get("cache_sim_ttl_secs").and_then(|v| v.as_u64()) {
-            cache_sim::set_ttl_secs(v);
+            prompt_cache::set_ttl_secs(v);
         }
         if let Some(v) = settings.get("cache_max_sessions").and_then(|v| v.as_u64()) {
-            cache_sim::set_max_sessions(v as usize);
+            prompt_cache::set_max_sessions(v as usize);
         }
         // 多条错误合并上报(面板上都能看到);其余设置已照常生效。
-        let errors: Vec<String> = [extra_models_error].into_iter().flatten().collect();
+        let errors: Vec<String> = [extra_models_error, system_suffix_error].into_iter().flatten().collect();
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
@@ -612,7 +714,7 @@ fn is_default_available_model(model: &str) -> bool {
 
 /// 白名单匹配:对**请求名**和它归一后的**基础名**各试一次,任一命中即放行。
 ///
-/// 为什么要归一:调度器传进来的是客户端请求名(可能带 Thinking 后缀或日期快照),
+/// 为什么要归一:调度器传进来的是客户端请求名(可能带 `-thinking` 后缀或日期快照),
 /// 而运维在面板里写白名单时写的是基础名(`kimi-k3`)。只按请求名匹配的话,
 /// `["kimi-k3"]` 挡不住……准确说是挡住了 `kimi-k3-thinking`,而那本来就是同一个上游模型。
 /// 两种形态都试,既不用逼运维写 `kimi-k3*`,也不改 gw_core 那个共用匹配器的语义。
@@ -625,7 +727,7 @@ fn allowlist_allows(account: &Account, model: &str) -> bool {
     };
     // 三种写法都认,取第一个命中:
     //   请求名(上面已试)、对外基础名(`claude-opus-4-8`)、上游真名(`claude-opus-4.8`)。
-    // 对外基础名:调度器传进来的是客户端请求名(可能带 Thinking 后缀/日期),而运维写的是
+    // 对外基础名:调度器传进来的是客户端请求名(可能带 `-thinking`/日期),而运维写的是
     //   基础名,只按请求名匹配会把 `["kimi-k3"]` 和 `kimi-k3-thinking` 判成不匹配。
     // 上游真名:gw_core 的契约是「调用方传上游名」(cursor 就是这么做的),而运维很可能
     //   直接从「拉上游目录」的输出里照抄带点号的名字。不认它是 fail-closed —— 不会越权,
@@ -1083,6 +1185,7 @@ mod tests {
         let acc = account_with(&[("kiro_api_key", "ksk_abc")]);
         // 直接 None,不发 ListAvailableProfiles(无网络)。
         assert_eq!(p.discover_profile_arn(&acc).await.unwrap(), None);
+        assert_eq!(p.force_discover_profile_arn(&acc).await.unwrap(), None);
     }
 
     #[test]
@@ -1111,5 +1214,23 @@ mod tests {
         };
         let err = p.chat(req, &ctx).await.err().expect("缺 access_token 应报错");
         assert_eq!(err.kind, gw_core::error::UpstreamErrorKind::TokenInvalid);
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_legacy_api_key_before_any_upstream_call() {
+        let p = KiroProvider::new(client());
+        let req = ChatRequest::from_anthropic_body(serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let ctx = CallCtx {
+            account: account_with(&[("kiro_api_key", "ksk_abc"), ("kiro_endpoint", "q")]),
+            session_id: "s".into(),
+            cache_key: "c".into(),
+        };
+        let err = p.chat(req, &ctx).await.err().expect("legacy ksk_ 应在本地拒绝");
+        assert_eq!(err.kind, gw_core::error::UpstreamErrorKind::BadRequest);
+        assert!(err.to_string().contains("auto/generate/responses"));
     }
 }

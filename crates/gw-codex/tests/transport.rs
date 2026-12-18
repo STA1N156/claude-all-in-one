@@ -134,7 +134,17 @@ async fn rejected_websocket_falls_back_to_golden_http() {
     let (expected_head, expected_metadata) = split_client_metadata(&expected_body.body);
     assert_eq!(actual_head, expected_head);
     assert_eq!(actual_metadata, expected_metadata);
-    assert_eq!(header_names(&headers), header_names(&expected.headers));
+    let mut expected_header_names = header_names(&expected_body.headers);
+    expected_header_names.push("host".to_owned());
+    expected_header_names.push("content-length".to_owned());
+    assert_eq!(header_names(&headers), expected_header_names);
+    assert_eq!(header(&headers, "accept-encoding"), Some("zstd,gzip"));
+    assert_eq!(
+        header(&headers, "x-codex-installation-id"),
+        Some(fixture.identity.installation_id.as_str())
+    );
+    assert!(header(&headers, "x-codex-exclude-stream-fields").is_some());
+    assert!(header(&headers, "x-codex-exclude").is_some());
 }
 
 fn split_client_metadata(body: &str) -> (&str, Value) {
@@ -265,9 +275,9 @@ async fn run_ws_golden(name: &str, expected_frame_count: usize) {
     server.await.unwrap();
     let capture = capture.lock().unwrap();
     assert_eq!(capture.frames.len(), expected_frame_count);
-    let expected = fixture.frames();
-    for (actual, expected) in capture.frames.iter().zip(expected) {
-        assert_eq!(normalized(actual), normalized(&expected));
+    let expected = expected_01780_frames(&fixture);
+    for (actual, expected) in capture.frames.iter().zip(&expected) {
+        assert_eq!(normalized(actual), normalized(expected));
     }
     // 语义之外还要形态一致:顶层键序、turn-metadata 内部键序都照真 Codex(2026-11-19 前是字母序)。
     // 测试喂进去的逻辑请求体本身是字母序的,所以这也验证了网关会按真 Codex 结构体顺序重排。
@@ -281,15 +291,26 @@ async fn run_ws_golden(name: &str, expected_frame_count: usize) {
     );
 
     let golden_handshake = fixture.request("ws_handshake");
-    assert_eq!(
-        header_names(&capture.handshake),
-        header_names(&golden_handshake.headers)
-    );
-    for (name, expected_value) in &golden_handshake.headers {
-        if name.eq_ignore_ascii_case("sec-websocket-key")
-            || name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("x-codex-turn-metadata")
-        {
+    let expected_ws = rewrite(
+        &fixture.frame_texts()[0],
+        &golden_handshake.headers,
+        TargetTransport::WsHandshake,
+        &fixture.identity,
+        &fixture.account_id,
+        &fixture.access_token,
+    )
+    .unwrap();
+    let mut expected_ws_names = Vec::with_capacity(expected_ws.headers.len() + 2);
+    expected_ws_names.push("host".to_owned());
+    for (idx, (hname, _)) in expected_ws.headers.iter().enumerate() {
+        if idx == 3 {
+            expected_ws_names.push("sec-websocket-key".to_owned());
+        }
+        expected_ws_names.push(hname.to_ascii_lowercase());
+    }
+    assert_eq!(header_names(&capture.handshake), expected_ws_names);
+    for (name, expected_value) in &expected_ws.headers {
+        if name.eq_ignore_ascii_case("x-codex-turn-metadata") {
             continue;
         }
         assert_eq!(
@@ -299,11 +320,35 @@ async fn run_ws_golden(name: &str, expected_frame_count: usize) {
         );
     }
     let actual_turn = header(&capture.handshake, "x-codex-turn-metadata").unwrap();
-    let expected_turn = header(&golden_handshake.headers, "x-codex-turn-metadata").unwrap();
+    let expected_turn = header(&expected_ws.headers, "x-codex-turn-metadata").unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(actual_turn).unwrap(),
         serde_json::from_str::<Value>(expected_turn).unwrap()
     );
+}
+
+fn expected_01780_frames(fixture: &Fixture) -> Vec<Value> {
+    let mut frames = fixture.frames();
+    for frame in &mut frames {
+        if let Some(meta_str) = frame
+            .pointer("/client_metadata/x-codex-turn-metadata")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            if let Ok(mut meta) = serde_json::from_str::<Value>(&meta_str) {
+                if let Some(obj) = meta.as_object_mut() {
+                    if obj.get("turn_trigger").and_then(Value::as_str) == Some("exec") {
+                        obj.insert("turn_trigger".to_owned(), Value::String("tui".to_owned()));
+                    }
+                    if obj.get("thread_source").and_then(Value::as_str) == Some("exec") {
+                        obj.insert("thread_source".to_owned(), Value::String("cli".to_owned()));
+                    }
+                }
+                frame["client_metadata"]["x-codex-turn-metadata"] = Value::String(meta.to_string());
+            }
+        }
+    }
+    frames
 }
 
 fn logical_from_prewarm_and_formal(fixture: &Fixture) -> Value {
@@ -338,7 +383,10 @@ fn normalized(value: &Value) -> Value {
         metadata.remove("x-codex-turn-state");
     }
     if let Some(turn) = value["client_metadata"]["x-codex-turn-metadata"].as_str() {
-        let turn: Value = serde_json::from_str(turn).unwrap();
+        let mut turn: Value = serde_json::from_str(turn).unwrap();
+        if let Some(obj) = turn.as_object_mut() {
+            obj.remove("analytics_enabled");
+        }
         value["client_metadata"]["x-codex-turn-metadata"] = turn;
     }
     value
@@ -404,8 +452,8 @@ impl Fixture {
         Self {
             identity: CodexIdentity {
                 installation_id: turn["installation_id"].as_str().unwrap().to_owned(),
-                originator: "codex_exec".to_owned(),
-                client_version: "0.170.0".to_owned(),
+                originator: gw_codex::identity::DEFAULT_CODEX_ORIGINATOR.to_owned(),
+                client_version: "0.177.3".to_owned(),
                 os_type: "Debian".to_owned(),
                 os_version: "13.0.0".to_owned(),
                 arch: "x86_64".to_owned(),
@@ -452,6 +500,8 @@ impl Fixture {
             access_token: self.access_token.clone(),
             client_headers: self.headers.clone(),
             body: body.to_string(),
+            wrapped_lite_function_names: Vec::new(),
+            rendered_payload: None,
         }
     }
 }
@@ -535,4 +585,530 @@ fn turn_metadata_keys(frame: &str) -> Vec<String> {
         .as_str()
         .map(top_level_keys)
         .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn account_transport_pool_reuses_http_connection_and_isolates_cookies_per_account() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let seen_cookies = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let accepts_srv = Arc::clone(&tcp_accepts);
+    let cookies_srv = Arc::clone(&seen_cookies);
+
+    let server = tokio::spawn(async move {
+        // 预期 2 条 TCP 连接（acct-a 复用 1 条跑 2 个请求，acct-b 另建 1 条跑 1 个请求）。
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let cookies_conn = Arc::clone(&cookies_srv);
+            tokio::spawn(async move {
+                loop {
+                    let mut raw = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    let header_end = loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]);
+                    let hdrs: Vec<(String, String)> = head
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            Some((k.trim().to_owned(), v.trim().to_owned()))
+                        })
+                        .collect();
+                    let tag = header(&hdrs, "x-test-acct").unwrap_or("").to_owned();
+                    let cookie = header(&hdrs, "cookie").map(ToOwned::to_owned);
+                    cookies_conn.lock().unwrap().push((tag.clone(), cookie));
+                    let set_cookie = format!("__cf_bm=tok-{tag}; Path=/");
+                    let body = format!("{{\"ok\":\"{tag}\"}}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nset-cookie: {set_cookie}\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = Arc::new(gw_codex::transport::AccountTransportPool::new());
+    let cfg = TransportConfig {
+        pool: Some(Arc::clone(&pool)),
+        ..TransportConfig::default()
+    };
+    let url = format!("http://{addr}/backend-api/wham/usage");
+
+    // acct-a 第 1 次：拿 Set-Cookie
+    let r1 = pool
+        .http_get(
+            "acct-a",
+            &url,
+            vec![("x-test-acct".to_owned(), "a1".to_owned())],
+            &cfg,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status, 200);
+    let _ = r1.into_bytes().await.unwrap();
+
+    // acct-a 第 2 次：应复用同一条 TCP 连接并自动携带 __cf_bm=tok-a1
+    let r2 = pool
+        .http_get(
+            "acct-a",
+            &url,
+            vec![("x-test-acct".to_owned(), "a2".to_owned())],
+            &cfg,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, 200);
+    let _ = r2.into_bytes().await.unwrap();
+
+    // acct-b：独立连接池与 Cookie Jar，绝不能看到 acct-a 的 cookie
+    let r3 = pool
+        .http_get(
+            "acct-b",
+            &url,
+            vec![("x-test-acct".to_owned(), "b1".to_owned())],
+            &cfg,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status, 200);
+    let _ = r3.into_bytes().await.unwrap();
+
+    server.await.unwrap();
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        2,
+        "acct-a 两次请求应复用同一条 HTTP/1.1 长连接，acct-b 应隔离新建"
+    );
+    let recorded = seen_cookies.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0], ("a1".to_owned(), None));
+    assert_eq!(
+        recorded[1],
+        ("a2".to_owned(), Some("__cf_bm=tok-a1".to_owned()))
+    );
+    assert_eq!(recorded[2], ("b1".to_owned(), None));
+
+    // 代理变更应立即驱逐 acct-a
+    assert!(pool.sync_account_proxy("acct-a", Some("http://127.0.0.1:19999")));
+    assert_eq!(pool.account_count(), 1);
+}
+
+#[tokio::test]
+async fn http_decodes_zstd_and_gzip_responses_end_to_end() {
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = r#"{"status":"ok","items":[1,2,3]}"#;
+    let zstd_body = zstd::bulk::compress(payload.as_bytes(), 3).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(payload.as_bytes()).unwrap();
+    let gzip_body = gz.finish().unwrap();
+
+    let zstd_srv = zstd_body.clone();
+    let gzip_srv = gzip_body.clone();
+    let server = tokio::spawn(async move {
+        for (enc, body) in [("zstd", zstd_srv), ("gzip", gzip_srv)] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: {enc}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+
+    let cfg = test_config();
+    let url = format!("http://{addr}/backend-api/codex/models");
+    for _ in 0..2 {
+        let resp = gw_codex::transport::http::get(
+            &url,
+            vec![("accept-encoding".to_owned(), "zstd,gzip".to_owned())],
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        let bytes = resp.into_bytes().await.unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), payload);
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_idle_connection_answers_server_ping_and_detects_server_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pong_received = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let pong_srv = Arc::clone(&pong_received);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(Message::Ping(b"idle-ping".to_vec().into()))
+            .await
+            .unwrap();
+        if let Some(Ok(Message::Pong(data))) = ws.next().await {
+            *pong_srv.lock().unwrap() = Some(data.to_vec());
+        }
+        ws.send(Message::Close(None)).await.unwrap();
+    });
+
+    let headers = vec![
+        ("Connection".to_owned(), "Upgrade".to_owned()),
+        ("Upgrade".to_owned(), "websocket".to_owned()),
+        ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+        ("user-agent".to_owned(), "codex-tui/0.177.3".to_owned()),
+    ];
+    let ws = gw_codex::transport::ws::WsConnection::connect(
+        &format!("ws://{addr}/backend-api/codex/responses"),
+        headers,
+        &test_config(),
+    )
+    .await
+    .unwrap();
+
+    // 完全不调用 next_text()（模拟空闲态）：后台驱动必须自动回 Pong 并感知 Close。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !ws.is_closed() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    server.await.unwrap();
+    assert_eq!(
+        pong_received.lock().unwrap().as_deref(),
+        Some(&b"idle-ping"[..])
+    );
+    assert!(ws.is_closed(), "服务端主动 Close 后空闲 WS 必须立即标记已关闭");
+}
+
+#[tokio::test]
+async fn ws_without_deflate_negotiation_exchanges_uncompressed_text() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // accept_async 不协商 permessage-deflate
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let Some(Ok(Message::Text(text))) = ws.next().await else {
+            panic!("未收到未压缩文本帧");
+        };
+        assert_eq!(text.as_str(), r#"{"ping":"plain"}"#);
+        ws.send(Message::Text(r#"{"pong":"plain"}"#.into()))
+            .await
+            .unwrap();
+    });
+
+    let headers = vec![
+        ("Connection".to_owned(), "Upgrade".to_owned()),
+        ("Upgrade".to_owned(), "websocket".to_owned()),
+        ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+        (
+            "sec-websocket-extensions".to_owned(),
+            "permessage-deflate; client_max_window_bits".to_owned(),
+        ),
+    ];
+    let mut ws = gw_codex::transport::ws::WsConnection::connect(
+        &format!("ws://{addr}/backend-api/codex/responses"),
+        headers,
+        &test_config(),
+    )
+    .await
+    .unwrap();
+    ws.send_text(
+        r#"{"ping":"plain"}"#.to_owned(),
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let reply = ws
+        .next_text(std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(reply.as_deref(), Some(r#"{"pong":"plain"}"#));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_non_101_reads_json_error_body_and_cf_mitigated_header() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let json_body = r#"{"error":{"code":"deactivated_workspace","message":"Payment Required"}}"#;
+
+    let server = tokio::spawn(async move {
+        // 第 1 次：402 + JSON 错误体
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s1).await;
+        let r1 = format!(
+            "HTTP/1.1 402 Payment Required\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        s1.write_all(r1.as_bytes()).await.unwrap();
+
+        // 第 2 次：403 + cf-mitigated: challenge + 空体
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s2).await;
+        s2.write_all(
+            b"HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+
+    let headers = vec![
+        ("Connection".to_owned(), "Upgrade".to_owned()),
+        ("Upgrade".to_owned(), "websocket".to_owned()),
+        ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+        ("user-agent".to_owned(), "codex-tui/0.177.3".to_owned()),
+    ];
+    let url = format!("ws://{addr}/backend-api/codex/responses");
+
+    let err1 = gw_codex::transport::ws::WsConnection::connect(&url, headers.clone(), &test_config())
+        .await
+        .err()
+        .expect("402 应报错");
+    assert_eq!(err1.status_code(), Some(402));
+    match err1 {
+        TransportError::UpstreamStatus { status, message } => {
+            assert_eq!(status, 402);
+            assert_eq!(message, json_body);
+        }
+        other => panic!("预期 UpstreamStatus，实际 {other:?}"),
+    }
+
+    let err2 = gw_codex::transport::ws::WsConnection::connect(&url, headers, &test_config())
+        .await
+        .err()
+        .expect("403 应报错");
+    assert_eq!(err2.status_code(), Some(403));
+    assert!(err2.is_cloudflare_mitigated());
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_tunnel_percent_decodes_proxy_basic_auth() {
+    use base64::Engine;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        let (mut stream, _) = target_listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let captured_auth = Arc::new(Mutex::new(None::<String>));
+    let auth_srv = Arc::clone(&captured_auth);
+    let proxy_task = tokio::spawn(async move {
+        let (mut client, _) = proxy_listener.accept().await.unwrap();
+        let (headers, _) = read_http_request(&mut client).await;
+        *auth_srv.lock().unwrap() = header(&headers, "proxy-authorization").map(ToOwned::to_owned);
+        let mut upstream = TcpStream::connect(target_addr).await.unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    let mut cfg = test_config();
+    cfg.proxy_url = Some(format!("http://user%40org:p%3As%2Fw%25d@{proxy_addr}"));
+    let resp = gw_codex::transport::http::get(
+        &format!("http://{target_addr}/ping"),
+        Vec::new(),
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.into_bytes().await.unwrap(), b"ok");
+    proxy_task.await.unwrap();
+    target_task.await.unwrap();
+
+    let raw_auth = captured_auth.lock().unwrap().clone().expect("缺少 Proxy-Authorization");
+    let b64 = raw_auth.strip_prefix("Basic ").unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    assert_eq!(String::from_utf8(decoded).unwrap(), "user@org:p:s/w%d");
+}
+
+#[tokio::test]
+async fn http_ttfb_timeout_is_post_submit_while_proxy_stall_is_pre_submit() {
+    // 1. 服务端接收完 POST 请求后卡住不回响应头 -> TTFB 超时必须为 post-submit Timeout（!is_pre_submit_timeout）
+    let ttfb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttfb_addr = ttfb_listener.local_addr().unwrap();
+    let ttfb_task = tokio::spawn(async move {
+        let (mut stream, _) = ttfb_listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut cfg = test_config();
+    cfg.ttfb_timeout = std::time::Duration::from_millis(60);
+    let err = gw_codex::transport::http::post(
+        &format!("http://{ttfb_addr}/backend-api/codex/responses"),
+        vec![("content-type".to_owned(), "application/json".to_owned())],
+        b"{}".to_vec(),
+        &cfg,
+    )
+    .await
+    .err()
+    .expect("TTFB 超时应报错");
+    assert!(matches!(err, TransportError::Timeout));
+    assert!(
+        !err.is_pre_submit_timeout(),
+        "POST 已发出后的 TTFB 超时不得标记为 pre-submit"
+    );
+    assert!(
+        !err.is_pre_submit_error(),
+        "POST 已发出后的 TTFB 超时不得标记为 pre-submit 错误"
+    );
+    ttfb_task.abort();
+
+    // 2. 代理 CONNECT 阶段卡住不回 200 -> 建连超时必须为 ConnectTimeout（is_pre_submit_timeout）
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let (_stream, _) = proxy_listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    let mut cfg = test_config();
+    cfg.connect_timeout = std::time::Duration::from_millis(60);
+    cfg.proxy_url = Some(format!("http://{proxy_addr}"));
+    let err = gw_codex::transport::http::post(
+        "http://127.0.0.1:9/backend-api/codex/responses",
+        Vec::new(),
+        b"{}".to_vec(),
+        &cfg,
+    )
+    .await
+    .err()
+    .expect("CONNECT 建连超时应报错");
+    assert!(matches!(err, TransportError::ConnectTimeout));
+    assert!(
+        err.is_pre_submit_timeout(),
+        "建连/CONNECT 阶段超时应标记为 pre-submit"
+    );
+    assert!(
+        err.is_pre_submit_error(),
+        "建连/CONNECT 阶段超时应标记为 pre-submit 错误"
+    );
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn http_post_send_connection_reset_is_marked_request_written() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        // 读完 POST 请求后不回任何字节直接关闭连接，模拟请求已写出后的上游断连/重置
+        drop(stream);
+    });
+
+    let err = gw_codex::transport::http::post(
+        &format!("http://{addr}/backend-api/codex/responses"),
+        vec![("content-type".to_owned(), "application/json".to_owned())],
+        br#"{"model":"gpt-5.4"}"#.to_vec(),
+        &test_config(),
+    )
+    .await
+    .err()
+    .expect("提交后断连必须返回错误");
+    assert!(
+        matches!(err, TransportError::RequestWritten(ref inner) if matches!(inner.as_ref(), TransportError::Http(_))),
+        "POST 已写出后的断连必须包装为 RequestWritten(Http)，实际：{err:?}"
+    );
+    assert!(
+        !err.is_pre_submit_error(),
+        "RequestWritten 绝不能标记为 pre-submit 错误"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_handshake_rejects_nul_byte_header_value_before_sending() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let headers = vec![
+        ("Connection".to_owned(), "Upgrade".to_owned()),
+        ("Upgrade".to_owned(), "websocket".to_owned()),
+        ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+        ("session-id".to_owned(), "group\0session".to_owned()),
+    ];
+    let err = gw_codex::transport::ws::WsConnection::connect(
+        &format!("ws://{addr}/backend-api/codex/responses"),
+        headers,
+        &test_config(),
+    )
+    .await
+    .err()
+    .expect("含 NUL 字节的握手头必须被拒绝");
+    assert!(matches!(err, TransportError::Protocol(_)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_truncated_zstd_response_returns_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let compressed = zstd::bulk::compress(br#"{"status":"ok","items":[1,2,3]}"#, 3).unwrap();
+    let truncated = compressed[..compressed.len() - 4].to_vec();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: zstd\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            truncated.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&truncated).await.unwrap();
+    });
+
+    let resp = gw_codex::transport::http::get(
+        &format!("http://{addr}/backend-api/codex/models"),
+        vec![("accept-encoding".to_owned(), "zstd,gzip".to_owned())],
+        &test_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let err = resp
+        .into_bytes()
+        .await
+        .expect_err("截断的 zstd 响应体必须返回错误");
+    assert!(matches!(err, TransportError::Http(_)));
+    server.await.unwrap();
 }

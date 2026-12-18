@@ -12,7 +12,7 @@ async-trait.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
@@ -25,3 +25,7 @@ crc.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+# 暂停时钟：feature 缓存 TTL / 退避测试不真实等待。
+tokio = { workspace = true, features = ["test-util"] }

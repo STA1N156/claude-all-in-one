@@ -2,11 +2,13 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 
 import { AppShell } from '@/components/layout/AppShell'
 import { RequireAuth } from '@/features/auth/RequireAuth'
+import { ROUTER_BASENAME } from '@/lib/api'
 import AccountsPage from '@/pages/AccountsPage'
 import ApiKeysPage from '@/pages/ApiKeysPage'
 import DashboardPage from '@/pages/DashboardPage'
 import GroupsPage from '@/pages/GroupsPage'
 import LoginPage from '@/pages/LoginPage'
+import NodesPage from '@/pages/NodesPage'
 import RefusalsPage from '@/pages/RefusalsPage'
 import RequestLogsPage from '@/pages/RequestLogsPage'
 import SettingsPage from '@/pages/SettingsPage'
@@ -18,7 +20,7 @@ import UsagePage from '@/pages/UsagePage'
 
 export default function App() {
   return (
-    <BrowserRouter basename="/admin">
+    <BrowserRouter basename={ROUTER_BASENAME}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route
@@ -33,6 +35,7 @@ export default function App() {
           <Route path="accounts" element={<AccountsPage />} />
           <Route path="keys" element={<ApiKeysPage />} />
           <Route path="groups" element={<GroupsPage />} />
+          <Route path="nodes" element={<NodesPage />} />
           <Route path="settings" element={<SettingsPage />}>
             <Route index element={<Navigate to="general" replace />} />
             <Route path="general" element={<GeneralSettingsPage />} />

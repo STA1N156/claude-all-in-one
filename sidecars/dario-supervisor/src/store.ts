@@ -29,6 +29,7 @@ export interface AccountRecord {
   updatedAt: number;
   /** dario 判定 refresh token 已死（需要重新登录）。重新 PUT 新 rev 时清除。 */
   needsRelogin: boolean;
+  accountIssue?: { kind: 'suspended' | 'credential_invalid'; at: number };
   /** 该号对 Anthropic 呈现的身份（非机密）。回传给 caio 作为权威值，避免两边各存一套。 */
   deviceId?: string;
   accountUuid?: string;
@@ -157,7 +158,7 @@ export class Store {
     return rec;
   }
 
-  update(id: string, patch: Partial<Pick<AccountRecord, 'proxy' | 'port' | 'needsRelogin'>>): AccountRecord | undefined {
+  update(id: string, patch: Partial<Pick<AccountRecord, 'proxy' | 'port' | 'needsRelogin' | 'accountIssue'>>): AccountRecord | undefined {
     const rec = this.records.get(id);
     if (!rec) return undefined;
     const next = { ...rec, ...patch, updatedAt: Date.now() };

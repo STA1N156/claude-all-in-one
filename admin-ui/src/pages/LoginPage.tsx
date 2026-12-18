@@ -5,9 +5,13 @@ import { useNavigate } from 'react-router-dom'
 import {
   clearToken,
   extractErrorMessage,
+  isProxyAuthMode,
   isUnauthorizedError,
   pingAdmin,
+  probeProxyAuth,
+  redirectToGatewayLogin,
   setToken,
+  useAuthSnapshot,
 } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
 
@@ -15,9 +19,71 @@ import { useI18n } from '@/lib/i18n'
 export default function LoginPage() {
   const { t } = useI18n()
   const navigate = useNavigate()
+  const auth = useAuthSnapshot()
   const [tokenInput, setTokenInput] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+
+  if (isProxyAuthMode()) {
+    const proxyChecking = auth.status === 'checking'
+    const proxyError =
+      auth.status === 'gateway-login'
+        ? t('login.proxySessionExpired')
+        : auth.status === 'gateway-invalid'
+          ? t('login.proxyCredInvalid')
+          : auth.status === 'network-error'
+            ? t('login.proxyNetworkError')
+            : null
+    return (
+      <div className="ambient-bg flex min-h-screen items-center justify-center p-4">
+        <div className="w-full max-w-sm space-y-5 rounded-[2.5rem] border border-white/10 bg-white/[0.08] p-8 text-center text-white shadow-2xl shadow-black/35 backdrop-blur-xl">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.32em] text-white/35">
+              Gateway Managed
+            </p>
+            <h1 className="mt-3 font-display text-5xl font-black leading-none tracking-[-0.06em] text-white">
+              CA<span className="text-acid">IO</span>
+            </h1>
+            <p className="mt-3 text-sm text-white/65">{t('login.proxyManagedHint')}</p>
+            {proxyError && (
+              <p role="alert" className="mt-3 text-xs font-medium text-amber-300">
+                {proxyError}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={proxyChecking}
+              onClick={async () => {
+                const status = await probeProxyAuth(true)
+                if (status === 'authed') {
+                  navigate('/', { replace: true })
+                } else if (status === 'gateway-login') {
+                  redirectToGatewayLogin()
+                }
+              }}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-acid py-3 text-sm font-semibold text-ink transition hover:bg-white disabled:opacity-60"
+            >
+              {proxyChecking ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <LogIn className="h-4 w-4" />
+              )}
+              {proxyChecking ? t('login.checkingProxy') : t('login.proxyRetry')}
+            </button>
+            <a
+              href="/login"
+              target="_top"
+              className="inline-flex w-full items-center justify-center rounded-full border border-white/15 py-2.5 text-xs font-medium text-white/75 transition hover:bg-white/10 hover:text-white"
+            >
+              {t('login.proxyGoLogin')}
+            </a>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
@@ -27,11 +93,10 @@ export default function LoginPage() {
     setLoading(true)
     setError(null)
     try {
-      // setToken 在 try 内:隐私模式等场景 sessionStorage 可能抛异常,
-      // 放外面会跳过 finally 把按钮卡死在 loading。
-      setToken(token)
       const ok = await pingAdmin(token)
       if (ok) {
+        // Persist only after server confirms the token is valid.
+        setToken(token)
         navigate('/', { replace: true })
       } else {
         clearToken()

@@ -1,11 +1,15 @@
 import { useState } from 'react'
-import { HeartPulse, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
+import { HeartPulse, KeyRound, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TD, TR } from '@/components/ui/table'
 import { GroupChip } from '@/features/groups/components/GroupChip'
+import {
+  formatEgressGeoShort,
+  formatEgressGeoTooltip,
+} from '@/features/egress-pool/components/EgressPoolPicker'
 import type { WindowCost } from '@/features/usage/types'
 import { useI18n } from '@/lib/i18n'
 import { cn, formatCompact, formatUsd as formatUsdCents } from '@/lib/utils'
@@ -18,6 +22,7 @@ import {
   formatCredits,
   formatMarkTtl,
   formatUsd,
+  isAgyLaneInactive,
   isOnDemandHigh,
   isQuotaLow,
   onDemandState,
@@ -27,9 +32,26 @@ import {
   rpmLevel,
   type QuotaKind,
 } from '../lib'
-import type { AccountRow, AccountRuntimeEntry, QuotaWindow } from '../types'
-import { impliedFullValue, windowCostKey, windowScope } from '../window-cost'
+import type { AccountRow, AccountRuntimeEntry, QuotaWindow, UpdateAccountPayload } from '../types'
+import {
+  googlePlanMonthlyCostKey,
+  impliedFullValue,
+  roughFullValue,
+  windowCostKey,
+  windowScope,
+} from '../window-cost'
 import { AccountStatusBadge } from './AccountStatusBadge'
+import {
+  deriveGooglePlanLaneView,
+  formatGooglePlanMonthlyCostTitle,
+  formatGooglePlanMonthlySplit,
+  GooglePlanSubPanel,
+  GooglePlanTogglePill,
+} from './GooglePlanSubPanel'
+import { CollapsibleQuotaGroup, QuotaProgress, QuotaWindows, ResetCardDetails } from './QuotaDetails'
+import { pendingRedeemIdOf } from './ResetCreditDialog'
+import { isAuthLifetimeWindow } from '../mobile-quota'
+import { pendingResetCardAttempt } from '../quota'
 
 /** 行内小图标按钮的统一样式（编辑铅笔 / 删除等）。 */
 const iconButtonClass =
@@ -45,10 +67,10 @@ interface AccountTableRowProps {
   runtimeState: RuntimeQueryState
   /** 分组名 -> 颜色（来自 /groups）。一个号可属多个组，所以传整张表而不是单个颜色。 */
   groupColors: Map<string, string>
-  /** 配额列口径(随所属 tab):'credits'=积分/美元(Kiro·Cursor);'windows'=5h/7d(ccmax/dario);'none'=无配额概念。 */
-  quotaKind: QuotaKind
+  quotaKind?: QuotaKind
   /** 是否渲染超额（on-demand）列 —— 与表头一致，仅支持的 provider 为 true。 */
   showOnDemand: boolean
+  showResetCards?: boolean
   /** 全时段日志累计积分(仅 kiro 行;undefined = 未查到/非 kiro,不显示对账)。 */
   loggedCredits: number | undefined
   /** 额度窗口按 API 标准价折算结果(整页共用一张表,按 windowCostKey 取本行);undefined = 未查到。 */
@@ -64,10 +86,21 @@ interface AccountTableRowProps {
   onViewModels: (row: AccountRow) => void
   /** 打开超额额度设置弹窗。 */
   onEditOnDemand: (row: AccountRow) => void
+  onUseResetCard?: (row: AccountRow, anchor: HTMLButtonElement) => void
   /** 打开单号对话测试弹窗（所有 provider）。 */
   onTestChat: (row: AccountRow) => void
   /** 打开「使用重置卡」确认弹窗（仅 codex 且有卡时渲染入口）。 */
   onResetCredit: (row: AccountRow) => void
+  /** 打开原位 OAuth 续签弹窗（仅 google-plan 行会渲染入口）。 */
+  onReauth?: (row: AccountRow) => void
+  /** 桌面表总列数，用于展开 3P 子行时的 colSpan。 */
+  colSpan?: number
+  /** 更新 AGY 账号的 3P 通道开关/优先级/AGY 通道/解绑。返回 Promise 并在失败时 reject 可保留内联草稿。 */
+  onUpdateGooglePlan?: (id: string, patch: UpdateAccountPayload) => unknown | Promise<unknown>
+  /** 仅重置 AGY 账号的 3P 通道运行态。 */
+  onResetGooglePlan?: (id: string) => void
+  /** 在 AGY 账号上发起 3P 绑定或 7 天续签。 */
+  onBindGooglePlan?: (row: AccountRow) => void
 }
 
 export function AccountTableRow({
@@ -75,8 +108,8 @@ export function AccountTableRow({
   runtime,
   runtimeState,
   groupColors,
-  quotaKind,
   showOnDemand,
+  showResetCards = false,
   loggedCredits,
   windowCosts,
   busy,
@@ -87,11 +120,27 @@ export function AccountTableRow({
   onRefresh,
   onViewModels,
   onEditOnDemand,
+  onUseResetCard,
   onTestChat,
   onResetCredit,
+  onReauth,
+  colSpan,
+  onUpdateGooglePlan,
+  onResetGooglePlan,
+  onBindGooglePlan,
 }: AccountTableRowProps) {
   const { t } = useI18n()
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [gpExpanded, setGpExpanded] = useState(false)
+
+  const isAgyRow = row.provider === 'agy'
+  const agyLaneInactive = isAgyLaneInactive(row, runtime)
+  const gpView = isAgyRow ? deriveGooglePlanLaneView(row, runtime) : null
+  const gpMonthlyCost =
+    row.provider === 'google-plan' || gpView?.bound
+      ? windowCosts?.get(googlePlanMonthlyCostKey(row.account_id))
+      : undefined
+  const effectiveColSpan = colSpan ?? (12 + (showOnDemand ? 1 : 0) + (showResetCards ? 1 : 0))
 
   const failureCount = runtime?.status.failure_count ?? 0
   const resetCredits = runtime?.online ? (runtime.status.quota?.reset_credits ?? null) : null
@@ -110,8 +159,25 @@ export function AccountTableRow({
   /** 并发列只在 worker 在线上报时显示「空闲/上限」，否则回落到配置值。 */
   const hasLivePermits = runtimeState === 'ready' && runtime !== undefined && runtime.online
   const concurrency = deriveConcurrency(row, runtime, runtimeState)
+  const activeThreads = hasLivePermits && typeof runtime.status.active_threads === 'number'
+    ? runtime.status.active_threads
+    : null
+  const threadCap = hasLivePermits && typeof runtime.status.thread_cap === 'number'
+    ? runtime.status.thread_cap
+    : null
+  const threadCapActive = threadCap !== null && threadCap > 0
+  const threadCapFull = threadCapActive && activeThreads !== null && activeThreads >= threadCap
+  const threadCapHint = threadCapActive
+    ? t(threadCapFull ? 'table.activeThreadsFullHint' : 'table.activeThreadsCapHint', {
+      active: activeThreads ?? 0,
+      cap: threadCap,
+    })
+    : activeThreads !== null && activeThreads > 0
+      ? t('table.activeThreadsUnlimitedHint', { active: activeThreads })
+      : null
   const concurrencyTitle = [
     t('table.concurrencyHint'),
+    ...(threadCapHint ? [threadCapHint] : []),
     ...concurrency.anomalyReasons.map((reason) => t(`accounts.concurrency.${reason}`)),
   ].join('\n')
   /**
@@ -130,8 +196,15 @@ export function AccountTableRow({
   // 只有 cursor 支持超额（与后端 on_demand_supported() 一致）。混部机器上这一列会
   // 同时出现 kiro 行，它们不该是可点的。
   const onDemandSupported = row.provider === 'cursor'
+  /** `extra.dario_node`:号所属子机;空/缺失 = 本机。 */
+  const darioNode =
+    typeof row.extra?.dario_node === 'string' && row.extra.dario_node.trim() !== ''
+      ? row.extra.dario_node.trim()
+      : null
+
   return (
-    <TR>
+    <>
+    <TR className={cn(isAgyRow && gpExpanded && 'border-b-0')}>
       {/* account_id：代码字体 */}
       <TD>
         <code className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs">
@@ -174,6 +247,23 @@ export function AccountTableRow({
               {t('table.driverWire')}
             </Badge>
           )}
+          {/* 外部代理池出口地理徽章：已登记 egress_geo 时紧凑展示国家与 IP 类型 */}
+          {row.egress_geo && (
+            <Badge
+              variant="muted"
+              data-egress-geo-badge
+              title={formatEgressGeoTooltip(row.egress_geo)}
+            >
+              {formatEgressGeoShort(row.egress_geo, t)}
+            </Badge>
+          )}
+          {/* 子机徽章:号固定在别的机器上(用那台机器的真实 IP 出网)。排查「这号为什么
+              选不中」时,第一件要知道的就是它在不在一台可能离线的子机上。 */}
+          {darioNode !== null && (
+            <Badge variant="muted" title={t('accounts.field.nodeHint')}>
+              {t('accounts.col.node')} {darioNode}
+            </Badge>
+          )}
           {/* 池钉徽章:bot/api 钉死后该号只烧对应的池,出问题时第二件要分辨的事。 */}
           {row.pool === 'bot' && (
             <Badge variant="muted" title={t('table.poolBotHint')}>
@@ -209,6 +299,19 @@ export function AccountTableRow({
               {t('table.preferredLoad')} {row.preferred_load}
             </Badge>
           )}
+          {gpView !== null && (
+            <GooglePlanTogglePill
+              row={row}
+              view={gpView}
+              expanded={gpExpanded}
+              onToggle={() => setGpExpanded((v) => !v)}
+            />
+          )}
+          {gpView?.agyDisabled && (
+            <Badge variant="muted" data-agy-channel-off>
+              {t('accounts.gp.laneAgyOffBadge')}
+            </Badge>
+          )}
         </span>
       </TD>
 
@@ -225,7 +328,10 @@ export function AccountTableRow({
           )
         ) : (
           <span className="inline-flex flex-wrap items-center gap-1">
-            <AccountStatusBadge status={deriveAccountStatus(row, runtime)} />
+            <AccountStatusBadge
+              status={deriveAccountStatus(row, runtime)}
+              lanePrefix={agyLaneInactive ? '3P' : undefined}
+            />
             {modelMarks.length > 0 && (
               <Badge
                 variant="warning"
@@ -252,14 +358,25 @@ export function AccountTableRow({
           // 口径按**这一行自己的 provider** 定,而不是按 tab:「全部」tab 的表头随第一个有号的
           // provider(通常是 kiro=积分),以前 agy 行在这里被当积分渲染成「剩余/上限」,
           // 而切到反重力 tab 又整列「—」(2026-11-15 用户报障)。
-          const rowQuotaKind: QuotaKind = row.provider ? quotaKindForProvider(row.provider) : quotaKind
+          const rowQuotaKind = quotaKindForProvider(row.provider)
           if (rowQuotaKind === 'none') {
             return <span className="text-muted-foreground">—</span>
           }
           const quota = runtime?.online ? runtime.status.quota : undefined
+          const quotaShare = runtime?.online
+            ? (quota?.quota_share ?? runtime.status.quota_share ?? null)
+            : null
+          const shareHint = quotaShare != null ? t('table.quotaShare', { share: quotaShare }) : null
           const tierBadge = accountTier && (
             <Badge
-              variant={accountTier === 'FREE' ? 'destructive' : 'success'}
+              variant={
+                accountTier === 'FREE'
+                  ? 'destructive'
+                  : accountTier === 'ULTRA' || accountTier.startsWith('ULTRA ')
+                    ? 'default'
+                    : 'success'
+              }
+              title={shareHint ?? undefined}
               className="mr-1.5"
             >
               {accountTier}
@@ -267,29 +384,79 @@ export function AccountTableRow({
           )
 
           if (rowQuotaKind === 'windows') {
-            // ccmax:只展示利用率窗口;Anthropic 无只读用量接口,须先跑过流量才有数。
-            if (!quota?.windows || quota.windows.length === 0) {
-              return <>{tierBadge}<span className="text-muted-foreground">—</span></>
+            const renderGpMonthlyBlock = (withDivider: boolean) => {
+              if (gpMonthlyCost === undefined) return null
+              const split = formatGooglePlanMonthlySplit(gpMonthlyCost, t)
+              return (
+                <div
+                  data-gp-monthly-cost={row.account_id}
+                  title={formatGooglePlanMonthlyCostTitle(gpMonthlyCost, t)}
+                  className={cn(
+                    'text-right tabular-nums',
+                    withDivider && 'mt-1.5 border-t border-border/50 pt-1',
+                  )}
+                >
+                  <div className="flex items-baseline justify-end gap-1.5 whitespace-nowrap text-xs">
+                    <span className="text-muted-foreground">
+                      {t('table.gpMonthlyLabel')} {t('table.gpMonthlyTotal')}
+                    </span>
+                    <span className="font-medium text-foreground">
+                      {formatUsdCents(gpMonthlyCost.cost_real_usd)}
+                    </span>
+                  </div>
+                  {split !== null && (
+                    <div
+                      data-gp-monthly-split={row.account_id}
+                      className="whitespace-nowrap text-xs text-muted-foreground"
+                    >
+                      {split}
+                    </div>
+                  )}
+                  <div className="whitespace-nowrap text-xs text-muted-foreground">
+                    {t('table.gpMonthlySummary', { n: formatCompact(gpMonthlyCost.requests) })}
+                  </div>
+                </div>
+              )
             }
-            // agy 的额度分池:Gemini(5h/周)、Pro 号独立的 Argon(只有周)、Claude/GPT(5h/周)。
-            // 我们只路由 Gemini 系:行内逐池一行列 Gemini 与 Argon,Claude/GPT 放悬停提示。
+            // ccmax:只展示利用率窗口;Anthropic 无只读用量接口,须先跑过流量才有数。
+            // 仅走 3P 的 AGY 账号（或尚未拉到 AGY 窗口快照时）若有近 30 天 3P 等效 API 统计，直接展示。
+            if (!quota?.windows || quota.windows.length === 0) {
+              const fallbackBadge = tierBadge ?? (quotaShare != null ? (
+                <Badge variant="muted" title={shareHint ?? undefined} className="mr-1.5">
+                  {quotaShare}× Pro
+                </Badge>
+              ) : null)
+              if (gpMonthlyCost !== undefined) {
+                return (
+                  <div>
+                    {fallbackBadge}
+                    {renderGpMonthlyBlock(false)}
+                  </div>
+                )
+              }
+              return <>{fallbackBadge}<span className="text-muted-foreground">—</span></>
+            }
+            const windows = quota.windows
             const isAgy = row.provider === 'agy'
-            const shown = isAgy
-              ? quota.windows.filter((w) => !w.label.startsWith('Claude'))
-              : quota.windows
-            const visible = shown.length > 0 ? shown : quota.windows
+            const isClaude = row.provider === 'claude-dario'
+            const isGooglePlan = row.provider === 'google-plan'
+            const labelOf = (w: QuotaWindow) => isAgy ? w.label.replace(/ 周$/, ' 7d') : w.label
             const costOf = (w: QuotaWindow) =>
-              windowCosts?.get(windowCostKey(row.account_id, w.label))
-            // 悬停明细:每个窗口的利用率、重置时间,有折算结果时再附金额与「整个窗口约值」。
+              windowCosts?.get(windowCostKey(row.account_id, w.label, isClaude ? w : undefined))
+            // 悬停明细:每个窗口的利用率、重置/到期时间,有折算结果时再附金额与「整个窗口约值」。
             const windowDetail = (w: QuotaWindow): string => {
-              const parts = [`${w.label} ${t('table.windowUsed')} ${w.percent_used}%`]
+              const isExpiry = isAuthLifetimeWindow(row.provider, w)
+              const pctText = Number(w.percent_used.toFixed(1))
+              const parts = [`${labelOf(w)} ${t('table.windowUsed')} ${pctText}%`]
               if (w.reset_at) {
-                parts.push(`${t('table.windowReset')} ${new Date(w.reset_at * 1000).toLocaleString()}`)
+                parts.push(`${t(isExpiry ? 'table.windowExpire' : 'table.windowReset')} ${new Date(w.reset_at * 1000).toLocaleString()}`)
               }
               const c = costOf(w)
               if (c) {
+                if (isClaude && c.reset_adjusted) parts.push(t(c.reset_estimated
+                  ? 'table.claudeWindowResetEstimated' : 'table.claudeWindowResetAdjusted'))
                 parts.push(
-                  t('table.windowCost', {
+                  t(isClaude ? 'table.claudeWindowCost' : 'table.windowCost', {
                     requests: formatCompact(c.requests),
                     input: formatCompact(c.input_tokens),
                     hit: formatCompact(c.real_cache_read_tokens),
@@ -298,8 +465,14 @@ export function AccountTableRow({
                     billed: formatUsdCents(c.cost_billed_usd),
                   }),
                 )
-                const full = impliedFullValue(c.cost_real_usd, w.percent_used)
-                parts.push(
+                const full = isClaude ? roughFullValue(c.cost_real_usd, w.percent_used)
+                  : impliedFullValue(c.cost_real_usd, w.percent_used)
+                if (isClaude) {
+                  if (full !== null) parts.push(t('table.claudeWindowEstimate', {
+                    full: formatUsdCents(full), cost: formatUsdCents(c.cost_real_usd),
+                    percent: String(Number(w.percent_used.toFixed(2))),
+                  }))
+                } else parts.push(
                   full !== null
                     ? t('table.windowFullValue', { full: formatUsdCents(full) })
                     : t('table.windowNoEstimate'),
@@ -310,23 +483,69 @@ export function AccountTableRow({
               }
               return parts.join(' · ')
             }
-            const anyCost = quota.windows.some((w) => costOf(w) !== undefined)
-            const title = [quota.label, ...quota.windows.map(windowDetail), anyCost && t('table.windowCostNote')]
+            const anyCost = windows.some((w) => costOf(w) !== undefined)
+            const title = [quota.label, shareHint, ...windows.map(windowDetail),
+              anyCost && t(isClaude ? 'table.claudeWindowCostNote' : 'table.windowCostNote')]
               .filter(Boolean)
               .join('\n')
+            const costSummary = (w: QuotaWindow): string[] | null => {
+              const c = costOf(w)
+              if (isClaude) {
+                if (!windowScope(w, row.provider)) return null
+                const estimate = c ? roughFullValue(c.cost_real_usd, w.percent_used) : null
+                const amount = c ? `${c.reset_estimated ? '≈' : ''}${formatUsdCents(c.cost_real_usd)}` : '—'
+                return [`${t('table.windowSpent')} ${amount} · ${t('table.windowEstTotal')} ${estimate === null ? '—' : `≈${formatUsdCents(estimate)}`}`]
+              }
+              if (!c) return null
+              const full = impliedFullValue(c.cost_real_usd, w.percent_used)
+              return [`${t('table.windowSpent')} ${formatUsdCents(c.cost_real_usd)} · ${t('table.windowEstTotal')} ${full !== null ? formatUsdCents(full) : '—'}`]
+            }
+            if (isAgy || isClaude || isGooglePlan) {
+              const renderDetails = isGooglePlan ? undefined : (w: QuotaWindow) => {
+                const lines = costSummary(w)
+                return lines && lines.map((line, idx) => (
+                  <div key={idx} className="whitespace-nowrap text-xs text-muted-foreground">{line}</div>
+                ))
+              }
+              const primaryWindows = isAgy ? windows.filter((w) => !w.label.startsWith('Claude/GPT')) : windows
+              const claudeGptWindows = isAgy ? windows.filter((w) => w.label.startsWith('Claude/GPT')) : []
+              return (
+                <div title={title || undefined}>
+                  {tierBadge}
+                  {primaryWindows.length > 0 && (
+                    <QuotaWindows
+                      windows={primaryWindows}
+                      windowLabel={labelOf}
+                      timeMode={(w) => (isAuthLifetimeWindow(row.provider, w) ? 'expire' : 'reset')}
+                      renderDetails={renderDetails}
+                    />
+                  )}
+                  {claudeGptWindows.length > 0 && (
+                    <CollapsibleQuotaGroup
+                      label="Claude/GPT"
+                      windows={claudeGptWindows}
+                      windowLabel={labelOf}
+                      renderDetails={renderDetails}
+                      className={primaryWindows.length > 0 ? 'mt-1.5 border-t border-border/50 pt-1' : undefined}
+                    />
+                  )}
+                  {renderGpMonthlyBlock(primaryWindows.length > 0 || claudeGptWindows.length > 0)}
+                </div>
+              )
+            }
             const pct = (w: QuotaWindow) => (
               <span className={cn('font-medium', w.percent_used >= 90 && 'text-destructive')}>
                 {Math.round(w.percent_used)}%
               </span>
             )
-            // 声明了窗口范围(能按标准价折算)的号逐窗口一行并附金额:agy 各池、Codex 的 5h/周。
-            const stacked = isAgy || visible.some((w) => windowScope(w) !== null)
+            // 声明了窗口范围(能按标准价折算)的号逐窗口一行并附金额,如 Codex 的 5h/周。
+            const stacked = windows.some((w) => windowScope(w) !== null)
             if (!stacked) {
-              // dario/ccmax:一行内并列,行为不变。
+              // 未声明模型范围的其他窗口一行内并列。
               return (
                 <span className="tabular-nums" title={title || undefined}>
                   {tierBadge}
-                  {visible.map((w, i) => (
+                  {windows.map((w, i) => (
                     <span key={`${i}-${w.label}`}>
                       {i > 0 && <span className="text-muted-foreground"> · </span>}
                       <span className="text-muted-foreground">
@@ -344,9 +563,8 @@ export function AccountTableRow({
                 className="inline-flex flex-col items-end gap-0.5 tabular-nums"
                 title={title || undefined}
               >
-                {visible.map((w, i) => {
-                  const c = costOf(w)
-                  const full = c ? impliedFullValue(c.cost_real_usd, w.percent_used) : null
+                {windows.map((w, i) => {
+                  const summary = costSummary(w)
                   return (
                     <span key={`${i}-${w.label}`} className="whitespace-nowrap">
                       {i === 0 && tierBadge}
@@ -354,12 +572,7 @@ export function AccountTableRow({
                         {w.label} {t('table.windowUsed')}{' '}
                       </span>
                       {pct(w)}
-                      {c && (
-                        <span className="text-muted-foreground">
-                          {` · ${t('table.windowSpent')} ${formatUsdCents(c.cost_real_usd)}`}
-                          {` · ${t('table.windowEstTotal')} ${full !== null ? formatUsdCents(full) : '—'}`}
-                        </span>
-                      )}
+                      {summary && <span className="text-muted-foreground">{` · ${summary}`}</span>}
                     </span>
                   )
                 })}
@@ -437,6 +650,7 @@ export function AccountTableRow({
                 {formatCredits(quota.remaining)}
               </span>
               <span className="text-muted-foreground"> / {formatCredits(quota.limit)}</span>
+              <QuotaProgress percent={quota.percent_used} label={t('table.credits')} />
               {reconcile?.mismatch && (
                 <Badge variant="warning" className="ml-1.5">
                   {t('accounts.credits.mismatch')}
@@ -521,23 +735,48 @@ export function AccountTableRow({
         </TD>
       )}
 
+      {showResetCards && <TD className="text-right">
+        {runtimeState === 'loading' ? <Skeleton className="ml-auto h-4 w-16" />
+          : row.provider === 'claude-dario'
+            ? <ResetCardDetails cards={runtime?.online ? runtime.status.quota?.reset_cards : null}
+                pendingAttempt={pendingResetCardAttempt(row.account_id) !== null}
+                onUse={(anchor) => onUseResetCard?.(row, anchor)} />
+            : <span className="text-muted-foreground">—</span>}
+      </TD>}
+
       {/* 并发：在用/上限（runtime）。available_permits 是空闲槽，在用 = 上限 - 空闲，
           故空闲账号显示 0/N(而非反直觉的 N/N)。无 runtime 数据时只显示配置上限。 */}
       <TD className="text-right">
         {runtimeState === 'loading' ? (
           <Skeleton className="ml-auto h-4 w-10" />
         ) : hasLivePermits ? (
-          <span
-            data-account-concurrency={concurrency.level}
-            className={cn(
-              'rounded px-1.5 py-0.5 tabular-nums',
-              (concurrency.level === 'anomaly' || concurrency.level === 'full') && 'bg-rose-100 font-semibold text-rose-700 dark:bg-rose-400/15 dark:text-rose-300',
-              concurrency.level === 'high' && 'bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300',
+          <div className="inline-flex flex-col items-end gap-0.5">
+            <span
+              data-account-concurrency={concurrency.level}
+              className={cn(
+                'rounded px-1.5 py-0.5 tabular-nums',
+                (concurrency.level === 'anomaly' || concurrency.level === 'full') && 'bg-rose-100 font-semibold text-rose-700 dark:bg-rose-400/15 dark:text-rose-300',
+                concurrency.level === 'high' && 'bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300',
+              )}
+              title={concurrencyTitle}
+            >
+              {concurrency.inFlight ?? '?'}/{concurrency.max}
+            </span>
+            {threadCapActive && (
+              <span
+                data-account-thread-cap={threadCapFull ? 'full' : 'active'}
+                title={threadCapHint ?? undefined}
+                className={cn(
+                  'rounded px-1 py-0.5 text-[11px] leading-none tabular-nums',
+                  threadCapFull
+                    ? 'bg-rose-100 font-semibold text-rose-700 dark:bg-rose-400/15 dark:text-rose-300'
+                    : 'text-muted-foreground',
+                )}
+              >
+                {t('table.activeThreadsShort')} {activeThreads ?? 0}/{threadCap}
+              </span>
             )}
-            title={concurrencyTitle}
-          >
-            {concurrency.inFlight ?? '?'}/{concurrency.max}
-          </span>
+          </div>
         ) : (
           <span className="tabular-nums text-muted-foreground">{row.max_concurrency}</span>
         )}
@@ -656,8 +895,8 @@ export function AccountTableRow({
           </span>
         ) : (
           <span className="inline-flex items-center gap-1.5">
-            {/* 查看模型：kiro / cursor / agy 均支持本地模型可用性与白名单视图。纯本地零上游,不依赖 runtime.online。 */}
-            {(row.provider === 'kiro' || row.provider === 'cursor' || row.provider === 'agy') && (
+            {/* 查看模型：kiro / cursor / agy / google-plan 均支持本地模型可用性与白名单视图。纯本地零上游,不依赖 runtime.online。 */}
+            {['kiro', 'cursor', 'agy', 'google-plan'].includes(row.provider) && (
               <button
                 type="button"
                 onClick={() => onViewModels(row)}
@@ -668,39 +907,54 @@ export function AccountTableRow({
                 <ListChecks className="h-3.5 w-3.5" />
               </button>
             )}
-            {/* 对话测试:所有 provider,经 caio 自己的上游通道真发一条。 */}
-            <button
-              type="button"
-              onClick={() => onTestChat(row)}
-              title={t('accounts.testChat.action')}
-              disabled={busy}
-              className={iconButtonClass}
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-            </button>
-            {/* 重置卡:只有上游报了有卡才给入口(不可逆,点开是确认弹窗)。 */}
-            {resetCredits !== null && resetCredits > 0 && (
+            {/* 原位 OAuth 续签：google-plan 7 天到期重授，沿用原组与原出口。 */}
+            {row.provider === 'google-plan' && (
+              <button
+                type="button"
+                onClick={() => onReauth?.(row)}
+                title={t('accounts.action.reauth')}
+                disabled={busy}
+                className={cn(iconButtonClass, 'text-primary hover:text-primary')}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {/* 对话测试:所有 provider,经 caio 自己的上游通道真发一条；纯 3P 或 AGY 通道已关闭的 AGY 账号隐藏必报 400 的 AGY 对话测试入口。 */}
+            {!agyLaneInactive && (
+              <button
+                type="button"
+                onClick={() => onTestChat(row)}
+                title={t('accounts.testChat.action')}
+                disabled={busy}
+                className={iconButtonClass}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {/* 重置卡:有卡或存在上次结果未知的待定幂等键时给入口(不可逆,点开是确认弹窗)。 */}
+            {((resetCredits !== null && resetCredits > 0) || pendingRedeemIdOf(row.account_id) !== undefined) && (
               <button
                 type="button"
                 onClick={() => onResetCredit(row)}
-                title={t('accounts.resetCredit.action', { n: resetCredits })}
+                title={t('accounts.resetCredit.action', { n: resetCredits ?? 0 })}
                 disabled={busy}
                 className={cn(iconButtonClass, 'text-primary hover:text-primary')}
               >
                 <Ticket className="h-3.5 w-3.5" />
               </button>
             )}
-            {/* 刷新 token 始终可用(与编辑/删除一致)：不依赖 runtime.online——runtime 降级时
-                仍要能手动刷新,后端会顺序扇出并回成功/失败/无人持有(审查 Skeptic#5/Minimalist#2)。 */}
-            <button
-              type="button"
-              onClick={() => onRefresh(row.account_id)}
-              title={t('accounts.action.refresh')}
-              disabled={busy}
-              className={cn(iconButtonClass, 'text-primary hover:text-primary')}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
+            {/* 刷新 token 始终可用(与编辑/删除一致)，但纯 3P 或 AGY 已关闭的 AGY 账号打原生 AGY 刷新必回 400，直接隐藏。 */}
+            {!agyLaneInactive && (
+              <button
+                type="button"
+                onClick={() => onRefresh(row.account_id)}
+                title={t('accounts.action.refresh')}
+                disabled={busy}
+                className={cn(iconButtonClass, 'text-primary hover:text-primary')}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            )}
             {canReset && (
               <button
                 type="button"
@@ -742,5 +996,25 @@ export function AccountTableRow({
         )}
       </TD>
     </TR>
+    {gpView !== null && gpExpanded && (
+      <tr
+        data-gp-subrow={row.account_id}
+        className="border-b border-black/5 bg-muted/25 dark:border-white/5 dark:bg-white/[0.02]"
+      >
+        <td colSpan={effectiveColSpan} className="px-4 py-3">
+          <GooglePlanSubPanel
+            row={row}
+            view={gpView}
+            monthlyCost={gpMonthlyCost}
+            busy={busy}
+            layout="desktop"
+            onUpdateGooglePlan={onUpdateGooglePlan}
+            onResetGooglePlan={onResetGooglePlan}
+            onBindGooglePlan={onBindGooglePlan}
+          />
+        </td>
+      </tr>
+    )}
+    </>
   )
 }

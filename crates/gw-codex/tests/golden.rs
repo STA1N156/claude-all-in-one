@@ -3,6 +3,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use gw_codex::rewrite::{encode_http_body, rewrite, TargetTransport};
+use gw_codex::vendor::headers::{
+    DEFAULT_EXCLUDE, DEFAULT_EXCLUDE_STREAM_FIELDS, DEFAULT_HTTP_ACCEPT_ENCODING,
+    RESPONSES_WEBSOCKETS_BETA,
+};
 use gw_codex::{CodexIdentity, RewrittenRequest};
 
 #[derive(Debug, Deserialize)]
@@ -29,12 +33,12 @@ struct Scenario {
 }
 
 #[test]
-fn s1_text_sol_matches_golden() {
+fn s1_text_sol_matches_01773_golden() {
     check_scenario(include_str!("fixtures/s1_text_sol.jsonl"));
 }
 
 #[test]
-fn s2_http_fallback_matches_golden_and_zstd_round_trip() {
+fn s2_http_fallback_matches_01773_golden_and_zstd_round_trip() {
     let scenario = Scenario::load(include_str!("fixtures/s2_http_fallback_sol.jsonl"));
     let http = scenario.record("http");
     let raw = http.json_text().unwrap();
@@ -45,12 +49,12 @@ fn s2_http_fallback_matches_golden_and_zstd_round_trip() {
 }
 
 #[test]
-fn s3_tool_frames_match_golden() {
+fn s3_tool_frames_match_01773_golden() {
     check_scenario(include_str!("fixtures/s3_tool_sol.jsonl"));
 }
 
 #[test]
-fn s4_non_lite_frames_match_golden() {
+fn s4_non_lite_frames_match_01773_golden() {
     check_scenario(include_str!("fixtures/s4_text_gpt55.jsonl"));
 }
 
@@ -105,16 +109,9 @@ fn check_request(
         &scenario.access_token,
     )
     .unwrap();
-    assert_body_bytes(&original, raw);
-    if transport == TargetTransport::WsFrame {
-        assert!(original.headers.is_empty());
-    } else {
-        assert_eq!(
-            original.headers,
-            without_transport_headers(&header_record.headers)
-        );
-    }
+    assert_01773_sanitized(&original, &scenario.identity, transport);
     assert_transport_headers_dropped(header_record, &original);
+    assert_preserved_ids(header_record, &original);
 
     let changed = rewrite(
         raw,
@@ -125,62 +122,223 @@ fn check_request(
         &scenario.access_token,
     )
     .unwrap();
-    let replacements = identity_replacements(raw, &scenario.changed_identity);
-    let expected_changed = apply_replacements(raw, &replacements);
-    assert_body_bytes(&changed, &expected_changed);
-    if transport != TargetTransport::WsFrame {
-        let expected_headers = without_transport_headers(&header_record.headers)
-            .into_iter()
-            .map(|(name, value)| {
-                let value = match name.to_ascii_lowercase().as_str() {
-                    "user-agent" => scenario.changed_identity.user_agent(),
-                    "originator" => scenario.changed_identity.originator.clone(),
-                    "version" => scenario.changed_identity.client_version.clone(),
-                    "x-codex-turn-metadata" => apply_replacements(&value, &replacements),
-                    _ => value.clone(),
-                };
-                (name.clone(), value)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(changed.headers, expected_headers);
-    }
+    assert_01773_sanitized(&changed, &scenario.changed_identity, transport);
+    assert_changed_identity_applied(raw, &changed, &scenario.changed_identity);
     assert_transport_headers_dropped(header_record, &changed);
+    assert_preserved_ids(header_record, &changed);
 
+    // 二次改写必须严格幂等（包括 body 和 headers）。
     let repeated = rewrite(
-        raw,
-        &header_record.headers,
+        &changed.body,
+        &changed.headers,
         transport,
         &scenario.changed_identity,
         &scenario.account_id,
         &scenario.access_token,
     )
     .unwrap();
-    assert_eq!(changed, repeated);
-    assert_preserved_ids(header_record, &changed);
+    assert_eq!(changed.body, repeated.body);
+    assert_eq!(changed.headers, repeated.headers);
 }
 
-fn assert_body_bytes(actual: &RewrittenRequest, expected: &str) {
-    let actual = actual.body.as_str();
-    if actual != expected {
-        let offset = actual
-            .bytes()
-            .zip(expected.bytes())
-            .position(|(left, right)| left != right)
-            .unwrap_or(actual.len().min(expected.len()));
-        let start = offset.saturating_sub(80);
-        let actual_snippet =
-            String::from_utf8_lossy(&actual.as_bytes()[start..actual.len().min(offset + 160)]);
-        let expected_snippet =
-            String::from_utf8_lossy(&expected.as_bytes()[start..expected.len().min(offset + 160)]);
-        panic!(
-            "JSON 字节或字段顺序不一致，首个差异偏移 {offset}，实际长度 {}，预期长度 {}\n实际片段：{actual_snippet}\n预期片段：{expected_snippet}",
-            actual.len(),
-            expected.len()
-        );
+fn assert_01773_sanitized(
+    output: &RewrittenRequest,
+    identity: &CodexIdentity,
+    transport: TargetTransport,
+) {
+    assert!(
+        !output.body.to_ascii_lowercase().contains("/home/codex"),
+        "body 不得含 /home/codex 水印"
+    );
+    assert!(
+        !output.body.to_ascii_lowercase().contains("/users/codex"),
+        "body 不得含 /Users/codex 水印"
+    );
+    assert!(
+        !output.body.contains("github.com/device-"),
+        "body 不得含 github.com/device- 水印"
+    );
+
+    let body: Value = serde_json::from_str(&output.body).unwrap();
+    if let Some(turn_raw) = body
+        .pointer("/client_metadata/x-codex-turn-metadata")
+        .and_then(Value::as_str)
+    {
+        let turn: Value = serde_json::from_str(turn_raw).unwrap();
+        assert_eq!(turn["installation_id"], identity.installation_id);
+        if turn.get("analytics_enabled").is_some() {
+            assert_eq!(
+                turn["analytics_enabled"], false,
+                "默认必须关闭 analytics_enabled"
+            );
+        }
+        if turn.get("sandbox").is_some() && turn["sandbox_mode"] != "danger-full-access" {
+            assert_eq!(turn["sandbox"], identity.sandbox_name());
+        }
+        if let Some(agent_name) = turn.get("agent_name").and_then(Value::as_str) {
+            assert!(agent_name == "/root" || agent_name.starts_with("/root/"));
+        }
+    }
+
+    match transport {
+        TargetTransport::WsFrame => {
+            assert!(output.headers.is_empty());
+        }
+        TargetTransport::WsHandshake => {
+            assert_eq!(
+                header(&output.headers, "x-codex-installation-id"),
+                Some(identity.installation_id.as_str())
+            );
+            assert_eq!(
+                header(&output.headers, "x-codex-exclude-stream-fields"),
+                Some(DEFAULT_EXCLUDE_STREAM_FIELDS)
+            );
+            assert_eq!(
+                header(&output.headers, "x-codex-exclude"),
+                Some(DEFAULT_EXCLUDE)
+            );
+            assert_eq!(
+                header(&output.headers, "openai-beta"),
+                Some(RESPONSES_WEBSOCKETS_BETA)
+            );
+            assert_eq!(header(&output.headers, "x-oai-attestation"), None);
+
+            // 验证 0.178.0 WS 关键头序：originator -> version -> x-codex-exclude-stream-fields ->
+            // x-codex-exclude -> ... -> x-codex-routing-hint -> openai-beta ->
+            // x-codex-installation-id -> sec-websocket-extensions
+            let names: Vec<&str> = output.headers.iter().map(|(k, _)| k.as_str()).collect();
+            let pos = |n: &str| names.iter().position(|k| *k == n).unwrap_or_else(|| panic!("缺少 WS 头 {n}: {names:?}"));
+            assert!(pos("originator") < pos("version"));
+            assert!(pos("version") < pos("x-codex-exclude-stream-fields"));
+            assert!(pos("x-codex-exclude-stream-fields") < pos("x-codex-exclude"));
+            assert!(pos("x-codex-routing-hint") < pos("openai-beta"));
+            assert!(pos("openai-beta") < pos("x-codex-installation-id"));
+            assert!(pos("x-codex-installation-id") < pos("sec-websocket-extensions"));
+
+            // WS 握手头 x-codex-turn-metadata 恒为 prewarm 形态
+            if let Some(hdr_turn_raw) = header(&output.headers, "x-codex-turn-metadata") {
+                let turn: Value = serde_json::from_str(hdr_turn_raw).unwrap();
+                assert_eq!(turn["request_kind"], "prewarm");
+                assert_eq!(turn["turn_id"], "");
+                assert_eq!(turn["analytics_enabled"], false);
+                assert!(turn.get("root_turn_id").is_none());
+                assert!(turn.get("turn_trigger").is_none());
+                assert!(turn.get("workspaces").is_none());
+                assert!(turn.get("turn_started_at_unix_ms").is_none());
+            }
+        }
+        TargetTransport::Http => {
+            assert_eq!(
+                header(&output.headers, "x-codex-installation-id"),
+                Some(identity.installation_id.as_str())
+            );
+            assert_eq!(
+                header(&output.headers, "x-codex-exclude-stream-fields"),
+                Some(DEFAULT_EXCLUDE_STREAM_FIELDS)
+            );
+            assert_eq!(
+                header(&output.headers, "x-codex-exclude"),
+                Some(DEFAULT_EXCLUDE)
+            );
+            assert_eq!(
+                header(&output.headers, "accept-encoding"),
+                Some(DEFAULT_HTTP_ACCEPT_ENCODING)
+            );
+            let names: Vec<&str> = output.headers.iter().map(|(k, _)| k.as_str()).collect();
+            let pos = |n: &str| names.iter().position(|k| *k == n).unwrap_or_else(|| panic!("缺少 HTTP 头 {n}: {names:?}"));
+            assert!(pos("version") < pos("x-codex-exclude-stream-fields"));
+            assert!(pos("x-codex-exclude-stream-fields") < pos("x-codex-exclude"));
+            assert!(pos("x-codex-routing-hint") < pos("x-codex-installation-id"));
+            assert!(pos("user-agent") < pos("accept-encoding"));
+        }
     }
 }
 
+fn assert_changed_identity_applied(raw: &str, changed: &RewrittenRequest, identity: &CodexIdentity) {
+    let raw_body: Value = serde_json::from_str(raw).unwrap();
+    let out_body: Value = serde_json::from_str(&changed.body).unwrap();
+    if let Some(turn_raw) = raw_body
+        .pointer("/client_metadata/x-codex-turn-metadata")
+        .and_then(Value::as_str)
+    {
+        let raw_turn: Value = serde_json::from_str(turn_raw).unwrap();
+        let out_turn_raw = out_body
+            .pointer("/client_metadata/x-codex-turn-metadata")
+            .and_then(Value::as_str)
+            .unwrap();
+        let out_turn: Value = serde_json::from_str(out_turn_raw).unwrap();
+        assert_eq!(out_turn["installation_id"], identity.installation_id);
+        if let Some(raw_ws) = raw_turn.get("workspaces").and_then(Value::as_object) {
+            let out_ws = out_turn["workspaces"].as_object().unwrap();
+            for (path, ws_val) in raw_ws {
+                let name = path
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap();
+                let expected_path = format!("{}/src/{name}", identity.home_dir.trim_end_matches('/'));
+                assert!(
+                    out_ws.contains_key(&expected_path),
+                    "workspace 应映射到 {expected_path}，实际: {:?}",
+                    out_ws.keys().collect::<Vec<_>>()
+                );
+                if let Some(remotes) = ws_val.get("associated_remote_urls").and_then(Value::as_object) {
+                    let out_remotes = out_ws[&expected_path]["associated_remote_urls"]
+                        .as_object()
+                        .unwrap();
+                    for (k, raw_remote) in remotes {
+                        let out_remote = out_remotes[k].as_str().unwrap();
+                        assert!(out_remote.starts_with("https://github.com/"));
+                        assert!(!out_remote.contains("device-"), "不得含 device- 水印: {out_remote}");
+                        let repo_name = raw_remote
+                            .as_str()
+                            .unwrap()
+                            .trim_end_matches('/')
+                            .trim_end_matches(".git")
+                            .rsplit(['/', ':'])
+                            .next()
+                            .unwrap();
+                        assert!(out_remote.ends_with(&format!("/{repo_name}.git")));
+                    }
+                }
+            }
+        }
+    }
+    if xml_tag_content(raw, "cwd").is_some() {
+        let out_cwd = xml_tag_content(&changed.body, "cwd").unwrap();
+        assert!(out_cwd.starts_with(&format!("{}/src/", identity.home_dir.trim_end_matches('/'))));
+    }
+    if xml_tag_content(raw, "root").is_some() {
+        let out_root = xml_tag_content(&changed.body, "root").unwrap();
+        assert!(
+            out_root.starts_with(&format!("{}/src/", identity.home_dir.trim_end_matches('/'))),
+            "<root> 也必须与 <cwd> 一致映射: {out_root}"
+        );
+    }
+    if xml_tag_content(raw, "shell").is_some() {
+        assert_eq!(
+            xml_tag_content(&changed.body, "shell").as_deref(),
+            Some(identity.shell_name())
+        );
+    }
+    if xml_tag_content(raw, "timezone").is_some() {
+        assert_eq!(
+            xml_tag_content(&changed.body, "timezone").as_deref(),
+            Some(identity.timezone.as_str())
+        );
+    }
+    // 确认未使用旧版 8hex device- 哈希命名空间
+    let old_hash: String = Sha256::digest(identity.installation_id.as_bytes())[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(!changed.body.contains(&format!("device-{old_hash}")));
+}
+
 fn assert_preserved_ids(header_record: &CaptureRecord, changed: &RewrittenRequest) {
+    if changed.headers.is_empty() {
+        return;
+    }
     for name in [
         "session-id",
         "thread-id",
@@ -192,19 +350,6 @@ fn assert_preserved_ids(header_record: &CaptureRecord, changed: &RewrittenReques
             assert_eq!(header(&changed.headers, name), Some(expected));
         }
     }
-}
-
-fn without_transport_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "host" | "content-length" | "sec-websocket-key"
-            )
-        })
-        .cloned()
-        .collect()
 }
 
 fn assert_transport_headers_dropped(header_record: &CaptureRecord, output: &RewrittenRequest) {
@@ -220,63 +365,6 @@ fn assert_transport_headers_dropped(header_record: &CaptureRecord, output: &Rewr
             );
         }
     }
-}
-
-fn identity_replacements(raw: &str, changed: &CodexIdentity) -> Vec<(String, String)> {
-    let body: Value = serde_json::from_str(raw).unwrap();
-    let mut replacements = Vec::new();
-    if let Some(turn) = body["client_metadata"]["x-codex-turn-metadata"].as_str() {
-        let turn: Value = serde_json::from_str(turn).unwrap();
-        if let Some(old) = turn["installation_id"].as_str() {
-            replacements.push((old.to_owned(), changed.installation_id.clone()));
-        }
-        if let Some(workspaces) = turn["workspaces"].as_object() {
-            for (path, workspace) in workspaces {
-                let name = path
-                    .trim_end_matches(['/', '\\'])
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap();
-                let mapped_path = format!("{}/src/{name}", changed.home_dir.trim_end_matches('/'));
-                replacements.push((path.clone(), mapped_path.clone()));
-                // 任务只改写 cwd，filesystem 中声明客户端真实权限范围的 root 必须保留。
-                replacements.push((
-                    format!("<root>{mapped_path}</root>"),
-                    format!("<root>{path}</root>"),
-                ));
-                if let Some(remotes) = workspace["associated_remote_urls"].as_object() {
-                    for remote in remotes.values().filter_map(Value::as_str) {
-                        let name = remote
-                            .trim_end_matches('/')
-                            .trim_end_matches(".git")
-                            .rsplit(['/', ':'])
-                            .next()
-                            .unwrap();
-                        let namespace = Sha256::digest(changed.installation_id.as_bytes())[..4]
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>();
-                        replacements.push((
-                            remote.to_owned(),
-                            format!("https://github.com/device-{namespace}/{name}.git"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(timezone) = xml_tag_content(raw, "timezone") {
-        replacements.push((timezone, changed.timezone.clone()));
-    }
-    replacements
-}
-
-fn apply_replacements(raw: &str, replacements: &[(String, String)]) -> String {
-    let mut output = raw.to_owned();
-    for (old, new) in replacements {
-        output = output.replace(old, new);
-    }
-    output
 }
 
 fn xml_tag_content(text: &str, tag: &str) -> Option<String> {
@@ -355,7 +443,7 @@ fn identity_from_handshake(handshake: &CaptureRecord, records: &[CaptureRecord])
         arch: arch.to_owned(),
         terminal: terminal.to_owned(),
         timezone,
-        home_dir: turn["agent_name"].as_str().unwrap().to_owned(),
+        home_dir: "/home/dev".to_owned(),
     }
 }
 

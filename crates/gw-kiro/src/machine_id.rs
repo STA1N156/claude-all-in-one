@@ -1,8 +1,8 @@
 //! 设备指纹(machineId)生成 —— 🔵 搬运旧 `src/kiro/machine_id.rs` 派生算法。
 //!
 //! **封号铁律**(见 memory rewrite-recon-findings / ¥900 教训):同一账号的
-//! machineId 必须跨"激活/刷新/发包"始终一致,否则触发风控。machineId 嵌在上游
-//! User-Agent 末尾(`KiroIDE-{version}-{machineId}`)。
+//! machineId 必须跨"激活/刷新/发包"始终一致,否则触发风控。OAuth 画像把它嵌在上游
+//! User-Agent 末尾(`KiroIDE-{version}-{machineId}`)；CLI39 API Key 只把派生值留作本地盐。
 //!
 //! 核心派生公式**逐字节照搬旧代码**(改一个字节 = 换设备指纹 = 封号):
 //! - OAuth(social/IdC):`sha256("KotlinNativeAPI/" + refreshToken)`

@@ -1,7 +1,7 @@
 //! `AgyProvider` —— 实现 [`gw_core::Provider`],把 Google Antigravity (`agy acp`) 接入 caio 多进程网关。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -46,6 +46,10 @@ pub static AGY_ACCOUNT_SCHEMA: &[FieldSpec] = &[
         .with_help("可选标记(Free / Pro / Ultra)"),
 ];
 
+/// 后台被动读额度的时限:只是读 agy-wire 进程里的启动快照,正常几毫秒;进程刚拉起、启动序列
+/// 还没走完时不陪着等(等待期间持有进程引用,会挡住空闲退出)。
+const PASSIVE_WIRE_QUOTA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct AgyProvider {
     daemon_pool: Arc<AgyDaemonPool>,
     mcp_bridge: OnceCell<Arc<LoopbackMcpBridge>>,
@@ -61,7 +65,7 @@ pub struct AgyProvider {
     /// 取自最近一次额度快照,决定 argon 额度用完时只停 argon 还是停整个号。
     argon_pool_separate: parking_lot::Mutex<std::collections::HashMap<String, bool>>,
     /// 每个号最近一份额度快照(带上游查询时刻)。进程退出后面板与调度仍能看到最后一次的额度,
-    /// (见 [`Provider::passive_account_quota`])。
+    /// 而不必为了刷新它去拉起进程(见 [`Provider::passive_account_quota`])。
     last_quota: parking_lot::Mutex<std::collections::HashMap<String, QuotaSnapshot>>,
 }
 
@@ -72,15 +76,15 @@ impl AgyProvider {
         self.argon_pool_separate.lock().insert(account_id.to_string(), separate);
     }
 
-    /// 旧版 sidecar 的快照可用于展示，时间未知时按 UNIX_EPOCH 处理。
-    fn store_quota_snapshot(&self, account_id: &str, quota: &AccountQuota, observed_at: Option<std::time::SystemTime>) {
-        self.last_quota.lock().insert(
-            account_id.to_string(),
-            QuotaSnapshot {
-                quota: quota.clone(),
-                observed_at: observed_at.unwrap_or(std::time::UNIX_EPOCH),
-            },
-        );
+    /// 记下一份额度快照。`observed_at` 未知(旧版 agy-wire 不回获取时刻)时不记:被动读取宁可
+    /// 没有,也不拿一份时刻不明的快照去解除额度冷却。
+    fn store_quota_snapshot(&self, account_id: &str, q: &AccountQuota, observed_at: Option<std::time::SystemTime>) {
+        if let Some(observed_at) = observed_at {
+            self.last_quota.lock().insert(
+                account_id.to_string(),
+                QuotaSnapshot { quota: q.clone(), observed_at },
+            );
+        }
     }
 
     /// Pro 号的 Argon 只有独立的周额度:argon 用完时 Gemini 池可能还有余量,不能禁整个号,
@@ -149,6 +153,9 @@ impl AgyProvider {
                     };
                     reg.sweep_expired();
                     held.sweep_expired();
+                    if let (Some(pool), Some(_)) = (weak_pool.upgrade(), crate::acp::idle_exit_after()) {
+                        pool.reap_idle().await;
+                    }
                     // PDF 附件 TTL / 总量清理(硬盘小)
                     if let Some(pool) = weak_pool.upgrade() {
                         let root = pool.runtime_root().to_path_buf();
@@ -282,25 +289,31 @@ impl Provider for AgyProvider {
             .extra_str("refresh_token")
             .map(str::trim)
             .unwrap_or("");
-        if rt.is_empty() {
+        if rt.is_empty() && !gw_core::account::has_google_plan_binding(account) {
             return Err(UpstreamError::bad_request(format!(
                 "agy 账号 {} 缺少 refresh_token",
                 account.account_id
             )));
         }
-        if let Some(proxy) = account
-            .extra_str("proxy")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            reqwest::Proxy::all(proxy).map_err(|e| {
-                UpstreamError::bad_request(format!(
-                    "agy 账号 {} 的出口代理 URL 格式非法: {e}",
-                    account.account_id
-                ))
-            })?;
+        if !gw_core::account::is_agy_channel_disabled(account) {
+            if let Some(proxy) = account
+                .extra_str("proxy")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                reqwest::Proxy::all(proxy).map_err(|e| {
+                    UpstreamError::bad_request(format!(
+                        "agy 账号 {} 的出口代理 URL 格式非法: {e}",
+                        account.account_id
+                    ))
+                })?;
+            }
         }
         Ok(())
+    }
+
+    fn account_routable(&self, account: &Account) -> bool {
+        !gw_core::account::is_agy_channel_disabled(account)
     }
 
     /// 挂载 `/v1/chat/completions` 与 `/v1/responses`,让 Anthropic / OpenAI / Cursor / Codex 全客户端直连。
@@ -470,6 +483,12 @@ impl Provider for AgyProvider {
 
     /// 供管理台手动点击「刷新」时调用:强制重启该账号守护进程并建一次空会话触发美区 OAuth 刷新与模型探测。
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> {
+        if gw_core::account::is_agy_channel_disabled(account) {
+            return Err(UpstreamError::new(
+                UpstreamErrorKind::BadRequest,
+                "AGY channel is disabled or has no AGY credentials",
+            ));
+        }
         let mut probe_acct = account.clone();
         // 将探针副本的 expires_at 置为过去时刻,强制 agy 向 Google 刷新一次最新 access_token
         probe_acct.extra.insert(
@@ -496,43 +515,74 @@ impl Provider for AgyProvider {
         Ok(updated)
     }
 
+    /// 后台额度轮询与 `/health` 被动读取(2026-12-10):官方 1.5.27 只在启动时查一次额度,
+    /// 以前我们每 4~5 分钟对所有号轮询(停用号、闲置号也拉起进程、续期令牌),是号池整批被识别的
+    /// 嫌疑之一。
     fn quota_is_passive(&self) -> bool {
         true
     }
 
+    /// 号的进程正在跑 → 读它启动时那份额度(agy-wire 本地读,不打上游);进程没在跑 → 回最后一份
+    /// 快照。**不拉起进程、不续期令牌、不算一次使用**(否则面板轮询会让进程永远不退)。
     async fn passive_account_quota(&self, account: &Account) -> Option<QuotaSnapshot> {
+        if gw_core::account::is_agy_channel_disabled(account) {
+            return None;
+        }
+        if crate::acp::agy_driver_is_wire(account) {
+            if let Some(daemon) = self.daemon_pool.alive_daemon(account) {
+                match daemon.wire_quota_within(PASSIVE_WIRE_QUOTA_TIMEOUT).await {
+                    Ok(w) => {
+                        let q = crate::quota::build_quota(&w.lca, &w.summary);
+                        self.note_quota_pools(&account.account_id, &q);
+                        self.store_quota_snapshot(&account.account_id, &q, w.fetched_at);
+                    }
+                    Err(e) => {
+                        tracing::debug!(account = %account.account_id, "agy 额度被动读取失败(回最后一份快照): {e}");
+                    }
+                }
+            }
+        }
         self.last_quota.lock().get(&account.account_id).cloned()
     }
 
-    /// 将后台额度查询分散在一个时间段内，避免集中启动连接。
+    /// 定时刷新额度的间隔(2026-12-11):两层对数正态,全池中位数 `AGY_QUOTA_REFRESH_SECS`
+    /// (缺省 90 分钟,0 = 关闭)。见 [`crate::pace::QUOTA_REFRESH`]。
     fn quota_refresh_delay(&self, account_id: &str, first: bool) -> Option<std::time::Duration> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let configured = std::env::var("AGY_QUOTA_REFRESH_SECS").ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(90 * 60);
-        if configured == 0 {
-            return None;
-        }
-        let interval = configured.clamp(30 * 60, 4 * 60 * 60);
-        let mut hasher = DefaultHasher::new();
-        account_id.hash(&mut hasher);
-        let spread = if first { 10 * 60 } else { interval / 5 };
-        let offset = hasher.finish() % spread;
-        Some(std::time::Duration::from_secs(if first { 60 + offset } else { interval - spread / 2 + offset }))
+        let base = crate::pace::quota_refresh_base(std::env::var("AGY_QUOTA_REFRESH_SECS").ok().as_deref())?;
+        Some(crate::pace::draw_quota_refresh(base, account_id, first))
     }
 
+    fn daemon_last_activity_at(&self, account: &Account) -> Option<i64> {
+        self.daemon_pool.last_activity_at(&account.account_id)
+    }
+
+    /// 定时刷新一次额度:号的进程没在跑 → 拉起它走一遍官方启动流程(启动流程本来就查额度,
+    /// 相当于「用户打开一次客户端」,之后按空闲退出的节奏自己退);进程在跑 → 只读它现成的那份,
+    /// **不打扰、不算一次使用**(不延长它的存活)。
     async fn scheduled_quota_refresh(&self, account: &Account) -> Option<QuotaSnapshot> {
-        if let Err(e) = self.account_quota(account).await {
-            tracing::warn!(account = %account.account_id, "agy 定时刷新额度失败: {e}");
+        if gw_core::account::is_agy_channel_disabled(account) {
+            return None;
+        }
+        if !self.daemon_pool.any_daemon_alive_locked(account).await {
+            if let Err(e) = self.account_quota(account).await {
+                tracing::info!(account = %account.account_id, "agy 定时刷新额度失败(只记日志,不改号状态): {e}");
+            }
         }
         self.passive_account_quota(account).await
     }
 
-    /// 调用上游查询额度，成功后更新供后台读取的快照。
+    /// 供管理台导入「验活」(`POST /admin/api/accounts/{id}/quota`)与启动只读检查使用:
+    /// - 若该账号尚未启动守护进程或尚未探测可用模型,走专属代理执行一次纯控制面
+    ///   `initialize` + `session/new` + `session/close`(零对话、零 Token 消耗!),
+    ///   既可当场揪出 `invalid_grant` 失效死号并回写新 `access_token`,又预热了常驻进程与分账号模型表;
+    /// - 一旦该账号已完成过预热与模型探测,直接 0ms 返回 `Ok(None)`,使后台周期配额轮询零开销。
     async fn account_quota(
         &self,
         account: &Account,
     ) -> Result<Option<AccountQuota>, UpstreamError> {
+        if gw_core::account::is_agy_channel_disabled(account) {
+            return Ok(None);
+        }
         let warm = self.daemon_pool.has_alive_daemon(account)
             && self.catalog.has_live_models(&account.account_id);
 
@@ -583,6 +633,12 @@ impl Provider for AgyProvider {
     }
 
     async fn chat(&self, mut req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
+        if gw_core::account::is_agy_channel_disabled(&ctx.account) {
+            return Err(UpstreamError::new(
+                UpstreamErrorKind::BadRequest,
+                "AGY channel is disabled or has no AGY credentials",
+            ));
+        }
         // 0. 记下「本请求尾巴 → 本轮用的原始亲和键」,下一轮键变了也能接回(见 `crate::realign`)。
         //    必须在压图之前算:下一轮选号时看到的是客户端原样的请求。
         if !ctx.session_id.starts_with("probe-") {
@@ -613,16 +669,14 @@ impl Provider for AgyProvider {
             base_conversation_id(&req.body, None)
         };
 
-        // PDF 附件:agy 的 ACP 消息不收 PDF(resource 块被忽略、image 块拒 application/pdf),
-        // 但 agy 自带 read_file 能原生读 PDF。落盘到本会话附件目录,原位换成「用 read_file 读此路径」。
-        // 以前 document 块被静默丢弃,opencode 读 PDF 拿到空结果反复重读(2026-11-15)。
+        // wire 的用户消息 PDF 走 ACP resource;tool_result PDF 以及 acp/wire2 的全部 PDF 落盘。
         if crate::sandbox::has_binary_documents(&req.body) {
             let dir = crate::sandbox::session_attachment_dir(
                 &self.daemon_pool.account_dir(&ctx.account.account_id),
                 &base_conv_id,
             );
             let owner = crate::sandbox::privdrop_ids(&ctx.account.account_id);
-            let n = crate::sandbox::materialize_documents(&mut req.body, &dir, owner);
+            let n = materialize_documents_for_driver(&mut req.body, &ctx.account, &dir, owner);
             if n > 0 {
                 crate::sandbox::sweep_attachments(
                     self.daemon_pool.runtime_root(),
@@ -955,6 +1009,7 @@ impl Provider for AgyProvider {
                     &self.session_registry,
                     &self.echo_ring,
                     &self.policies,
+                    gw_core::clients::ClientSystemPolicy::for_account(&ctx.account),
                 );
                 // 温热会话加载在另一个 agy 进程实例里(每小时换令牌的进程轮换、崩溃重启):
                 // 对话库还在盘上,在当前进程里恢复它,历史不用重发
@@ -1000,6 +1055,7 @@ impl Provider for AgyProvider {
                                 &self.session_registry,
                                 &self.echo_ring,
                                 &self.policies,
+                                gw_core::clients::ClientSystemPolicy::for_account(&ctx.account),
                             );
                             p.system_append = system;
                         }
@@ -1046,6 +1102,14 @@ impl Provider for AgyProvider {
             run_ctx,
         )
         .await
+    }
+}
+
+fn materialize_documents_for_driver(body: &mut Value, account: &Account, dir: &Path, owner: Option<(u32, u32)>) -> usize {
+    if crate::acp::agy_driver_uses_pdf_resources(account) {
+        crate::sandbox::materialize_tool_result_documents(body, dir, owner)
+    } else {
+        crate::sandbox::materialize_documents(body, dir, owner)
     }
 }
 
@@ -1175,6 +1239,50 @@ mod tests {
     }
 
     #[test]
+    fn pdf_按驱动分流_工具结果始终落盘() {
+        let account = |driver: &str| {
+            let mut extra = BTreeMap::new();
+            extra.insert("agy_driver".into(), Value::String(driver.into()));
+            Account {
+                account_id: "agy-pdf-test".into(),
+                provider: "agy".into(),
+                max_concurrency: 1,
+                disabled: false,
+                created_at: 0,
+                extra,
+            }
+        };
+        let root = std::env::temp_dir().join(format!("gw-agy-pdf-driver-{}", uuid::Uuid::new_v4().simple()));
+        let mk = || {
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "document", "title": "user.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}},
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "document", "title": "tool.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}}
+                ]}
+            ]}]})
+        };
+        for (driver, user_resource) in [("wire", true), ("acp", false), ("wire2", false), ("", false)] {
+            let mut body = mk();
+            let dir = root.join(if driver.is_empty() { "default" } else { driver });
+            let stored = materialize_documents_for_driver(&mut body, &account(driver), &dir, None);
+            let user = &body["messages"][0]["content"][0];
+            let tool = &body["messages"][0]["content"][1]["content"][0];
+            assert!(tool["text"].as_str().unwrap_or("").contains("read_file"), "{driver}: 工具结果 PDF 必须换成 read_file 路径: {tool}");
+            assert_eq!(stored, if user_resource { 1 } else { 2 }, "{driver}");
+            if user_resource {
+                assert_eq!(user["type"], "document", "wire 用户消息 PDF 应保留给 resource");
+            } else {
+                assert!(user["text"].as_str().unwrap_or("").contains("read_file"), "{driver}: 用户消息 PDF 应落盘");
+            }
+            let ring = ThinkingEchoRing::default();
+            let (blocks, _) = tail_prompt_blocks(&body, "acc", "conv", &ring);
+            let resources = blocks.iter().filter(|block| matches!(block, AcpPromptBlock::Resource { .. })).count();
+            assert_eq!(resources, usize::from(user_resource), "{driver}: resource 数量不符");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn pro_号_argon_额度用完只停_argon() {
         let q = || UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Individual quota reached").with_quota_resets_at(1);
         let e = scope_argon_pool_quota(true, false, "gemini-4-argon-high", q());
@@ -1200,8 +1308,12 @@ mod tests {
             }
         }
         // 上游没给重置时刻:照旧改报,不编时间(调度器退回固定存活期)。
-        let no_reset = UpstreamError::new(UpstreamErrorKind::QuotaExhausted, "Third-party quota reached");
-        let e = scope_argon_pool_quota(false, false, "claude-opus-5-5-high", no_reset);
+        let raw = crate::acp::classify_inline_error("acc", "\u{26a0} Third-party quota reached")
+            .expect("原始 third-party 文本应分类为硬额度耗尽");
+        assert_eq!(raw.kind, UpstreamErrorKind::QuotaExhausted);
+        assert_eq!(raw.status_code, Some(429));
+        assert!(!raw.delivery.may_have_executed());
+        let e = scope_argon_pool_quota(false, false, "claude-opus-5-5-high", raw);
         assert_eq!((e.kind, e.quota_resets_at), (UpstreamErrorKind::ModelNotAvailable, None));
         let other = UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "x");
         assert_eq!(scope_argon_pool_quota(true, false, "claude-opus-5-5-high", other).message, "x", "非额度错误原样返回");
@@ -1268,5 +1380,111 @@ mod tests {
         assert!(p.openai_wire());
         assert!(p.affinity_scoped_by_client());
         assert!(p.hot_settings_supported());
+    }
+    #[test]
+    fn validate_account_and_routable_handle_google_plan_only_and_agy_disabled() {
+        let p = AgyProvider::from_config(&Value::Null, reqwest::Client::new()).unwrap();
+        let make = |extra: BTreeMap<String, Value>| Account {
+            account_id: "agy-test".into(),
+            provider: "agy".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra,
+        };
+
+        // 无 refresh_token 且无 3P 绑定 -> 拒绝
+        assert!(p.validate_account(&make(BTreeMap::new())).is_err());
+
+        // 仅 AGY refresh_token -> 合法且可路由
+        let mut agy_only = BTreeMap::new();
+        agy_only.insert("refresh_token".into(), json!("1//agy"));
+        let a = make(agy_only);
+        assert!(p.validate_account(&a).is_ok());
+        assert!(p.account_routable(&a));
+
+        // 显式关闭 AGY 通道 -> 合法但 AGY 不可路由
+        let mut agy_off = a.extra.clone();
+        agy_off.insert("agy_disabled".into(), json!(true));
+        let a_off = make(agy_off);
+        assert!(p.validate_account(&a_off).is_ok());
+        assert!(!p.account_routable(&a_off));
+
+        // 仅 3P 绑定（无 AGY refresh_token）-> 合法，但 AGY 不可路由
+        let mut gp_only = BTreeMap::new();
+        gp_only.insert("google_plan_refresh_token".into(), json!("1//gp"));
+        gp_only.insert("google_plan_dpop_key".into(), json!("dpop-key"));
+        let a_gp = make(gp_only.clone());
+        assert!(p.validate_account(&a_gp).is_ok());
+        assert!(!p.account_routable(&a_gp));
+
+        // AGY 通道禁用（纯 3P 或 agy_disabled=true）时跳过宿主 extra.proxy 校验，避免闲置父级 proxy 阻断 3P 投影加载
+        gp_only.insert("proxy".into(), json!("://bad-url"));
+        assert!(p.validate_account(&make(gp_only)).is_ok());
+
+        let mut agy_off_bad_proxy = a_off.extra.clone();
+        agy_off_bad_proxy.insert("proxy".into(), json!("://bad-url"));
+        assert!(p.validate_account(&make(agy_off_bad_proxy)).is_ok());
+
+        // 活跃 AGY 通道（未禁用）且 proxy 非法 -> 仍拒绝
+        let mut agy_active_bad_proxy = a.extra.clone();
+        agy_active_bad_proxy.insert("proxy".into(), json!("://bad-url"));
+        assert!(p.validate_account(&make(agy_active_bad_proxy)).is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_agy_channel_short_circuits_refresh_and_quota_without_spawning() {
+        let p = AgyProvider::from_config(&Value::Null, reqwest::Client::new()).unwrap();
+        let make = |extra: BTreeMap<String, Value>| Account {
+            account_id: "agy-disabled-test".into(),
+            provider: "agy".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra,
+        };
+
+        // Case 1: 3P-only account (no AGY refresh_token)
+        let mut gp_only = BTreeMap::new();
+        gp_only.insert("google_plan_refresh_token".into(), json!("1//gp"));
+        gp_only.insert("google_plan_dpop_key".into(), json!("dpop-key"));
+        let a_gp = make(gp_only);
+        let err = p.refresh_auth(&a_gp).await.unwrap_err();
+        assert_eq!(err.kind, UpstreamErrorKind::BadRequest);
+        assert!(p.account_quota(&a_gp).await.unwrap().is_none());
+        assert!(p.passive_account_quota(&a_gp).await.is_none());
+        assert!(p.scheduled_quota_refresh(&a_gp).await.is_none());
+        let chat_req = ChatRequest::from_anthropic_body(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        }));
+        let ctx_gp = CallCtx {
+            account: Arc::new(a_gp.clone()),
+            session_id: "test-gp".into(),
+            cache_key: "test-gp".into(),
+        };
+        let chat_err = p.chat(chat_req.clone(), &ctx_gp).await.err().unwrap();
+        assert_eq!(chat_err.kind, UpstreamErrorKind::BadRequest);
+        assert_eq!(p.daemon_last_activity_at(&a_gp), None);
+
+        // Case 2: explicitly agy_disabled=true even with refresh_token
+        let mut agy_off = BTreeMap::new();
+        agy_off.insert("refresh_token".into(), json!("1//agy"));
+        agy_off.insert("agy_disabled".into(), json!(true));
+        let a_off = make(agy_off);
+        let err = p.refresh_auth(&a_off).await.unwrap_err();
+        assert_eq!(err.kind, UpstreamErrorKind::BadRequest);
+        assert!(p.account_quota(&a_off).await.unwrap().is_none());
+        assert!(p.passive_account_quota(&a_off).await.is_none());
+        assert!(p.scheduled_quota_refresh(&a_off).await.is_none());
+        let ctx_off = CallCtx {
+            account: Arc::new(a_off.clone()),
+            session_id: "test-off".into(),
+            cache_key: "test-off".into(),
+        };
+        let chat_err_off = p.chat(chat_req, &ctx_off).await.err().unwrap();
+        assert_eq!(chat_err_off.kind, UpstreamErrorKind::BadRequest);
+        assert_eq!(p.daemon_last_activity_at(&a_off), None);
     }
 }

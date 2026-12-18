@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -62,6 +64,9 @@ func (e *APIError) Error() string {
 func (e *APIError) Retryable() bool {
 	switch e.Reason {
 	case "MONETIZATION_DENIED", "INSUFFICIENT_G1_CREDITS_BALANCE", "QUOTA_EXHAUSTED", PromptBlockedStatus:
+		return false
+	}
+	if e.HTTPStatus == 429 && (strings.Contains(strings.ToLower(e.Message), "third-party quota reached") || strings.Contains(strings.ToLower(e.Raw), "third-party quota reached")) {
 		return false
 	}
 	switch e.HTTPStatus {
@@ -136,8 +141,24 @@ func backoff(attempt int) time.Duration {
 	return time.Duration(d)
 }
 
+func gzipGenerateBody(body []byte) ([]byte, error) {
+	var out bytes.Buffer
+	zw := gzip.NewWriter(&out)
+	if _, err := zw.Write(body); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
 // streamGenerate 发一次 streamGenerateContent,返回上游 SSE 读取器(调用方负责关闭 body)。
 func (d *Daemon) streamGenerate(ctx context.Context, body []byte) (*upsse.Reader, io.Closer, error) {
+	compressed, err := gzipGenerateBody(body)
+	if err != nil {
+		return nil, nil, err
+	}
 	token, err := d.tokens.AccessToken()
 	if err != nil {
 		return nil, nil, err
@@ -149,9 +170,10 @@ func (d *Daemon) streamGenerate(ctx context.Context, body []byte) (*upsse.Reader
 	// 照 agy 1.5.10 起的 sendStreamRequestWithIdleTimeout:发请求前起 600s 空闲计时,读到数据就重置。
 	resp, err := transport.DoStream(ctx, client, transport.Spec{
 		Method: "POST", URL: Endpoint + "/v1internal:streamGenerateContent?alt=sse",
-		// 1.5.18 改由 ccpahttp.newPostRequest 直接传 *bytes.Reader → 带 Content-Length(1.5.11 是 chunked)。
-		Body: body, Mode: transport.BodyLength, BearerToken: token,
-		UserAgent: transport.UserAgent, ContentType: "application/json",
+		// 1.6.0:生成请求统一 gzip,Content-Length 是压缩后的字节数。
+		Body: compressed, Mode: transport.BodyLength, BearerToken: token,
+		UserAgent: transport.UserAgent, ContentType: "application/json", ContentEncoding: "gzip",
+		AccountTrack: d.tokens.AccountTrack(),
 	}, transport.StreamIdleTimeout)
 	if err != nil {
 		return nil, nil, err
@@ -165,6 +187,14 @@ func (d *Daemon) streamGenerate(ctx context.Context, body []byte) (*upsse.Reader
 
 // controlCall 发一个控制面请求(Content-Length 形态),返回响应体。
 func (d *Daemon) controlCall(ctx context.Context, method, url string, body []byte, withUA bool) ([]byte, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlCallTimeout)
+	defer cancel()
+	// 请求结束(成功、出错、连不上)也算「已写出」:连接建不起来时 WroteRequest 永远不触发,
+	// 等这个信号的一方(启动序列、目录刷新)不能每步白等满 sentWaitMax。真正写出的信号先到就先放行。
+	defer markSent(ctx)
+	if d.testCtrl != nil {
+		return d.testCtrl(method, url, body)
+	}
 	token, err := d.tokens.AccessToken()
 	if err != nil {
 		return nil, 0, err
@@ -175,12 +205,15 @@ func (d *Daemon) controlCall(ctx context.Context, method, url string, body []byt
 	}
 	spec := transport.Spec{Method: method, URL: url, BearerToken: token}
 	if withUA {
+		// 官方 1.5.30:带 antigravity UA 的请求(daily-cloudcode-pa、aicode fetchConfig)对 unified 令牌
+		// 加 X-Aicode-Account-Track;userinfo 等 Go 默认 UA 的请求不带
 		spec.UserAgent = transport.UserAgent
+		spec.AccountTrack = d.tokens.AccountTrack()
 	}
 	if body != nil {
 		spec.Body, spec.Mode, spec.ContentType = body, transport.BodyLength, "application/json"
 	}
-	req, err := transport.Build(ctx, spec)
+	req, err := transport.Build(withSentTrace(ctx), spec)
 	if err != nil {
 		return nil, 0, err
 	}

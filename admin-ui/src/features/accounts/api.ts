@@ -22,6 +22,14 @@ export async function fetchAccountsRuntime(): Promise<AccountRuntimeInstance[]> 
   return response.data
 }
 
+export async function redeemAccountResetCard(id: string, attempt: { grant_id: string; request_id: string }) {
+  const response = await api.post<{ account_id: string; result: string }>(
+    `/accounts/${encodeURIComponent(id)}/reset-card`, { ...attempt, confirmed: true }, { timeout: 65_000 },
+  )
+  if (typeof response.data.result !== 'string') throw new Error('Reset result was not confirmed')
+  return response.data
+}
+
 export async function createAccount(payload: CreateAccountPayload): Promise<AccountRow> {
   const response = await api.post<AccountRow>('/accounts', payload)
   return response.data
@@ -50,16 +58,34 @@ export async function importAccounts(
 export interface OAuthStartPayload {
   account_id: string
   group?: string
-  /** 出口网关选择：""/"direct"=直连；"auto"=自动均衡；数字=egress_pool 索引。 */
+  /** 出口网关选择：""/"direct"=直连；"auto"=自动随机分配；数字=egress_pool 索引。 */
   egress?: string
   max_concurrency?: number
+  /**
+   * 放到哪台子机(空=本机)。给了就不选出口:换码由那台子机用它自己的 IP 发出,
+   * 该号之后的刷新与对话也都在那台机器上。上号后不可改。
+   */
+  node?: string
+  /** 对已有账号原位续签（如 google-plan 7 天到期重授，沿用原组与原 proxy）。 */
+  reauth?: boolean
+  /** 目标 OAuth 提供方（如在已有 AGY 账号上绑定/续签 3P 时传 `'google-plan'`）。 */
+  provider?: 'claude-dario' | 'google-plan'
+  /** google-plan 客户端身份 profile（默认 opencode）。 */
+  client_profile?: string
+  /** 显式确认允许无专属代理直连（用于 3P fail-closed 二次确认）。 */
+  allow_direct?: boolean
 }
 
 export interface OAuthStartResult {
+  provider?: string
   authorize_url: string
   /** 会话键 + CSRF 绑定；complete 时原样回传。 */
   state: string
   expires_in_sec: number
+  reauth?: boolean
+  /** 后端解析并脱敏后的本次实际出口代理（若返回则优先展示）。 */
+  proxy?: string | null
+  resolved_proxy?: string | null
 }
 
 /** 生成 PKCE + authorize URL（不发任何网络），登记待完成上号会话。 */
@@ -70,7 +96,11 @@ export async function oauthStart(payload: OAuthStartPayload): Promise<OAuthStart
 
 /** 用 code 换 token（扇给目标组 worker，走该组 egress）并落库，返回新账号（脱敏）。 */
 export async function oauthComplete(state: string, code: string): Promise<AccountRow> {
-  const response = await api.post<AccountRow>('/accounts/oauth/complete', { state, code })
+  const response = await api.post<AccountRow>(
+    '/accounts/oauth/complete',
+    { state, code },
+    { timeout: 90_000 },
+  )
   return response.data
 }
 
@@ -78,7 +108,7 @@ export async function oauthComplete(state: string, code: string): Promise<Accoun
 export interface CursorLoginStartPayload {
   account_id: string
   group?: string
-  /** 出口网关选择：""/"direct"=直连；"auto"=自动均衡；数字=egress_pool 索引。 */
+  /** 出口网关选择：""/"direct"=直连；"auto"=自动随机分配；数字=egress_pool 索引。 */
   egress?: string
   max_concurrency?: number
   /** 建号时的调度优先级种子（缺省后端按 100=低）。 */
@@ -133,6 +163,11 @@ export async function importApiKeys(
 /** 人工救号：清 worker 内存里的运行时禁用/冷却/失败计数（配置层 disabled 不动）。 */
 export async function resetAccount(id: string): Promise<void> {
   await api.post(`/accounts/${encodeURIComponent(id)}/reset`)
+}
+
+/** 仅重置 AGY 账号内嵌第三方（3P）通道的运行时禁用/冷却/失败计数，不动原 AGY 通道。 */
+export async function resetAccountGooglePlan(id: string): Promise<void> {
+  await api.post(`/accounts/${encodeURIComponent(id)}/reset-google-plan`)
 }
 
 /** `POST /accounts/{id}/refresh` 的结果：强制刷新 token 成功后回新 access_token 的有效期。 */

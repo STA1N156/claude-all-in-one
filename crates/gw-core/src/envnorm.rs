@@ -39,7 +39,7 @@ use crate::account::Account;
 use crate::config::EnvNormalizeConfig;
 
 /// 可开关的线路(provider family)。
-pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor", "agy", "codex"];
+pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor", "agy", "codex", "google-plan"];
 
 /// 一套标准人设:同一个号在各平台大类下呈现的系统版本,以及 git 用户名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +162,35 @@ pub fn apply_for(family: &str, body: &mut Value, account: &Account) -> EnvNormSt
     if !enabled_for(family) {
         return EnvNormStats::default();
     }
-    let st = normalize_body(body, account);
+    apply_with(family, body, account, &current())
+}
+
+/// [`apply_for`] 的借用版:没有要改的就原样借出,确实要改才复制一份并就地处理。
+/// 结果(含命中统计与日志)与对同一份 body 调 [`apply_for`] 一致。
+pub fn apply_for_cow<'a>(family: &str, body: &'a Value, account: &Account) -> std::borrow::Cow<'a, Value> {
+    if !enabled_for(family) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    apply_cow_with(family, body, account, &current())
+}
+
+fn apply_cow_with<'a>(
+    family: &str,
+    body: &'a Value,
+    account: &Account,
+    cfg: &EnvNormalizeConfig,
+) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    if !would_rewrite(body, account, cfg) {
+        return Cow::Borrowed(body);
+    }
+    let mut owned = body.clone();
+    apply_with(family, &mut owned, account, cfg);
+    Cow::Owned(owned)
+}
+
+fn apply_with(family: &str, body: &mut Value, account: &Account, cfg: &EnvNormalizeConfig) -> EnvNormStats {
+    let st = normalize_body_with(body, account, cfg);
     if st.total() > 0 {
         tracing::debug!(
             family,
@@ -181,7 +209,7 @@ pub fn apply_for(family: &str, body: &mut Value, account: &Account) -> EnvNormSt
 
 /// 处理 `system` 与所有 user 消息的 text 块。
 pub fn normalize_body_with(body: &mut Value, account: &Account, cfg: &EnvNormalizeConfig) -> EnvNormStats {
-    let ctx = Ctx { persona: persona_for(account), timezone: timezone_for(account, cfg), locale: cfg.locale.clone() };
+    let ctx = Ctx::new(account, cfg);
     let mut stats = EnvNormStats::default();
     if let Some(sys) = body.get_mut("system") {
         rewrite_content(sys, &ctx, &mut stats);
@@ -199,10 +227,48 @@ pub fn normalize_body_with(body: &mut Value, account: &Account, cfg: &EnvNormali
     stats
 }
 
+/// [`normalize_body_with`] 会不会改动 body:遍历范围与替换规则完全相同,只读不写。
+fn would_rewrite(body: &Value, account: &Account, cfg: &EnvNormalizeConfig) -> bool {
+    let ctx = Ctx::new(account, cfg);
+    let mut scratch = EnvNormStats::default();
+    let mut changes = |v: &Value| content_would_change(v, &ctx, &mut scratch);
+    if body.get("system").is_some_and(&mut changes) {
+        return true;
+    }
+    if let Some(Value::Array(msgs)) = body.get("messages") {
+        for m in msgs {
+            if m.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            if m.get("content").is_some_and(&mut changes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn content_would_change(v: &Value, ctx: &Ctx, stats: &mut EnvNormStats) -> bool {
+    match v {
+        Value::String(s) => rewrite_text(s, ctx, stats).is_some(),
+        Value::Array(blocks) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && matches!(b.get("text"), Some(Value::String(s)) if rewrite_text(s, ctx, stats).is_some())
+        }),
+        _ => false,
+    }
+}
+
 struct Ctx {
     persona: &'static Persona,
     timezone: String,
     locale: String,
+}
+
+impl Ctx {
+    fn new(account: &Account, cfg: &EnvNormalizeConfig) -> Self {
+        Ctx { persona: persona_for(account), timezone: timezone_for(account, cfg), locale: cfg.locale.clone() }
+    }
 }
 
 /// 字符串内容,或 `[{type:"text", text}]` 块数组(其它类型的块不动)。
@@ -435,12 +501,83 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_variant_matches_in_place_and_only_copies_on_change() {
+        use std::borrow::Cow;
+        let a = acct("acc-cow", &[("env_persona", "p3")]);
+        let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+        let changed = [
+            json!({"system": format!("{CC_ENV}\n{OMO}"), "messages": [{"role": "user", "content": CODEX}]}),
+            json!({"system": [{"type": "text", "text": GIT, "cache_control": {"type": "ephemeral"}}],
+                   "messages": [{"role": "user", "content": [image.clone(), {"type": "text", "text": COPILOT}]}]}),
+            json!({"system": "plain", "messages": [{"role": "assistant", "content": OMO}, {"role": "user", "content": OPENCODE_ENV}]}),
+        ];
+        for src in changed {
+            let mut in_place = src.clone();
+            let st = normalize_body_with(&mut in_place, &a, &cfg());
+            assert!(st.total() > 0);
+            let cow = apply_cow_with("claude-dario", &src, &a, &cfg());
+            assert!(matches!(cow, Cow::Owned(_)), "有改动才复制");
+            assert_eq!(serde_json::to_vec(&*cow).unwrap(), serde_json::to_vec(&in_place).unwrap());
+        }
+        let unchanged = [
+            json!({"system": [{"type": "text", "text": "You are helpful."}], "tools": [{"name": "t", "description": "Timezone: Asia/Shanghai"}],
+                   "messages": [{"role": "user", "content": [image, {"type": "text", "text": "hi"}]},
+                                {"role": "assistant", "content": [{"type": "thinking", "thinking": "OS Version: Windows 11 Home China 10.0.22631"}]},
+                                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "Git user: 张三"}]}]}),
+            json!({"system": "OS Version: FreeBSD 14.1", "messages": []}),
+            json!("not an object"),
+        ];
+        for src in unchanged {
+            let mut in_place = src.clone();
+            assert_eq!(normalize_body_with(&mut in_place, &a, &cfg()).total(), 0);
+            assert_eq!(in_place, src);
+            assert!(matches!(apply_cow_with("claude-dario", &src, &a, &cfg()), Cow::Borrowed(_)), "没有改动就不复制: {src}");
+        }
+    }
+
+    #[test]
     fn config_validation_and_hot_apply() {
         assert!(validate(&cfg()).is_ok());
+        assert!(validate(&EnvNormalizeConfig {
+            providers: vec!["agy".into(), "google-plan".into()],
+            ..cfg()
+        })
+        .is_ok());
         assert!(validate(&EnvNormalizeConfig { providers: vec!["openai".into()], ..cfg() }).is_err());
         assert!(validate(&EnvNormalizeConfig { timezone: "Shanghai".into(), ..cfg() }).is_err());
         assert!(validate(&EnvNormalizeConfig { locale: "english".into(), ..cfg() }).is_err());
         assert!(valid_timezone("UTC") && valid_timezone("America/Argentina/Buenos_Aires") && valid_timezone("Etc/GMT+8"));
         assert!(valid_locale("en") && valid_locale("en-US") && !valid_locale("en_us"));
+    }
+
+    #[test]
+    fn google_plan_family_normalizes_system_and_user_only() {
+        assert!(KNOWN_FAMILIES.contains(&"google-plan"));
+        let a = acct("gp-1", &[("env_persona", "p2"), ("timezone", "America/Los_Angeles")]);
+        let gp_cfg = EnvNormalizeConfig {
+            providers: vec!["google-plan".into()],
+            timezone: "UTC".into(),
+            locale: "en-US".into(),
+        };
+        let mut body = json!({
+            "system": CC_ENV,
+            "messages": [
+                {"role": "user", "content": OMO},
+                {"role": "developer", "content": OMO},
+                {"role": "system", "content": CC_ENV},
+                {"role": "assistant", "content": OMO},
+            ]
+        });
+        let st = normalize_body_with(&mut body, &a, &gp_cfg);
+        assert!(st.total() >= 3);
+        let top_sys = body["system"].as_str().unwrap();
+        assert!(top_sys.contains("OS Version: Windows 11 Home 10.0.26100"));
+        let user_msg = body["messages"][0]["content"].as_str().unwrap();
+        assert!(user_msg.contains("Timezone: America/Los_Angeles"));
+        assert!(user_msg.contains("Locale: en-US"));
+        // 非 user 消息（developer / system / assistant）保持原样，不改变既有 envnorm 语义
+        assert_eq!(body["messages"][1]["content"].as_str().unwrap(), OMO);
+        assert_eq!(body["messages"][2]["content"].as_str().unwrap(), CC_ENV);
+        assert_eq!(body["messages"][3]["content"].as_str().unwrap(), OMO);
     }
 }

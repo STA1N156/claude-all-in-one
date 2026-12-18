@@ -32,20 +32,15 @@ pub(crate) const CURRENT_KIRO_VERSION: &str = "1.0.212";
 /// 与旧报文形态配套 —— 版本号和报文形态必须同属一个时代,混搭是最差形态。
 pub(crate) const LEGACY_KIRO_VERSION: &str = "0.12.155";
 /// UA 里的系统/Node 版本,逐字对齐 static_flow `DEFAULT_SYSTEM_VERSION`/`DEFAULT_NODE_VERSION`。
-pub(crate) const DEFAULT_SYSTEM_VERSION: &str = "darwin#24.6.0";
+pub(crate) const DEFAULT_SYSTEM_VERSION: &str = crate::client_profile::KIRO_OS;
 pub(crate) const DEFAULT_NODE_VERSION: &str = "22.22.0";
 
-/// `extra.kiro_endpoint=responses` 的号自报的 Kiro IDE 版本(2026-11-08 拆包/抓包的 1.4.121,
-/// product commit c79656137d)。该号的刷新、查额度等全部 UA 都跟着它,避免「对话是 1.4.121、
-/// 刷新还是旧版本」的同号混搭。
-pub(crate) const RESPONSES_KIRO_VERSION: &str = "1.4.121";
-/// 1.4.121 内置 agent(KAS)版本,出现在 `/v1/responses` 的 UA 里。
-pub(crate) const RESPONSES_KAS_VERSION: &str = "0.66.89";
-/// 1.4.121 自带的 Node 版本(Electron 内置,与操作系统无关;抓包 `md/nodejs#24.22.1`)。
-/// 版本号是跟客户端版本绑死的:自报 1.4.121 却带 22.22.0 是现实里不存在的组合。
-pub(crate) const RESPONSES_NODE_VERSION: &str = "24.22.1";
+/// `auto/generate/responses` 的统一 1.6.42 版本身份；历史手选值不走这里。
+pub(crate) const RESPONSES_KIRO_VERSION: &str = crate::client_profile::IDE_VERSION;
+/// 1.6.42 的 Electron Node 版本，与该版本身份绑定。
+pub(crate) const RESPONSES_NODE_VERSION: &str = crate::client_profile::NODE_VERSION;
 
-/// UA 里的 Node 版本跟自报的 Kiro 版本走:1.4.121 → 24.22.1,其余保持原值(逐字节不变)。
+/// UA 里的 Node 版本跟自报的 Kiro 版本走：1.6.42 → 24.22.3，历史端点保持原值。
 pub(crate) fn node_version_for(version: &str) -> &'static str {
     if version == RESPONSES_KIRO_VERSION {
         RESPONSES_NODE_VERSION
@@ -119,7 +114,7 @@ pub(crate) fn idc_refresh_user_agents(version: &str) -> (String, String) {
     (x_amz, ua)
 }
 
-/// 账号的有效 Kiro 客户端版本(extra 覆盖 > 当前形态默认)。
+/// 账号的有效 Kiro 客户端版本（历史端点允许 extra 覆盖；1.6.42 端点固定版本身份）。
 ///
 /// ⚠️ **覆盖只改 UA 里自报的版本号,不会把报文形态一起改回去。** body 形态、
 /// 配额端点等都跟着 `KIRO_LEGACY_WIRE` 总开关走(见 wire_profile)。把单个账号
@@ -129,12 +124,16 @@ pub(crate) fn idc_refresh_user_agents(version: &str) -> (String, String) {
 /// 保留这个字段是留一条将来支持多形态时的口子;在那之前,不等于生效默认版本就告警一次。
 /// (2026-07-28 生产实测 222 个账号**无一**设置该字段,故此处只警示不改行为。)
 pub(crate) fn kiro_version(account: &Account) -> String {
-    // 走 /v1/responses 的号整号按 1.4.121 自报(报文形态本身就是 1.4.121 的,不算混搭)。
-    let default = if crate::endpoint::account_uses_responses(account) {
+    // auto/generate/responses 整号按 1.6.42 自报；历史手选端点保持原版本。
+    let modern = crate::endpoint::account_uses_1_6_42(account);
+    let default = if modern {
         RESPONSES_KIRO_VERSION
     } else {
         default_kiro_version()
     };
+    if modern {
+        return default.to_string();
+    }
     match account.extra_str("kiro_version").filter(|v| !v.is_empty()) {
         Some(v) if v != default => {
             warn_version_mismatch(v, default);
@@ -220,54 +219,13 @@ pub(crate) fn apply_streaming_headers(
         .header("authorization", format!("Bearer {access_token}"))
 }
 
-/// `/v1/responses` 的 UA(Kiro IDE 1.4.121 CreateResponse 原生 HTTPS 请求,不走 AWS SDK,
-/// 所以没有 `x-amz-user-agent`;版本与 machineId 之间是**空格**,与 SDK 的 `-` 拼法不同)。
+/// 兼容旧调用名的 1.6.42 Responses control UA。
+#[cfg(test)]
 pub(crate) fn responses_user_agent(machine_id: &str) -> String {
-    format!(
-        "KiroIDE {RESPONSES_KIRO_VERSION} {machine_id} KAS/{RESPONSES_KAS_VERSION} acp-client/kiro-ide"
+    crate::client_profile::responses_user_agent(
+        machine_id,
+        crate::client_profile::UaGroup::Control,
     )
-}
-
-/// `/v1/responses` 请求头,集合与顺序对齐 1.4.121 的 `MUs`(extension.js@5710416)与抓包
-/// `wire-capture-pro-claude-1.4.121.jsonl`:
-/// `Content-Type, Authorization, x-amzn-kiro-origin, x-amzn-codewhisperer-optout,
-/// [x-amzn-kiro-profile], [TokenType], User-Agent, x-amzn-kiro-attempt, x-amzn-kiro-fallback,
-/// (Content-Length), Host, Connection`。
-///
-/// - `optout`:真客户端按「内容收集」设置取值(抓包那台开着 → `false`)。这里沿用本号在旧协议上
-///   一直发的 `true` —— 同一个用户升级客户端不会顺手改隐私设置,同号前后一致比跟某一台抓包机一致重要。
-/// - `TokenType`:与旧协议同一判定(API Key / 外部 IdP 才带;社交号不带,抓包一致)。
-/// - 没有 `accept`、`x-amzn-kiro-agent-mode`、`amz-sdk-*`(都是 AWS SDK 路径才有的)。
-pub(crate) fn apply_responses_headers(
-    rb: reqwest::RequestBuilder,
-    account: &Account,
-    endpoint: &crate::endpoint::Endpoint,
-    access_token: &str,
-    machine_id: &str,
-    profile_arn: Option<&str>,
-) -> reqwest::RequestBuilder {
-    let mut rb = rb
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {access_token}"))
-        .header("x-amzn-kiro-origin", "AI_EDITOR")
-        .header("x-amzn-codewhisperer-optout", "true");
-    if let Some(arn) = profile_arn {
-        rb = rb.header("x-amzn-kiro-profile", arn);
-    }
-    if crate::machine_id::is_api_key_credential(account) {
-        rb = rb.header("TokenType", "API_KEY");
-    } else if is_external_idp(account) {
-        rb = rb.header("TokenType", "EXTERNAL_IDP");
-    }
-    let mut rb = rb
-        .header("user-agent", responses_user_agent(machine_id))
-        .header("x-amzn-kiro-attempt", "1;max=3")
-        .header("x-amzn-kiro-fallback", "0;max=0");
-    if is_internal_provider(account) {
-        rb = rb.header("redirect-for-internal", "true");
-    }
-    rb.header("host", host_header(&endpoint.base_url))
-        .header("connection", "close")
 }
 
 /// 条件头判定:auth_method == "external_idp"(大小写不敏感)。
@@ -317,7 +275,7 @@ fn kiro_idp(account: &Account) -> Option<&str> {
 ///
 /// 判定顺序(先中先得):
 /// 1. `extra.price_class` 显式指定 `enterprise` / `personal`(运维手动覆盖);
-/// 2. ksk_ API Key 凭据(API Key 账号池)→ 企业;
+/// 2. ksk_ API Key 凭据(补货买的贵号池)→ 企业;
 /// 3. `auth_method = external_idp`(Azure AD 企业 SSO)→ 企业;
 /// 4. `kiro_provider ∈ {enterprise, internal}` → 企业;
 /// 5. `kiro_provider ∈ {builderid, builder-id, aws, github, google}` → 个人 ——
@@ -442,7 +400,7 @@ mod tests {
         // 社交号。
         assert!(!is_enterprise_priced(&account_with(json!({"kiro_provider": "google", "auth_method": "social"}))));
         assert!(!is_enterprise_priced(&account_with(json!({"kiro_provider": "github"}))));
-        // ksk_ API Key(API Key 账号池)、external_idp、internal → 企业。
+        // ksk_ API Key(补货贵号池)、external_idp、internal → 企业。
         assert!(is_enterprise_priced(&account_with(json!({"kiro_api_key": "ksk_abc", "auth_method": "api_key"}))));
         assert!(is_enterprise_priced(&account_with(json!({"auth_method": "external_idp"}))));
         assert!(is_enterprise_priced(&account_with(json!({"kiro_provider": "internal"}))));
@@ -539,73 +497,59 @@ mod tests {
     }
 
     #[test]
-    fn responses_headers_match_ide_1_4_121_capture() {
-        // 抓包 wire-capture-pro-claude-1.4.121.jsonl 的头集合与顺序(Content-Length 由 HTTP 层补)。
+    fn responses_headers_match_ide_1_6_42_capture() {
         let acc = account_with(json!({"kiro_endpoint": "responses"}));
         let ep = crate::endpoint::resolve_with(&acc, "us-east-1", None, false);
         let mid = "7".repeat(64);
-        let req = apply_responses_headers(
+        let req = crate::wire_1642::apply_responses_headers(
             reqwest::Client::new().post(ep.url()),
             &acc,
             &ep,
             "tok-r",
             &mid,
-            Some("arn:aws:codewhisperer:us-east-1:1:profile/X"),
+            Some("arn:placeholder"),
+            0,
+            false,
+            crate::client_profile::UaGroup::Control,
         )
         .build()
         .unwrap();
         assert_eq!(req.url().as_str(), "https://runtime.us-east-1.kiro.dev/v1/responses");
         let names: Vec<&str> = req.headers().keys().map(|k| k.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "content-type",
-                "authorization",
-                "x-amzn-kiro-origin",
-                "x-amzn-codewhisperer-optout",
-                "x-amzn-kiro-profile",
-                "user-agent",
-                "x-amzn-kiro-attempt",
-                "x-amzn-kiro-fallback",
-                "host",
-                "connection",
-            ]
-        );
+        assert_eq!(names, [
+            "content-type", "x-amzn-kiro-origin", "x-amzn-codewhisperer-optout",
+            "x-amzn-kiro-profile", "authorization", "user-agent", "x-amzn-kiro-attempt",
+            "x-amzn-kiro-fallback", "content-length", "host", "connection",
+        ]);
         let h = req.headers();
-        assert_eq!(h.get("content-type").unwrap(), "application/json");
         assert_eq!(h.get("authorization").unwrap(), "Bearer tok-r");
-        assert_eq!(h.get("x-amzn-kiro-origin").unwrap(), "AI_EDITOR");
-        assert_eq!(
-            h.get("user-agent").unwrap().to_str().unwrap(),
-            format!("KiroIDE 1.4.121 {mid} KAS/0.66.89 acp-client/kiro-ide")
-        );
+        assert_eq!(h.get("x-amzn-codewhisperer-optout").unwrap(), "false");
+        assert_eq!(h.get("user-agent").unwrap().to_str().unwrap(), responses_user_agent(&mid));
         assert_eq!(h.get("x-amzn-kiro-attempt").unwrap(), "1;max=3");
         assert_eq!(h.get("x-amzn-kiro-fallback").unwrap(), "0;max=0");
-        assert_eq!(h.get("host").unwrap(), "runtime.us-east-1.kiro.dev");
-        for absent in ["accept", "x-amz-user-agent", "amz-sdk-request", "x-amzn-kiro-agent-mode", "TokenType"] {
+        for absent in ["accept", "x-amz-user-agent", "amz-sdk-request", "x-amzn-kiro-agent-mode", "TokenType", "redirect-for-internal"] {
             assert!(h.get(absent).is_none(), "不该有 {absent}");
         }
-        // 外部 IdP 号:TokenType 夹在 profile 与 User-Agent 之间(客户端 MUs 的对象字面量顺序)。
         let idp = account_with(json!({"kiro_endpoint": "responses", "auth_method": "external_idp"}));
-        let req = apply_responses_headers(reqwest::Client::new().post(ep.url()), &idp, &ep, "t", &mid, None)
-            .build()
-            .unwrap();
+        let req = crate::wire_1642::apply_responses_headers(
+            reqwest::Client::new().post(ep.url()), &idp, &ep, "t", &mid, None, 0, false,
+            crate::client_profile::UaGroup::Control,
+        ).build().unwrap();
         let names: Vec<&str> = req.headers().keys().map(|k| k.as_str()).collect();
         let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
-        assert!(pos("x-amzn-codewhisperer-optout") < pos("tokentype") && pos("tokentype") < pos("user-agent"));
+        assert!(pos("authorization") < pos("tokentype") && pos("tokentype") < pos("user-agent"));
         assert!(req.headers().get("x-amzn-kiro-profile").is_none());
     }
 
     #[test]
-    fn responses_account_reports_1_4_121_everywhere_else_unchanged() {
-        let acc = account_with(json!({"kiro_endpoint": "responses"}));
-        assert_eq!(kiro_version(&acc), "1.4.121");
-        // 刷新/查额度的 UA 都从 kiro_version 取版本;Node 版本跟着走。
-        let (_, ua) = streaming_user_agents(&kiro_version(&acc), &"m".repeat(64));
-        assert!(ua.contains("md/nodejs#24.22.1") && ua.contains("KiroIDE-1.4.121-"), "{ua}");
-        let (_, idc_ua) = idc_refresh_user_agents("1.4.121");
-        assert!(idc_ua.contains("md/nodejs#24.22.1"), "{idc_ua}");
-        // 其它号逐字节不变。
+    fn 现代取值统一1_6_42且历史取值不变() {
+        for choice in ["responses", "auto", "generate"] {
+            let acc = account_with(json!({"kiro_endpoint": choice}));
+            assert_eq!(kiro_version(&acc), "1.6.42");
+            assert_eq!(node_version_for(&kiro_version(&acc)), "24.22.3");
+        }
+        let overridden = account_with(json!({"kiro_endpoint":"auto", "kiro_version":"0.0.1"}));
+        assert_eq!(kiro_version(&overridden), "1.6.42", "现代端点不允许版本号与头链混搭");
         let plain = account_with(json!({"kiro_endpoint": "q"}));
         assert_eq!(kiro_version(&plain), default_kiro_version());
         assert_eq!(node_version_for(default_kiro_version()), "22.22.0");

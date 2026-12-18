@@ -1,4 +1,4 @@
-//! 把本轮信息组装成事件。取值依据见 Codex 0.170 源码(`analytics/src/reducer.rs`
+//! 把本轮信息组装成事件。取值依据见 Codex 0.177.3 源码(`analytics/src/reducer.rs`
 //! `codex_turn_event_params`、`core/src/turn_timing.rs` 等),要点:
 //! - 能从请求 turn-metadata / 请求体看出来的,一律跟请求走(与发往上游的报文一致);
 //! - 看不出来的取交互版 codex-tui 默认配置(受信任目录、无插件、未手选推理档与 personality);
@@ -12,16 +12,30 @@ use super::events::{
 };
 use super::facts::{RequestFacts, SamplingEnd, SamplingObservation};
 use super::turns::{TurnRecord, TurnStatus};
-use crate::identity::CodexIdentity;
+use crate::identity::{CodexIdentity, CODEX_DESKTOP_APP_VERSION};
 
-/// 采样之间的空档里,客户端自己的开销(组装下一次请求等);其余算等工具。
-/// golden(工具几乎瞬间返回)里是 35ms / 1ms。
-const GAP_OVERHEAD_BASE_MS: u64 = 28;
-/// 最后一次采样结束到本轮收尾(golden 9ms)。
-const AFTER_LAST_BASE_MS: u64 = 7;
-/// 客户端声明的轮开始时刻离第一次采样太远(时钟不准)时,改用的估计值(golden 136ms)。
-const BEFORE_FIRST_FALLBACK_MS: u64 = 140;
+/// 采样之间的空档里，客户端自己的开销估计区间（毫秒）；其余算等工具。
+const GAP_OVERHEAD_MIN_MS: u64 = 18;
+const GAP_OVERHEAD_SPAN_MS: u64 = 30;
+/// 最后一次采样结束到本轮收尾估计区间（毫秒）。
+const AFTER_LAST_MIN_MS: u64 = 4;
+const AFTER_LAST_SPAN_MS: u64 = 20;
+/// 客户端声明的轮开始时刻缺失或时钟不准（超前 / 滞后超过 30 秒）时的估计区间（毫秒）。
+const BEFORE_FIRST_MIN_MS: u64 = 90;
+const BEFORE_FIRST_SPAN_MS: u64 = 100;
 const BEFORE_FIRST_MAX_MS: u64 = 30_000;
+
+/// 轻量级确定性伪随机混洗（SplitMix64），替代固定 `ts % 7` 模运算方波分布。
+fn timing_jitter(seed_a: u64, seed_b: &str, min_ms: u64, span_ms: u64) -> u64 {
+    let mut x = seed_a ^ 0x9e37_79b9_7f4a_7c15;
+    for byte in seed_b.bytes() {
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(u64::from(byte));
+    }
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    min_ms + (x % span_ms.max(1))
+}
 
 /// 交互版里自带、只计入总数的控制类工具(`is_builtin_control_tool`)。
 const CONTROL_TOOLS: &[&str] = &[
@@ -49,8 +63,16 @@ fn app_server_client(identity: &CodexIdentity) -> AppServerClient {
     AppServerClient {
         product_client_id: identity.originator.clone(),
         client_name: identity.originator.clone(),
-        client_version: identity.client_version.clone(),
-        rpc_transport: "in_process",
+        client_version: if identity.is_desktop_mode() {
+            CODEX_DESKTOP_APP_VERSION.to_owned()
+        } else {
+            identity.client_version.clone()
+        },
+        rpc_transport: if identity.is_desktop_mode() {
+            "stdio"
+        } else {
+            "in_process"
+        },
         experimental_api_enabled: true,
     }
 }
@@ -58,9 +80,9 @@ fn app_server_client(identity: &CodexIdentity) -> AppServerClient {
 fn runtime(identity: &CodexIdentity) -> Runtime {
     Runtime {
         codex_rs_version: identity.client_version.clone(),
-        runtime_os: identity.os_type.to_ascii_lowercase(),
+        runtime_os: identity.runtime_os().to_owned(),
         runtime_os_version: identity.os_version.clone(),
-        runtime_arch: identity.arch.clone(),
+        runtime_arch: identity.runtime_arch().to_owned(),
     }
 }
 
@@ -73,13 +95,11 @@ fn is_hidden_thread(facts: &RequestFacts) -> bool {
     matches!(thread_source(facts).as_str(), "thread_title" | "system")
 }
 
-/// turn-metadata `history_initialization` → `initialization_mode`。
+/// turn-metadata `history_initialization` → `initialization_mode`（与 translator 共用归一化逻辑）。
 fn initialization_mode(facts: &RequestFacts) -> String {
-    match facts.meta_str("history_initialization").as_deref() {
-        Some("cold_resume") => "resumed",
-        Some("warm_fork" | "cold_fork") => "forked",
-        _ => "new",
-    }
+    crate::translator::normalize_initialization_mode(
+        facts.meta_str("history_initialization").as_deref(),
+    )
     .to_owned()
 }
 
@@ -183,24 +203,44 @@ pub fn turn_timing(record: &TurnRecord) -> TurnTiming {
     let Some(first) = samplings.first() else {
         return TurnTiming { started_at_ms: record.started_at_ms, ..TurnTiming::default() };
     };
-    // 客户端时钟和网关时钟对不上时(差出 30 秒以上或在采样之后),退回估计值。
-    let declared = first.started_at_ms.checked_sub(record.started_at_ms);
-    let before_first_sampling_ms = declared
-        .filter(|ms| *ms <= BEFORE_FIRST_MAX_MS)
-        .unwrap_or(BEFORE_FIRST_FALLBACK_MS + first.started_at_ms % 37);
+    // 客户端时钟缺失、超前于网关（或差值为 0ms / 超过 30 秒）时，退回自然抖动估计值，
+    // 绝不发出 `before_first_sampling_ms = 0`。
+    let declared = (record.started_at_ms > 0)
+        .then(|| first.started_at_ms.checked_sub(record.started_at_ms))
+        .flatten()
+        .filter(|ms| *ms > 0 && *ms <= BEFORE_FIRST_MAX_MS);
+    let before_first_sampling_ms = declared.unwrap_or_else(|| {
+        timing_jitter(
+            first.started_at_ms,
+            &record.turn_id,
+            BEFORE_FIRST_MIN_MS,
+            BEFORE_FIRST_SPAN_MS,
+        )
+    });
     let started_at_ms = first.started_at_ms - before_first_sampling_ms.min(first.started_at_ms);
     let sampling_ms = samplings
         .iter()
         .map(|sampling| sampling.finished_at_ms.saturating_sub(sampling.started_at_ms))
         .sum();
     let (mut overhead, mut blocking) = (0, 0);
-    for pair in samplings.windows(2) {
+    for (idx, pair) in samplings.windows(2).enumerate() {
         let gap = pair[1].started_at_ms.saturating_sub(pair[0].finished_at_ms);
-        let gap_overhead = gap.min(GAP_OVERHEAD_BASE_MS + pair[1].started_at_ms % 13);
+        let est = timing_jitter(
+            pair[1].started_at_ms.wrapping_add(idx as u64),
+            &record.turn_id,
+            GAP_OVERHEAD_MIN_MS,
+            GAP_OVERHEAD_SPAN_MS,
+        );
+        let gap_overhead = gap.min(est);
         overhead += gap_overhead;
         blocking += gap - gap_overhead;
     }
-    let after_last_sampling_ms = AFTER_LAST_BASE_MS + record.last_finished_at_ms() % 7;
+    let after_last_sampling_ms = timing_jitter(
+        record.last_finished_at_ms(),
+        &record.turn_id,
+        AFTER_LAST_MIN_MS,
+        AFTER_LAST_SPAN_MS,
+    );
     let duration_ms =
         before_first_sampling_ms + sampling_ms + overhead + blocking + after_last_sampling_ms;
     TurnTiming {
@@ -339,6 +379,7 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
             explicit_client_interrupt_requested_at_ms: interrupt_at,
             turn_error: None,
             codex_error_kind: None,
+            codex_error_subreason: None,
             codex_error_http_status_code: None,
             usage_limit_window_minutes: None,
             steer_count: Some(0),
@@ -438,8 +479,37 @@ mod tests {
         let mut turn = record(vec![sampling(9_000_000, 9_000_500)], TurnStatus::Completed);
         turn.started_at_ms = 1_000;
         let timing = turn_timing(&turn);
-        assert!(timing.before_first_sampling_ms < 200);
+        assert!(timing.before_first_sampling_ms > 0 && timing.before_first_sampling_ms < 200);
         assert_eq!(timing.started_at_ms, 9_000_000 - timing.before_first_sampling_ms);
+
+        // 客户端时钟超前或缺失（started_at_ms == 0 或等于首采样时刻）不得退化为 0ms。
+        for bad_start in [0, 9_000_000, 9_000_500] {
+            let mut ahead = record(vec![sampling(9_000_000, 9_000_500)], TurnStatus::Completed);
+            ahead.started_at_ms = bad_start;
+            let t = turn_timing(&ahead);
+            assert!(
+                t.before_first_sampling_ms >= BEFORE_FIRST_MIN_MS && t.before_first_sampling_ms < 200,
+                "bad_start={bad_start} got {}",
+                t.before_first_sampling_ms
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_os_and_arch_never_emit_distro_or_arm64() {
+        let mut ubuntu = CodexIdentity::generate("u");
+        ubuntu.os_type = "Ubuntu".to_owned();
+        ubuntu.arch = "x86_64".to_owned();
+        let rt_u = runtime(&ubuntu);
+        assert_eq!(rt_u.runtime_os, "linux");
+        assert_eq!(rt_u.runtime_arch, "x86_64");
+
+        let mut mac = CodexIdentity::generate("m");
+        mac.os_type = "Mac OS".to_owned();
+        mac.arch = "arm64".to_owned();
+        let rt_m = runtime(&mac);
+        assert_eq!(rt_m.runtime_os, "macos");
+        assert_eq!(rt_m.runtime_arch, "aarch64");
     }
 
     #[test]
@@ -479,6 +549,22 @@ mod tests {
         let danger = facts(json!({"sandbox_mode": "danger-full-access", "history_initialization": "cold_resume"}));
         assert_eq!(sandbox_policy(&danger), "full_access");
         assert_eq!(initialization_mode(&danger), "resumed");
+        for (raw, expected) in [
+            ("warm_resume", "resumed"),
+            ("cold_resume", "resumed"),
+            ("resumed", "resumed"),
+            ("warm_fork", "forked"),
+            ("cold_fork", "forked"),
+            ("forked", "forked"),
+            ("new", "new"),
+            ("none", "new"),
+        ] {
+            assert_eq!(
+                initialization_mode(&facts(json!({"history_initialization": raw}))),
+                expected,
+                "history_initialization={raw}"
+            );
+        }
         assert_eq!(sandbox_policy(&facts(json!({}))), "workspace_write");
         let title = facts(json!({"thread_source": "thread_title"}));
         assert!(is_hidden_thread(&title));

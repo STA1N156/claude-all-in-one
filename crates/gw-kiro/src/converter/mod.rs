@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 use crate::anthropic_types::{ContentBlock, MessagesRequest};
 use crate::kiro_types::conversation::{
-    CachePoint, ClientCacheConfig, ConversationState, CurrentMessage, Message,
-    UserInputMessage, UserInputMessageContext,
+    CachePoint, ClientCacheConfig, ConversationState, CurrentMessage, Message, UserInputMessage,
+    UserInputMessageContext,
 };
 
 mod cache_point;
@@ -21,7 +21,7 @@ mod clients;
 mod content;
 mod document_name;
 mod extra_models;
-mod history;
+pub(crate) mod history;
 pub(crate) mod media_limits;
 mod model_map;
 /// 权威表本体只给**测试**遍历用(逐条核对 `effort_schema` / 夹取 / 文本标签字节)。
@@ -32,34 +32,42 @@ mod normalize;
 mod pairing;
 mod session;
 mod shed;
+pub mod system_suffix;
 mod tool_id;
 mod tools;
+#[cfg(test)]
+mod tools_claude_tests;
+mod tools_schema;
+mod tools_schema_legacy;
 
 // 重导出子模块项,使本文件(及测试)无需逐一限定路径即可调用。
-pub use model_map::{
-    advertised_models, clamp_effort_for_model, denies_free, requires_allowlist, effort_drift, effort_schema_for,
-    get_context_window_size, has_thinking_suffix, map_model, requires_structured_effort, resolve_base,
-    routes_to_anthropic, signature_id_for, tokenizer_for_kiro_model, AdvertisedModel,
-    EffortDrift, EffortSchema, SignatureId,
-};
-pub use clients::ClientKind;
-pub use extra_models::{active_extra_ids, set_extra_models, validate_extra_models, ApplyOutcome};
-pub use media_limits::{enforce_media_limits, MediaLimitReport};
-pub use shed::{shed_history_media, MediaShed};
+/// 全局上游端点开关(供 `crate::endpoint::resolve` 判定;账号写了 `extra.kiro_endpoint` 时以账号为准)。
+pub(crate) use cache_point::q_endpoint_enabled;
 /// 实验开关热应用入口(供 [`crate::KiroProvider::apply_hot_settings`] 调用)。
 pub(crate) use cache_point::set_experimental_flags;
 /// thinking 签名发射开关(供 [`crate::chat`] 在收尾 thinking 块时判定是否附 signature)。
 pub(crate) use cache_point::thinking_signature_enabled;
-/// 全局上游端点开关(供 `crate::endpoint::resolve` 判定;账号写了 `extra.kiro_endpoint` 时以账号为准)。
-pub(crate) use cache_point::q_endpoint_enabled;
-/// 历史 thinking 保留轮数热应用入口(供 [`crate::KiroProvider::apply_hot_settings`] 调用)。
-pub(crate) use history::set_history_thinking_turns;
 use cache_point::*;
+pub use clients::{ClientKind, WireOrigin};
 use content::*;
 use document_name::dedup_document_names;
+pub use extra_models::{ApplyOutcome, active_extra_ids, set_extra_models, validate_extra_models};
+use gw_core::clients::ClientSystemPolicy;
+/// 历史 thinking 保留轮数热应用入口(供 [`crate::KiroProvider::apply_hot_settings`] 调用)。
+pub(crate) use history::set_history_thinking_turns;
 use history::*;
+pub use media_limits::{MediaLimitReport, enforce_media_limits};
+pub use model_map::{
+    AdvertisedModel, EffortDrift, EffortSchema, SignatureId, advertised_models,
+    clamp_effort_for_model, denies_free, effort_drift, effort_schema_for, get_context_window_size,
+    map_model, requires_allowlist, requires_structured_effort, resolve_base, routes_to_anthropic,
+    signature_id_for, tokenizer_for_kiro_model,
+};
 use pairing::*;
 use session::*;
+pub use shed::{MediaShed, shed_history_media};
+/// Kiro 系统提示末尾网关文字(热设置 `kiro_system_suffix`)。
+pub use system_suffix::SystemSuffix;
 use tool_id::rewrite_duplicate_tool_use_ids;
 use tools::*;
 // normalize 的项在本文件以显式路径调用;glob 仅给测试模块用(避免非测试构建 unused 警告)。
@@ -94,6 +102,10 @@ pub struct ConversionResult {
     pub tool_repair_fields: HashMap<String, std::collections::HashSet<String>>,
     /// 认出来的客户端(见 [`clients`])。
     pub client: ClientKind,
+    /// 报文的协议来源(原生 Anthropic / new-api 从 OpenAI 转过来的,见 [`clients`])。
+    pub origin: WireOrigin,
+    /// 新模式的下行工具还原表；legacy 恒为空表，流式路径因此保持原行为。
+    pub tool_restorer: crate::client_adapter::ToolRestorer,
 }
 
 /// 转换错误
@@ -122,8 +134,8 @@ impl std::error::Error for ConversionError {}
 /// 跨午夜误拆健康会话;4096–8192 是 false-merge/false-split 同时最低的区间。
 const SYSTEM_ANCHOR_PREFIX_LEN: usize = 8192;
 
-/// 从 Anthropic 请求派生稳定 conversationId(v55:metadata.user_id 优先,否则
-/// system 锚点 + 前2条 user 哈希)。**单一实现**:`convert_request` 与 worker 会话亲和
+/// 从 Anthropic 请求派生稳定 conversationId(metadata.user_id 优先,否则 v2 内容指纹:
+/// system 锚点 + 首条有效 user 纯文本,见 `session::derive_conversation_id_from_messages`)。**单一实现**:`convert_request` 与 worker 会话亲和
 /// 都走它,保证 router/cache_sim/账号亲和三处身份链同源(审查 #131③)。
 ///
 /// `messages` 应为 prefill 预处理后的切片(末尾 user);body 级入口见 [`affinity_key_from_body`]。
@@ -161,7 +173,7 @@ pub fn derive_conversation_id(
 /// Claude Code 主代理与并发子代理在同一个号上拿到**同一个** conversationId,root 也相同
 /// (2026-11-24 断流排查:用户反映子代理特别容易断开)。现在:
 ///
-/// - **无会话号**:原派生不变(system 锚点 + 前两条 user,主/子本来就不同),self-rooted;
+/// - **无会话号**:内容指纹派生(v2:system 锚点 + 首条有效 user,主/子本来就不同),self-rooted;
 /// - **有会话号、不是 Claude Code**(system 里没有 Claude Code / Claude Agent SDK 字样),或是
 ///   **Claude Code 主代理**(声明了 `Agent`/`Task` 工具):ID 与以前**完全相同**
 ///   (在途主会话上线不换 ID),self-rooted;
@@ -187,7 +199,10 @@ pub fn wire_conversation_ids(
         return (root.clone(), root);
     }
     let anchor = safe_prefix(&system, SYSTEM_ANCHOR_PREFIX_LEN);
-    let first_user = messages.iter().find(|m| m.role == "user").map(|m| &m.content);
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| &m.content);
     let first_text = content_plain_text(first_user);
     let media = content_media_digest(first_user);
     let conversation = session::uuid_from_parts(&[
@@ -231,6 +246,46 @@ fn scope_session_id(session_id: &str, scope: &str) -> String {
 /// 与 `convert_request` 同口径:解析失败 / 模型不支持 / 空消息 → `None`(调用方退化为
 /// 无亲和的 LRU 选号)。复刻 prefill 截断,使派生出的 key 与真正发包时的 conversationId 一致。
 pub fn affinity_key_from_body(body: &serde_json::Value) -> Option<String> {
+    use serde::Deserialize;
+    // 探针按 `MessagesRequest` 的口径校验整个请求,但不复制消息正文(可达数 MB,含 base64 图片);
+    // `&Value` 自身就是 Deserializer,也不 clone 请求树。要哈希的正文直接从 `body` 借。
+    let probe = crate::anthropic_types::AffinityProbe::deserialize(body).ok()?;
+    let roles = &probe.messages;
+    if roles.is_empty() {
+        return None;
+    }
+    let end = if roles.last().is_some_and(|m| m.role != "user") {
+        roles.iter().rposition(|m| m.role == "user")? + 1
+    } else {
+        roles.len()
+    };
+    let from_metadata = probe
+        .metadata
+        .as_ref()
+        .and_then(|m| m.user_id.as_ref())
+        .and_then(|user_id| extract_session_id(user_id));
+    // ⚠️ **亲和键不加盐**:它是调度层的 key(选号、缓存模拟、钉扎),必须只依赖请求内容 ——
+    // worker 是**先算这个键、再选号**的,这里拿不到也不该拿到账号。
+    // 账号盐只作用于真正发给上游的 conversationId(见 `convert_request` 的 `scope`)。
+    // 与 `derive_conversation_id(&req, 截断后的 messages, "")` 逐字节同口径。
+    if let Some(sid) = from_metadata {
+        return Some(sid);
+    }
+    let raw = body.get("messages")?.as_array()?;
+    // v2 要看 developer / assistant 的位置(开场锚点),所以按序带上全部角色,正文仍只借不拷。
+    let role_contents = raw[..end].iter().zip(roles).map(|(m, r)| {
+        // Serde 允许数组形态 `["user", content]` 反序列化为 `Message`:兼容对象与元组数组两种形态。
+        let content = m.get("content").or_else(|| m.as_array().and_then(|a| a.get(1)));
+        (r.role.as_str(), content)
+    });
+    let sys_full = session::normalized_system(probe.system.as_deref());
+    let sys_anchor = safe_prefix(&sys_full, SYSTEM_ANCHOR_PREFIX_LEN);
+    Some(session::derive_conversation_id_from_role_contents(role_contents, sys_anchor, ""))
+}
+
+/// 旧实现(clone 整棵请求再反序列化),只作等价性测试的对照。
+#[cfg(test)]
+pub(crate) fn affinity_key_from_body_cloning(body: &serde_json::Value) -> Option<String> {
     let req: MessagesRequest = serde_json::from_value(body.clone()).ok()?;
     if req.messages.is_empty() {
         return None;
@@ -241,9 +296,6 @@ pub fn affinity_key_from_body(body: &serde_json::Value) -> Option<String> {
     } else {
         &req.messages
     };
-    // ⚠️ **亲和键不加盐**:它是调度层的 key(选号、缓存模拟、钉扎),必须只依赖请求内容 ——
-    // worker 是**先算这个键、再选号**的,这里拿不到也不该拿到账号。
-    // 账号盐只作用于真正发给上游的 conversationId(见 `convert_request` 的 `scope`)。
     Some(derive_conversation_id(&req, messages, ""))
 }
 
@@ -257,8 +309,8 @@ pub fn affinity_key_from_body(body: &serde_json::Value) -> Option<String> {
 /// 形态:有会话号 → `s/{会话UUID}/{指纹}`;无会话号 → `t/{指纹}`。
 /// 指纹 = system 前 [`SYSTEM_ANCHOR_PREFIX_LEN`] 字节(逐块剥 billing 指纹行后 `\n` 拼接,
 /// 与 `normalized_client_system` 同口径)+ **首条 user 消息的纯文本**(只取 text,忽略图片/
-/// tool_result 与 `cache_control`)。首条消息在历史里不变,所以指纹从第 1 轮起跨轮稳定;
-/// 旧的无会话号派生哈希前两条 user 的整段 JSON,第 1→2 轮必变,且随 cache_control 位置漂移。
+/// tool_result 与 `cache_control`)。首条消息在历史里不变,所以指纹从第 1 轮起跨轮稳定。
+/// (无会话号的 conversationId 自 v2 起也改为同类口径,另外剥临时提醒块、跳过 `...` 占位开场。)
 ///
 /// 首条消息带图片/文档时,指纹再并入它们的轻量摘要(见 [`content_media_digest`]):
 /// 否则「同一句指令 + 每次不同的文档」这类单轮批处理会被当成**一条**线程 —— 调度器以为
@@ -287,15 +339,22 @@ pub fn thread_key_from_body(body: &serde_json::Value) -> Option<String> {
         parts.push(media.as_bytes());
     }
     let fp = session::uuid_from_parts(&parts);
-    let sid = body
-        .get("metadata")
-        .and_then(|m| m.get("user_id"))
-        .and_then(|u| u.as_str())
-        .and_then(session::extract_session_id);
+    let sid = session_id_from_body(body);
     Some(match sid {
         Some(sid) => format!("s/{sid}/{fp}"),
         None => format!("t/{fp}"),
     })
+}
+
+/// 请求体 `metadata.user_id` 里带的客户端会话 UUID(Claude Code 的两种形态);没有或解析不出返回 `None`。
+///
+/// 与 [`derive_conversation_id`] 判「走会话号还是走内容指纹」的口径相同,供 worker 闸门等
+/// 需要区分这两条路的调用方使用(它们只拿得到原始 body)。
+pub fn session_id_from_body(body: &serde_json::Value) -> Option<String> {
+    body.get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(|u| u.as_str())
+        .and_then(session::extract_session_id)
 }
 
 /// system 的归一化文本(`&Value` 版),与 `session::normalized_client_system` 同口径:
@@ -318,7 +377,9 @@ fn system_anchor_text(system: Option<&serde_json::Value>) -> String {
 /// 没有这类块返回空串。
 fn content_media_digest(content: Option<&serde_json::Value>) -> String {
     const EDGE: usize = 32;
-    let Some(serde_json::Value::Array(blocks)) = content else { return String::new() };
+    let Some(serde_json::Value::Array(blocks)) = content else {
+        return String::new();
+    };
     let mut out = String::new();
     for b in blocks {
         let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -326,8 +387,16 @@ fn content_media_digest(content: Option<&serde_json::Value>) -> String {
             continue;
         }
         let src = b.get("source");
-        let field = |k: &str| src.and_then(|s| s.get(k)).and_then(|v| v.as_str()).unwrap_or("");
-        let payload = ["data", "url", "file_id"].iter().map(|k| field(k)).find(|v| !v.is_empty()).unwrap_or("");
+        let field = |k: &str| {
+            src.and_then(|s| s.get(k))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        };
+        let payload = ["data", "url", "file_id"]
+            .iter()
+            .map(|k| field(k))
+            .find(|v| !v.is_empty())
+            .unwrap_or("");
         let head: String = payload.chars().take(EDGE).collect();
         let tail: String = {
             let mut t: Vec<char> = payload.chars().rev().take(EDGE).collect();
@@ -358,14 +427,16 @@ fn content_plain_text(content: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// 转换结果最终要发成哪种报文。conversationState 两种协议共用,唯一的差别是旧协议的
-/// 正文思考标签(`KIRO_LEGACY_WIRE` / `KIRO_LEGACY_THINKING_TAGS` 时注入):
-/// `/v1/responses`(Kiro IDE 1.4.121)的思考强度只走结构化 `reasoning` 字段,真客户端正文里没有标签。
+/// 转换结果最终要发成哪种报文。conversationState 三种形态共用；差别包括旧协议正文
+/// 思考标签、1.6.42 工具清洗与现代 Generate 借用视图:
+/// `/v1/responses`(Kiro IDE 1.6.42)的思考强度只走结构化 `reasoning` 字段,真客户端正文里没有标签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConvertWire {
-    /// GenerateAssistantResponse(现状)。
+    /// 历史 GenerateAssistantResponse。
     #[default]
     Kiro,
+    /// 1.6.42 KiroRuntime Generate；工具与 Smithy body 均走新画像。
+    KiroRuntime,
     /// `/v1/responses`(账号 `extra.kiro_endpoint=responses`)。
     Responses,
 }
@@ -387,8 +458,35 @@ pub fn convert_request_for(
     scope: &str,
     wire: ConvertWire,
 ) -> Result<ConversionResult, ConversionError> {
-    // 1. 映射模型
-    let model_id = map_model(&req.model)
+    convert_request_for_upstream(req, scope, wire, None, ClientSystemPolicy::KeepAll)
+}
+
+/// 1.6.42 目录已确认的上游 modelId；未提供时与历史转换入口完全一致。
+pub(crate) fn convert_request_for_upstream(
+    req: &MessagesRequest,
+    scope: &str,
+    wire: ConvertWire,
+    upstream_model: Option<&str>,
+    // 客户端系统提示的去留(见 [`ClientSystemPolicy`]):线上按账号传,默认认不出的客户端丢弃;
+    // 上面两个旧入口(测试 / 亲和键口径)一律保留,行为与改造前一致。
+    system_policy: ClientSystemPolicy,
+) -> Result<ConversionResult, ConversionError> {
+    convert_request_for_upstream_adapted(req, scope, wire, upstream_model, system_policy, None)
+}
+
+/// 带可选目标客户端档案的线上入口；旧入口一律传 `None`，不经过任何新增改写。
+pub(crate) fn convert_request_for_upstream_adapted(
+    req: &MessagesRequest,
+    scope: &str,
+    wire: ConvertWire,
+    upstream_model: Option<&str>,
+    system_policy: ClientSystemPolicy,
+    adapter: Option<&crate::client_adapter::AdapterContext>,
+) -> Result<ConversionResult, ConversionError> {
+    // 1. 映射模型；目录已给出的原始 modelId（包括 auto）优先。
+    let model_id = upstream_model
+        .map(str::to_string)
+        .or_else(|| map_model(&req.model))
         .ok_or_else(|| ConversionError::UnsupportedModel(req.model.clone()))?;
 
     // 2. 检查消息列表
@@ -414,6 +512,23 @@ pub fn convert_request_for(
     //    (worker 会话亲和也复用它,保证 router/sim/亲和三处身份链同源)。
     //    子代理用独立 conversationId、root 指向主对话(见 [`wire_conversation_ids`])。
     let (conversation_id, root_conversation_id) = wire_conversation_ids(req, messages, scope);
+    let classification = crate::protocol::classify_request(req);
+    let session_title = adapter
+        .and_then(|adapter| adapter.profile.as_ref())
+        .is_some_and(|_| classification.session_title);
+    let is_subagent = adapter
+        .and_then(|adapter| adapter.profile.as_ref())
+        .is_some_and(|_| {
+            root_conversation_id != conversation_id
+                && !classification.session_title
+                && classification.call_path == crate::endpoint::CallPath::Main
+        });
+    let profile = adapter.and_then(|adapter| {
+        adapter
+            .profile
+            .as_ref()
+            .map(|options| options.render(&root_conversation_id, &model_id, &req.model, wire))
+    });
     // 【2026-06-15 修正·真实缓存全 miss 根因再定位】
     // 2026-06-13 曾删除 agentContinuationId,理由"kiro.rs/static_flow 都不发、发了破缓存"。
     // 复核证伪:kiro.rs **生产一直在发**稳定的 agentContinuationId(converter.rs:670,实测注释
@@ -444,8 +559,38 @@ pub fn convert_request_for(
     // 不需要改消息时 messages 为 None,继续用原 borrowed slice(零拷贝)。
     let translation = clients::translate(req, messages);
     let client = translation.kind;
+    let origin = translation.origin;
     let messages: &[_] = translation.messages.as_deref().unwrap_or(messages);
     let promoted_system: &[String] = &translation.promoted_system;
+
+    // 身份派生与客户端识别均已使用原始请求完成；此处起只改上游副本。
+    let tool_translator = adapter.map(|adapter| {
+        crate::client_adapter::ToolTranslator::new(
+            adapter.profile.as_ref().expect("新模式必有档案").mode,
+            wire,
+            adapter.client,
+            req.tools.as_ref(),
+        )
+    });
+    let adapted_messages = tool_translator
+        .as_ref()
+        .and_then(|translator| translator.translate_messages(messages));
+    let messages: &[_] = adapted_messages.as_deref().unwrap_or(messages);
+    let tool_restorer = tool_translator
+        .as_ref()
+        .map(|translator| translator.restorer())
+        .unwrap_or_default();
+    let session_contexts = profile.as_ref().map(|profile| {
+        if session_title || is_subagent {
+            Vec::new()
+        } else {
+            profile.plan_session_contexts(
+                &conversation_id,
+                messages,
+                adapter.is_some_and(|adapter| adapter.records_session_context()),
+            )
+        }
+    });
 
     // 4. 确定触发类型
     let chat_trigger_type = determine_chat_trigger_type(req);
@@ -453,23 +598,82 @@ pub fn convert_request_for(
     // 5. 锚定当前轮范围:尾部连续 user 消息整体作为 current turn(🟢 static_flow)。
     // 旧逻辑只取最后一条,会把代理拆分的同一轮前半截误归 history 毒化缓存前缀。
     // messages 经 prefill 预处理末尾必为 user,current_user_message_range 必返 Some。
-    let current_range = current_user_message_range(messages)
-        .ok_or(ConversionError::EmptyMessages)?;
+    let current_range =
+        current_user_message_range(messages).ok_or(ConversionError::EmptyMessages)?;
     let current_messages = &messages[current_range.clone()];
     let history_messages = &messages[..current_range.start];
 
     // 合并当前轮的多条连续 user 消息(text/tool_result 分条发等)为单一内容。
     let (text_content, images, documents, tool_results) =
         merge_current_message_content(current_messages)?;
+    let text_content = if profile.is_some() {
+        crate::client_adapter::sanitize_user_reminders_for_client(
+            &text_content,
+            adapter.expect("新模式必有适配上下文").client,
+        )
+    } else {
+        text_content
+    };
 
     // 6. 转换工具定义（超长名称自动缩短并记录映射；同时按 schema 收集需修复的 array/object 字段）
     let mut tool_name_map = HashMap::new();
     let mut tool_repair_fields: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    let mut tools = convert_tools(&req.tools, &mut tool_name_map, &mut tool_repair_fields);
+    let mut tools = if let Some(translator) = &tool_translator {
+        translator.native_tool_specs().unwrap_or_default()
+    } else {
+        convert_tools(
+            &req.tools,
+            &mut tool_name_map,
+            &mut tool_repair_fields,
+            wire != ConvertWire::Kiro,
+        )
+    };
 
     // 7. 构建历史消息（当前轮之前的所有消息;需要先构建,以便收集历史中使用的工具）
-    // promoted_system: 块1a 从 messages 数组提升上来的稳定 system 文本,折叠进 history[0]。
-    let mut history = build_history(req, history_messages, &model_id, promoted_system, &mut tool_name_map, wire)?;
+    // promoted_system: 块1a 从 messages 数组提升上来的稳定 system 文本。
+    // legacy 折叠进 history[0]；新档案经去身份后进入第一条真实用户消息。
+    // conversationId 身份哈希在前面已按原始 system 派生,不受影响。
+    // 注：新模式白名单包含公共识别链尚未纳入的 TraeCode/ZCode 及 CC 子代理，
+    // 已通过白名单识别的来源不得被公共层默认 DropUnknown 误丢。
+    let keep_client_system = adapter
+        .is_some_and(|adapter| adapter.client != crate::client_adapter::AdapterClient::Unknown)
+        || system_policy.keeps(client);
+    if !keep_client_system {
+        tracing::debug!(
+            client = client.as_str(),
+            "kiro 认不出的客户端,系统提示不发上游"
+        );
+    }
+    let mut client_system_prefix = None;
+    let mut history = if let Some(profile) = &profile {
+        let built = build_history_adapted(
+            req,
+            history_messages,
+            &model_id,
+            promoted_system,
+            keep_client_system,
+            &mut tool_name_map,
+            wire,
+            AdaptedHistoryLayout {
+                profile,
+                client: adapter.expect("新模式必有适配上下文").client,
+                session_title,
+                subagent: is_subagent,
+            },
+        )?;
+        client_system_prefix = built.client_system_prefix;
+        built.history
+    } else {
+        build_history(
+            req,
+            history_messages,
+            &model_id,
+            promoted_system,
+            keep_client_system,
+            &mut tool_name_map,
+            wire,
+        )?
+    };
 
     // 8. 验证并过滤 tool_use/tool_result 配对
     // 移除孤立的 tool_result（没有对应的 tool_use）
@@ -504,14 +708,17 @@ pub fn convert_request_for(
 
     // 10.5 多模态 schema 兼容(🟢 static_flow):请求(当前轮或历史)含图片时,Kiro 会拒绝带
     // anyOf/oneOf/$defs 等复杂关键字的工具 schema(400 Improperly formed request)。把这类 schema
-    // 整体降级为宽松 object schema;无图片则原样不动。在工具放置前做,current/history 放置都覆盖。
+    // 整体降级为宽松 object schema;无图片则原样不动。仅 legacy 客户端工具启用；
+    // R23 原生档案保留官方 anyOf 等完整定义，不走该兼容降级。
     // 用**转换后**的图判定(caio 丢弃 url/file 图、只留 base64 上 wire):current=已转 `images`,
     // history=已转 KiroImage。避免按原始报文误判(带 url 图但 wire 无图却误降级,审查 Skeptic#2)。
     let has_images = !images.is_empty()
         || history
             .iter()
             .any(|m| matches!(m, Message::User(u) if !u.user_input_message.images.is_empty()));
-    apply_multimodal_tool_schema_compatibility(&mut tools, has_images);
+    if tool_translator.is_none() {
+        apply_multimodal_tool_schema_compatibility(&mut tools, has_images);
+    }
 
     // 11. 构建 UserInputMessageContext
     // 记录是否有工具结果（validated_tool_results 随后会被移动进 context，这里先存一份布尔量
@@ -539,6 +746,9 @@ pub fn convert_request_for(
     if !validated_tool_results.is_empty() {
         context = context.with_tool_results(validated_tool_results);
     }
+    if wire == ConvertWire::KiroRuntime && req.tools.is_some() && !place_in_history {
+        context.tools_present = true;
+    }
 
     // 12. 构建当前消息（content 兜底）
     // Kiro 的 content 非空约束分两种情形：
@@ -554,8 +764,15 @@ pub fn convert_request_for(
         text_content
     };
     //   - 无文本但有 tool_results（且无媒体）→ 正常工具结果回合，Kiro 接受空文本，不补（否则污染）。
+    let current_receives_client_system = client_system_prefix.is_some()
+        && !history
+            .iter()
+            .skip(2)
+            .any(|message| matches!(message, Message::User(_)));
     let content = if !text_content.is_empty() {
         text_content
+    } else if current_receives_client_system {
+        String::new()
     } else if !images.is_empty() || !documents.is_empty() {
         tracing::warn!(
             "当前 user 消息带媒体（image/document）但无文本，已补引导语占位以避免 Kiro 400"
@@ -579,8 +796,8 @@ pub fn convert_request_for(
     // 块2b:thinking 前缀注入**当前轮** content(不进 system/history,避免毒化缓存前缀)。
     // 在兜底之后注入:即便当前轮是纯 tool_result/媒体占位,带 thinking 时也应让上游开思考。
     let mut content = content;
-    // [EXP] 若已把 thinking 注入 history[0],当前轮不再重复注入
-    if std::env::var("KIRO_THINKING_IN_HISTORY0").is_err() {
+    // [EXP] 若已把 thinking 注入 history[0] 或已启用新适配档案，当前轮不再注入旧文本标签
+    if profile.is_none() && std::env::var("KIRO_THINKING_IN_HISTORY0").is_err() {
         apply_thinking_prefix_to_current_turn(req, &mut content, wire);
     }
 
@@ -619,7 +836,109 @@ pub fn convert_request_for(
     // (客户端每轮重发历史,超限附件一直在,会话此后每轮 400)。无超限项时零改动,不扰动缓存前缀。
     enforce_media_limits(&mut user_input, &mut history);
 
-    let current_message = CurrentMessage::new(user_input);
+    if let Some(prefix) = client_system_prefix {
+        if let Some(user) = history
+            .iter_mut()
+            .skip(2)
+            .find_map(|message| match message {
+                Message::User(user) => Some(user),
+                Message::Assistant(_) => None,
+            })
+        {
+            let content = &mut user.user_input_message.content;
+            let rules_after_task = profile.as_ref().is_some_and(|profile| {
+                profile.mode.is_cli_api_key() && wire == ConvertWire::Responses
+            });
+            *content = if rules_after_task {
+                if content.is_empty() {
+                    prefix
+                } else {
+                    format!("{content}\n\n{prefix}")
+                }
+            } else if content.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}\n\n{content}")
+            };
+        } else {
+            let rules_after_task = profile.as_ref().is_some_and(|profile| {
+                profile.mode.is_cli_api_key() && wire == ConvertWire::Responses
+            });
+            user_input.content = if rules_after_task {
+                if user_input.content.is_empty() {
+                    prefix
+                } else {
+                    format!("{}\n\n{prefix}", user_input.content)
+                }
+            } else if user_input.content.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}\n\n{}", user_input.content)
+            };
+        }
+    }
+
+    if let Some(profile) = &profile {
+        if !session_title {
+            if !is_subagent {
+                let mut prefixes = session_contexts.unwrap_or_default();
+                let current_prefix = prefixes.pop().flatten();
+                let mut history_users: Vec<
+                    &mut crate::kiro_types::conversation::HistoryUserMessage,
+                > = history
+                    .iter_mut()
+                    .skip(2)
+                    .filter_map(|message| match message {
+                        Message::User(user) => Some(user),
+                        Message::Assistant(_) => None,
+                    })
+                    .collect();
+                if history_users.len() != prefixes.len() {
+                    tracing::warn!(
+                        history_users = history_users.len(),
+                        planned_prefixes = prefixes.len(),
+                        "session_context 前缀数与历史 user 条数不一致，按显式下标对齐"
+                    );
+                }
+                for (user, prefix) in history_users.iter_mut().zip(prefixes.into_iter()) {
+                    if let Some(prefix) = prefix {
+                        user.user_input_message.content =
+                            format!("{prefix}{}", user.user_input_message.content);
+                    }
+                }
+                if let Some(prefix) = current_prefix {
+                    user_input.content = format!("{prefix}{}", user_input.content);
+                }
+            }
+        }
+        let origin = profile.mode.origin();
+        for message in &mut history {
+            if let Message::User(user) = message {
+                user.user_input_message.origin = Some(origin.to_string());
+            }
+        }
+        user_input.origin = Some(origin.to_string());
+    }
+
+    let mut current_message = CurrentMessage::new(user_input);
+    if let (Some(profile), Some(translator)) = (&profile, &tool_translator) {
+        crate::client_adapter::loaded_cache::replay_for_wire(
+            profile.mode,
+            &conversation_id,
+            wire,
+            &mut history,
+            &mut current_message,
+            adapter.is_some_and(|adapter| adapter.records_session_context()),
+        );
+        crate::client_adapter::loaded_cache::recover_missing_loads(
+            &conversation_id,
+            &mut history,
+            &translator.deferred_resources(),
+            &tool_restorer,
+            &model_id,
+            profile.mode.origin(),
+        );
+    }
 
     // 实验变体：把 cachePoint 打在 history 最后一条 user 上（前缀缓存语义）。
     if want_cache_point && cache_point_placement() == "history" {
@@ -640,22 +959,28 @@ pub fn convert_request_for(
         }
     }
 
-    // 13. 构建 ConversationState。chat_trigger_type=MANUAL 恒发;agentContinuationId + agentTaskType
-    // 仅在开关启用时上 wire(默认关,见上方根因注释 + `agent_continuation_enabled`)。
+    // 13. 构建 ConversationState。legacy 的 continuation 仍由原开关控制；R23 新档案
+    // 按文本用户轮次派生，纯工具续接沿用同一 ID，Responses 随后在发送前覆盖为新 ID。
+    let adapted_continuation_id = profile.as_ref().map(|_| {
+        derive_agent_continuation_id(&format!(
+            "{conversation_id}:text-turn:{}",
+            crate::client_adapter::text_user_turn_count(messages)
+        ))
+    });
     let mut conversation_state = with_agent_continuation_metadata(
         ConversationState::new(conversation_id)
             .with_chat_trigger_type(chat_trigger_type)
             .with_current_message(current_message)
             .with_history(history),
-        agent_continuation_enabled(),
+        agent_continuation_enabled() || profile.is_some(),
     );
+    if let Some(id) = adapted_continuation_id {
+        conversation_state.agent_continuation_id = Some(id);
+    }
     conversation_state.root_conversation_id = Some(root_conversation_id);
 
     if !tool_name_map.is_empty() {
-        tracing::info!(
-            "工具名称映射: {} 个超长名称已缩短",
-            tool_name_map.len()
-        );
+        tracing::info!("工具名称映射: {} 个超长名称已缩短", tool_name_map.len());
     }
 
     Ok(ConversionResult {
@@ -663,6 +988,8 @@ pub fn convert_request_for(
         tool_name_map,
         tool_repair_fields,
         client,
+        origin,
+        tool_restorer,
     })
 }
 
@@ -687,7 +1014,6 @@ fn with_agent_continuation_metadata(state: ConversationState, enabled: bool) -> 
 fn determine_chat_trigger_type(_req: &MessagesRequest) -> String {
     "MANUAL".to_string()
 }
-
 
 #[cfg(test)]
 mod tests;

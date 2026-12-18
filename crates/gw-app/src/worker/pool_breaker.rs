@@ -37,12 +37,16 @@ use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, RwLock};
 
 use gw_core::config::pool_breaker::{validate, PoolBreakerConfig, PoolBreakerMode};
+pub use gw_store::PoolBreakerScope as Scope;
 use serde::{Deserialize, Serialize};
 
 /// 熔断状态(只由 worker 写)。
 pub const STATE_KEY: &str = "pool_breaker_state";
 /// 手动恢复时间(只由 router 写),值为 `{"reset_at": 毫秒}`。
 pub const RESET_KEY: &str = "pool_breaker_reset";
+/// 对外客户端返回的统一中性 503 文案（S3）：绝不向 API 调用方泄漏内部通道名（Google AI Ultra 3P / AGY）、
+/// 熔断原因或数据库错误细节；详细原因仅保留于内部日志与管理后台 API。
+pub const CLIENT_BREAKER_MESSAGE: &str = "服务暂时不可用,请稍后重试";
 
 /// 掉模型事件在计数窗口里至少留这么久(配置的窗口更长时用配置的)。见模块说明。
 pub const RESTRICTED_WINDOW_SECS: u64 = 6 * 3600;
@@ -51,7 +55,9 @@ pub const RESTRICTED_WINDOW_SECS: u64 = 6 * 3600;
 pub fn window_secs_for(cfg: &PoolBreakerConfig, kind: EventKind) -> u64 {
     match kind {
         EventKind::ModelRestricted => cfg.window_secs.max(RESTRICTED_WINDOW_SECS),
-        EventKind::Suspended | EventKind::Downgraded => cfg.window_secs,
+        EventKind::Suspended
+        | EventKind::Downgraded
+        | EventKind::GooglePlanClientDisabled => cfg.window_secs,
     }
 }
 
@@ -81,6 +87,8 @@ pub enum EventKind {
     Downgraded,
     /// 上游限制该号使用某模型(掉模型)。
     ModelRestricted,
+    /// Google AI Ultra 3P 合作方 OAuth 客户端被服务端停用。
+    GooglePlanClientDisabled,
 }
 
 impl EventKind {
@@ -89,6 +97,7 @@ impl EventKind {
             EventKind::Suspended => "被封",
             EventKind::Downgraded => "掉 FREE",
             EventKind::ModelRestricted => "掉模型",
+            EventKind::GooglePlanClientDisabled => "Google AI Ultra 客户端被服务端停用",
         }
     }
 }
@@ -123,6 +132,7 @@ struct EventWire {
 enum WireKind {
     Suspended,
     Downgraded,
+    GooglePlanClientDisabled,
 }
 
 impl From<Event> for EventWire {
@@ -131,6 +141,7 @@ impl From<Event> for EventWire {
             EventKind::Suspended => (WireKind::Suspended, false),
             EventKind::Downgraded => (WireKind::Downgraded, false),
             EventKind::ModelRestricted => (WireKind::Suspended, true),
+            EventKind::GooglePlanClientDisabled => (WireKind::GooglePlanClientDisabled, false),
         };
         EventWire { account: e.account, kind, at: e.at, model_restricted }
     }
@@ -142,6 +153,7 @@ impl From<EventWire> for Event {
             (true, _) => EventKind::ModelRestricted,
             (false, WireKind::Suspended) => EventKind::Suspended,
             (false, WireKind::Downgraded) => EventKind::Downgraded,
+            (false, WireKind::GooglePlanClientDisabled) => EventKind::GooglePlanClientDisabled,
         };
         Event { account: w.account, kind, at: w.at }
     }
@@ -219,7 +231,8 @@ pub struct Breaker {
 
 impl Breaker {
     pub fn note(&mut self, cfg: &PoolBreakerConfig, account: &str, kind: EventKind, now: i64) -> Noted {
-        if cfg.mode == PoolBreakerMode::Off {
+        let strict_issue = kind == EventKind::GooglePlanClientDisabled;
+        if cfg.mode == PoolBreakerMode::Off && !strict_issue {
             return Noted::Ignored;
         }
         if kind == EventKind::Downgraded && is_month_start_beijing(now) {
@@ -257,10 +270,11 @@ impl Breaker {
             self.persisted = false;
             return Noted::AddedToTrip(trip.events.len());
         }
-        if count < cfg.threshold as usize {
+        let threshold = if strict_issue { 1 } else { cfg.threshold as usize };
+        if count < threshold {
             return Noted::Counted(count);
         }
-        if cfg.mode == PoolBreakerMode::Observe {
+        if cfg.mode == PoolBreakerMode::Observe && !strict_issue {
             self.would_trip_total += 1;
             return Noted::WouldTrip(count);
         }
@@ -272,10 +286,16 @@ impl Breaker {
         Noted::Tripped(trip)
     }
 
-    /// 入口闸门用:enforce 且熔断中才挡。模式切到 off/observe 等于临时放行(应急口)。
+    /// 入口闸门用:enforce 且熔断中才挡(Kiro 模式切到 off/observe 等于临时放行应急口;
+    /// Google AI Ultra 3P 客户端停用熔断始终生效,不受 Kiro 开关影响)。
     pub fn blocking(&self, cfg: &PoolBreakerConfig) -> Option<&Trip> {
-        if cfg.mode == PoolBreakerMode::Enforce {
-            self.tripped.as_ref()
+        let trip = self.tripped.as_ref()?;
+        let always_enforce = trip
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::GooglePlanClientDisabled);
+        if always_enforce || cfg.mode == PoolBreakerMode::Enforce {
+            Some(trip)
         } else {
             None
         }
@@ -294,6 +314,15 @@ impl Breaker {
             }
             return Reconcile::Nothing;
         };
+        if db.is_tripped() && db.tripped_at.is_some_and(|at| at > trip.at) {
+            // 管理员曾恢复且库内已发生更新的一代熔断:直接接过新熔断,不拿旧熔断覆盖。
+            let newer = Trip { at: db.tripped_at.unwrap_or_default(), events: db.events.clone() };
+            self.tripped = Some(newer.clone());
+            self.window.clear();
+            self.persisted = true;
+            self.notified = true;
+            return Reconcile::Adopted(newer);
+        }
         if db.reset_at.is_some_and(|r| r >= trip.at) {
             self.tripped = None;
             self.window.clear();
@@ -408,6 +437,9 @@ pub fn is_free_title(title: &str) -> bool {
 
 /// 熔断时回给客户的说明。
 pub fn reject_message(trip: &Trip, cfg: &PoolBreakerConfig) -> String {
+    if trip.events.iter().any(|e| e.kind == EventKind::GooglePlanClientDisabled) {
+        return "Google AI Ultra 3P 号池熔断:上游 OAuth 客户端被服务端停用，已暂停转发，等待管理员恢复。Google AI Ultra 3P pool circuit breaker is open.".to_string();
+    }
     let at = trip.at.div_euclid(1000) + 8 * 3600;
     let (hh, mm) = ((at.rem_euclid(86_400)) / 3600, (at.rem_euclid(3600)) / 60);
     format!(
@@ -418,11 +450,41 @@ pub fn reject_message(trip: &Trip, cfg: &PoolBreakerConfig) -> String {
     )
 }
 
-/// webhook 通知正文。
-#[cfg(test)]
-#[cfg(test)]
+/// webhook 通知正文。Kiro 熔断同 main 原样列出账号 ID(运维据此定位是哪些号触发,审查 S7);
+/// 3P(Google Ultra)号以邮箱为标识,对外通知渠道掩码脱敏。
 pub fn notify_text(trip: &Trip) -> String {
-    format!("caio 号池熔断,已暂停接单,请到后台查看并手动恢复。{}", describe(trip))
+    if !is_google_plan_trip(trip) {
+        return format!("caio 号池熔断,已暂停接单,请到后台查看并手动恢复。{}", describe(trip));
+    }
+    let pool = pool_label(trip);
+    let when = beijing_datetime(trip.at);
+    let detail = describe_for_notify(trip);
+    format!(
+        "caio {pool} 号池熔断,已暂停接单,请到后台查看并手动恢复。时间:{when}(北京时间); {detail}"
+    )
+}
+
+/// 本次熔断是否 3P(Google Ultra 客户端停用)熔断。
+pub fn is_google_plan_trip(trip: &Trip) -> bool {
+    trip.events.iter().any(|e| e.kind == EventKind::GooglePlanClientDisabled)
+}
+
+fn pool_label(trip: &Trip) -> &'static str {
+    if is_google_plan_trip(trip) {
+        "Google Ultra 3P"
+    } else {
+        "Kiro"
+    }
+}
+
+/// 外部通知用摘要(对账号 ID 脱敏)。
+fn describe_for_notify(trip: &Trip) -> String {
+    let list: Vec<String> = trip
+        .events
+        .iter()
+        .map(|e| format!("{}({})", super::alert_email::mask_account_id(&e.account), e.kind.label()))
+        .collect();
+    format!("{} 个号出事:{}", trip.events.len(), list.join("、"))
 }
 
 /// 给人看的一句话(日志 / 通知)。
@@ -449,7 +511,292 @@ pub fn enabled() -> bool {
 }
 
 static CONFIG: LazyLock<RwLock<PoolBreakerConfig>> = LazyLock::new(|| RwLock::new(PoolBreakerConfig::default()));
-static STATE: LazyLock<Mutex<Breaker>> = LazyLock::new(|| Mutex::new(Breaker::default()));
+static STATE: LazyLock<std::sync::Arc<Mutex<Breaker>>> =
+    LazyLock::new(|| std::sync::Arc::new(Mutex::new(Breaker::default())));
+
+#[derive(Debug)]
+struct PendingFault {
+    account: String,
+    generation: Option<i64>,
+}
+
+/// 作用域隔离的号池熔断运行时（用于 `Scope::GooglePlan`，不与进程级 Kiro `Default` 实例混用）。
+/// 数据库是跨进程真值；watch 世代使熔断前排队的工作即使恰逢管理员恢复，也不会重新发出。
+/// 取消只丢弃本地 future/HTTP 流，不声称撤回上游推理。
+pub struct Runtime {
+    store: std::sync::Arc<gw_store::SqliteStore>,
+    scope: Scope,
+    state: std::sync::Arc<Mutex<Breaker>>,
+    trips: tokio::sync::watch::Sender<u64>,
+    /// 连保护性熔断也无法落库时，保持本机暂停，并在原世代重试共享暂停。
+    pending_fault: Mutex<Option<PendingFault>>,
+}
+
+impl Runtime {
+    pub(super) fn new_scoped(
+        store: std::sync::Arc<gw_store::SqliteStore>,
+        state: std::sync::Arc<Mutex<Breaker>>,
+        scope: Scope,
+    ) -> anyhow::Result<Self> {
+        let doc = load_stored_for(&store, scope)?;
+        state.lock().unwrap_or_else(|p| p.into_inner()).reconcile(&doc);
+        let (trips, _) = tokio::sync::watch::channel(0);
+        Ok(Self { store, scope, state, trips, pending_fault: Mutex::new(None) })
+    }
+
+    pub fn sync(&self) {
+        self.retry_pending_fault();
+        let before = self.state.lock().unwrap_or_else(|p| p.into_inner()).tripped.as_ref().map(|t| t.at);
+        if let Some(trip) = sync_breaker_with_store_for(&self.state, &self.store, self.scope) {
+            self.dispatch_notify(trip);
+        }
+        let after = self.state.lock().unwrap_or_else(|p| p.into_inner()).tripped.as_ref().map(|t| t.at);
+        if after.is_some() && after != before {
+            self.trips.send_modify(|n| *n += 1);
+        }
+    }
+
+    fn retry_pending_fault(&self) {
+        let mut pending = self.pending_fault.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(fault) = pending.as_ref() else { return };
+        match self.persist_fault(fault) {
+            Ok(raw) => {
+                let fault = pending.take().unwrap();
+                // apply_stored_trip 会再次同步；先移除待提交项并释放锁。
+                drop(pending);
+                if let Some(raw) = raw {
+                    self.apply_stored_trip(&fault.account, fault.generation, &raw);
+                }
+                // None：原世代已恢复，或共享库已经暂停；外层 sync 采用库中状态。
+            }
+            Err(error) => {
+                tracing::warn!(
+                    account = %fault.account,
+                    %error,
+                    "保护性熔断补交失败，继续本机暂停并等待下一轮同步"
+                );
+            }
+        }
+    }
+
+    fn persist_fault(&self, fault: &PendingFault) -> anyhow::Result<Option<String>> {
+        match self.scope {
+            Scope::GooglePlan => self.store.pause_google_plan_pool_breaker(
+                &fault.account,
+                fault.generation,
+                now_ms(),
+            ),
+            Scope::Default => Ok(None),
+        }
+    }
+
+    fn pause_on_persistence_failure(&self, fault: PendingFault) {
+        match self.persist_fault(&fault) {
+            Ok(Some(raw)) => self.apply_stored_trip(&fault.account, fault.generation, &raw),
+            Ok(None) => self.sync(),
+            Err(error) => {
+                tracing::error!(
+                    account = %fault.account,
+                    %error,
+                    "保护性熔断也无法落库，本机保持暂停直到人工恢复"
+                );
+                {
+                    let mut pending = self.pending_fault.lock().unwrap_or_else(|p| p.into_inner());
+                    // 迟到旧调用不能覆盖恢复后新调用留下的待提交暂停。
+                    if pending.as_ref().is_none_or(|previous| fault.generation >= previous.generation) {
+                        *pending = Some(fault);
+                    }
+                }
+                self.trips.send_modify(|n| *n += 1);
+                self.sync();
+            }
+        }
+    }
+
+    fn dispatch_notify(&self, trip: Trip) {
+        super::alert_email::spawn_trip_alert(&trip, &current());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let store = self.store.clone();
+            let text = notify_text(&trip);
+            handle.spawn(async move { send_notify(&store, text).await });
+        }
+    }
+
+    /// 只读检查本号池熔断器是否处于阻断态并返回拒绝文案（不递增 `blocked_total`）。
+    pub fn blocking_message_peek(&self) -> Option<String> {
+        self.sync();
+        if self.pending_fault.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return Some("账号异常累计与熔断状态写入失败，已暂停转发，等待管理员恢复".into());
+        }
+        if load_stored_for(&self.store, self.scope).is_err() {
+            return Some("熔断状态暂不可读，已暂停转发，等待管理员检查".into());
+        }
+        let cfg = current();
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.blocking(&cfg).map(|trip| reject_message(trip, &cfg))
+    }
+
+    /// 实际因本号池熔断返回 503 拒绝时记账一次 `blocked_total`。
+    pub fn note_blocked(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.blocked_total += 1;
+    }
+
+    pub fn blocking_message(&self) -> Option<String> {
+        self.sync();
+        if self.pending_fault.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return Some("账号异常累计与熔断状态写入失败，已暂停转发，等待管理员恢复".into());
+        }
+        if load_stored_for(&self.store, self.scope).is_err() {
+            return Some("熔断状态暂不可读，已暂停转发，等待管理员检查".into());
+        }
+        let cfg = current();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let message = state.blocking(&cfg).map(|trip| reject_message(trip, &cfg))?;
+        state.blocked_total += 1;
+        Some(message)
+    }
+
+    pub fn refusal_generation(&self) -> Result<Option<i64>, gw_core::error::UpstreamError> {
+        self.store.pool_breaker_generation(self.scope).map_err(|e| {
+            tracing::error!(error = %e, "账号保护的恢复世代不可读，暂停本次转发");
+            paused_error()
+        })
+    }
+
+    pub fn note_issue(&self, account: &str, issue: gw_core::error::AccountIssue, generation: Option<i64>) {
+        if self.scope != Scope::GooglePlan || issue != gw_core::error::AccountIssue::Suspended {
+            return;
+        }
+        match self
+            .store
+            .pause_google_plan_pool_breaker(account, generation, now_ms())
+        {
+            Ok(Some(raw)) => {
+                self.apply_stored_trip(account, generation, &raw);
+            }
+            Ok(None) => {
+                // 管理员恢复之前发起的旧调用，或共享库中已处于本世代熔断态。
+                self.sync();
+            }
+            Err(error) => {
+                tracing::error!(
+                    account,
+                    %error,
+                    "GooglePlan 号池熔断落库失败，按 fail-closed 保护性熔断"
+                );
+                self.pause_on_persistence_failure(PendingFault {
+                    account: account.to_string(),
+                    generation,
+                });
+            }
+        }
+    }
+
+    fn apply_stored_trip(&self, account: &str, generation: Option<i64>, raw: &str) {
+        // 写事务已原子锁定共享闸门；沿用本机状态、取消和通知。
+        if self.store.pool_breaker_generation(self.scope).ok() != Some(generation) {
+            self.sync();
+            return;
+        }
+        let doc: StoredState = serde_json::from_str(raw).expect("store constructs breaker state");
+        let trip = Trip { at: doc.tripped_at.unwrap(), events: doc.events.clone() };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.reconcile(&doc);
+            state.mark_persisted(true);
+        }
+        self.trips.send_modify(|n| *n += 1);
+        tracing::error!(account, "号池熔断：账号保护已落库，立即停止转发");
+        self.dispatch_notify(trip);
+        self.sync();
+    }
+
+    pub async fn run<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, gw_core::error::UpstreamError> {
+        let mut trips = self.trips.subscribe();
+        if self.blocking_message().is_some() {
+            return Err(paused_error());
+        }
+        tokio::select! {
+            biased;
+            _ = trips.changed() => Err(paused_error()),
+            result = future => Ok(result),
+        }
+    }
+
+    /// 与 [`Self::run`] 相同的在途取消语义，但入口预检只读不递增 `blocked_total`
+    /// （供双通道回落等由外层在最终 503 统一记账的路径使用）。
+    pub async fn run_peek<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, gw_core::error::UpstreamError> {
+        let mut trips = self.trips.subscribe();
+        if self.blocking_message_peek().is_some() {
+            return Err(paused_error());
+        }
+        tokio::select! {
+            biased;
+            _ = trips.changed() => Err(paused_error()),
+            result = future => Ok(result),
+        }
+    }
+
+    /// 流中等待只订阅取消通知；每个 SSE 分片不重复查询 SQLite。
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.trips.subscribe()
+    }
+
+    pub async fn wait<T>(
+        &self,
+        trips: &mut tokio::sync::watch::Receiver<u64>,
+        future: impl std::future::Future<Output = T>,
+    ) -> Result<T, gw_core::error::UpstreamError> {
+        if trips.has_changed().unwrap_or(false)
+            || self.pending_fault.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+            || self.state.lock().unwrap_or_else(|p| p.into_inner()).tripped.is_some()
+        {
+            return Err(paused_error());
+        }
+        tokio::select! {
+            biased;
+            _ = trips.changed() => Err(paused_error()),
+            result = future => Ok(result),
+        }
+    }
+
+    /// 只读检查本号池熔断器是否处于阻断态（与 `blocking_message` 同口径，不递增 `blocked_total`）。
+    pub fn is_blocking(&self) -> bool {
+        self.sync();
+        if self.pending_fault.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return true;
+        }
+        if load_stored_for(&self.store, self.scope).is_err() {
+            return true;
+        }
+        let cfg = current();
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.blocking(&cfg).is_some()
+    }
+
+    /// 返回本 `Runtime` 自身的独立熔断快照（供嵌入式 3P 等多实例场景独立暴露，不依赖进程级全局 `STATE`）。
+    pub fn snapshot(&self) -> serde_json::Value {
+        let cfg = current();
+        let mut v = self.state.lock().unwrap_or_else(|p| p.into_inner()).snapshot(&cfg);
+        v["enabled"] = serde_json::json!(true);
+        v["scope"] = serde_json::json!(match self.scope {
+            Scope::GooglePlan => "google_plan",
+            Scope::Default => "default",
+        });
+        v
+    }
+}
+
+pub fn paused_error() -> gw_core::error::UpstreamError {
+    gw_core::error::UpstreamError::new(
+        gw_core::error::UpstreamErrorKind::Overloaded,
+        "号池已熔断，等待管理员恢复",
+    )
+    .with_status(503)
+    .with_delivery(gw_core::error::RequestDelivery::Unknown)
+    .as_collateral_failure()
+}
 
 pub fn set_config(cfg: &PoolBreakerConfig) -> Result<(), String> {
     validate(cfg)?;
@@ -520,6 +867,7 @@ pub fn snapshot() -> serde_json::Value {
     let cfg = current();
     let mut v = STATE.lock().unwrap_or_else(|p| p.into_inner()).snapshot(&cfg);
     v["enabled"] = serde_json::json!(enabled());
+    v["scope"] = serde_json::json!("default");
     v
 }
 
@@ -529,36 +877,72 @@ pub fn sync_with_store(store: &gw_store::SqliteStore) -> Option<Trip> {
     sync_breaker_with_store(&STATE, store)
 }
 
-/// 读库里两个键并合成一份视图(worker 对账和 router 管理接口共用)。
-/// 文档坏了按空处理并记日志:worker 侧会用内存状态把坏文档覆盖掉。
+/// 读库里两个键并合成一份视图(worker 对账、router 管理接口共用)。
+/// 默认作用域(Kiro)文档坏了按空处理并记日志:worker 侧会用内存状态把坏文档覆盖掉。
 pub fn load_stored(store: &gw_store::SqliteStore) -> anyhow::Result<StoredState> {
-    let mut doc = match store.get_kv(STATE_KEY)? {
-        Some(raw) => serde_json::from_str::<StoredState>(&raw).unwrap_or_else(|e| {
-            tracing::error!("号池熔断:库内状态解析失败(按空处理): {e}");
-            StoredState::default()
-        }),
+    load_stored_for(store, Scope::Default)
+}
+
+/// 按作用域读库内状态与恢复时间戳。
+/// `Scope::GooglePlan` 采用 fail-closed 严格解析，避免状态或恢复键损坏时误放行。
+pub fn load_stored_for(store: &gw_store::SqliteStore, scope: Scope) -> anyhow::Result<StoredState> {
+    let mut doc = match store.get_kv(scope.state_key())? {
+        Some(raw) => match serde_json::from_str::<StoredState>(&raw) {
+            Ok(doc) => doc,
+            Err(e) if scope == Scope::Default => {
+                tracing::error!("号池熔断:库内状态解析失败(按空处理): {e}");
+                StoredState::default()
+            }
+            Err(e) => return Err(anyhow::anyhow!("号池熔断状态解析失败: {e}")),
+        },
         None => StoredState::default(),
     };
-    doc.reset_at = match store.get_kv(RESET_KEY)? {
-        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("reset_at").and_then(serde_json::Value::as_i64)),
+    doc.reset_at = match store.get_kv(scope.reset_key())? {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => v.get("reset_at").and_then(serde_json::Value::as_i64),
+            Err(_) if scope == Scope::Default => None,
+            Err(e) => return Err(anyhow::anyhow!("号池熔断恢复键解析失败: {e}")),
+        },
         None => None,
     };
     Ok(doc)
 }
 
-/// 管理员恢复:只写 [`RESET_KEY`](worker 从不写它,恢复不会被覆盖)。
+/// 管理员恢复:写默认作用域恢复键(worker 从不写它,恢复不会被覆盖)。
 pub fn write_reset(store: &gw_store::SqliteStore, at: i64) -> anyhow::Result<()> {
-    store.upsert_kv(RESET_KEY, &serde_json::json!({ "reset_at": at }).to_string())
+    write_reset_for(store, Scope::Default, at)
+}
+
+/// 管理员按作用域恢复号池熔断。
+pub fn write_reset_for(store: &gw_store::SqliteStore, scope: Scope, at: i64) -> anyhow::Result<()> {
+    store.reset_pool_breaker(scope, at)
+}
+
+/// 管理员条件 CAS 恢复号池熔断（世代不匹配时返回 `Conflict` 拒绝抹除新熔断）。
+#[allow(dead_code)]
+pub fn reset_if_version(
+    store: &gw_store::SqliteStore,
+    scope: Scope,
+    expected: &gw_store::PoolBreakerVersion,
+    at: i64,
+) -> anyhow::Result<gw_store::ResetPoolBreakerOutcome> {
+    store.reset_pool_breaker_if_version(scope, expected, at)
 }
 
 fn sync_breaker_with_store(state: &Mutex<Breaker>, store: &gw_store::SqliteStore) -> Option<Trip> {
-    let db = match load_stored(store) {
+    sync_breaker_with_store_for(state, store, Scope::Default)
+}
+
+fn sync_breaker_with_store_for(
+    state: &Mutex<Breaker>,
+    store: &gw_store::SqliteStore,
+    scope: Scope,
+) -> Option<Trip> {
+    let db = match load_stored_for(store, scope) {
         Ok(doc) => doc,
         Err(e) => {
             // 读不到库就什么都不改:内存熔断照常挡,也不会因此误恢复。
-            tracing::warn!("号池熔断:读库失败,本轮跳过对账: {e}");
+            tracing::warn!(?scope, "号池熔断:读库失败,本轮跳过对账: {e}");
             return None;
         }
     };
@@ -566,29 +950,129 @@ fn sync_breaker_with_store(state: &Mutex<Breaker>, store: &gw_store::SqliteStore
     match action {
         Reconcile::Nothing => None,
         Reconcile::Adopted(trip) => {
-            tracing::error!("号池熔断:从库里恢复熔断状态,继续暂停接单。{}", describe(&trip));
+            tracing::error!(?scope, "号池熔断:从库里恢复熔断状态,继续暂停接单。{}", describe(&trip));
             None
         }
         Reconcile::Reset => {
-            tracing::warn!("号池熔断:管理员已恢复,重新接单(窗口已清空)");
+            tracing::warn!(?scope, "号池熔断:管理员已恢复,重新接单(窗口已清空)");
             None
         }
         Reconcile::Persist { doc, notify } => {
             let raw = match serde_json::to_string(&doc) {
                 Ok(raw) => raw,
                 Err(e) => {
-                    tracing::error!("号池熔断:状态序列化失败: {e}");
+                    tracing::error!(?scope, "号池熔断:状态序列化失败: {e}");
                     return None;
                 }
             };
-            if let Err(e) = store.upsert_kv(STATE_KEY, &raw) {
-                tracing::error!("号池熔断:写库失败(内存仍熔断,下一轮重试): {e}");
+            let persisted = match store.persist_pool_breaker_state(scope, &raw) {
+                Ok(true) => true,
+                Ok(false) => {
+                    // 库内已有更新一代熔断或已被管理员恢复:不覆盖,等下轮对账采纳库中真值。
+                    return None;
+                }
+                Err(e) => {
+                    // 默认(Kiro)作用域允许用内存活熔断覆盖库内损坏的 JSON 文档。
+                    let corrupt_default = scope == Scope::Default
+                        && store
+                            .get_kv(scope.state_key())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|existing| {
+                                serde_json::from_str::<StoredState>(&existing).is_err()
+                            });
+                    if corrupt_default {
+                        match store.upsert_kv(scope.state_key(), &raw) {
+                            Ok(()) => true,
+                            Err(e2) => {
+                                tracing::error!(?scope, "号池熔断:覆盖损坏文档失败(内存仍熔断,下一轮重试): {e2}");
+                                false
+                            }
+                        }
+                    } else {
+                        tracing::error!(?scope, "号池熔断:写库失败(内存仍熔断,下一轮重试): {e}");
+                        false
+                    }
+                }
+            };
+            if !persisted {
                 return None;
             }
             state.lock().unwrap_or_else(|p| p.into_inner()).mark_persisted(notify);
             notify.then(|| Trip { at: doc.tripped_at.unwrap_or_default(), events: doc.events })
         }
     }
+}
+
+/// 熔断通知地址(webhook)在 `settings` 表里的键,值就是地址本身。没有后台入口,需要时直接写库。
+pub const NOTIFY_URL_KEY: &str = "pool_breaker_notify_url";
+/// 2026-12 之前通知地址寄存在自动补货的参数里(`restock_params.notify_url`);补货已下线,
+/// 新键没填时仍读它,免得已经配好的地址悄悄失效。
+const LEGACY_NOTIFY_PARAMS_KEY: &str = "restock_params";
+
+fn notify_url(store: &gw_store::SqliteStore) -> String {
+    let direct = store.get_kv(NOTIFY_URL_KEY).ok().flatten().map(|s| s.trim().trim_matches('"').to_string()).unwrap_or_default();
+    if !direct.is_empty() {
+        return direct;
+    }
+    store
+        .get_kv(LEGACY_NOTIFY_PARAMS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("notify_url").and_then(|u| u.as_str()).map(|u| u.trim().to_string()))
+        .unwrap_or_default()
+}
+
+/// 熔断通知(webhook)。没填地址就只有日志、`/health`、后台横幅和告警邮件/Qmsg。
+/// 发送失败只记日志,绝不影响熔断本身。
+///
+/// 兼容旧版配置：
+/// - 若 `pool_breaker_notify_url` 与独立 Qmsg 通道指向同一端点，跳过重复投递；
+/// - 若旧通知地址仍指向 Qmsg 官方端点，自动经 `notify::send_qmsg` 发送表单消息。
+pub async fn send_notify(store: &gw_store::SqliteStore, text: String) {
+    let url = notify_url(store);
+    if url.is_empty() {
+        tracing::info!("号池熔断:未配置通知地址(settings 表 pool_breaker_notify_url),只记日志");
+        return;
+    }
+    let client_res = if crate::notify::is_qmsg_url(&url) {
+        crate::notify::build_qmsg_http_client()
+    } else {
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build()
+    };
+    let http = match client_res {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("号池熔断:通知客户端构造失败: {e}");
+            return;
+        }
+    };
+    let dedicated_qmsg = super::alert_qmsg::configured_url();
+    match send_notify_url(&http, &url, &text, dedicated_qmsg.as_deref()).await {
+        Ok(true) => tracing::info!("号池熔断:已发通知"),
+        Ok(false) => tracing::info!("号池熔断:旧通知地址与独立 Qmsg 通道同端点,已跳过重复投递"),
+        // 地址里带着机器人 key,`notify::send` / `send_qmsg` 已经把它从错误里剥掉了。
+        Err(e) => tracing::warn!("号池熔断:通知发送失败: {e}"),
+    }
+}
+
+async fn send_notify_url(
+    http: &reqwest::Client,
+    url: &str,
+    text: &str,
+    dedicated_qmsg_url: Option<&str>,
+) -> Result<bool, String> {
+    if dedicated_qmsg_url.is_some_and(|q| crate::notify::same_notify_endpoint(q, url)) {
+        return Ok(false);
+    }
+    if crate::notify::is_qmsg_url(url) {
+        crate::notify::send_qmsg(http, url, text, None).await?;
+        return Ok(true);
+    }
+    let payload = serde_json::json!({"event": "pool_breaker", "ts": now_ms() / 1000});
+    crate::notify::send(http, url, text, payload).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -926,6 +1410,34 @@ mod tests {
         assert!(notify && doc.is_tripped(), "旧的 reset_at 早于新熔断,不能把新熔断当成已恢复");
     }
 
+    /// 审查 S7 回归:Kiro 熔断的 webhook / Qmsg 文案同 main(原样列账号 ID);只有 3P 熔断掩码。
+    #[test]
+    fn notify_text_lists_raw_kiro_ids_and_masks_only_google_plan() {
+        let kiro = Trip {
+            at: T0,
+            events: vec![
+                Event { account: "acc-alpha".into(), kind: EventKind::Suspended, at: T0 },
+                Event { account: "acc-beta".into(), kind: EventKind::Downgraded, at: T0 },
+            ],
+        };
+        assert_eq!(
+            notify_text(&kiro),
+            format!("caio 号池熔断,已暂停接单,请到后台查看并手动恢复。{}", describe(&kiro))
+        );
+        assert!(notify_text(&kiro).contains("acc-alpha") && notify_text(&kiro).contains("acc-beta"));
+        let gp = Trip {
+            at: T0,
+            events: vec![Event {
+                account: "alice.smith@gmail.com".into(),
+                kind: EventKind::GooglePlanClientDisabled,
+                at: T0,
+            }],
+        };
+        let text = notify_text(&gp);
+        assert!(text.contains("Google Ultra 3P"), "{text}");
+        assert!(!text.contains("alice.smith"), "3P 邮箱必须掩码: {text}");
+    }
+
     #[test]
     fn store_roundtrip_trip_reset_and_restart() {
         let store = gw_store::SqliteStore::open_in_memory().unwrap();
@@ -1031,5 +1543,118 @@ mod tests {
         let msg = reject_message(&trip, &cfg(PoolBreakerMode::Enforce));
         assert!(msg.contains("10:00") && msg.contains("30 分钟") && msg.contains("1 个号"), "{msg}");
         assert!(describe(&trip).contains("a(掉 FREE)"));
+    }
+    #[test]
+    fn pool_breaker_late_worker_cannot_overwrite_new_trip_after_reset() {
+        let store = gw_store::SqliteStore::open_in_memory().unwrap();
+        let old = StoredState { tripped_at: Some(100), events: vec![], reset_at: None };
+        let new = StoredState { tripped_at: Some(300), events: vec![], reset_at: None };
+        assert!(store.persist_pool_breaker_state(Scope::Default, &serde_json::to_string(&old).unwrap()).unwrap());
+        write_reset(&store, 200).unwrap();
+        assert!(store.persist_pool_breaker_state(Scope::Default, &serde_json::to_string(&new).unwrap()).unwrap());
+        assert!(!store.persist_pool_breaker_state(Scope::Default, &serde_json::to_string(&old).unwrap()).unwrap());
+        let mut worker = Breaker::default();
+        worker.reconcile(&old);
+        let db = load_stored(&store).unwrap();
+        assert!(matches!(worker.reconcile(&db), Reconcile::Adopted(_)));
+        assert_eq!(worker.blocking(&PoolBreakerConfig::default()).unwrap().at, 300);
+        assert!(db.is_tripped());
+    }
+
+    #[test]
+    fn google_plan_is_always_enforced_at_one_regardless_of_kiro_mode() {
+        for mode in [PoolBreakerMode::Off, PoolBreakerMode::Observe, PoolBreakerMode::Enforce] {
+            let mut breaker = Breaker::default();
+            let config = PoolBreakerConfig { mode, threshold: 3, ..Default::default() };
+            assert!(matches!(
+                breaker.note(&config, "gp-a", EventKind::GooglePlanClientDisabled, T0),
+                Noted::Tripped(_)
+            ));
+            assert!(breaker.blocking(&config).is_some());
+        }
+    }
+
+    #[test]
+    fn google_plan_note_issue_is_fail_closed_on_generation_read_error() {
+        let store = std::sync::Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        let live = Runtime::new_scoped(store.clone(), Default::default(), Scope::GooglePlan).unwrap();
+
+        // 1) 管理员恢复后的旧世代上报应被忽略。
+        store.reset_pool_breaker(Scope::GooglePlan, 100).unwrap();
+        let cur_gen = live.refusal_generation().unwrap();
+        assert_eq!(cur_gen, Some(100));
+        live.note_issue("gp-stale", gw_core::error::AccountIssue::Suspended, None);
+        assert!(live.blocking_message().is_none(), "旧世代异常不应误触发熔断");
+
+        // 2) SQLite 读恢复世代失败时必须 fail-closed：内存中立即熔断，库恢复后 sync 补落库。
+        let saved_reset = store.get_kv(Scope::GooglePlan.reset_key()).unwrap().unwrap();
+        store.upsert_kv(Scope::GooglePlan.reset_key(), "{broken").unwrap();
+        store.upsert_kv(Scope::GooglePlan.state_key(), "{broken").unwrap();
+        live.note_issue("gp-fail-closed", gw_core::error::AccountIssue::Suspended, cur_gen);
+        assert!(live.blocking_message().is_some(), "读世代失败时必须 fail-closed 暂停转发");
+
+        // 修复库但不人工恢复：sync 应将内存熔断持久化到库中。
+        store.upsert_kv(Scope::GooglePlan.reset_key(), &saved_reset).unwrap();
+        store.delete_kv(Scope::GooglePlan.state_key()).unwrap();
+        live.sync();
+        let saved = load_stored_for(&store, Scope::GooglePlan).unwrap();
+        assert!(saved.is_tripped(), "库恢复后应持久化 GooglePlan 熔断");
+        assert_eq!(saved.events[0].account, "gp-fail-closed");
+        assert_eq!(saved.events[0].kind, EventKind::GooglePlanClientDisabled);
+        assert!(live.blocking_message().is_some());
+
+        // 仅管理员显式恢复后才解除。
+        store.reset_pool_breaker(Scope::GooglePlan, saved.tripped_at.unwrap()).unwrap();
+        assert!(live.blocking_message().is_none());
+    }
+
+    #[test]
+    fn google_plan_note_issue_discards_stale_pending_fault_after_admin_reset() {
+        let store = std::sync::Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        let live = Runtime::new_scoped(store.clone(), Default::default(), Scope::GooglePlan).unwrap();
+        store.reset_pool_breaker(Scope::GooglePlan, 100).unwrap();
+        let gen1 = live.refusal_generation().unwrap();
+        assert_eq!(gen1, Some(100));
+
+        // Corrupt storage while noting generation 100 issue -> enters fail-closed pending_fault
+        store.upsert_kv(Scope::GooglePlan.reset_key(), "{broken").unwrap();
+        live.note_issue("gp-old", gw_core::error::AccountIssue::Suspended, gen1);
+        assert!(live.is_blocking());
+        assert_eq!(live.snapshot()["blocked_total"], 0, "is_blocking 不应递增 blocked_total");
+
+        // Admin resets to generation 200 after storage recovers
+        store.delete_kv(Scope::GooglePlan.reset_key()).unwrap();
+        store.reset_pool_breaker(Scope::GooglePlan, 200).unwrap();
+        live.sync();
+
+        assert!(
+            !live.is_blocking(),
+            "管理员推进世代后，旧世代补交失败记录必须被原子丢弃，不能重新熔断"
+        );
+        assert!(!load_stored_for(&store, Scope::GooglePlan).unwrap().is_tripped());
+    }
+
+    #[tokio::test]
+    async fn run_peek_does_not_increment_blocked_total_while_run_keeps_single_lane_counting() {
+        let store = std::sync::Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        let live = Runtime::new_scoped(store, Default::default(), Scope::GooglePlan).unwrap();
+        live.note_issue("gp-1", gw_core::error::AccountIssue::Suspended, None);
+        assert_eq!(live.snapshot()["blocked_total"], 0);
+
+        let err = live.run_peek(async { 1u32 }).await.unwrap_err();
+        assert_eq!(err.status_code, Some(503));
+        assert_eq!(
+            live.snapshot()["blocked_total"],
+            0,
+            "run_peek 入口阻断不得递增 blocked_total"
+        );
+
+        let err2 = live.run(async { 1u32 }).await.unwrap_err();
+        assert_eq!(err2.status_code, Some(503));
+        assert_eq!(
+            live.snapshot()["blocked_total"],
+            1,
+            "单通道 run 入口阻断仍保持原计数语义"
+        );
     }
 }

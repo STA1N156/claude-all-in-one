@@ -95,8 +95,8 @@ impl TurnTracker {
                 status: TurnStatus::Completed,
                 started_at_ms: facts
                     .meta_u64("turn_started_at_unix_ms")
-                    .filter(|at| *at <= observation.started_at_ms)
-                    .unwrap_or(observation.started_at_ms),
+                    .filter(|at| *at < observation.started_at_ms)
+                    .unwrap_or(0),
                 samplings: Vec::new(),
                 is_first_turn: seen == 0 && facts.no_prior_model_output,
             },
@@ -232,6 +232,17 @@ mod tests {
         let done = tracker.record("a", &facts("t2", false), sampling(later, later + 10, false, SamplingEnd::Completed));
         assert_eq!(done.len(), 1, "过期的 t1 不补发");
         assert_eq!(done[0].turn_id, "t2");
+    }
+
+    #[test]
+    fn client_clock_ahead_leaves_started_at_zero_for_fallback_estimate() {
+        let mut tracker = TurnTracker::default();
+        let mut ahead = facts("t-ahead", true);
+        ahead
+            .turn_metadata
+            .insert("turn_started_at_unix_ms".to_owned(), json!(5_000u64));
+        let done = tracker.record("a", &ahead, sampling(4_900, 5_100, false, SamplingEnd::Completed));
+        assert_eq!(done[0].started_at_ms, 0, "时钟超前时置 0，交由 build::turn_timing 使用非零估计值");
     }
 
     #[test]

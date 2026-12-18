@@ -909,6 +909,14 @@ extension_struct! {
         ExtensionType::ServerCertificateType =>
             pub(crate) server_certificate_types: Option<Vec<CertificateType>>,
 
+        /// Signed Certificate Timestamp (RFC6962)
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamp: Option<()>,
+
+        /// Encrypt-then-MAC (RFC7366)
+        ExtensionType::EncryptThenMac =>
+            pub(crate) encrypt_then_mac: Option<()>,
+
         /// Extended master secret is requested (RFC7627)
         ExtensionType::ExtendedMasterSecret =>
             pub(crate) extended_master_secret_request: Option<()>,
@@ -978,6 +986,9 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        /// Optional fixed wire order for extensions (overrides `order_seed` randomization).
+        pub(crate) fixed_order: Option<Vec<ExtensionType>>,
     }
 }
 
@@ -992,6 +1003,8 @@ impl ClientExtensions<'_> {
             protocols,
             client_certificate_types,
             server_certificate_types,
+            signed_certificate_timestamp,
+            encrypt_then_mac,
             extended_master_secret_request,
             certificate_compression_algorithms,
             session_ticket,
@@ -1010,6 +1023,7 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            fixed_order,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1020,6 +1034,8 @@ impl ClientExtensions<'_> {
             protocols,
             client_certificate_types,
             server_certificate_types,
+            signed_certificate_timestamp,
+            encrypt_then_mac,
             extended_master_secret_request,
             certificate_compression_algorithms,
             session_ticket,
@@ -1038,10 +1054,48 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            fixed_order,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
+        if let Some(fixed) = &self.fixed_order {
+            let used = self.collect_used();
+            let mut exts = Vec::with_capacity(used.len());
+            for ext in fixed {
+                if used.contains(ext) && !exts.contains(ext) {
+                    exts.push(*ext);
+                }
+            }
+            for ext in &used {
+                if !matches!(
+                    ext,
+                    ExtensionType::PreSharedKey
+                        | ExtensionType::EncryptedClientHello
+                        | ExtensionType::EncryptedClientHelloOuterExtensions
+                ) && !exts.contains(ext)
+                {
+                    exts.push(*ext);
+                }
+            }
+            if self.encrypted_client_hello_outer.is_some()
+                && !exts.contains(&ExtensionType::EncryptedClientHelloOuterExtensions)
+            {
+                exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
+            }
+            if self.encrypted_client_hello.is_some()
+                && !exts.contains(&ExtensionType::EncryptedClientHello)
+            {
+                exts.push(ExtensionType::EncryptedClientHello);
+            }
+            if self.preshared_key_offer.is_some()
+                && !exts.contains(&ExtensionType::PreSharedKey)
+            {
+                exts.push(ExtensionType::PreSharedKey);
+            }
+            return exts;
+        }
+
         let mut exts = self.order_insensitive_extensions_in_random_order();
         exts.extend(&self.contiguous_extensions);
 

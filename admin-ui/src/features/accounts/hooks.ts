@@ -17,7 +17,9 @@ import {
   oauthComplete,
   oauthStart,
   refreshAccount,
+  redeemAccountResetCard,
   resetAccount,
+  resetAccountGooglePlan,
   setAccountOnDemand,
   updateAccount,
 } from './api'
@@ -33,6 +35,16 @@ export function useAccounts() {
   return useQuery({
     queryKey: queryKeys.accounts.list(),
     queryFn: fetchAccounts,
+  })
+}
+
+export function useRedeemResetCard() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, grant_id, request_id }: { id: string; grant_id: string; request_id: string }) =>
+      redeemAccountResetCard(id, { grant_id, request_id }),
+    retry: false,
+    onSuccess: () => invalidateAccountDomains(queryClient),
   })
 }
 
@@ -63,10 +75,11 @@ export function useAccountModelsLocal(id: string | null) {
   })
 }
 
-/** 账号增删改后：刷新账号域（含 runtime）+ 分组域（account_count 计数）。 */
+/** 账号增删改后：刷新账号域（含 runtime）+ 分组域（account_count 计数）+ 代理池占用状态。 */
 function invalidateAccountDomains(queryClient: QueryClient) {
   void queryClient.invalidateQueries({ queryKey: queryKeys.accounts.root })
   void queryClient.invalidateQueries({ queryKey: queryKeys.groups.root })
+  void queryClient.invalidateQueries({ queryKey: queryKeys.egressPool.root })
 }
 
 export function useCreateAccount() {
@@ -115,6 +128,15 @@ export function useResetAccount() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (id: string) => resetAccount(id),
+    onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** 仅重置 AGY 账号内嵌 3P 通道运行态；成功后立刻刷新账号域。 */
+export function useResetAccountGooglePlan() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => resetAccountGooglePlan(id),
     onSuccess: () => invalidateAccountDomains(queryClient),
   })
 }

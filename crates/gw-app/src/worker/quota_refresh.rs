@@ -66,12 +66,26 @@ pub(super) fn next_wake(due: &HashMap<String, Instant>, now: Instant) -> Instant
 }
 
 impl WorkerState {
+    /// 判断单个账号在 AGY 场景下是否允许进入后台定时刷新（避开 AGY 通道禁用与 3P 懒探测休眠号）。
+    fn scheduled_refresh_allowed_for(&self, account_id: &str) -> bool {
+        if self.provider.family() != "agy" {
+            return true;
+        }
+        let Some(acc) = self.scheduler.account(account_id) else {
+            return false;
+        };
+        !self.should_skip_agy_background_quota(&acc, super::now_unix())
+    }
+
     /// 该排期的号:在役,或只是额度冷却中(刷新到晚于冷却开始的余量就能提前解除冷却)。
     pub(super) fn quota_refresh_eligible(&self) -> Vec<String> {
         self.scheduler
             .status_snapshot()
             .into_iter()
-            .filter(|s| !s.disabled || s.reason == "quota_window")
+            .filter(|s| {
+                (!s.disabled || s.reason == "quota_window")
+                    && self.scheduled_refresh_allowed_for(&s.account_id)
+            })
             .map(|s| s.account_id)
             .collect()
     }
@@ -79,6 +93,7 @@ impl WorkerState {
     /// 真正动手前再确认一次:排队期间面板可能关了轮询、号可能被停用(审查 M1)。
     fn quota_refresh_still_wanted(&self, account_id: &str) -> bool {
         self.scheduler.quota_poll_enabled()
+            && self.scheduled_refresh_allowed_for(account_id)
             && self
                 .scheduler
                 .status_snapshot()

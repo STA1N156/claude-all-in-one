@@ -62,6 +62,11 @@ pub struct KeyringStoredToken {
     pub id_token_email: String,
     #[serde(default = "default_writer_id")]
     pub writer_id: String,
+    /// 1.5.30+ 个人登录(新客户端)令牌的标记。agy-wire 据此给带 antigravity UA 的请求加
+    /// `X-Aicode-Account-Track: <auth_method>`(官方 1.5.30 对 unified 令牌就这么发;不带则谷歌按旧
+    /// consumer 号处理:档位读成 FREE、发对话 403)。旧登录令牌为 false,序列化时省略,文件与以前逐字节相同。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unified: bool,
 }
 
 fn default_auth_method() -> String {
@@ -99,6 +104,10 @@ pub struct TokenWriteback {
     /// 归一为 RFC3339 或 Unix 秒字符串(与 caio `expires_at` 口径对齐)。
     pub expires_at: Option<String>,
     pub email: Option<String>,
+    /// RT 归属客户端提示(`extra.agy_oauth_client`,见 `acp::cli_hint_value`);只有网关刷新出新令牌时才带。
+    pub oauth_client_hint: Option<String>,
+    /// 官方刷新器刷出的 access_token 指纹(`extra.agy_cli_at_fp`):新客户端号只信网关自己刷出的令牌。
+    pub cli_at_fp: Option<String>,
 }
 
 impl TokenWriteback {
@@ -122,6 +131,12 @@ impl TokenWriteback {
         }
         if let Some(email) = self.email.filter(|s| !s.is_empty()) {
             m.insert("email".to_string(), serde_json::Value::String(email));
+        }
+        if let Some(hint) = self.oauth_client_hint.filter(|s| !s.is_empty()) {
+            m.insert("agy_oauth_client".to_string(), serde_json::Value::String(hint));
+        }
+        if let Some(fp) = self.cli_at_fp.filter(|s| !s.is_empty()) {
+            m.insert("agy_cli_at_fp".to_string(), serde_json::Value::String(fp));
         }
         m
     }
@@ -241,6 +256,8 @@ impl AccountKeyringStub {
                                                 refresh_token: parsed.token.refresh_token,
                                                 expires_at: (!parsed.token.expiry.is_empty()).then_some(parsed.token.expiry),
                                                 email: (!parsed.id_token_email.is_empty()).then_some(parsed.id_token_email),
+                                                oauth_client_hint: None,
+                                                cli_at_fp: None,
                                             });
                                         }
                                     }
@@ -927,6 +944,8 @@ fn dispatch_method(
                         expires_at: (!parsed.token.expiry.is_empty())
                             .then_some(parsed.token.expiry),
                         email: (!parsed.id_token_email.is_empty()).then_some(parsed.id_token_email),
+                        oauth_client_hint: None,
+                        cli_at_fp: None,
                     });
                 }
             }
@@ -1017,6 +1036,7 @@ mod tests {
             auth_method: "consumer".into(),
             id_token_email: "test@example.com".into(),
             writer_id: "caio".into(),
+            unified: false,
         };
 
         let standalone_file = dir.join(".gemini").join("jetski-standalone-oauth-token");
@@ -1122,6 +1142,7 @@ mod tests {
             auth_method: "consumer".into(),
             id_token_email: "fresh@example.com".into(),
             writer_id: "agy".into(),
+            unified: false,
         };
         let refreshed_bytes = serde_json::to_vec(&refreshed).unwrap();
         let mut cbody = Vec::new();
@@ -1178,6 +1199,7 @@ mod tests {
             auth_method: "consumer".into(),
             id_token_email: String::new(),
             writer_id: "acp".into(),
+            unified: false,
         };
         let start = || {
             AccountKeyringStub::start(

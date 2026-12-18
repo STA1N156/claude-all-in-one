@@ -1,0 +1,23 @@
+# Codex(ChatGPT)单 worker 拓扑。router 会聚合同目录的 instances-*.yaml。
+router:
+  listen: "0.0.0.0:8990"
+
+workers:
+  - instance: 6
+    listen: "127.0.0.1:9006"
+    egress:
+      mode: direct
+    account_group: "CODEX"
+
+# 在 accounts.yaml 中显式声明 provider，避免空库时回落成 kiro：
+# groups:
+#   CODEX:
+#     provider: codex
+#     accounts:
+#       - account_id: codex-example
+#         provider: codex
+#         access_token: "REPLACE_ME"
+#         refresh_token: "REPLACE_ME"
+#         id_token: "REPLACE_ME"
+#         chatgpt_account_id: "REPLACE_ME"
+#         proxy: "http://user:pass@proxy-host:port"

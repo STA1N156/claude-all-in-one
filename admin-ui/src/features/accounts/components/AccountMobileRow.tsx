@@ -7,8 +7,9 @@ import {
   type ResponsiveAction,
 } from '@/components/ui/responsive-table'
 import { GroupChip } from '@/features/groups/components/GroupChip'
+import type { WindowCost } from '@/features/usage/types'
 import { useI18n } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
+import { cn, formatCompact, formatUsd as formatUsdCents } from '@/lib/utils'
 
 import {
   deriveAccountStatus,
@@ -16,6 +17,7 @@ import {
   deriveConcurrency,
   formatCredits,
   formatMarkTtl,
+  isAgyLaneInactive,
   priorityToTier,
   providerTabLabel,
   type AccountRuntimeState,
@@ -23,11 +25,21 @@ import {
 import {
   formatMobileQuotaPercent,
   groupMobileQuotaPools,
+  isAuthLifetimeWindow,
   mobileCreditDisplay,
   mobilePoolGridStyle,
   normalizeMobileQuotaPercent,
 } from '../mobile-quota'
-import type { AccountDisplayStatus, AccountRow, AccountRuntimeEntry, QuotaWindow } from '../types'
+import { formatQuotaTime } from '../quota'
+import type { AccountDisplayStatus, AccountRow, AccountRuntimeEntry, QuotaWindow, UpdateAccountPayload } from '../types'
+import { googlePlanMonthlyCostKey } from '../window-cost'
+import {
+  deriveGooglePlanLaneView,
+  formatGooglePlanMonthlyCostTitle,
+  formatGooglePlanMonthlySplit,
+  GooglePlanSubPanel,
+  GooglePlanTogglePill,
+} from './GooglePlanSubPanel'
 
 interface AccountMobileRowProps {
   row: AccountRow
@@ -37,13 +49,18 @@ interface AccountMobileRowProps {
   providerFilter: string
   actions: ResponsiveAction[]
   poolNames?: string[]
+  windowCosts?: Map<string, WindowCost>
+  busy?: boolean
+  onUpdateGooglePlan?: (id: string, patch: UpdateAccountPayload) => unknown | Promise<unknown>
+  onResetGooglePlan?: (id: string) => void
+  onBindGooglePlan?: (row: AccountRow) => void
 }
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'destructive' | 'muted'
 
 function tierVariant(tier: string): BadgeVariant {
   if (tier === 'FREE') return 'destructive'
-  if (tier === 'ULTRA') return 'default'
+  if (tier === 'ULTRA' || tier.startsWith('ULTRA ')) return 'default'
   if (['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT'].includes(tier)) return 'success'
   return 'muted'
 }
@@ -79,6 +96,14 @@ function AccountMobileStatus({ status }: { status: AccountDisplayStatus | null }
       case 'quota_window':
       case 'probation':
         return { label: t('accounts.health.cooling'), variant: 'warning' }
+      case 'lane_blocked':
+        if (status.reason === 'pool_breaker') {
+          return { label: t('accounts.gp.pillPoolBreaker'), variant: 'destructive' }
+        }
+        if (status.reason === 'protocol_guard') {
+          return { label: t('accounts.gp.pillProtocolGuard'), variant: 'warning' }
+        }
+        return { label: t('accounts.gp.pillBlocked'), variant: 'warning' }
     }
   })()
   return <Badge variant={content.variant}>{content.label}</Badge>
@@ -99,31 +124,59 @@ function WindowSlot({ label, poolName, window }: { label: string; poolName: stri
   )
 }
 
-export function AccountMobileRow({ row, runtime, runtimeState = 'ready', groupColors, providerFilter, actions, poolNames }: AccountMobileRowProps) {
-  const { t } = useI18n()
+export function AccountMobileRow({
+  row,
+  runtime,
+  runtimeState = 'ready',
+  groupColors,
+  providerFilter,
+  actions,
+  poolNames,
+  windowCosts,
+  busy = false,
+  onUpdateGooglePlan,
+  onResetGooglePlan,
+  onBindGooglePlan,
+}: AccountMobileRowProps) {
+  const { t, lang } = useI18n()
   const [expanded, setExpanded] = useState(false)
+  const [gpExpanded, setGpExpanded] = useState(false)
+  const gpView = row.provider === 'agy' ? deriveGooglePlanLaneView(row, runtime) : null
+  const gpMonthlyCost =
+    row.provider === 'google-plan' || gpView?.bound
+      ? windowCosts?.get(googlePlanMonthlyCostKey(row.account_id))
+      : undefined
   const known = runtimeState === 'ready'
   const status = known ? deriveAccountStatus(row, runtime) : null
   const concurrency = deriveConcurrency(row, runtime, runtimeState, status ?? undefined)
   const tier = known ? deriveAccountTier(row, runtime) : null
   const liveQuota = known && runtime?.online ? runtime.status.quota : undefined
+  const quotaShare = known && runtime?.online
+    ? (liveQuota?.quota_share ?? runtime.status.quota_share ?? null)
+    : null
+  const shareHint = quotaShare != null ? t('table.quotaShare', { share: quotaShare }) : null
   const windows = liveQuota?.windows ?? []
   const creditProvider = row.provider === 'kiro' || row.provider === 'cursor'
   const accountPools = groupMobileQuotaPools(windows, providerTabLabel(row.provider))
   const visiblePoolNames = poolNames ?? accountPools.map((pool) => pool.name)
   const statusReason = (() => {
     if (status === null || ['ok', 'disabled', 'retired'].includes(status.kind)) return ''
+    const lanePrefix = isAgyLaneInactive(row, runtime) ? '3P ' : ''
     const seconds = 'secs' in status && status.secs > 0 ? ` · ${formatMarkTtl(status.secs)}${t('accounts.compact.recoverAfter')}` : ''
     switch (status.kind) {
-      case 'rate_limited': return `${t('accounts.compact.rateLimited')}${seconds}`
-      case 'empty_response': return `${t('accounts.compact.emptyResponse')}${seconds}`
-      case 'suspended': return `${t('accounts.compact.suspended')}${seconds}`
-      case 'quota_window': return `${t('accounts.compact.windowExhausted')}${seconds}`
-      case 'quota_exhausted': return t('accounts.compact.quotaExhausted')
-      case 'invalid_refresh_token': return t('accounts.compact.invalidToken')
-      case 'too_many_failures': return t('accounts.compact.tooManyFailures')
+      case 'rate_limited': return `${lanePrefix}${t('accounts.compact.rateLimited')}${seconds}`
+      case 'empty_response': return `${lanePrefix}${t('accounts.compact.emptyResponse')}${seconds}`
+      case 'suspended': return `${lanePrefix}${t('accounts.compact.suspended')}${seconds}`
+      case 'quota_window': return `${lanePrefix}${t('accounts.compact.windowExhausted')}${seconds}`
+      case 'quota_exhausted': return `${lanePrefix}${t('accounts.compact.quotaExhausted')}`
+      case 'invalid_refresh_token': return `${lanePrefix}${t('accounts.compact.invalidToken')}`
+      case 'too_many_failures': return `${lanePrefix}${t('accounts.compact.tooManyFailures')}`
       case 'offline': return t('accounts.status.offline')
       case 'probation': return t('accounts.status.probation')
+      case 'lane_blocked':
+        if (status.reason === 'pool_breaker') return t('accounts.gp.blockedNotice.pool_breaker')
+        if (status.reason === 'protocol_guard') return t('accounts.gp.blockedNotice.protocol_guard')
+        return t('accounts.gp.blockedNotice.not_routable')
       default: return ''
     }
   })()
@@ -134,9 +187,32 @@ export function AccountMobileRow({ row, runtime, runtimeState = 'ready', groupCo
     statusReason,
     (statusReason || concurrencyReasons.length > 0) && failureCount > 0 ? t('accounts.compact.failure', { n: failureCount }) : '',
   ].filter(Boolean).join(' · ')
-  const reasonIsWarning = status !== null && ['rate_limited', 'empty_response', 'suspended', 'quota_window', 'probation'].includes(status.kind)
+  const reasonIsWarning =
+    status !== null &&
+    (['rate_limited', 'empty_response', 'suspended', 'quota_window', 'probation'].includes(status.kind) ||
+      (status.kind === 'lane_blocked' && status.reason !== 'pool_breaker'))
   const accountId = providerFilter !== 'all' && accountPrefix(row) ? row.account_id.slice(row.provider.length + 1) : row.account_id
-  const concurrencyTitle = [t('table.concurrencyHint'), ...concurrencyReasons].join('\n')
+  const activeThreads = known && runtime?.online && typeof runtime.status.active_threads === 'number'
+    ? runtime.status.active_threads
+    : null
+  const threadCap = known && runtime?.online && typeof runtime.status.thread_cap === 'number'
+    ? runtime.status.thread_cap
+    : null
+  const threadCapActive = threadCap !== null && threadCap > 0
+  const threadCapFull = threadCapActive && activeThreads !== null && activeThreads >= threadCap
+  const threadCapHint = threadCapActive
+    ? t(threadCapFull ? 'table.activeThreadsFullHint' : 'table.activeThreadsCapHint', {
+      active: activeThreads ?? 0,
+      cap: threadCap,
+    })
+    : activeThreads !== null && activeThreads > 0
+      ? t('table.activeThreadsUnlimitedHint', { active: activeThreads })
+      : null
+  const concurrencyTitle = [
+    t('table.concurrencyHint'),
+    ...(threadCapHint ? [threadCapHint] : []),
+    ...concurrencyReasons,
+  ].join('\n')
   const credit = liveQuota && creditProvider ? mobileCreditDisplay(row.provider, liveQuota) : null
   const concurrencyVariant: BadgeVariant = concurrency.level === 'anomaly' || concurrency.level === 'full'
     ? 'destructive'
@@ -166,11 +242,15 @@ export function AccountMobileRow({ row, runtime, runtimeState = 'ready', groupCo
             <AccountMobileStatus status={status} />
           </span>
           <span className="min-w-0 flex-1 truncate text-sm font-semibold">{accountId}</span>
-          {tier && (
-            <Badge variant={tierVariant(tier)} className="max-w-24 shrink-0 truncate" title={tier}>
+          {tier ? (
+            <Badge variant={tierVariant(tier)} className="max-w-24 shrink-0 truncate" title={shareHint ?? tier}>
               {tier}
             </Badge>
-          )}
+          ) : quotaShare != null ? (
+            <Badge variant="muted" className="max-w-24 shrink-0 truncate" title={shareHint ?? undefined}>
+              {quotaShare}× Pro
+            </Badge>
+          ) : null}
           <Badge
             variant={concurrencyVariant}
             data-account-concurrency={concurrency.level}
@@ -203,10 +283,23 @@ export function AccountMobileRow({ row, runtime, runtimeState = 'ready', groupCo
           >
             {visiblePoolNames.map((name) => {
               const pool = accountPools.find((candidate) => candidate.name === name)
+              const authLifetime = Boolean(pool && !pool.fiveHour && pool.weekly && isAuthLifetimeWindow(row.provider, pool.weekly))
+              const expiryText = authLifetime && pool?.weekly
+                ? (pool.weekly.reset_at != null
+                  ? t('quota.expiresAt', { time: formatQuotaTime(pool.weekly.reset_at, lang) ?? t('quota.unknown') })
+                  : t('accounts.compact.expireUnknown'))
+                : null
               return (
                 <span key={name} className="min-w-0" data-mobile-pool={name}>
                   {providerFilter === 'all' && <span className="block truncate text-xs leading-4 text-muted-foreground">{name}</span>}
-                  {pool ? (
+                  {pool ? authLifetime ? (
+                    <>
+                      <WindowSlot label="7d" poolName={name} window={pool.weekly} />
+                      <span className="block h-5 truncate text-xs leading-5 text-muted-foreground" data-quota-expiry title={expiryText ?? undefined}>
+                        {expiryText}
+                      </span>
+                    </>
+                  ) : (
                     <>
                       <WindowSlot label="5h" poolName={name} window={pool.fiveHour} />
                       <WindowSlot label={t('accounts.compact.week')} poolName={name} window={pool.weekly} />
@@ -216,27 +309,126 @@ export function AccountMobileRow({ row, runtime, runtimeState = 'ready', groupCo
               )
             })}
           </span>
-        ) : (
+        ) : gpMonthlyCost !== undefined ? (() => {
+          const split = formatGooglePlanMonthlySplit(gpMonthlyCost, t)
+          return (
+            <span
+              className="mt-2 flex min-h-10 flex-col justify-center text-xs tabular-nums"
+              data-mobile-gp-monthly-cost={row.account_id}
+              title={formatGooglePlanMonthlyCostTitle(gpMonthlyCost, t)}
+            >
+              <span className="flex items-baseline justify-between gap-2">
+                <span className="text-muted-foreground">
+                  {t('table.gpMonthlyLabel')} {t('table.gpMonthlyTotal')}
+                </span>
+                <span className="truncate text-right">
+                  <span className="font-semibold text-foreground">
+                    {formatUsdCents(gpMonthlyCost.cost_real_usd)}
+                  </span>
+                  <span className="ml-1.5 text-muted-foreground">
+                    {t('table.gpMonthlySummary', { n: formatCompact(gpMonthlyCost.requests) })}
+                  </span>
+                </span>
+              </span>
+              {split !== null && (
+                <span className="truncate text-right text-muted-foreground" data-mobile-gp-monthly-split={row.account_id}>
+                  {split}
+                </span>
+              )}
+            </span>
+          )
+        })() : (
           <span className="mt-2 flex h-10 items-center text-sm text-muted-foreground" data-mobile-quota-unknown>—</span>
         )}
       </button>
       <div className="absolute right-0 top-0" data-account-actions>
         <ResponsiveActionMenu actions={actions} />
       </div>
+      {gpView !== null && (
+        <div data-gp-mobile-section={row.account_id} className="px-3 pb-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <GooglePlanTogglePill
+              row={row}
+              view={gpView}
+              expanded={gpExpanded}
+              onToggle={() => setGpExpanded((value) => !value)}
+            />
+            {gpView.agyDisabled && (
+              <Badge variant="muted" data-agy-channel-off>
+                {t('accounts.gp.laneAgyOffBadge')}
+              </Badge>
+            )}
+          </div>
+          {gpExpanded && (
+            <div className="mt-2">
+              <GooglePlanSubPanel
+                row={row}
+                view={gpView}
+                monthlyCost={gpMonthlyCost}
+                busy={busy}
+                layout="mobile"
+                onUpdateGooglePlan={onUpdateGooglePlan}
+                onResetGooglePlan={onResetGooglePlan}
+                onBindGooglePlan={onBindGooglePlan}
+              />
+            </div>
+          )}
+        </div>
+      )}
       {expanded && (
         <dl className="space-y-2 border-t border-border px-3 py-3 text-xs">
           <div className="flex gap-2"><dt className="w-16 shrink-0 text-muted-foreground">{t('table.quota')}</dt><dd className="min-w-0 flex-1 break-words">
-            {windows.length ? windows.map((window, index) => (
-              <div key={`${window.label}-${index}`} className={cn((normalizeMobileQuotaPercent(window.percent_used) ?? 0) >= 90 && 'text-destructive')}>
-                {window.label} {formatMobileQuotaPercent(window.percent_used)}
-                {` · ${window.reset_at != null ? `${formatMarkTtl(Math.max(0, window.reset_at - Date.now() / 1000))}${t('accounts.compact.resetAfter')}` : t('accounts.compact.resetUnknown')}`}
-              </div>
-            )) : credit ? `${t('accounts.compact.remaining')} ${credit.remaining} / ${credit.limit}` : liveQuota ? `${t('accounts.compact.remaining')} ${formatCredits(liveQuota.remaining)}/${formatCredits(liveQuota.limit)}` : '—'}
+            {windows.length ? windows.map((window, index) => {
+              const expiry = isAuthLifetimeWindow(row.provider, window)
+              const nowSec = Date.now() / 1000
+              const timing = window.reset_at == null
+                ? t(expiry ? 'accounts.compact.expireUnknown' : 'accounts.compact.resetUnknown')
+                : expiry && window.reset_at <= nowSec
+                  ? t('accounts.compact.expired')
+                  : `${formatMarkTtl(Math.max(0, window.reset_at - nowSec))}${t(expiry ? 'accounts.compact.expireAfter' : 'accounts.compact.resetAfter')}`
+              return (
+                <div key={`${window.label}-${index}`} className={cn((normalizeMobileQuotaPercent(window.percent_used) ?? 0) >= 90 && 'text-destructive')}>
+                  {window.label} {formatMobileQuotaPercent(window.percent_used)}
+                  {` · ${timing}`}
+                </div>
+              )
+            }) : credit ? `${t('accounts.compact.remaining')} ${credit.remaining} / ${credit.limit}` : liveQuota ? `${t('accounts.compact.remaining')} ${formatCredits(liveQuota.remaining)}/${formatCredits(liveQuota.limit)}` : gpMonthlyCost === undefined ? '—' : null}
+            {gpMonthlyCost !== undefined && (() => {
+              const split = formatGooglePlanMonthlySplit(gpMonthlyCost, t)
+              return (
+                <div
+                  data-mobile-expanded-gp-monthly-cost
+                  title={formatGooglePlanMonthlyCostTitle(gpMonthlyCost, t)}
+                  className="tabular-nums text-muted-foreground"
+                >
+                  <div>
+                    {t('table.gpMonthlyLabel')} {t('table.gpMonthlyTotal')}{' '}
+                    <span className="font-medium text-foreground">
+                      {formatUsdCents(gpMonthlyCost.cost_real_usd)}
+                    </span>
+                    {` · ${t('table.gpMonthlySummary', { n: formatCompact(gpMonthlyCost.requests) })}`}
+                  </div>
+                  {split !== null && <div>{split}</div>}
+                </div>
+              )
+            })()}
           </dd></div>
           <div className="flex gap-2"><dt className="w-16 shrink-0 text-muted-foreground">{t('table.group')}</dt><dd className="flex min-w-0 flex-1 flex-wrap gap-1">
             {row.groups?.length ? row.groups.map((member) => <GroupChip key={member.name} name={member.name} color={groupColors.get(member.name)} />) : '—'}
           </dd></div>
           <div className="flex gap-2"><dt className="w-16 shrink-0 text-muted-foreground">{t('table.rpm')}</dt><dd>{runtime?.status.rpm_used ?? 0}{typeof runtime?.status.rpm_limit === 'number' ? `/${runtime.status.rpm_limit}` : ''}</dd></div>
+          {(threadCapActive || (activeThreads !== null && activeThreads > 0)) && (
+            <div className="flex gap-2">
+              <dt className="w-16 shrink-0 text-muted-foreground">{t('table.activeThreads')}</dt>
+              <dd
+                data-account-thread-cap={threadCapActive ? (threadCapFull ? 'full' : 'active') : 'unlimited'}
+                title={threadCapHint ?? undefined}
+                className={cn('tabular-nums', threadCapFull && 'font-semibold text-destructive')}
+              >
+                {threadCapActive ? `${activeThreads ?? 0}/${threadCap}` : `${activeThreads ?? 0}`}
+              </dd>
+            </div>
+          )}
           <div className="flex gap-2"><dt className="w-16 shrink-0 text-muted-foreground">{t('table.priority')}</dt><dd className="min-w-0 flex-1">
             {row.groups?.length ? row.groups.map((member) => `${member.name}: ${t(`accounts.priorityTier.${priorityToTier(member.priority)}`)}`).join(' · ') : '—'}
           </dd></div>

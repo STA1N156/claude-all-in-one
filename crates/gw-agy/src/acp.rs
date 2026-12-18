@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::builtin_xlate::{scrub_sandbox_in_json, scrub_sandbox_in_text, BuiltinXlate};
+use crate::cli_refresh::{CliRefreshOutcome, CliRefresher};
 use crate::context::{
     AcpPromptBlock, PendingBuiltinResult, PreparedPrompt, SessionCloseGuard, SessionRegistry, ThinkingEchoRing,
     WarmSessionRecord,
@@ -109,12 +110,13 @@ const PRIMING_PART_GAP: Duration = Duration::from_millis(1500);
 const PRIMING_PART_TIMEOUT: Duration = Duration::from_secs(180);
 
 
-/// Antigravity IDE / CLIProxyAPI 签发链(`1//0e...` 等)的官方 Google OAuth2 令牌刷新端点。
+/// Antigravity「IDE 客户端」的 Google OAuth2 令牌刷新端点与客户端凭据。
 ///
-/// 背景:`agy` CLI 二进制内部绑定的是 CLI 专属 OAuth Client(`1//06...`),当遇到 IDE 授权导出的
-/// `1//0e...` 刷新令牌且 `access_token` 进入 5 分钟过期窗口时,`agy` 自行刷新会报 `Authentication required`。
-/// 因此网关经账号专属出口代理预先用 IDE OAuth Client 换取最新 60 分钟 `access_token` 注入无头钥匙串;
-/// 若遇 `unauthorized_client` 则自动识别为 CLI 原生令牌并平滑交由 `agy` 内联刷新。
+/// 2026-12-13 实测更正:这个客户端就是 agy 1.5.28 及以前命令行登录用的客户端(`auth_method=consumer`),
+/// RT 前缀(`1//06` / `1//0e` ...)与签发客户端无关,不能拿来判断。网关经账号专属出口代理预先换取
+/// 60 分钟 `access_token` 注入令牌存储。
+/// 1.5.30 起个人登录换了新客户端(scope 只有 `flexible-api`),这类 RT 用本客户端刷新会回 `unauthorized_client`,
+/// 改由官方刷新器处理(见 [`refresh_rt`] 与 `crate::cli_refresh`)。
 const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const OAUTH_REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 空闲态主动换票窗口(距 `access_token` 过期 ≤ 20 分钟时在轮次间隙无感续期)。
@@ -250,6 +252,9 @@ fn build_session_setup_params(
     };
     let mut agy_meta = serde_json::Map::new();
     agy_meta.insert("disableSkills".into(), Value::Bool(true));
+    if mcp_url.is_some() {
+        agy_meta.insert("eagerMcpServers".into(), json!(["c"]));
+    }
     if let Some(sys) = system_append.filter(|s| !s.trim().is_empty()) {
         // 实测 6 万字节可完整传入;更大的没测过,封顶保留开头(系统提示要紧的内容在前面)
         let sys = if sys.len() > SYSTEM_APPEND_MAX_BYTES {
@@ -277,31 +282,6 @@ fn build_session_setup_params(
 /// 进程实例序号发生器(见 [`AgyAccountDaemon::instance_id`])。
 static DAEMON_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// `_wire/quota` 的回包:loadCodeAssist 原文、额度汇总原文、额度汇总的上游查询时刻。
-#[derive(Debug, Clone)]
-pub(crate) struct WireQuota {
-    pub lca: Value,
-    pub summary: Value,
-    /// agy-wire 查额度汇总的时刻;旧版 agy-wire(没有这个字段)回 `None`,当作「刚查的」不安全,
-    /// 调用方按未知处理。
-    pub fetched_at: Option<SystemTime>,
-}
-
-impl WireQuota {
-    fn from_rpc(v: &Value) -> Self {
-        let fetched_at = v
-            .get("fetchedAtUnixMs")
-            .and_then(Value::as_i64)
-            .filter(|ms| *ms > 0)
-            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms as u64)));
-        Self {
-            lca: v.get("loadCodeAssist").cloned().unwrap_or(Value::Null),
-            summary: v.get("summary").cloned().unwrap_or(Value::Null),
-            fetched_at,
-        }
-    }
-}
-
 pub struct AgyAccountDaemon {
     /// 本进程实例的唯一序号。同一账号每次重新拉起 agy 都是新序号;温热会话记录记着自己加载在
     /// 哪个实例里,对不上就说明要先 `session/resume`。
@@ -317,11 +297,29 @@ pub struct AgyAccountDaemon {
     active_sessions: Arc<Mutex<HashMap<String, ActiveSessionRouting>>>,
     _keyring: AccountKeyringStub,
     _kill_tx: oneshot::Sender<()>,
+    /// 最近一次真实业务活动(真实对话 / 显式建会话 / 手动验活)的 unix 秒;后台静默配额巡检不刷新它。
+    last_activity_at: AtomicI64,
     /// 账号目录与 agy 的 HOME(附件目录、会话记录清理用)。
     acct_dir: PathBuf,
     home_dir: PathBuf,
     /// 同一个号同一时间只让一个对话铺历史(见 [`prime_history_with_fallback`])。
     priming_gate: tokio::sync::Semaphore,
+    /// 空闲退出用的状态(最近一次在用的时刻 + 这一次抽到的退出时长),一把锁一起读写。
+    idle: Mutex<IdleState>,
+}
+
+/// 空闲退出状态。
+#[derive(Debug, Clone, Copy)]
+struct IdleState {
+    /// 最近一次「在用」的时刻:被 `get_or_spawn` 取用时,以及回收器看到它还有进行中的对话 /
+    /// 在途 RPC / 打开的会话时都会刷新 —— 空闲从最后一次还在用算起,而不是从取用那一刻算
+    /// (否则一场 2 小时的对话一结束就会被当成空闲 2 小时、立刻回收)。
+    /// 额度被动读取不算使用,否则面板轮询会让进程永远不退。
+    last_used: Instant,
+    /// 这一次空闲多久退出:每次被取用时重新抽(两层对数正态,见 [`crate::pace`])。
+    /// 固定 30 分钟时,谷歌那边看到的是「每个号最后一次对话后正好再轮询 30 次 fetchConfig 就消失」。
+    /// `None` = 关闭空闲退出。
+    threshold: Option<Duration>,
 }
 
 impl AgyAccountDaemon {
@@ -334,6 +332,7 @@ impl AgyAccountDaemon {
         cred_fp: u64,
         token_updates: Arc<Mutex<Vec<TokenWriteback>>>,
         non_ide_rt_hashes: &Mutex<HashSet<u64>>,
+        cli: Option<&CliRefresher>,
         pre_refreshed: Option<IdeRefreshedToken>,
     ) -> Result<Arc<Self>, UpstreamError> {
         let mut refresh_token = account
@@ -381,24 +380,33 @@ impl AgyAccountDaemon {
             .or(default_proxy);
 
         let rt_fp = rt_fingerprint(&refresh_token);
+        // 账号目录名哈希化,且每个账号拥有独立隔离的 workspace 目录,杜绝跨账号共享工作目录节点或暴露原始 account_id
+        let safe_dir_name = hashed_acct_dir_name(&account.account_id);
+        let acct_dir = runtime_root.join(safe_dir_name);
         let fresh_ide_tok = match pre_refreshed {
             Some(tok) => Some(tok),
             None => {
                 let rem = exp_unix_opt.map(|u| u - now_unix_secs()).unwrap_or(0);
-                let is_known_native = non_ide_rt_hashes.lock().contains(&rt_fp);
-                if (access_token.is_empty() || rem <= IDE_SOFT_RENEW_SECS) && !is_known_native {
-                    match refresh_ide_oauth_via_proxy(
-                        &account.account_id,
+                let self_refreshing = cli.is_none() && non_ide_rt_hashes.lock().contains(&rt_fp);
+                // 新客户端号库里的令牌不是网关官方刷新器刷出来的(例如直接导入了 1.5.30 登录当时的令牌,
+                // scope 只有 flexible-api,发对话 403)→ 不用它,先刷新
+                let untrusted_cli_at = cli.is_some()
+                    && !access_token.is_empty()
+                    && (non_ide_rt_hashes.lock().contains(&rt_fp) || account_hints_cli(account, rt_fp))
+                    && account.extra_str(CLI_AT_FP_KEY).map(str::trim) != Some(cli_at_fp_value(&access_token).as_str());
+                if (access_token.is_empty() || rem <= IDE_SOFT_RENEW_SECS || untrusted_cli_at) && !self_refreshing {
+                    match refresh_rt(
+                        account,
                         &refresh_token,
                         effective_proxy,
+                        &acct_dir,
+                        non_ide_rt_hashes,
+                        cli,
                     )
                     .await?
                     {
                         IdeRefreshOutcome::Refreshed(fresh) => Some(fresh),
-                        IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide } => {
-                            if cache_non_ide {
-                                non_ide_rt_hashes.lock().insert(rt_fp);
-                            }
+                        IdeRefreshOutcome::FallbackToNativeCli { .. } => {
                             if rem <= 60 {
                                 // 令牌已过期且不属于 IDE OAuth Client,清空旧 AT 促发 agy 原生客户端刷新
                                 access_token.clear();
@@ -418,6 +426,14 @@ impl AgyAccountDaemon {
             if let Some(new_rt) = fresh.refresh_token.filter(|s| !s.is_empty()) {
                 refresh_token = new_rt;
             }
+            // 新客户端 RT:记下归属(绑 RT 指纹),重启后不必再拿旧客户端试一次
+            let oauth_client_hint = fresh
+                .cli_client
+                .then(|| cli_hint_value(rt_fingerprint(&refresh_token)));
+            if fresh.cli_client {
+                non_ide_rt_hashes.lock().insert(rt_fingerprint(&refresh_token));
+            }
+            let cli_at_fp = fresh.cli_client.then(|| cli_at_fp_value(&access_token));
             expiry_rfc3339 = fresh.expiry_rfc3339.clone();
             if email.is_empty() {
                 if let Some(em) = &fresh.email {
@@ -430,12 +446,16 @@ impl AgyAccountDaemon {
                 refresh_token: refresh_token.clone(),
                 expires_at: Some(fresh.expiry_rfc3339),
                 email: (!email.is_empty()).then(|| email.clone()),
+                oauth_client_hint,
+                cli_at_fp,
             });
         }
 
-        // 账号目录名哈希化,且每个账号拥有独立隔离的 workspace 目录,杜绝跨账号共享工作目录节点或暴露原始 account_id
-        let safe_dir_name = hashed_acct_dir_name(&account.account_id);
-        let acct_dir = runtime_root.join(safe_dir_name);
+        // RT 属于 1.5.30+ 新客户端(unified):令牌文件带 unified=true,agy-wire 据此加 X-Aicode-Account-Track
+        let rt_is_unified = {
+            let fp = rt_fingerprint(&refresh_token);
+            non_ide_rt_hashes.lock().contains(&fp) || account_hints_cli(account, fp)
+        };
         let home_dir = acct_dir.join("home");
         let empty_cwd = acct_dir.join("workspace");
         let sock_path = acct_dir.join("keyring.sock");
@@ -466,6 +486,7 @@ impl AgyAccountDaemon {
             auth_method: "consumer".to_string(),
             id_token_email: email,
             writer_id: "acp".to_string(),
+            unified: rt_is_unified,
         };
 
         let standalone_token_file = home_dir
@@ -708,9 +729,11 @@ impl AgyAccountDaemon {
             active_sessions,
             _keyring: keyring,
             _kill_tx: kill_tx,
+            last_activity_at: AtomicI64::new(now_unix_secs()),
             acct_dir: acct_dir.clone(),
             home_dir: home_dir.clone(),
             priming_gate: tokio::sync::Semaphore::new(1),
+            idle: Mutex::new(IdleState { last_used: Instant::now(), threshold: draw_idle_exit(&account.account_id) }),
         });
 
         // 执行 ACP initialize 握手
@@ -757,6 +780,33 @@ impl AgyAccountDaemon {
         self.active_sessions.lock().len()
     }
 
+    /// 在途 RPC 数(对话、额度读取等还没回包的调用)。
+    pub fn pending_rpc_count(&self) -> usize {
+        self.pending_rpcs.lock().len()
+    }
+
+    /// 被取用:刷新在用时刻,并重抽这一次的退出时长。
+    fn touch(&self) {
+        self.last_activity_at.store(now_unix_secs(), Ordering::Relaxed);
+        let threshold = draw_idle_exit(&self.account_id);
+        *self.idle.lock() = IdleState { last_used: Instant::now(), threshold };
+    }
+
+    /// 回收器看到它还在用:只刷新在用时刻(退出时长不重抽,取用时已经抽过)。
+    fn note_busy(&self) {
+        self.last_activity_at.store(now_unix_secs(), Ordering::Relaxed);
+        self.idle.lock().last_used = Instant::now();
+    }
+
+    /// 最近一次真实业务活动时间（Unix 秒，不含后台静默配额巡检）。
+    pub fn last_activity_at(&self) -> i64 {
+        self.last_activity_at.load(Ordering::Relaxed)
+    }
+
+    fn idle_snapshot(&self) -> IdleState {
+        *self.idle.lock()
+    }
+
     /// 读取当前无头钥匙串中 `access_token` 距过期的剩余秒数。
     /// 钥匙串里当前有效的 access token(距过期不足 60 秒视为无效,返回 `None`)。
     pub fn current_access_token(&self) -> Option<String> {
@@ -772,10 +822,17 @@ impl AgyAccountDaemon {
         Some(exp_unix - now_unix_secs())
     }
 
-    /// 查询 Wire 账号的额度。Sidecar 会复用近期快照，并返回实际查询时刻。
+    /// `_wire/quota`:读 agy-wire 进程启动时查到的那份额度(**本地读,不打上游**,2026-12-10 起;
+    /// 官方 1.5.27 只在 initialize 后查一次额度)。只适用于 wire 驱动的号。
     pub(crate) async fn wire_quota(&self) -> Result<WireQuota, UpstreamError> {
+        self.wire_quota_within(WIRE_QUOTA_RPC_TIMEOUT).await
+    }
+
+    /// 同 [`Self::wire_quota`],只等 `timeout`。被动读取用短时限:刚拉起的进程启动序列还没走完时
+    /// agy-wire 会等目录就绪,被动读取不该陪着等(期间持有进程引用,会挡住空闲退出)。
+    pub(crate) async fn wire_quota_within(&self, timeout: Duration) -> Result<WireQuota, UpstreamError> {
         let v = self
-            .call_rpc("_wire/quota", json!({}), WIRE_QUOTA_RPC_TIMEOUT, RequestDelivery::NotSubmitted)
+            .call_rpc("_wire/quota", json!({}), timeout, RequestDelivery::NotSubmitted)
             .await?;
         Ok(WireQuota::from_rpc(&v))
     }
@@ -1306,6 +1363,30 @@ mod quota_reset_tests {
         assert!(e.delivery.may_have_executed(), "内容触发的 429 不放开换号,免得一条请求冷却整组");
     }
 
+    #[test]
+    fn 目录暂缺只短停且按未送达换号() {
+        // 与 agy-wire catalogMissError 的输出一致。
+        let e = classify_rpc_error(
+            "_wire/chat",
+            "agy-x",
+            RpcErrorObj { code: -32603, message: "unknown model: gemini-4-neon-high (not in account catalog)".into() },
+            RequestDelivery::Submitted,
+        );
+        assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable);
+        assert_eq!(e.unavailable_ttl, Some(CATALOG_MISS_TTL), "目录暂缺只短停");
+        assert!(!e.delivery.may_have_executed(), "本地判定、没打上游,必须能换号");
+
+        // 「模型在目录里但 agy-wire 不支持」仍是正式标记(固定存活期)。
+        let e = classify_rpc_error(
+            "_wire/chat",
+            "agy-x",
+            RpcErrorObj { code: -32603, message: "unknown model: gemini-4-carbon-high(no wire template)".into() },
+            RequestDelivery::Submitted,
+        );
+        assert_eq!(e.kind, UpstreamErrorKind::ModelNotAvailable);
+        assert_eq!(e.unavailable_ttl, None);
+    }
+
     // 与 agy-wire promptBlockedError 的 Error() 输出一致(PROMPT_BLOCKED (code 429): <中性文案> [attempts=N])。
     const PROMPT_BLOCKED_WIRE: &str = "PROMPT_BLOCKED (code 429): the request content was rejected by upstream risk control; \
 modify the content or start a new session [attempts=3]";
@@ -1470,6 +1551,11 @@ fn mentions_real_quota(lower: &str) -> bool {
     stripped.contains("quota") || stripped.contains("daily") || stripped.contains("monthly")
 }
 
+/// agy-wire 在本地模型目录里找不到请求的模型时,报错里带的标记(与 agy-wire `catalogMissMark` 一致,小写)。
+const CATALOG_MISS_MARK: &str = "not in account catalog";
+/// 目录暂缺时 `(号,模型)` 短停多久。agy-wire 目录约 6 分钟刷新一拍,10 分钟足够跨过一拍。
+const CATALOG_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn classify_rpc_error(
     method: &str,
     account_id: &str,
@@ -1492,6 +1578,17 @@ fn classify_rpc_error(
         return UpstreamError::new(UpstreamErrorKind::TokenInvalid, diag)
             .with_status(401)
             .with_delivery(RequestDelivery::NotSubmitted);
+    }
+
+    // agy-wire 本地目录此刻没列出这个模型(见 agy-wire `catalogMissMark`):多半是某次刷新到的目录
+    // 短暂不全,几分钟后下一拍刷新就回来了。本地判定、没打上游,换号即可;`(号,模型)` 只短停
+    // [`CATALOG_MISS_TTL`],不按「号没有该模型」停 6 小时。必须放在通用 unknown model 分支之前。
+    // 2026-12-14 线上:agy-woshilixx 一次目录缺 neon-high,neon 被停 6 小时。
+    if lower.contains(CATALOG_MISS_MARK) {
+        return UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, diag)
+            .with_status(400)
+            .with_delivery(RequestDelivery::NotSubmitted)
+            .with_unavailable_ttl(CATALOG_MISS_TTL);
     }
 
     if lower.contains("unknown model")
@@ -1579,6 +1676,98 @@ fn classify_rpc_error(
         .with_delivery(delivery)
 }
 
+/// `_wire/quota` 的回包:loadCodeAssist 原文、额度汇总原文、额度汇总的上游查询时刻。
+#[derive(Debug, Clone)]
+pub(crate) struct WireQuota {
+    pub lca: Value,
+    pub summary: Value,
+    /// agy-wire 查额度汇总的时刻;旧版 agy-wire(没有这个字段)回 `None`,当作「刚查的」不安全,
+    /// 调用方按未知处理。
+    pub fetched_at: Option<SystemTime>,
+}
+
+impl WireQuota {
+    fn from_rpc(v: &Value) -> Self {
+        let fetched_at = v
+            .get("fetchedAtUnixMs")
+            .and_then(Value::as_i64)
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms as u64)));
+        Self {
+            lca: v.get("loadCodeAssist").cloned().unwrap_or(Value::Null),
+            summary: v.get("summary").cloned().unwrap_or(Value::Null),
+            fetched_at,
+        }
+    }
+}
+
+/// agy 进程空闲多久自动退出(2026-12-10)。
+///
+/// 以前进程拉起后永不退出,再加上后台额度轮询每 4~5 分钟替所有号续期令牌(续期 = 重启进程 =
+/// 重发整套启动请求),每个号都像一台 24 小时开着、每小时重启一次的客户端,闲置号也一样。
+/// 现在号不用就退出,下次用到再起(像人重新打开 CLI)。
+///
+/// 退出时长不是固定值:`AGY_IDLE_EXIT_SECS` 是**全池中位数**(缺省 25 分钟),每个号有自己长期稳定的
+/// 习惯中位数,每次被使用后再围绕它随机抽一次(两层对数正态,4 分钟~3 小时,见 [`crate::pace`])。
+/// `0` = 不退出(回到旧行为)。
+const DEFAULT_IDLE_EXIT_SECS: u64 = 25 * 60;
+
+/// 空闲退出判定用到的进程使用情况(从池里取出的快照)。
+#[derive(Debug, Clone, Copy)]
+struct DaemonUsage {
+    /// 池子以外对这个进程的引用数(进行中的对话、挂起的工具轮、额度读取……)。
+    outside_refs: usize,
+    pending_rpcs: usize,
+    open_sessions: usize,
+    /// 距上次真实使用(`get_or_spawn` 取用)多久。
+    idle: Duration,
+}
+
+impl DaemonUsage {
+    /// 有任何在用迹象(池外引用、在途 RPC、打开的 ACP 会话)。
+    fn in_use(&self) -> bool {
+        self.outside_refs > 0 || self.pending_rpcs > 0 || self.open_sessions > 0
+    }
+
+    /// 确实没人在用、且空闲够久才退出;有任何在用迹象一律不退。
+    fn should_exit(&self, idle_exit: Duration) -> bool {
+        !self.in_use() && self.idle >= idle_exit
+    }
+}
+
+/// 全池空闲退出中位数(`None` = 关闭空闲退出)。配得落在 [4 分钟, 3 小时] 之外时夹回区间并告警一次
+/// (中位数远在区间外的话,抽样几乎全被重抽到边界附近,等于变回固定值)。
+pub(crate) fn idle_exit_after() -> Option<Duration> {
+    idle_exit_from(std::env::var("AGY_IDLE_EXIT_SECS").ok().as_deref())
+}
+
+/// [`idle_exit_after`] 的纯函数部分(入参 = 环境变量原文)。
+fn idle_exit_from(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_IDLE_EXIT_SECS);
+    if secs == 0 {
+        return None;
+    }
+    let (lo, hi) = (crate::pace::IDLE_EXIT.min, crate::pace::IDLE_EXIT.max);
+    let base = Duration::from_secs(secs);
+    let clamped = base.clamp(lo, hi);
+    if clamped != base {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                configured_secs = secs,
+                used_secs = clamped.as_secs(),
+                "AGY_IDLE_EXIT_SECS 超出 [4 分钟, 3 小时],已夹回区间"
+            );
+        });
+    }
+    Some(clamped)
+}
+
+/// 给这个号抽一次「空闲多久退出」(关闭空闲退出时为 `None`)。
+fn draw_idle_exit(account_id: &str) -> Option<Duration> {
+    idle_exit_after().map(|base| crate::pace::IDLE_EXIT.draw(base, account_id, crate::pace::IDLE_EXIT_SALT))
+}
+
 // ─────────────────────── 守护进程池(AgyDaemonPool) ───────────────────────
 
 pub struct AgyDaemonPool {
@@ -1587,8 +1776,10 @@ pub struct AgyDaemonPool {
     binary_path: RwLock<PathBuf>,
     default_proxy: Option<String>,
     token_updates: Arc<Mutex<Vec<TokenWriteback>>>,
-    /// 已确认为 `agy` CLI 原生 OAuth 客户端签发的 `refresh_token` 指纹集合(跳过 IDE Client 预刷)。
+    /// 已确认不是 IDE 客户端签发(1.5.30+ 个人登录新客户端)的 `refresh_token` 指纹集合(跳过 IDE Client 预刷)。
     non_ide_rt_hashes: Mutex<HashSet<u64>>,
+    /// 新客户端 RT 的官方刷新器(镜像里没放刷新器二进制时为 `None`,这类 RT 回到「交给 agy 原生刷新」的旧行为)。
+    cli_refresher: Option<Arc<CliRefresher>>,
 }
 
 impl AgyDaemonPool {
@@ -1600,7 +1791,16 @@ impl AgyDaemonPool {
             default_proxy,
             token_updates: Arc::new(Mutex::new(Vec::new())),
             non_ide_rt_hashes: Mutex::new(HashSet::new()),
+            cli_refresher: CliRefresher::from_env().map(|r| {
+                tracing::info!("agy 新客户端 RT 官方刷新器已启用");
+                Arc::new(r)
+            }),
         }
+    }
+
+    /// 这个 RT 是否由 agy 进程自己续期(网关不管):只有「非 IDE 客户端 + 没有官方刷新器」时才是。
+    fn rt_self_refreshing(&self, rt: &str) -> bool {
+        self.cli_refresher.is_none() && self.non_ide_rt_hashes.lock().contains(&rt_fingerprint(rt))
     }
 
     /// 某账号的运行目录(附件目录在其下的 `att/`)。
@@ -1691,7 +1891,7 @@ impl AgyDaemonPool {
             .extra_str("refresh_token")
             .map(str::trim)
             .unwrap_or("");
-        if self.non_ide_rt_hashes.lock().contains(&rt_fingerprint(rt)) {
+        if self.rt_self_refreshing(rt) {
             return false;
         }
         daemon
@@ -1705,7 +1905,7 @@ impl AgyDaemonPool {
             .extra_str("refresh_token")
             .map(str::trim)
             .unwrap_or("");
-        let is_known_native = self.non_ide_rt_hashes.lock().contains(&rt_fingerprint(rt));
+        let is_known_native = self.rt_self_refreshing(rt);
         self.daemons
             .try_lock()
             .ok()
@@ -1718,6 +1918,16 @@ impl AgyDaemonPool {
                 })
             })
             .unwrap_or(false)
+    }
+
+    /// 查询该账号当前存活守护进程最近一次真实业务活动时间（Unix 秒，不含后台静默配额巡检）。
+    pub fn last_activity_at(&self, account_id: &str) -> Option<i64> {
+        self.daemons
+            .try_lock()
+            .ok()?
+            .get(account_id)
+            .filter(|d| d.is_alive())
+            .map(|d| d.last_activity_at())
     }
 
     /// 获取或按需拉起指定账号的常驻 `agy acp` 守护进程(含 IDE OAuth 令牌无感轮换续期)。
@@ -1737,14 +1947,13 @@ impl AgyDaemonPool {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let rt_fp = rt_fingerprint(rt);
         let mut map = self.daemons.lock().await;
         let mut pre_refreshed: Option<IdeRefreshedToken> = None;
 
         if let Some(existing) = map.get(&account.account_id).cloned() {
             if existing.is_alive() && existing.cred_fp == cred_fp {
-                let is_known_native = self.non_ide_rt_hashes.lock().contains(&rt_fp);
-                if is_known_native {
+                existing.touch();
+                if self.rt_self_refreshing(rt) {
                     return Ok(existing);
                 }
                 let rem = existing.current_token_remaining_secs().unwrap_or(0);
@@ -1760,7 +1969,16 @@ impl AgyDaemonPool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .or(self.default_proxy.as_deref());
-                match refresh_ide_oauth_via_proxy(&account.account_id, rt, effective_proxy).await? {
+                match refresh_rt(
+                    account,
+                    rt,
+                    effective_proxy,
+                    &self.account_dir(&account.account_id),
+                    &self.non_ide_rt_hashes,
+                    self.cli_refresher.as_deref(),
+                )
+                .await?
+                {
                     IdeRefreshOutcome::Refreshed(fresh) => {
                         tracing::info!(
                             account = %account.account_id,
@@ -1774,7 +1992,6 @@ impl AgyDaemonPool {
                     }
                     IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide } => {
                         if cache_non_ide {
-                            self.non_ide_rt_hashes.lock().insert(rt_fp);
                             return Ok(existing);
                         }
                         map.remove(&account.account_id);
@@ -1811,6 +2028,7 @@ impl AgyDaemonPool {
             cred_fp,
             self.token_updates.clone(),
             &self.non_ide_rt_hashes,
+            self.cli_refresher.as_deref(),
             pre_refreshed,
         )
         .await?;
@@ -1834,7 +2052,16 @@ impl AgyDaemonPool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(self.default_proxy.as_deref());
-        match refresh_ide_oauth_via_proxy(&account.account_id, rt, effective_proxy).await {
+        let outcome = refresh_rt(
+            account,
+            rt,
+            effective_proxy,
+            &self.account_dir(&account.account_id),
+            &self.non_ide_rt_hashes,
+            self.cli_refresher.as_deref(),
+        )
+        .await;
+        match outcome {
             Ok(IdeRefreshOutcome::Refreshed(fresh)) => {
                 let mut map = self.daemons.lock().await;
                 map.remove(&account.account_id);
@@ -1849,6 +2076,7 @@ impl AgyDaemonPool {
                     cred_fp,
                     self.token_updates.clone(),
                     &self.non_ide_rt_hashes,
+                    self.cli_refresher.as_deref(),
                     Some(fresh),
                 )
                 .await
@@ -1864,6 +2092,68 @@ impl AgyDaemonPool {
             Ok(IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide: true }) => RtVerdict::Unknown,
             Err(_) => RtVerdict::Unknown,
         }
+    }
+
+    /// 已在跑、凭据/代理没变的进程(不拉起、不续期、不算使用)。额度被动读取用。
+    /// 这个号有没有活着的进程(**不看凭据指纹**,**等池子的锁**)。后台定时任务用:
+    /// - `try_lock` 抢不到时会误判成「没在跑」,接着去取用,反而把正在跑的进程续了命;
+    /// - 凭据指纹对不上时 `get_or_spawn` 会换掉旧进程——那留给下一次真实对话去做,
+    ///   定时任务不该去替换一个可能正在对话的进程(审查 H1)。
+    pub async fn any_daemon_alive_locked(&self, account: &Account) -> bool {
+        self.daemons.lock().await.get(&account.account_id).is_some_and(|d| d.is_alive())
+    }
+
+    pub fn alive_daemon(&self, account: &Account) -> Option<Arc<AgyAccountDaemon>> {
+        let cred_fp = self.daemon_fingerprint(account);
+        self.daemons
+            .try_lock()
+            .ok()?
+            .get(&account.account_id)
+            .filter(|d| d.is_alive() && d.cred_fp == cred_fp)
+            .cloned()
+    }
+
+    /// 回收空闲进程:已退出的清掉;空闲超过**这个进程这一次抽到的时长**且**确实没人在用**的退出。
+    ///
+    /// 「没人在用」= 池子外没有引用(没有进行中的对话、挂起的工具轮)、没有在途 RPC、没有打开的
+    /// ACP 会话。从池里移除后最后一个引用释放,进程随之被杀(见 spawn 里的收割协程)。
+    /// 返回退出的账号数。
+    pub async fn reap_idle(&self) -> usize {
+        let mut map = self.daemons.lock().await;
+        let mut reaped = 0;
+        map.retain(|account_id, d| {
+            if !d.is_alive() {
+                return false;
+            }
+            let state = d.idle_snapshot();
+            let Some(idle_exit) = state.threshold else {
+                return true;
+            };
+            let idle = state.last_used.elapsed();
+            let usage = DaemonUsage {
+                outside_refs: Arc::strong_count(d).saturating_sub(1),
+                pending_rpcs: d.pending_rpc_count(),
+                open_sessions: d.active_session_count(),
+                idle,
+            };
+            if usage.in_use() {
+                // 还有进行中的对话 / 在途 RPC / 打开的会话:空闲从这之后才开始算。
+                d.note_busy();
+                return true;
+            }
+            if !usage.should_exit(idle_exit) {
+                return true;
+            }
+            tracing::info!(
+                account = %account_id,
+                idle_mins = idle.as_secs() / 60,
+                drawn_mins = idle_exit.as_secs() / 60,
+                "agy 进程空闲退出(下次用到再启动)"
+            );
+            reaped += 1;
+            false
+        });
+        reaped
     }
 
     /// 强制重启某账号守护进程(例如手动 `/refresh` 校验时)。
@@ -1912,6 +2202,10 @@ pub(crate) fn agy_driver_is_wire(account: &Account) -> bool {
 /// 协议模式第二版:整段对话结构化交给 agy-wire(`_wire/chat`)。
 pub(crate) fn agy_driver_is_wire2(account: &Account) -> bool {
     agy_driver(account).eq_ignore_ascii_case("wire2")
+}
+
+pub(crate) fn agy_driver_uses_pdf_resources(account: &Account) -> bool {
+    agy_driver(account).eq_ignore_ascii_case("wire")
 }
 
 fn select_agy_binary(account: &Account, default_bin: &Path) -> PathBuf {
@@ -3530,7 +3824,7 @@ fn classify_inline_quota_text(account_id: &str, rest: &str) -> Option<UpstreamEr
         return None;
     }
     let lower = rest.to_ascii_lowercase();
-    if !lower.starts_with("individual quota reached") {
+    if !lower.starts_with("individual quota reached") && !lower.starts_with("third-party quota reached") {
         return None;
     }
     let diag = format!(
@@ -3548,7 +3842,7 @@ fn classify_inline_quota_text(account_id: &str, rest: &str) -> Option<UpstreamEr
 }
 
 /// 解析 agy 行内错误正文 `⚠ STATUS (code N): 详情`,还原成结构化错误;不是这种格式返回 `None`。
-fn classify_inline_error(account_id: &str, text: &str) -> Option<UpstreamError> {
+pub(crate) fn classify_inline_error(account_id: &str, text: &str) -> Option<UpstreamError> {
     let t = text.trim();
     let rest = t.strip_prefix('\u{26a0}')?.trim_start();
     if let Some(e) = classify_inline_quota_text(account_id, rest) {
@@ -4115,6 +4409,8 @@ struct IdeRefreshedToken {
     refresh_token: Option<String>,
     expiry_rfc3339: String,
     email: Option<String>,
+    /// 由官方刷新器刷出(RT 属于 1.5.30+ 新客户端)。
+    cli_client: bool,
 }
 
 /// [`AgyDaemonPool::verify_rt_after_auth_failure`] 的结论。
@@ -4129,6 +4425,90 @@ pub(crate) enum RtVerdict {
 enum IdeRefreshOutcome {
     Refreshed(IdeRefreshedToken),
     FallbackToNativeCli { cache_non_ide: bool },
+}
+
+/// `extra.agy_oauth_client`:RT 归属客户端提示,形如 `cli:<RT 指纹>`。绑 RT 指纹——换了 RT 提示自动失效,
+/// 不会把后来换上的 IDE 客户端 RT 误送给新客户端刷新。
+const OAUTH_CLIENT_HINT_KEY: &str = "agy_oauth_client";
+
+fn cli_hint_value(rt_fp: u64) -> String {
+    format!("cli:{rt_fp:016x}")
+}
+
+/// `extra.agy_cli_at_fp`:官方刷新器刷出的 access_token 指纹(见 `TokenWriteback::cli_at_fp`)。
+const CLI_AT_FP_KEY: &str = "agy_cli_at_fp";
+
+fn cli_at_fp_value(access_token: &str) -> String {
+    format!("{:016x}", rt_fingerprint(access_token))
+}
+
+fn account_hints_cli(account: &Account, rt_fp: u64) -> bool {
+    account
+        .extra_str(OAUTH_CLIENT_HINT_KEY)
+        .map(str::trim)
+        .is_some_and(|v| v == cli_hint_value(rt_fp))
+}
+
+/// 按 RT 归属的客户端刷新(2026-12-13 起新旧共存):
+/// - IDE 客户端(1.5.28 及以前登录)签发:网关经本号代理直接刷新;
+/// - 1.5.30+ 个人登录新客户端签发(IDE 刷新回 `unauthorized_client`,或已有归属提示):交给官方刷新器
+///   ([`CliRefresher`]),它刷不动(RT 被拒)按 RT 已死处理;
+/// - 没有官方刷新器时,新客户端 RT 回到旧行为 `FallbackToNativeCli { cache_non_ide: true }`。
+async fn refresh_rt(
+    account: &Account,
+    refresh_token: &str,
+    effective_proxy: Option<&str>,
+    acct_dir: &Path,
+    non_ide_rt_hashes: &Mutex<HashSet<u64>>,
+    cli: Option<&CliRefresher>,
+) -> Result<IdeRefreshOutcome, UpstreamError> {
+    let account_id = account.account_id.as_str();
+    let rt_fp = rt_fingerprint(refresh_token);
+    let known_cli = non_ide_rt_hashes.lock().contains(&rt_fp) || account_hints_cli(account, rt_fp);
+    if known_cli {
+        non_ide_rt_hashes.lock().insert(rt_fp);
+    }
+    if !(known_cli && cli.is_some()) {
+        match refresh_ide_oauth_via_proxy(account_id, refresh_token, effective_proxy).await? {
+            IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide: true } => {
+                non_ide_rt_hashes.lock().insert(rt_fp);
+            }
+            other => return Ok(other),
+        }
+    }
+    let Some(cli) = cli else {
+        return Ok(IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide: true });
+    };
+    let privdrop = crate::sandbox::privdrop_ids(account_id);
+    ensure_private_dir(acct_dir)?;
+    if let Some((uid, gid)) = privdrop {
+        // 首次拉起前账号目录还归 root,降权的刷新器进不去
+        let _ = std::os::unix::fs::lchown(acct_dir, Some(uid), Some(gid));
+    }
+    match cli
+        .refresh(account_id, refresh_token, effective_proxy, acct_dir, privdrop)
+        .await
+    {
+        Ok(CliRefreshOutcome::Refreshed(t)) => {
+            tracing::info!(account = %account_id, "agy 新客户端 RT 已由官方刷新器刷新");
+            Ok(IdeRefreshOutcome::Refreshed(IdeRefreshedToken {
+                access_token: t.access_token,
+                refresh_token: t.refresh_token,
+                expiry_rfc3339: t.expiry_rfc3339,
+                email: t.email,
+                cli_client: true,
+            }))
+        }
+        Ok(CliRefreshOutcome::Rejected) => {
+            tracing::warn!(account = %account_id, "agy 新客户端 RT 被谷歌拒绝(官方刷新器报已过期或已撤销)");
+            Ok(IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide: false })
+        }
+        Err(e) => Err(UpstreamError::new(
+            UpstreamErrorKind::ServerError,
+            format!("账号 {account_id} 新客户端 RT 经官方刷新器刷新失败: {e}"),
+        )
+        .with_delivery(RequestDelivery::NotSubmitted)),
+    }
 }
 
 fn rt_fingerprint(rt: &str) -> u64 {
@@ -4243,6 +4623,7 @@ async fn refresh_ide_oauth_via_proxy(
             refresh_token: new_rt,
             expiry_rfc3339,
             email,
+            cli_client: false,
         }));
     }
 
@@ -4455,6 +4836,94 @@ mod tests {
         a
     }
 
+    /// 新客户端归属提示绑 RT 指纹:换了 RT 提示失效。
+    #[test]
+    fn 新客户端提示绑_rt_指纹() {
+        let hint = cli_hint_value(rt_fingerprint("1//a"));
+        let a = acct_with(&[("refresh_token", "1//a"), ("agy_oauth_client", hint.as_str())]);
+        assert!(account_hints_cli(&a, rt_fingerprint("1//a")));
+        assert!(!account_hints_cli(&a, rt_fingerprint("1//b")));
+        let delta = TokenWriteback {
+            account_id: "agy-t".into(),
+            access_token: "ya29".into(),
+            refresh_token: "1//a".into(),
+            expires_at: None,
+            email: None,
+            oauth_client_hint: Some(hint.clone()),
+            cli_at_fp: Some(cli_at_fp_value("ya29")),
+        }
+        .into_extra_delta();
+        assert_eq!(delta.get("agy_oauth_client").and_then(Value::as_str), Some(hint.as_str()));
+        assert_eq!(delta.get("agy_cli_at_fp").and_then(Value::as_str), Some(cli_at_fp_value("ya29").as_str()));
+    }
+
+    /// 已知新客户端 RT + 有官方刷新器:直接交给刷新器(不拿 IDE 客户端试),成功带回 cli 标记,被拒判死。
+    #[tokio::test]
+    async fn 新客户端_rt_交给官方刷新器() {
+        let dir = std::env::temp_dir().join(format!("acp-cli-refresh-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = CliRefresher::with_binary(crate::cli_refresh::fake_agy_binary(&dir));
+        let acct_dir = dir.join("acct");
+        let non_ide = Mutex::new(HashSet::new());
+
+        let good_hint = cli_hint_value(rt_fingerprint("1//good"));
+        let good = acct_with(&[("refresh_token", "1//good"), ("agy_oauth_client", good_hint.as_str())]);
+        match refresh_rt(&good, "1//good", None, &acct_dir, &non_ide, Some(&cli)).await.unwrap() {
+            IdeRefreshOutcome::Refreshed(t) => {
+                assert!(t.cli_client);
+                assert_eq!(t.access_token, "ya29.fake");
+                assert_eq!(t.refresh_token, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(non_ide.lock().contains(&rt_fingerprint("1//good")));
+
+        non_ide.lock().insert(rt_fingerprint("1//bad"));
+        let bad = acct_with(&[("refresh_token", "1//bad")]);
+        assert!(matches!(
+            refresh_rt(&bad, "1//bad", None, &acct_dir, &non_ide, Some(&cli)).await.unwrap(),
+            IdeRefreshOutcome::FallbackToNativeCli { cache_non_ide: false }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 令牌文件:旧登录不写 unified(与以前逐字节相同),新客户端写 unified=true(agy-wire 据此加 X-Aicode-Account-Track)。
+    #[test]
+    fn 令牌文件_unified_标记只在新客户端号出现() {
+        let mk = |unified| KeyringStoredToken {
+            token: KeyringOAuthToken {
+                access_token: "ya29".into(),
+                token_type: "Bearer".into(),
+                refresh_token: "1//x".into(),
+                expiry: "2099-01-01T00:00:00Z".into(),
+                expires_in: 0,
+            },
+            auth_method: "consumer".into(),
+            id_token_email: String::new(),
+            writer_id: "acp".into(),
+            unified,
+        };
+        let old = serde_json::to_value(mk(false)).unwrap();
+        assert!(old.get("unified").is_none());
+        let new = serde_json::to_value(mk(true)).unwrap();
+        assert_eq!(new["unified"], true);
+        assert_eq!(new["auth_method"], "consumer");
+        let back: KeyringStoredToken = serde_json::from_value(old).unwrap();
+        assert!(!back.unified);
+    }
+
+    /// 有官方刷新器时新客户端 RT 不再算「agy 自己续期」(网关负责换票);没有刷新器才回旧行为。
+    #[test]
+    fn 有刷新器时新客户端_rt_由网关续期() {
+        let mut pool = AgyDaemonPool::new("/usr/local/bin/agy".into(), std::env::temp_dir(), None);
+        pool.non_ide_rt_hashes.lock().insert(rt_fingerprint("1//x"));
+        pool.cli_refresher = None;
+        assert!(pool.rt_self_refreshing("1//x"));
+        assert!(!pool.rt_self_refreshing("1//y"));
+        pool.cli_refresher = Some(Arc::new(CliRefresher::with_binary("/bin/true".into())));
+        assert!(!pool.rt_self_refreshing("1//x"));
+    }
+
     /// 直连驱动按号开关:wire/wire2 的号换替身二进制、进程指纹带驱动标记;显式 acp 的号用官方 agy。
     #[test]
     fn 直连驱动按号选择二进制_只影响开了的号() {
@@ -4507,12 +4976,15 @@ mod tests {
             let a = acct_with(&extra);
             assert!(agy_driver_is_wire2(&a), "{extra:?}");
             assert!(agy_driver_is_wire(&a), "{extra:?}");
+            assert!(!agy_driver_uses_pdf_resources(&a), "{extra:?}");
             assert_eq!(select_agy_binary(&a, def), std::path::PathBuf::from("/usr/local/bin/agy-wire"));
         }
         let wire1 = acct_with(&[("refresh_token", "rt"), ("agy_driver", "wire")]);
         assert!(agy_driver_is_wire(&wire1) && !agy_driver_is_wire2(&wire1), "显式 wire 仍是第一版");
+        assert!(agy_driver_uses_pdf_resources(&wire1));
         let acp = acct_with(&[("refresh_token", "rt"), ("agy_driver", "acp")]);
         assert!(!agy_driver_is_wire(&acp) && !agy_driver_is_wire2(&acp), "显式 acp 仍走官方 agy");
+        assert!(!agy_driver_uses_pdf_resources(&acp));
     }
 
     /// 系统提示追加必须写成 `_meta.antigravity.systemPrompt.append`:旧写法 `systemPromptAppend`
@@ -4525,12 +4997,14 @@ mod tests {
         assert!(p["_meta"]["antigravity"].get("systemPromptAppend").is_none());
         assert_eq!(p["_meta"]["antigravity"]["disableSkills"], true);
         assert_eq!(p["mcpServers"][0]["url"], "http://127.0.0.1:1/mcp/x");
+        assert_eq!(p["_meta"]["antigravity"]["eagerMcpServers"], json!(["c"]));
         assert_eq!(p["cwd"], "/tmp/ws");
         assert!(p.get("sessionId").is_none());
 
         let r = build_session_setup_params(cwd, Some("sid-1"), None, Some("  "));
         assert_eq!(r["sessionId"], "sid-1");
         assert_eq!(r["mcpServers"].as_array().unwrap().len(), 0);
+        assert!(r["_meta"]["antigravity"].get("eagerMcpServers").is_none());
         assert!(r["_meta"]["antigravity"].get("systemPrompt").is_none(), "空白系统提示不带");
 
         let huge = "汉".repeat(80_000); // 24 万字节
@@ -4653,6 +5127,9 @@ mod tests {
 
     #[test]
     fn 额度提示夹着别的正文不算行内错误() {
+        let third_party = classify_inline_error("acc", "\u{26a0} Third-party quota reached").unwrap();
+        assert_eq!(third_party.kind, UpstreamErrorKind::QuotaExhausted);
+        assert!(!third_party.delivery.may_have_executed());
         assert!(classify_inline_error("acc", "\u{26a0} Individual quota reached.\n接着是模型的正常回答").is_none());
         assert!(classify_inline_error("acc", "\u{26a0} 用户说 Individual quota reached 是什么意思").is_none());
         assert!(classify_inline_error("acc", "Individual quota reached. Resets in 1h.").is_none(), "没有 ⚠ 前缀是正文");
@@ -4877,5 +5354,63 @@ mod tests {
             extract_email_from_id_token(&fake_jwt).as_deref(),
             Some("ultra.tester@example.com")
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_quota_tests {
+    use super::*;
+
+    #[test]
+    fn wire_quota_carries_upstream_fetch_time() {
+        let v = json!({
+            "loadCodeAssist": {"paidTier": {"id": "g1-ultra-tier"}},
+            "summary": {"buckets": []},
+            "fetchedAtUnixMs": 1_796_877_665_237i64,
+        });
+        let w = WireQuota::from_rpc(&v);
+        assert_eq!(w.lca["paidTier"]["id"], "g1-ultra-tier");
+        assert!(w.summary.get("buckets").is_some());
+        assert_eq!(w.fetched_at, Some(UNIX_EPOCH + Duration::from_millis(1_796_877_665_237)));
+    }
+
+    #[test]
+    fn idle_daemon_exits_only_when_truly_unused() {
+        let exit = Duration::from_secs(1800);
+        let idle = DaemonUsage { outside_refs: 0, pending_rpcs: 0, open_sessions: 0, idle: Duration::from_secs(1800) };
+        assert!(idle.should_exit(exit), "空闲满 30 分钟、没人在用 → 退出");
+        assert!(!DaemonUsage { idle: Duration::from_secs(1799), ..idle }.should_exit(exit), "还没空闲够");
+        assert!(!DaemonUsage { outside_refs: 1, ..idle }.should_exit(exit), "有进行中的对话/挂起工具轮");
+        assert!(!DaemonUsage { pending_rpcs: 1, ..idle }.should_exit(exit), "有在途 RPC");
+        assert!(!DaemonUsage { open_sessions: 1, ..idle }.should_exit(exit), "有打开的 ACP 会话");
+        assert!(DaemonUsage { open_sessions: 1, ..idle }.in_use());
+        assert!(!idle.in_use());
+    }
+
+    #[test]
+    fn wire_quota_fetch_time_overflow_is_none() {
+        // 离谱的毫秒数不能让解析 panic(SystemTime 加法溢出),当作不知道获取时刻。
+        let w = WireQuota::from_rpc(&json!({"fetchedAtUnixMs": i64::MAX}));
+        let _ = w.fetched_at; // 不 panic 即可(平台上限不同,可能 Some 也可能 None)
+    }
+
+    #[test]
+    fn idle_exit_base_is_clamped_into_range() {
+        // 中位数配置远小于下限:夹到 4 分钟,而不是让抽样全挤在边界。
+        assert_eq!(idle_exit_from(Some("10")), Some(crate::pace::IDLE_EXIT.min));
+        assert_eq!(idle_exit_from(Some("999999")), Some(crate::pace::IDLE_EXIT.max));
+        assert_eq!(idle_exit_from(Some("0")), None);
+        assert_eq!(idle_exit_from(Some("1800")), Some(Duration::from_secs(1800)));
+        assert_eq!(idle_exit_from(None), Some(Duration::from_secs(DEFAULT_IDLE_EXIT_SECS)));
+        assert_eq!(idle_exit_from(Some("乱写")), Some(Duration::from_secs(DEFAULT_IDLE_EXIT_SECS)));
+    }
+
+    /// 旧版 agy-wire 不回获取时刻:按未知处理(provider 不会拿它当快照存)。
+    #[test]
+    fn wire_quota_without_fetch_time_is_unknown() {
+        let w = WireQuota::from_rpc(&json!({"loadCodeAssist": {}, "summary": {}}));
+        assert_eq!(w.fetched_at, None);
+        let w = WireQuota::from_rpc(&json!({"loadCodeAssist": {}, "summary": {}, "fetchedAtUnixMs": 0}));
+        assert_eq!(w.fetched_at, None);
     }
 }

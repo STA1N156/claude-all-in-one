@@ -15,111 +15,19 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gw_core::pricing::{price_at, price_change_points, ModelPrice};
-use gw_core::store::{UsageByModel, UsageFilter, UsageSummary};
+use gw_core::store::{UsageFilter, UsageSummary};
 use serde::{Deserialize, Serialize};
 
-use super::{internal_error, AdminState};
+use super::{internal_error, run_blocking, AdminState};
 
 /// Codex(GPT)模型单价:管理台热设置 `codex_prices`(模型名 → 输入/缓存输入/输出 USD/1M)。
 type CodexPrices = std::collections::BTreeMap<String, gw_core::config::CodexPriceSpec>;
-
-fn looks_like_codex_model(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("gpt-") || model.starts_with("codex")
-}
-
-fn warn_codex_unpriced_once(model: &str, tokens: u64) {
-    static WARNED: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    if tokens == 0 {
-        return;
-    }
-    let warned = WARNED.get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
-    if warned.lock().insert(model.to_owned()) {
-        tracing::warn!(model, "Codex 模型未配置 codex_prices，成本按 0 计入");
-    }
-}
 
 fn codex_prices(st: &AdminState) -> CodexPrices {
     super::settings::read_overlay(st)
         .ok()
         .and_then(|overlay| overlay.codex_prices)
         .unwrap_or_default()
-}
-
-/// OpenAI 长上下文档的门槛:单次请求输入**超过** 272K token,整条请求按长上下文价计。
-/// 官方原文:"Short context: ≤272K input tokens. Long context: >272K input tokens."
-const OPENAI_LONG_CONTEXT_INPUT_ABOVE: u64 = 272_000;
-
-/// Codex 模型按热配置单价算(两口径相同:OpenAI 只报一种缓存命中数)。
-/// `long_context` = 这些请求的单条输入都超过 272K;该模型配了长上下文档时按那一档算。
-fn codex_cost(row: &UsageByModel, price: &gw_core::config::CodexPriceSpec, long_context: bool) -> (f64, f64) {
-    let (input, cached_input, output) = match (&price.long_context, long_context) {
-        (Some(long), true) => (long.input, long.cached_input, long.output),
-        _ => (price.input, price.cached_input, price.output),
-    };
-    let uncached = row.input_tokens.saturating_sub(row.cache_read_tokens) as f64;
-    let cached = row.cache_read_tokens as f64;
-    let cost = (uncached * input + cached * cached_input + row.output_tokens as f64 * output) / 1_000_000.0;
-    (cost, cost)
-}
-
-/// 本行在 `at` 时刻有没有价目:Codex 模型看 `codex_prices`,其余看官方价表。
-fn model_priced_at(row: &UsageByModel, at: i64, prices: &CodexPrices) -> bool {
-    prices.contains_key(&row.model) || (!looks_like_codex_model(&row.model) && price_at(&row.model, at).is_some())
-}
-
-/// 单模型行按 `at` 时刻官方价算的双口径 USD 成本(计费 = 上报 cache_read,真实 = 上游自报 real_cache_read)。
-/// 未识别模型(无价)→ (0, 0)。
-///
-/// ⚠️ caio 的 `input_tokens` 存的是**总上下文**(含 cache_read 子集,见 chat.rs 收尾
-/// "库里记总量"),不是 Anthropic 口径的"未命中输入"。故按标准价折算前必须**扣掉缓存命中
-/// 部分**得到全价输入(`uncached = input - cache_read`),再单独按命中价计 cache_read,
-/// 否则缓存 token 会被既按 input 全价、又按 cache 命中价重复计费。与 kiro.rs 成本面板口径一致。
-/// 两口径只在"算哪部分是命中"上不同:计费用上报 cache_read,真实用 Kiro 金标准 real_cache_read。
-/// cache_creation 在 v53 统一模型恒 0。
-///
-/// `long_context` 只影响 Codex 模型(OpenAI 输入超 272K 整条加价),调用方得先按单条输入分好桶;
-/// 不分桶的总览面板传 false,长上下文请求会按普通档少算。
-fn model_cost_at(row: &UsageByModel, at: i64, prices: &CodexPrices, long_context: bool) -> (f64, f64) {
-    if let Some(price) = prices.get(&row.model) {
-        return codex_cost(row, price, long_context);
-    }
-    if looks_like_codex_model(&row.model) {
-        warn_codex_unpriced_once(&row.model, row.input_tokens + row.output_tokens);
-        return (0.0, 0.0);
-    }
-    match price_at(&row.model, at) {
-        Some(p) => cost_with(&p, row),
-        // ⚠️ **没有价目 ≠ 免费。** `price_at` 只认 Claude 三档 + Gemini 官方价表里的模型,而 cursor 的
-        // `/v1/models` 还广播 `default` / `composer-2.5` / `grok-4.5` / `gpt-5.6-*` /
-        // `claude-fable-5` —— 客户真按目录点这些名字,成本视图上就是 0,收入隐形。
-        //
-        // 这里**不猜价**(定价是业务决策,不是代码能替人做的),但必须让它可见:
-        // 有 token 却算不出成本时吼一声,免得"这个渠道很赚"其实是没记账。
-        None => {
-            if row.input_tokens + row.output_tokens > 0 {
-                tracing::warn!(
-                    model = %row.model,
-                    input = row.input_tokens,
-                    output = row.output_tokens,
-                    "该模型没有价目表条目,成本按 0 计入 —— 需要在 gw_core::pricing 补价"
-                );
-            }
-            (0.0, 0.0)
-        }
-    }
-}
-
-/// 给定单价,算一行用量的双口径成本(计费, 真实)。口径说明见 [`model_cost_at`]。
-fn cost_with(p: &ModelPrice, row: &UsageByModel) -> (f64, f64) {
-    let billed_uncached = row.input_tokens.saturating_sub(row.cache_read_tokens);
-    let real_uncached = row.input_tokens.saturating_sub(row.real_cache_read_tokens);
-    (
-        p.cost_usd(billed_uncached, row.output_tokens, row.cache_read_tokens, row.cache_creation_tokens),
-        p.cost_usd(real_uncached, row.output_tokens, row.real_cache_read_tokens, row.cache_creation_tokens),
-    )
 }
 
 /// 总览 + 双口径成本。成本按**模型分别计价后求和**(不同模型不同价,不能混算),
@@ -130,18 +38,11 @@ struct SummaryResp {
     base: UsageSummary,
     cost_billed_usd: f64,
     cost_real_usd: f64,
+    billed_input_tokens: u64,
+    real_input_tokens: u64,
+    anthropic_requests: u64,
     /// 命中无法计价模型的请求数(>0 表示成本被低估,前端可提示)。
     unpriced_requests: u64,
-}
-
-/// 按模型行 + 双口径成本 + 是否已计价。
-#[derive(Serialize)]
-struct ModelResp {
-    #[serde(flatten)]
-    base: UsageByModel,
-    cost_billed_usd: f64,
-    cost_real_usd: f64,
-    priced: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,103 +115,51 @@ pub fn router() -> Router<AdminState> {
         .route("/usage/window-cost", post(window_cost))
 }
 
-/// 把 `[since, until)` 在调价点切成若干段,每段内所有模型价格不变。
-fn price_segments(since: i64, until: i64) -> Vec<(i64, i64)> {
-    if until <= since {
-        return Vec::new();
-    }
-    let mut bounds = vec![since];
-    bounds.extend(price_change_points(since, until));
-    bounds.push(until);
-    bounds.windows(2).map(|w| (w[0], w[1])).collect()
-}
-
-/// 两行同模型用量相加(切段聚合后按模型合并用)。
-fn add_usage(acc: &mut UsageByModel, row: &UsageByModel) {
-    acc.requests += row.requests;
-    acc.input_tokens += row.input_tokens;
-    acc.output_tokens += row.output_tokens;
-    acc.cache_read_tokens += row.cache_read_tokens;
-    acc.cache_creation_tokens += row.cache_creation_tokens;
-    acc.real_cache_read_tokens += row.real_cache_read_tokens;
-    acc.metering_credit += row.metering_credit;
-}
-
-/// 按模型聚合 + 双口径成本:在调价点切段,每段按段起点的官方价计,再按模型合并(请求数降序)。
-/// 这样像「11 月」这种区间在 12-01 调价后再看,调价前的流量仍按当时的价格算。
-fn priced_models(
-    store: &gw_store::SqliteStore,
-    filter: &UsageFilter,
-    prices: &CodexPrices,
-) -> anyhow::Result<Vec<ModelResp>> {
-    let since = filter.since_unix.unwrap_or(0);
-    let until = filter.until_unix.unwrap_or(i64::MAX);
-    let mut merged: Vec<ModelResp> = Vec::new();
-    for (from, to) in price_segments(since, until) {
-        let seg = UsageFilter {
-            since_unix: Some(from),
-            until_unix: Some(to),
-            client_key_id: filter.client_key_id.clone(),
-        };
-        for row in store.usage_by_model(&seg)? {
-            let (billed, real) = model_cost_at(&row, from, prices, false);
-            let priced = model_priced_at(&row, from, prices);
-            match merged.iter_mut().find(|m| m.base.model == row.model) {
-                Some(m) => {
-                    add_usage(&mut m.base, &row);
-                    m.cost_billed_usd += billed;
-                    m.cost_real_usd += real;
-                    m.priced |= priced;
-                }
-                None => merged.push(ModelResp {
-                    base: row,
-                    cost_billed_usd: billed,
-                    cost_real_usd: real,
-                    priced,
-                }),
-            }
-        }
-    }
-    merged.sort_by_key(|m| std::cmp::Reverse(m.base.requests));
-    Ok(merged)
-}
-
 async fn summary(State(st): State<AdminState>, Query(q): Query<RangeQuery>) -> axum::response::Response {
     let filter = q.to_filter();
-    let base = match st.store.usage_summary(&filter) {
-        Ok(s) => s,
-        Err(e) => return internal_error(e),
-    };
-    let models = match priced_models(&st.store, &filter, &codex_prices(&st)) {
-        Ok(rows) => rows,
+    let res = run_blocking(move || {
+        let base = st.store.usage_summary(&filter)?;
+        let models = st.store.usage_by_model_with_prices(&filter, None, &codex_prices(&st))?;
+        Ok((base, models))
+    })
+    .await;
+    let (base, models) = match res {
+        Ok(v) => v,
         Err(e) => return internal_error(e),
     };
     let (mut cost_billed_usd, mut cost_real_usd, mut unpriced_requests) = (0.0, 0.0, 0u64);
+    let (mut billed_input_tokens, mut real_input_tokens, mut anthropic_requests) = (0, 0, 0);
     for m in &models {
         cost_billed_usd += m.cost_billed_usd;
         cost_real_usd += m.cost_real_usd;
-        if !m.priced {
-            unpriced_requests = unpriced_requests.saturating_add(m.base.requests);
-        }
+        billed_input_tokens += m.billed_input_tokens;
+        real_input_tokens += m.real_input_tokens;
+        anthropic_requests += m.anthropic_requests;
+        unpriced_requests += m.unpriced_requests;
     }
     Json(SummaryResp {
         base,
         cost_billed_usd,
         cost_real_usd,
+        billed_input_tokens,
+        real_input_tokens,
+        anthropic_requests,
         unpriced_requests,
     })
     .into_response()
 }
 
 async fn by_model(State(st): State<AdminState>, Query(q): Query<RangeQuery>) -> axum::response::Response {
-    match priced_models(&st.store, &q.to_filter(), &codex_prices(&st)) {
+    let filter = q.to_filter();
+    match run_blocking(move || st.store.usage_by_model_with_prices(&filter, None, &codex_prices(&st))).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => internal_error(e),
     }
 }
 
 async fn by_key(State(st): State<AdminState>, Query(q): Query<RangeQuery>) -> axum::response::Response {
-    match st.store.usage_by_key(&q.to_filter()) {
+    let filter = q.to_filter();
+    match run_blocking(move || st.store.usage_by_key(&filter)).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => internal_error(e),
     }
@@ -327,7 +176,8 @@ async fn by_account(State(st): State<AdminState>, Query(q): Query<RangeQuery>) -
                 .into_response()
         }
     };
-    match st.store.usage_by_account(&q.to_filter(), ids.as_deref()) {
+    let filter = q.to_filter();
+    match run_blocking(move || st.store.usage_by_account(&filter, ids.as_deref())).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => internal_error(e),
     }
@@ -336,15 +186,23 @@ async fn by_account(State(st): State<AdminState>, Query(q): Query<RangeQuery>) -
 // ───────── 额度窗口按 API 标准价折算 ─────────
 
 /// 一次最多折算多少个窗口(账号页一页 ≤100 号 × 每号 ≤5 窗口(Pro:Gemini 5h/周、Argon 周、
-/// Claude/GPT 5h/周),只发有窗口的号;留余量防误传)。
+/// Claude/GPT 5h/周),只发有窗口的号;前端按 ≤500 分片,留余量防误传)。
 const MAX_WINDOW_ITEMS: usize = 600;
-/// 窗口起点最早可回溯多久(最长的额度窗口是周;防止误传 0 扫全表)。
+/// 窗口起点最早可回溯多久(支持 7 天周窗与 3P 30 天滚动月额度池;防止误传 0 扫全表)。
 const MAX_WINDOW_LOOKBACK_SECS: i64 = 31 * 86_400;
+/// 允许前后端存在少量时钟偏差或请求在途跨秒的宽限窗（秒）；落入宽限内的 `since` 自动钳至 31 天边界。
+const WINDOW_LOOKBACK_CLOCK_SKEW_SECS: i64 = 120;
 
 /// 一个待折算的额度窗口。`include` 为空 = 该号所有模型;`exclude` 在 `include` 之后再剔除。
 #[derive(Debug, Clone, Deserialize)]
 pub struct WindowCostItem {
     account_id: String,
+    /// Claude 额度窗口标签，用于应用已确认的重置卡边界；不参与实际计费。
+    #[serde(default)]
+    window_label: Option<String>,
+    /// 可选通道过滤（例如 `"google-plan"` 用于统计宿主 AGY 账号上 3P 通道的 30 天等效 API 额度）。
+    #[serde(default)]
+    lane: Option<String>,
     /// 窗口起点(unix 秒,含)。
     since: i64,
     /// 窗口终点(unix 秒,不含);缺省 = 现在。
@@ -354,6 +212,23 @@ pub struct WindowCostItem {
     include: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    /// 是否同时返回窗口内各模型明细（用于 3P 30 天额度分 Hydrogen/Neon 与 Carbon 展示）。
+    #[serde(default)]
+    include_models: bool,
+}
+
+/// 窗口内单个模型的折算明细。
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+struct WindowModelCost {
+    model: String,
+    requests: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    real_cache_read_tokens: u64,
+    cost_real_usd: f64,
+    cost_billed_usd: f64,
+    unpriced_requests: u64,
 }
 
 /// 一个窗口的折算结果(与请求同序返回)。
@@ -370,6 +245,10 @@ struct WindowCost {
     cost_billed_usd: f64,
     /// 落在无价目模型上的请求数(>0 表示金额偏低)。
     unpriced_requests: u64,
+    reset_adjusted: bool,
+    reset_estimated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models: Vec<WindowModelCost>,
 }
 
 /// 模型是否归这个窗口管:命中任一 include 前缀(空 = 全部)且不命中任何 exclude 前缀。
@@ -384,16 +263,27 @@ fn model_in_scope(model: &str, include: &[String], exclude: &[String]) -> bool {
 /// 校验并补全一批窗口请求;返回规范化后的 `(item, until)`。
 fn validate_window_items(items: Vec<WindowCostItem>, now: i64) -> Result<Vec<(WindowCostItem, i64)>, String> {
     if items.len() > MAX_WINDOW_ITEMS {
-        return Err(format!("一次最多 {MAX_WINDOW_ITEMS} 个窗口,收到 {}", items.len()));
+        return Err(format!(
+            "一次最多 {MAX_WINDOW_ITEMS} 个窗口,收到 {}(请按每批 ≤{MAX_WINDOW_ITEMS} 分片请求)",
+            items.len()
+        ));
     }
+    let earliest = now.saturating_sub(MAX_WINDOW_LOOKBACK_SECS);
+    let skew_floor = earliest.saturating_sub(WINDOW_LOOKBACK_CLOCK_SKEW_SECS);
     items
         .into_iter()
-        .map(|it| {
+        .map(|mut it| {
             if it.account_id.trim().is_empty() {
                 return Err("account_id 不能为空".to_string());
             }
-            if it.since < now - MAX_WINDOW_LOOKBACK_SECS {
-                return Err(format!("{} 的窗口起点早于 31 天前,不支持", it.account_id));
+            if it.since < skew_floor {
+                return Err(format!(
+                    "{} 的窗口起点早于 31 天前,不支持(请刷新页面重新计算窗口起点)",
+                    it.account_id
+                ));
+            }
+            if it.since < earliest {
+                it.since = earliest;
             }
             let until = it.until.unwrap_or(now).min(now);
             Ok((it, until))
@@ -409,25 +299,35 @@ fn compute_window_cost(
     prices: &CodexPrices,
 ) -> anyhow::Result<WindowCost> {
     let mut out = WindowCost::default();
-    for (from, to) in price_segments(item.since, until) {
-        for (long_context, row) in
-            store.usage_by_model_for_account(&item.account_id, from, to, OPENAI_LONG_CONTEXT_INPUT_ABOVE)?
-        {
-            if !model_in_scope(&row.model, &item.include, &item.exclude) {
-                continue;
-            }
-            out.requests += row.requests;
-            out.input_tokens += row.input_tokens;
-            out.output_tokens += row.output_tokens;
-            out.cache_read_tokens += row.cache_read_tokens;
-            out.real_cache_read_tokens += row.real_cache_read_tokens;
-            if model_priced_at(&row, from, prices) {
-                let (billed, real) = model_cost_at(&row, from, prices, long_context);
-                out.cost_billed_usd += billed;
-                out.cost_real_usd += real;
-            } else {
-                out.unpriced_requests += row.requests;
-            }
+    let filter = UsageFilter { since_unix: Some(item.since), until_unix: Some(until), client_key_id: None };
+    let (rows, adjustment) = store.usage_by_model_for_quota_window_with_lane(
+        &filter, &item.account_id, item.window_label.as_deref(), item.lane.as_deref(), prices)?;
+    out.reset_adjusted = adjustment.applied;
+    out.reset_estimated = adjustment.approximate;
+    for row in rows {
+        if !model_in_scope(&row.model, &item.include, &item.exclude) {
+            continue;
+        }
+        out.requests += row.requests;
+        out.input_tokens += row.input_tokens;
+        out.output_tokens += row.output_tokens;
+        out.cache_read_tokens += row.cache_read_tokens;
+        out.real_cache_read_tokens += row.real_cache_read_tokens;
+        out.cost_billed_usd += row.cost_billed_usd;
+        out.cost_real_usd += row.cost_real_usd;
+        out.unpriced_requests += row.unpriced_requests;
+        if item.include_models {
+            out.models.push(WindowModelCost {
+                model: row.model,
+                requests: row.requests,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cache_read_tokens: row.cache_read_tokens,
+                real_cache_read_tokens: row.real_cache_read_tokens,
+                cost_real_usd: row.cost_real_usd,
+                cost_billed_usd: row.cost_billed_usd,
+                unpriced_requests: row.unpriced_requests,
+            });
         }
     }
     Ok(out)
@@ -451,43 +351,61 @@ async fn window_cost(
                 .into_response()
         }
     };
-    let prices = codex_prices(&st);
-    let mut out = Vec::with_capacity(items.len());
-    for (item, until) in &items {
-        match compute_window_cost(&st.store, item, *until, &prices) {
-            Ok(c) => out.push(c),
-            Err(e) => return internal_error(e),
-        }
+    match run_blocking(move || {
+        let prices = codex_prices(&st);
+        items.iter().map(|(item, until)| compute_window_cost(&st.store, item, *until, &prices))
+            .collect::<anyhow::Result<Vec<_>>>()
+    }).await {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => internal_error(e),
     }
-    Json(out).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use axum::{body::Body, http::Request};
+    use gw_core::store::{UsageRecord, UsageSink};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
 
-    fn row(model: &str, input: u64, cache_read: u64, real_cache_read: u64, output: u64) -> UsageByModel {
-        UsageByModel {
-            model: model.into(),
-            requests: 1,
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_tokens: cache_read,
-            cache_creation_tokens: 0,
-            real_cache_read_tokens: real_cache_read,
-            metering_credit: 0.0,
+    #[tokio::test]
+    async fn dario_summary_and_model_api_share_anthropic_cost_and_tokens() {
+        let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        store.create_account("dario", "DARIO", "claude-dario", 2, "{}").unwrap();
+        store.record(UsageRecord { client_key_id: "demo".into(), end_user: String::new(), lane: String::new(), account_id: "dario".into(),
+            model: "claude-opus-5-5".into(), service_tier: String::new(), input_tokens: 2, output_tokens: 100,
+            cache_read_tokens: 100_000, cache_creation_tokens: 10_000,
+            real_cache_read_tokens: 0, metering_credit: 0.0, success: true }).await.unwrap();
+        let state = AdminState::new(Arc::new("test-admin".into()), store, vec![], Default::default());
+        let app = super::super::admin_api_router(state);
+        let mut responses = Vec::new();
+        for path in ["/usage/summary?all=true&key=demo", "/usage/by-model?all=true&key=demo"] {
+            let response = app.clone().oneshot(Request::builder().uri(path).header("x-api-key", "test-admin").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            responses.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+        }
+        let summary = &responses[0];
+        let model = &responses[1][0];
+        for row in [summary, model] {
+            assert_eq!(row["billed_input_tokens"], 2);
+            assert_eq!(row["real_input_tokens"], 2);
+            assert_eq!(row["real_cache_read_tokens"], 100_000);
+            assert_eq!(row["anthropic_requests"], 1);
+            assert!((row["cost_billed_usd"].as_f64().unwrap() - 0.072008).abs() < 1e-9);
+            assert_eq!(row["cost_billed_usd"], row["cost_real_usd"]);
         }
     }
 
     #[test]
-    fn cost_subtracts_cache_from_total_input() {
-        // input_tokens=1000 是总上下文,其中 800 是计费缓存命中、0 是真实命中。
-        // 计费:uncached=200 → 200*5 + 100*25 + 800*0.5 = 1000+2500+400 = 3900 / 1e6
-        // 真实:uncached=1000 → 1000*5 + 100*25 + 0       = 5000+2500    = 7500 / 1e6
-        let (billed, real) = model_cost_at_t(&row("claude-opus-4-8", 1000, 800, 0, 100), 0);
-        assert!((billed - 0.0039).abs() < 1e-9, "billed={billed}");
-        assert!((real - 0.0075).abs() < 1e-9, "real={real}");
-        assert!(billed < real, "命中缓存的计费口径应比无折扣的真实口径便宜");
+    fn range_query_preserves_key_and_exclusive_end() {
+        let query = RangeQuery { days: Some(7), all: Some(true), from: Some(100), to: Some(200), key: Some("demo".into()), ids: None };
+        let filter = query.to_filter();
+        assert_eq!(filter.since_unix, Some(100));
+        assert_eq!(filter.until_unix, Some(200));
+        assert_eq!(filter.client_key_id.as_deref(), Some("demo"));
     }
 
     #[test]
@@ -503,6 +421,14 @@ mod tests {
     }
 
     #[test]
+    fn all_time_query_has_no_time_bounds() {
+        let query = RangeQuery { days: None, all: Some(true), from: None, to: None, key: None, ids: None };
+        let filter = query.to_filter();
+        assert_eq!(filter.since_unix, None);
+        assert_eq!(filter.until_unix, None);
+    }
+
+    #[test]
     fn window_scope_include_exclude() {
         let inc = vec!["gemini-".to_string()];
         let exc = vec!["gemini-4-argon".to_string()];
@@ -513,30 +439,9 @@ mod tests {
         assert!(model_in_scope("Gemini-4-Argon", &exc, &[]), "大小写不敏感");
     }
 
-    fn model_cost_at_t(row: &UsageByModel, at: i64) -> (f64, f64) {
-        model_cost_at(row, at, &CodexPrices::default(), false)
-    }
-
-    #[test]
-    fn codex_price_uses_uncached_cached_and_output_buckets() {
-        let prices: CodexPrices = [(
-            "gpt-test".to_owned(),
-            gw_core::config::CodexPriceSpec { input: 10.0, cached_input: 1.0, output: 20.0, long_context: None },
-        )]
-        .into();
-        let (billed, real) = model_cost_at(&row("gpt-test", 1000, 800, 0, 100), 0, &prices, false);
-        // 200 uncached * 10 + 800 cached * 1 + 100 output * 20，再除以 1e6。
-        assert!((billed - 0.0048).abs() < 1e-9);
-        assert_eq!(billed, real);
-        // 没配长上下文档 → 长桶也按普通价。
-        assert_eq!(model_cost_at(&row("gpt-test", 1000, 800, 0, 100), 0, &prices, true), (billed, real));
-        assert!(model_priced_at(&row("gpt-test", 1, 0, 0, 1), 0, &prices));
-        assert!(!model_priced_at(&row("gpt-other", 1, 0, 0, 1), 0, &prices), "未配置的 GPT 模型算未计价");
-    }
-
     #[test]
     fn price_segments_split_at_change_points() {
-        use gw_core::pricing::{GEMINI_38_FLASH_PROMO_END as F, GEMINI_4_PROMO_END as P};
+        use gw_core::pricing::{price_segments, GEMINI_38_FLASH_PROMO_END as F, GEMINI_4_PROMO_END as P};
         assert_eq!(price_segments(0, 100), vec![(0, 100)]);
         assert!(price_segments(100, 100).is_empty());
         assert_eq!(price_segments(P - 10, P + 10), vec![(P - 10, P), (P, P + 10)]);
@@ -555,9 +460,9 @@ mod tests {
         seed(&store, "a", "gemini-4-hydrogen", 1_000_000, 800_000, 100_000).await;
         seed(&store, "b", "gemini-4-hydrogen", 1_000_000, 800_000, 100_000).await;
         seed(&store, "a", "mystery-model", 10, 0, 0).await;
-        let rows = priced_models(&store, &UsageFilter::default(), &CodexPrices::default()).unwrap();
-        assert_eq!(rows[0].base.model, "gemini-4-hydrogen");
-        assert_eq!(rows[0].base.requests, 2);
+        let rows = store.usage_by_model(&UsageFilter::default()).unwrap();
+        assert_eq!(rows[0].model, "gemini-4-hydrogen");
+        assert_eq!(rows[0].requests, 2);
         assert!((rows[0].cost_real_usd - 2.22).abs() < 1e-9, "got {}", rows[0].cost_real_usd);
         assert!(rows[0].priced);
         assert!(!rows[1].priced);
@@ -568,17 +473,35 @@ mod tests {
         let now = 2_000_000_000;
         let item = |acct: &str, since: i64| WindowCostItem {
             account_id: acct.into(),
+            window_label: None,
+            lane: None,
             since,
             until: None,
             include: vec![],
             exclude: vec![],
+            include_models: false,
         };
-        let ok = validate_window_items(vec![item("a", now - 3600)], now).unwrap();
+        let ok = validate_window_items(vec![item("a", now - 30 * 86_400)], now).unwrap();
         assert_eq!(ok[0].1, now, "until 缺省 = 现在");
+        // 轻微时钟偏差（≤120s 越过 31 天线）自动钳制到 31 天边界而非误报 400
+        let skewed = validate_window_items(
+            vec![item("a", now - MAX_WINDOW_LOOKBACK_SECS - 45)],
+            now,
+        )
+        .unwrap();
+        assert_eq!(skewed[0].0.since, now - MAX_WINDOW_LOOKBACK_SECS);
+        // 明显超过 31 天 + 宽限窗 → 清晰 400 错误
+        let err_old = validate_window_items(
+            vec![item("a", now - MAX_WINDOW_LOOKBACK_SECS - WINDOW_LOOKBACK_CLOCK_SKEW_SECS - 1)],
+            now,
+        )
+        .unwrap_err();
+        assert!(err_old.contains("31 天"));
         assert!(validate_window_items(vec![item(" ", now - 3600)], now).is_err());
         assert!(validate_window_items(vec![item("a", 0)], now).is_err(), "起点太早");
         let many = (0..=MAX_WINDOW_ITEMS).map(|_| item("a", now - 1)).collect();
-        assert!(validate_window_items(many, now).is_err());
+        let err_many = validate_window_items(many, now).unwrap_err();
+        assert!(err_many.contains("分片"));
     }
 
     async fn seed(store: &gw_store::SqliteStore, acct: &str, model: &str, input: u64, real_cr: u64, output: u64) {
@@ -587,8 +510,10 @@ mod tests {
             .record(gw_core::store::UsageRecord {
                 client_key_id: "k".into(),
                 end_user: String::new(),
+                lane: String::new(),
                 account_id: acct.into(),
                 model: model.into(),
+                service_tier: String::new(),
                 input_tokens: input,
                 output_tokens: output,
                 cache_read_tokens: real_cr,
@@ -616,10 +541,13 @@ mod tests {
             .as_secs() as i64;
         let item = WindowCostItem {
             account_id: "agy-a".into(),
+            window_label: None,
+            lane: None,
             since: now - 3600,
             until: Some(now + 10),
             include: vec!["gemini-".into()],
             exclude: vec!["gemini-4-argon".into()],
+            include_models: false,
         };
         let c = compute_window_cost(&store, &item, now + 10, &CodexPrices::default()).unwrap();
         assert_eq!(c.requests, 2);
@@ -633,6 +561,7 @@ mod tests {
     #[tokio::test]
     async fn window_cost_prices_codex_long_context_per_request() {
         let store = gw_store::SqliteStore::open_in_memory().unwrap();
+        store.create_account("codex-a", "CODEX", "codex", 2, "{}").unwrap();
         // 两条普通(各 200K,合计 400K 也不算长上下文)+ 一条长上下文(300K)。
         seed(&store, "codex-a", "gpt-test", 200_000, 0, 1_000).await;
         seed(&store, "codex-a", "gpt-test", 200_000, 0, 1_000).await;
@@ -644,6 +573,7 @@ mod tests {
                 cached_input: 0.1,
                 output: 10.0,
                 long_context: Some(gw_core::config::CodexPriceTier { input: 4.0, cached_input: 0.2, output: 15.0 }),
+                ..Default::default()
             },
         )]
         .into();
@@ -653,10 +583,13 @@ mod tests {
             .as_secs() as i64;
         let item = WindowCostItem {
             account_id: "codex-a".into(),
+            window_label: None,
+            lane: None,
             since: now - 3600,
             until: Some(now + 10),
             include: vec!["gpt-".into()],
             exclude: vec![],
+            include_models: false,
         };
         let c = compute_window_cost(&store, &item, now + 10, &prices).unwrap();
         // 普通:400K*2 + 2K*10 = 820_000;长:200K*4 + 100K*0.2 + 1K*15 = 835_000;合计 /1e6。
@@ -664,6 +597,10 @@ mod tests {
         assert_eq!(c.requests, 3);
         assert!((c.cost_real_usd - want).abs() < 1e-9, "got {}", c.cost_real_usd);
         assert_eq!(c.cost_real_usd, c.cost_billed_usd);
+        let rows = store.usage_by_model_with_prices(&UsageFilter::default(), None, &prices).unwrap();
+        assert_eq!(rows[0].cost_real_usd, c.cost_real_usd);
+        assert_eq!(rows[0].unpriced_requests, 0);
+        assert_eq!(store.usage_by_model(&UsageFilter::default()).unwrap()[0].unpriced_requests, 3);
     }
 
     #[tokio::test]
@@ -672,24 +609,116 @@ mod tests {
         seed(&store, "agy-a", "gemini-4-hydrogen", 1000, 0, 10).await;
         let item = WindowCostItem {
             account_id: "agy-a".into(),
+            window_label: None,
+            lane: None,
             since: 100,
             until: Some(100),
             include: vec![],
             exclude: vec![],
+            include_models: false,
         };
         assert_eq!(compute_window_cost(&store, &item, 100, &CodexPrices::default()).unwrap(), WindowCost::default());
     }
 
-    #[test]
-    fn cost_unpriced_model_is_zero() {
-        assert_eq!(model_cost_at_t(&row("gpt-4o", 1000, 0, 0, 100), 0), (0.0, 0.0));
-    }
+    #[tokio::test]
+    async fn window_cost_lane_google_plan_isolates_3p_30d_quota_from_agy() {
+        let store = Arc::new(gw_store::SqliteStore::open_in_memory().unwrap());
+        store.create_account("agy-hybrid", "AGY", "agy", 1, "{}").unwrap();
+        // AGY 通道流量（gemini-4-neon: $3/$15/$0.15）
+        store
+            .record(UsageRecord {
+                client_key_id: "k".into(),
+                end_user: String::new(),
+                lane: "agy".into(),
+                account_id: "agy-hybrid".into(),
+                model: "gemini-4-neon".into(),
+                service_tier: String::new(),
+                input_tokens: 1_000_000,
+                output_tokens: 100_000,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        // 3P (google-plan) 通道流量：
+        // - gemini-4-hydrogen-medium: 1M 总输入含 800K 缓存命中 + 100K 输出 = $1.11
+        // - gemini-4-carbon-high: 500K 未缓存输入 + 100K 输出（12/1 后 $4/$20 = $2 + $2 = $4.00）
+        store
+            .record(UsageRecord {
+                client_key_id: "k".into(),
+                end_user: String::new(),
+                lane: "google-plan".into(),
+                account_id: "agy-hybrid".into(),
+                model: "gemini-4-hydrogen-medium".into(),
+                service_tier: String::new(),
+                input_tokens: 1_000_000,
+                output_tokens: 100_000,
+                cache_read_tokens: 800_000,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 800_000,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        store
+            .record(UsageRecord {
+                client_key_id: "k".into(),
+                end_user: String::new(),
+                lane: "google-plan".into(),
+                account_id: "agy-hybrid".into(),
+                model: "gemini-4-carbon-high".into(),
+                service_tier: String::new(),
+                input_tokens: 500_000,
+                output_tokens: 100_000,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
 
-    #[test]
-    fn cost_cache_exceeding_input_does_not_underflow() {
-        // cache_read > input_tokens(异常)→ uncached 饱和到 0,不回绕。
-        let (billed, _) = model_cost_at_t(&row("claude-sonnet-4-6", 100, 999, 0, 0), 0);
-        // uncached=0 → 仅 cache_read 命中价:999*0.3/1e6
-        assert!((billed - 999.0 * 0.3 / 1e6).abs() < 1e-9, "billed={billed}");
+        let state = AdminState::new(Arc::new("test-admin".into()), store, vec![], Default::default());
+        let app = super::super::admin_api_router(state);
+        // `window_cost` 默认 `until = now`（开区间 `created_at < until`），等跨秒确保刚写入的记录落入窗口内。
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let payload = serde_json::json!([
+            { "account_id": "agy-hybrid", "since": now - 30 * 86_400, "include": [], "exclude": [] },
+            { "account_id": "agy-hybrid", "lane": "google-plan", "since": now - 30 * 86_400, "include": [], "exclude": [], "include_models": true }
+        ]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/usage/window-cost")
+            .header("authorization", "Bearer test-admin")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let out: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(out.len(), 2);
+        // 第 1 项未传 lane：AGY 账号仍排除 google-plan，仅计 AGY ($3 + $1.5 = $4.5)，且不返回 models 字段
+        assert_eq!(out[0]["requests"], 1);
+        assert!((out[0]["cost_real_usd"].as_f64().unwrap() - 4.5).abs() < 1e-9);
+        assert!(out[0].get("models").is_none());
+        // 第 2 项传 lane = "google-plan" + include_models = true：汇总 3P 通道 ($1.11 + $4.00 = $5.11) 并返回按模型明细
+        assert_eq!(out[1]["requests"], 2);
+        assert!((out[1]["cost_real_usd"].as_f64().unwrap() - 5.11).abs() < 1e-9);
+        let models = out[1]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        let hydrogen = models.iter().find(|m| m["model"] == "gemini-4-hydrogen-medium").unwrap();
+        let carbon = models.iter().find(|m| m["model"] == "gemini-4-carbon-high").unwrap();
+        assert!((hydrogen["cost_real_usd"].as_f64().unwrap() - 1.11).abs() < 1e-9);
+        assert!((carbon["cost_real_usd"].as_f64().unwrap() - 4.0).abs() < 1e-9);
     }
 }

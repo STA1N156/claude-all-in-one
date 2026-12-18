@@ -1,10 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { ChevronRight, Info, Loader2 } from 'lucide-react'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Modal } from '@/components/ui/modal'
 import { Segment } from '@/components/ui/segment'
 import { Select } from '@/components/ui/select'
+import {
+  EgressPoolSidePanel,
+  EgressPoolTriggerCard,
+  formatEgressGeoShort,
+  formatEgressGeoTooltip,
+} from '@/features/egress-pool/components/EgressPoolPicker'
+import { useEgressPoolStatus } from '@/features/egress-pool/hooks'
+import { deriveEgressPoolMode } from '@/features/egress-pool/mode'
 import { useGroups, useSaveMemberships } from '@/features/groups/hooks'
 import { extractErrorMessage } from '@/lib/api'
 import { useI18n } from '@/lib/i18n'
@@ -12,7 +21,6 @@ import { cn } from '@/lib/utils'
 
 import { useUpdateAccount } from '../hooks'
 import {
-  buildRotatedExtra,
   diffMemberships,
   getMaskedRefreshToken,
   kiroEndpointValue,
@@ -44,12 +52,15 @@ interface EditAccountDialogProps {
  * 归属（`group_name`）与成员边（`account_groups`）是两件事：前者只决定哪个 worker
  * 独占管它的运行态，后者才决定谁能用到它、在那个组里排第几。调度读的是**后者**。
  *
- * 凭据 textarea 留空 = 不动 extra；填了 = 整体替换（保留原非敏感字段，
- * 脱敏的 `***` 字段绝不回写）。
+ * 凭据 textarea 留空 = 不动 extra；填了 = 增量合并（`extra_merge: true`，仅提交
+ * `{ refresh_token }`，避免回传脱敏快照、`extra.proxy`、3P 配置或服务端独占 `egress_*` 字段）。
  */
 export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps) {
   const { t } = useI18n()
   const groupsQuery = useGroups()
+  const egressPoolStatus = useEgressPoolStatus()
+  const egressPoolMode = deriveEgressPoolMode(egressPoolStatus)
+  const egressPoolActive = egressPoolMode === 'online'
   const mutation = useUpdateAccount()
   const saveMemberships = useSaveMemberships()
 
@@ -68,6 +79,12 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
   const [queueEnabled, setQueueEnabled] = useState(false)
   const [proxyUrl, setProxyUrl] = useState('')
   const [initialProxyUrl, setInitialProxyUrl] = useState('')
+  const [selectedEgressProxyId, setSelectedEgressProxyId] = useState<string | null>(null)
+  const [initialEgressProxyId, setInitialEgressProxyId] = useState<string | null>(null)
+  const [googlePlanProxyUrl, setGooglePlanProxyUrl] = useState('')
+  const [initialGooglePlanProxyUrl, setInitialGooglePlanProxyUrl] = useState('')
+  const [selectedGpEgressProxyId, setSelectedGpEgressProxyId] = useState<string | null>(null)
+  const [initialGpEgressProxyId, setInitialGpEgressProxyId] = useState<string | null>(null)
   // 模型白名单(extra.model_allowlist):UI 层是逗号分隔串;后端写侧校验并
   // 规范化成 JSON 数组落库。空串 = 清除(不限)。
   const [modelAllowlist, setModelAllowlist] = useState('')
@@ -87,6 +104,7 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
   const [allowPaidModels, setAllowPaidModels] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [pickerTarget, setPickerTarget] = useState<'primary' | 'gp' | null>(null)
 
   // 打开时预填当前值；编辑过程中列表 refetch 换引用不打断草稿
   useEffect(() => {
@@ -100,6 +118,23 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
       const currentProxy = typeof row.extra.proxy === 'string' ? row.extra.proxy : ''
       setProxyUrl(currentProxy)
       setInitialProxyUrl(currentProxy)
+      const currentEgressProxyId =
+        typeof row.egress_proxy_id === 'string' && row.egress_proxy_id.trim() !== ''
+          ? row.egress_proxy_id.trim()
+          : null
+      setSelectedEgressProxyId(currentEgressProxyId)
+      setInitialEgressProxyId(currentEgressProxyId)
+      const currentGpProxy =
+        typeof row.extra.google_plan_proxy === 'string' ? row.extra.google_plan_proxy : ''
+      setGooglePlanProxyUrl(currentGpProxy)
+      setInitialGooglePlanProxyUrl(currentGpProxy)
+      const currentGpEgressProxyId =
+        typeof row.google_plan_egress_proxy_id === 'string' &&
+        row.google_plan_egress_proxy_id.trim() !== ''
+          ? row.google_plan_egress_proxy_id.trim()
+          : null
+      setSelectedGpEgressProxyId(currentGpEgressProxyId)
+      setInitialGpEgressProxyId(currentGpEgressProxyId)
       // 顶层回显是规范化后的 JSON 数组(或 null=不限);UI 层展示成逗号串。
       const currentAllowlist = Array.isArray(row.model_allowlist)
         ? row.model_allowlist.join(', ')
@@ -115,6 +150,7 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
       setAllowPaidModels(row.allow_paid_models ?? false)
       setError(null)
       setSaving(false)
+      setPickerTarget(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -162,10 +198,28 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
     const patch: UpdateAccountPayload = {}
     if (group !== row.group_name) patch.group_name = group
     if (parsedConcurrency !== row.max_concurrency) patch.max_concurrency = parsedConcurrency
-    const trimmedToken = token.trim()
-    if (trimmedToken !== '') patch.extra = buildRotatedExtra(row.extra, trimmedToken)
-    // proxy_url: 不传=不动，'' = 清除，非空字符串 = 设置
-    if (proxyUrl !== initialProxyUrl) patch.proxy_url = proxyUrl
+    const isPure3pAgy = row.provider === 'agy' && row.agy_has_credentials === false
+    const trimmedToken = row.provider === 'google-plan' || isPure3pAgy ? '' : token.trim()
+    if (trimmedToken !== '') {
+      // 只提交新的 refresh_token(同 main):现有 access_token / expires_at 保留,由 worker 到期再刷。
+      // 能走到这里的都是非 3P 凭据(google-plan / 纯 3P AGY 不展示更换凭据),无需清 AT(审查 S4)。
+      patch.extra = { refresh_token: trimmedToken }
+      patch.extra_merge = true
+    }
+    // 出口代理：在代理池手动点选了新节点时传 egress_proxy_id；否则沿用手动 proxy_url（''=清除，非空=设置）
+    if (selectedEgressProxyId !== null && selectedEgressProxyId !== initialEgressProxyId) {
+      patch.egress_proxy_id = selectedEgressProxyId
+    } else if (proxyUrl !== initialProxyUrl) {
+      patch.proxy_url = proxyUrl
+    }
+    // google_plan 独立代理：同理互斥发送 google_plan_egress_proxy_id 或 google_plan_proxy_url
+    if (row.provider === 'agy') {
+      if (selectedGpEgressProxyId !== null && selectedGpEgressProxyId !== initialGpEgressProxyId) {
+        patch.google_plan_egress_proxy_id = selectedGpEgressProxyId
+      } else if (googlePlanProxyUrl !== initialGooglePlanProxyUrl) {
+        patch.google_plan_proxy_url = googlePlanProxyUrl
+      }
+    }
     // 排队开关：与原值比较，没动就不带 —— 否则对着不认这个字段的旧后端，
     // 只改并发也会让**整个保存**被判 400。
     if (queueEnabled !== (row.queue_enabled ?? false)) patch.queue_enabled = queueEnabled
@@ -202,7 +256,34 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
         // 账号字段先落：它失败(如改归属触发 CrossOwner 400)就整单中止，
         // 一条成员边都不动，不留半成品。
         if (Object.keys(patch).length > 0) {
-          await mutation.mutateAsync({ id: row.account_id, patch })
+          const updated = await mutation.mutateAsync({ id: row.account_id, patch })
+          // 立即推进本地代理/租约基线：即使后续 saveMemberships 失败，重试时也不会重复触发 egress_proxy_id 换绑。
+          const nextProxy = typeof updated?.extra?.proxy === 'string' ? updated.extra.proxy : proxyUrl
+          const nextEgressId =
+            typeof updated?.egress_proxy_id === 'string' && updated.egress_proxy_id.trim() !== ''
+              ? updated.egress_proxy_id.trim()
+              : patch.egress_proxy_id ?? (patch.proxy_url !== undefined ? null : selectedEgressProxyId)
+          setProxyUrl(nextProxy)
+          setInitialProxyUrl(nextProxy)
+          setSelectedEgressProxyId(nextEgressId)
+          setInitialEgressProxyId(nextEgressId)
+          if (row.provider === 'agy') {
+            const nextGpProxy =
+              typeof updated?.extra?.google_plan_proxy === 'string'
+                ? updated.extra.google_plan_proxy
+                : googlePlanProxyUrl
+            const nextGpEgressId =
+              typeof updated?.google_plan_egress_proxy_id === 'string' &&
+              updated.google_plan_egress_proxy_id.trim() !== ''
+                ? updated.google_plan_egress_proxy_id.trim()
+                : patch.google_plan_egress_proxy_id ??
+                  (patch.google_plan_proxy_url !== undefined ? null : selectedGpEgressProxyId)
+            setGooglePlanProxyUrl(nextGpProxy)
+            setInitialGooglePlanProxyUrl(nextGpProxy)
+            setSelectedGpEgressProxyId(nextGpEgressId)
+            setInitialGpEgressProxyId(nextGpEgressId)
+          }
+          if (trimmedToken !== '') setToken('')
         }
         const { failures } = await saveMemberships.mutateAsync({
           accountId: row.account_id,
@@ -224,8 +305,73 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
     })()
   }
 
+  const hasDarioNode =
+    row !== null && typeof row.extra.dario_node === 'string' && row.extra.dario_node.trim() !== ''
+  const primaryRequiredProtocol: 'http' | undefined =
+    row !== null &&
+    (row.provider === 'codex' || row.provider === 'claude-dario' || row.provider === 'quick')
+      ? 'http'
+      : undefined
+  const allowPrimaryDirect = row === null || row.provider !== 'codex' || row.disabled
+  const agyPrimaryActive =
+    row !== null &&
+    row.provider === 'agy' &&
+    row.agy_disabled !== true &&
+    row.agy_has_credentials !== false
+
+  const activeSidePanel =
+    egressPoolActive && row !== null && pickerTarget === 'primary' && !hasDarioNode ? (
+      <EgressPoolSidePanel
+        key="primary"
+        title={t('egressPool.panelTitle')}
+        selectedProxyId={selectedEgressProxyId}
+        directSelected={selectedEgressProxyId === null && proxyUrl === ''}
+        allowDirect={allowPrimaryDirect}
+        requiredProtocol={primaryRequiredProtocol}
+        directLabelMode="clear"
+        showTaintAction
+        defaultProvider={row.provider}
+        testIdPrefix="edit-primary-egress"
+        onClose={() => setPickerTarget(null)}
+        onSelectProxy={(proxyId) => {
+          setSelectedEgressProxyId(proxyId)
+          setProxyUrl(initialProxyUrl)
+        }}
+        onSelectDirect={() => {
+          setSelectedEgressProxyId(null)
+          setProxyUrl('')
+        }}
+      />
+    ) : egressPoolActive && row !== null && row.provider === 'agy' && pickerTarget === 'gp' && !agyPrimaryActive ? (
+      <EgressPoolSidePanel
+        key="gp"
+        title={t('egressPool.panelTitleGp')}
+        selectedProxyId={selectedGpEgressProxyId}
+        directSelected={selectedGpEgressProxyId === null && googlePlanProxyUrl === ''}
+        directLabelMode="clearGp"
+        showTaintAction
+        defaultProvider="google-plan"
+        testIdPrefix="edit-gp-egress"
+        onClose={() => setPickerTarget(null)}
+        onSelectProxy={(proxyId) => {
+          setSelectedGpEgressProxyId(proxyId)
+          setGooglePlanProxyUrl(initialGooglePlanProxyUrl)
+        }}
+        onSelectDirect={() => {
+          setSelectedGpEgressProxyId(null)
+          setGooglePlanProxyUrl('')
+        }}
+      />
+    ) : null
+
   return (
-    <Modal open={open && row !== null} onClose={onClose} title={t('accounts.edit.title')}>
+    <Modal
+      open={open && row !== null}
+      onClose={onClose}
+      title={t('accounts.edit.title')}
+      sidePanel={activeSidePanel}
+      onCloseSidePanel={() => setPickerTarget(null)}
+    >
       {row !== null && (
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
           {/* 账号 ID（只读） */}
@@ -419,25 +565,141 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
             />
           )}
 
-          {/* 出口代理（可选） */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="edit-account-proxy"
-              className="text-xs font-medium text-muted-foreground"
-            >
-              {t('accounts.field.proxy')}
-            </label>
+          {/* 出口代理（可选）：代理池在线时表单内展示摘要卡，点按钮在主弹窗右侧展开代理池管理面板 */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="edit-account-proxy"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                {t('accounts.field.proxy')}
+              </label>
+              {row.egress_geo && (
+                <Badge
+                  variant="muted"
+                  data-edit-egress-geo
+                  title={formatEgressGeoTooltip(row.egress_geo)}
+                >
+                  {formatEgressGeoShort(row.egress_geo, t)}
+                  {row.egress_geo.exit_ip ? ` · ${row.egress_geo.exit_ip}` : ''}
+                </Badge>
+              )}
+            </div>
+            {hasDarioNode && (
+              <p className="text-xs text-muted-foreground">{t('egressPool.darioNodeLocked')}</p>
+            )}
+            {egressPoolActive && (
+              <EgressPoolTriggerCard
+                selectedProxyId={selectedEgressProxyId}
+                directSelected={selectedEgressProxyId === null && proxyUrl === ''}
+                panelOpen={pickerTarget === 'primary'}
+                disabled={hasDarioNode}
+                allowDirect={allowPrimaryDirect}
+                directLabelMode="clear"
+                fallbackGeo={row.egress_geo}
+                testIdPrefix="edit-primary-egress"
+                onTogglePanel={() =>
+                  setPickerTarget((prev) => (prev === 'primary' ? null : 'primary'))
+                }
+                onSelectDirect={() => {
+                  setSelectedEgressProxyId(null)
+                  setProxyUrl('')
+                }}
+              />
+            )}
             <input
               id="edit-account-proxy"
               type="text"
+              disabled={hasDarioNode}
               value={proxyUrl}
-              onChange={(event) => setProxyUrl(event.target.value)}
-              placeholder={t('accounts.field.proxyPlaceholder')}
+              onChange={(event) => {
+                setProxyUrl(event.target.value)
+                setSelectedEgressProxyId(null)
+              }}
+              placeholder={
+                egressPoolActive
+                  ? t('egressPool.manualUrlToggle')
+                  : t('accounts.field.proxyPlaceholder')
+              }
               spellCheck={false}
               autoComplete="off"
-              className={inputClass}
+              className={cn(inputClass, hasDarioNode && 'cursor-not-allowed opacity-55')}
             />
           </div>
+
+          {/* 3P 独立代理（AGY 账号专用）：仅作用于内置第三方通道，清空即回落宿主代理 */}
+          {row.provider === 'agy' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="edit-account-gp-proxy"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  {t('accounts.field.googlePlanProxy')}
+                </label>
+                <div className="flex items-center gap-2">
+                  {row.google_plan_egress_geo && (
+                    <Badge
+                      variant="muted"
+                      title={formatEgressGeoTooltip(row.google_plan_egress_geo)}
+                    >
+                      {formatEgressGeoShort(row.google_plan_egress_geo, t)}
+                    </Badge>
+                  )}
+                  {(googlePlanProxyUrl !== '' || selectedGpEgressProxyId !== null) && (
+                    <button
+                      type="button"
+                      data-clear-gp-proxy
+                      onClick={() => {
+                        setSelectedGpEgressProxyId(null)
+                        setGooglePlanProxyUrl('')
+                      }}
+                      className="text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      {t('accounts.field.proxyClear')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {agyPrimaryActive && (
+                <p className="text-xs text-muted-foreground">
+                  {t('egressPool.agyPrimaryH2Locked')}
+                </p>
+              )}
+              {egressPoolActive && (
+                <EgressPoolTriggerCard
+                  selectedProxyId={selectedGpEgressProxyId}
+                  directSelected={selectedGpEgressProxyId === null && googlePlanProxyUrl === ''}
+                  panelOpen={pickerTarget === 'gp'}
+                  disabled={agyPrimaryActive}
+                  directLabelMode="clearGp"
+                  fallbackGeo={row.google_plan_egress_geo}
+                  testIdPrefix="edit-gp-egress"
+                  onTogglePanel={() => setPickerTarget((prev) => (prev === 'gp' ? null : 'gp'))}
+                  onSelectDirect={() => {
+                    setSelectedGpEgressProxyId(null)
+                    setGooglePlanProxyUrl('')
+                  }}
+                />
+              )}
+              <input
+                id="edit-account-gp-proxy"
+                type="text"
+                value={googlePlanProxyUrl}
+                onChange={(event) => {
+                  setGooglePlanProxyUrl(event.target.value)
+                  setSelectedGpEgressProxyId(null)
+                }}
+                placeholder={t('accounts.field.googlePlanProxyPlaceholder')}
+                spellCheck={false}
+                autoComplete="off"
+                className={inputClass}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t('accounts.field.googlePlanProxyHint')}
+              </p>
+            </div>
+          )}
 
           {/* 模型白名单（可选）：该号允许服务的模型，逗号分隔；留空 = 不限。
               条目是 Run 侧模型名或「前缀*」（星号仅限末尾），后端写侧校验、
@@ -464,39 +726,53 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
             </p>
           </div>
 
-          {/* 更换凭据：默认折叠；展示脱敏尾号便于核对 */}
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => setRotateOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          {/* 更换凭据：默认折叠；展示脱敏尾号便于核对。
+              google-plan 或纯 3P AGY 账号无独立可手换的 AGY refresh_token，隐藏该区块并展示引导提示。 */}
+          {row.provider === 'google-plan' ||
+          (row.provider === 'agy' && row.agy_has_credentials === false) ? (
+            <p
+              data-google-plan-rotate-note
+              className="flex items-start gap-1.5 rounded-2xl border border-dashed border-primary/30 bg-primary/5 p-3 text-xs text-muted-foreground"
             >
-              <ChevronRight
-                className={cn('h-3.5 w-3.5 transition-transform', rotateOpen && 'rotate-90')}
-              />
-              {t('accounts.edit.rotateToggle')}
-            </button>
-            {rotateOpen && (
-              <div className="space-y-1.5">
-                <p className="text-xs text-muted-foreground">
-                  {t('accounts.edit.currentToken')}:{' '}
-                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
-                    {maskedToken ?? '—'}
-                  </code>
-                </p>
-                <textarea
-                  value={token}
-                  onChange={(event) => setToken(event.target.value)}
-                  placeholder={t('accounts.field.refreshTokenPlaceholder')}
-                  rows={3}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${inputClass} resize-none font-mono text-xs leading-5`}
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+              {row.provider === 'agy'
+                ? t('accounts.edit.rotateDisabledPure3p')
+                : t('accounts.edit.rotateDisabledGooglePlan')}
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setRotateOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <ChevronRight
+                  className={cn('h-3.5 w-3.5 transition-transform', rotateOpen && 'rotate-90')}
                 />
-                <p className="text-xs text-muted-foreground">{t('accounts.edit.rotateHint')}</p>
-              </div>
-            )}
-          </div>
+                {t('accounts.edit.rotateToggle')}
+              </button>
+              {rotateOpen && (
+                <div className="space-y-1.5">
+                  <p className="text-xs text-muted-foreground">
+                    {t('accounts.edit.currentToken')}:{' '}
+                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
+                      {maskedToken ?? '—'}
+                    </code>
+                  </p>
+                  <textarea
+                    value={token}
+                    onChange={(event) => setToken(event.target.value)}
+                    placeholder={t('accounts.field.refreshTokenPlaceholder')}
+                    rows={3}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${inputClass} resize-none font-mono text-xs leading-5`}
+                  />
+                  <p className="text-xs text-muted-foreground">{t('accounts.edit.rotateHint')}</p>
+                </div>
+              )}
+            </div>
+          )}
 
           {error !== null && <p className="text-sm text-destructive">{error}</p>}
 

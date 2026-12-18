@@ -27,14 +27,14 @@ pub struct UsageSummary {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
-    /// 真实口径缓存读(Kiro 金标准;存量行/非 Kiro 恒 0)。
+    /// 真实口径缓存读:Kiro 使用独立记录,Dario 使用 Anthropic 上报的缓存读取。
     pub real_cache_read_tokens: u64,
     /// Kiro 真实积分消耗合计(存量行恒 0,部署后才累计)。
     pub metering_credit: f64,
 }
 
 /// 按模型聚合行。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageByModel {
     pub model: String,
     pub requests: u64,
@@ -44,6 +44,34 @@ pub struct UsageByModel {
     pub cache_creation_tokens: u64,
     pub real_cache_read_tokens: u64,
     pub metering_credit: f64,
+    /// 按 provider 归一后的未缓存输入,前端无需再次减缓存。
+    pub billed_input_tokens: u64,
+    pub real_input_tokens: u64,
+    pub anthropic_requests: u64,
+    pub cost_billed_usd: f64,
+    pub cost_real_usd: f64,
+    pub priced: bool,
+    pub unpriced_requests: u64,
+}
+
+impl UsageByModel {
+    /// 合并已经按 provider、价格档或时段分别计价的同模型记录。
+    pub fn add_priced(&mut self, row: &Self) {
+        self.requests += row.requests;
+        self.input_tokens += row.input_tokens;
+        self.output_tokens += row.output_tokens;
+        self.cache_read_tokens += row.cache_read_tokens;
+        self.cache_creation_tokens += row.cache_creation_tokens;
+        self.real_cache_read_tokens += row.real_cache_read_tokens;
+        self.metering_credit += row.metering_credit;
+        self.billed_input_tokens += row.billed_input_tokens;
+        self.real_input_tokens += row.real_input_tokens;
+        self.anthropic_requests += row.anthropic_requests;
+        self.cost_billed_usd += row.cost_billed_usd;
+        self.cost_real_usd += row.cost_real_usd;
+        self.priced &= row.priced;
+        self.unpriced_requests += row.unpriced_requests;
+    }
 }
 
 /// 按客户 apikey(client_key_id)聚合行。空 client_key_id = 未归属桶。
@@ -56,6 +84,7 @@ pub struct UsageByKey {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// Kiro 独立记录的真实命中,或 Dario 原生缓存读取。
     pub real_cache_read_tokens: u64,
     pub metering_credit: f64,
 }
@@ -90,14 +119,18 @@ pub struct UsageByAccount {
 /// 字段与 [`crate::provider::ChatUsage`] 对齐(忠实原始事件日志,不丢任何计费维度):
 /// uncached/cache_read/cache_creation 三类 token 经济性都要落库,上层(v59 聚合)才能
 /// 重建 cache 折扣成本。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UsageRecord {
     pub client_key_id: String,
     /// 下游标注的终端用户(`x-gw-end-user`,如 `yapi:u123`;没带 = 空串)。所有下游用户共用
     /// 一个客户 key 时,按它才分得清是谁在用。
     pub end_user: String,
+    /// 执行通道(`provider.family()`,如 `"agy"` / `"google-plan"` / `"kiro"`;旧行 = 空串)。
+    pub lane: String,
     pub account_id: String,
     pub model: String,
+    /// 实际生效的服务档位（如 Codex 上游回传的 `"priority"` / `"flex"` / `"default"`；其他渠道或旧行为空串）。
+    pub service_tier: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -222,6 +255,15 @@ pub struct SuspendLifecycle {
     pub revision: i64,
 }
 
+/// 持久化的 Google Plan (3P) DPoP-Nonce 记录（用于重启后恢复 `NonceCache`，避免全池齐步撞 400）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct DpopNonceRow {
+    pub account_id: String,
+    pub key_fp: String,
+    pub nonce: String,
+    pub updated_at: i64,
+}
+
 /// 控制面存储:鉴权、账号/key/组元数据。
 #[async_trait]
 pub trait ControlStore: Send + Sync {
@@ -254,6 +296,11 @@ pub struct LogBlob {
 /// 媒体 blob 抽取阈值:base64 字符串短于此(典型 1x1 占位/小图标)不抽,留原样省去引用开销。
 const LOG_BLOB_MIN_LEN: usize = 256;
 
+/// [`extract_log_blobs_tracked`] 记录 JSON Pointer 字符串的累计字节硬上限(2 MiB)。
+/// 防止恶意深嵌套/超长键名叠加大量媒体字段导致 O(depth × count) 内存放大与 OOM;
+/// 触顶后停止记录后续槽位指针(媒体抽取本身照常执行,已记录的槽位仍可精确还原)。
+const MAX_TRACKED_POINTER_BYTES: usize = 2 * 1024 * 1024;
+
 /// 从 JSON 报文里**就地**抽出媒体 base64,替换为 `"blob:<hash>"` 短引用,返回抽出的 blob 列表
 /// (未去重;去重在入库时按 hash 做)。
 ///
@@ -261,13 +308,103 @@ const LOG_BLOB_MIN_LEN: usize = 256;
 /// Kiro `source.bytes`、`images[].source.bytes`。对话正文走 `text` 键,**绝不会被误抽**(修正
 /// 旧版按字符集猜测会误伤无空格长正文的问题)。`media_type` 取同级字段(Anthropic 有;Kiro
 /// 线缆无 → 留空,前端按 base64 magic 字节兜底推断)。
+///
+/// 普通日志路径完全不构造或克隆 JSON Pointer 字符串。
 pub fn extract_log_blobs(v: &mut Value) -> Vec<LogBlob> {
     let mut out = Vec::new();
-    extract_blobs_into(v, &mut out);
+    extract_blobs_into(v, &mut out, None);
     out
 }
 
-fn extract_blobs_into(v: &mut Value, out: &mut Vec<LogBlob>) {
+/// 同 [`extract_log_blobs`],同时记录每个实际被抽取字段的 RFC 6901 JSON Pointer 与对应 hash
+/// (`Vec<(pointer, hash)>`),供 [`restore_log_blobs_at`] 精确还原而不误伤客户原本提交的
+/// 字面量 `"blob:<hash>"` 或触发重复放大。
+///
+/// 累计记录的指针字节数受 [`MAX_TRACKED_POINTER_BYTES`] 硬上限约束;超限时跳过后续指针记录,
+/// 但所有媒体字段仍照常抽取为 `blob:<hash>`。
+pub fn extract_log_blobs_tracked(v: &mut Value) -> (Vec<LogBlob>, Vec<(String, String)>) {
+    extract_log_blobs_tracked_with_cap(v, MAX_TRACKED_POINTER_BYTES)
+}
+
+fn extract_log_blobs_tracked_with_cap(
+    v: &mut Value,
+    max_pointer_bytes: usize,
+) -> (Vec<LogBlob>, Vec<(String, String)>) {
+    let mut out = Vec::new();
+    let mut tracker = SlotTracker {
+        path: String::new(),
+        slots: Vec::new(),
+        pointer_bytes: 0,
+        max_pointer_bytes,
+    };
+    extract_blobs_into(v, &mut out, Some(&mut tracker));
+    (out, tracker.slots)
+}
+
+struct SlotTracker {
+    path: String,
+    slots: Vec<(String, String)>,
+    pointer_bytes: usize,
+    max_pointer_bytes: usize,
+}
+
+impl SlotTracker {
+    fn remaining_bytes(&self) -> usize {
+        self.max_pointer_bytes.saturating_sub(self.pointer_bytes)
+    }
+}
+
+fn escaped_segment_len(seg: &str) -> usize {
+    // '/' + seg 原字节数 + 每个 '~' / '/' 额外多 1 字节("~0" / "~1")。
+    1 + seg.len() + seg.bytes().filter(|&b| b == b'~' || b == b'/').count()
+}
+
+fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// [`extract_log_blobs_tracked`] 的精确逆操作:仅按记录的 JSON Pointer 位置把实际被抽取过的
+/// 媒体字段还原回原始 base64;客户原始请求里自己写的字面量 `"blob:<hash>"`(包括在 `data` /
+/// `bytes` 字段里)绝不会被改写或重复展开。
+pub fn restore_log_blobs_at(v: &mut Value, blobs: &[LogBlob], slots: &[(String, String)]) {
+    if blobs.is_empty() || slots.is_empty() {
+        return;
+    }
+    let by_hash: std::collections::HashMap<&str, &str> =
+        blobs.iter().map(|b| (b.hash.as_str(), b.data.as_str())).collect();
+    for (ptr, hash) in slots {
+        let Some(&data) = by_hash.get(hash.as_str()) else {
+            continue;
+        };
+        if let Some(target) = v.pointer_mut(ptr) {
+            if target.as_str().and_then(|s| s.strip_prefix("blob:")) == Some(hash.as_str()) {
+                *target = Value::String(data.to_string());
+            }
+        }
+    }
+}
+
+fn push_pointer_segment(path: &mut String, seg: &str) {
+    path.push('/');
+    for ch in seg.chars() {
+        match ch {
+            '~' => path.push_str("~0"),
+            '/' => path.push_str("~1"),
+            c => path.push(c),
+        }
+    }
+}
+
+fn extract_blobs_into(
+    v: &mut Value,
+    out: &mut Vec<LogBlob>,
+    mut tracker: Option<&mut SlotTracker>,
+) {
     match v {
         Value::Object(map) => {
             // 同级 media_type 给 data/bytes 用(不可变借用,在进入 iter_mut 前 clone 出)。
@@ -280,6 +417,7 @@ fn extract_blobs_into(v: &mut Value, out: &mut Vec<LogBlob>) {
             // 只有真正的 image/document.source 才抽,避免把工具入参里名为 "data" 的长正文误抽。
             let looks_like_source = !media_type.is_empty()
                 || map.get("type").and_then(|t| t.as_str()) == Some("base64");
+            let base_len = tracker.as_ref().map_or(0, |t| t.path.len());
             for (k, val) in map.iter_mut() {
                 // "bytes":Kiro source.bytes(该键几乎只用于二进制),按长度判即可。
                 // "data":Anthropic source.data,需同级是媒体 source 才抽(防误伤同名正文)。
@@ -297,18 +435,63 @@ fn extract_blobs_into(v: &mut Value, out: &mut Vec<LogBlob>) {
                     let bytes = data.len() as i64;
                     let hash = sha256_hex(data.as_bytes());
                     *val = Value::String(format!("blob:{hash}"));
+                    if let Some(t) = tracker.as_deref_mut() {
+                        let seg_len = escaped_segment_len(k);
+                        if base_len.saturating_add(seg_len) <= t.remaining_bytes() {
+                            t.path.truncate(base_len);
+                            push_pointer_segment(&mut t.path, k);
+                            t.pointer_bytes = t.pointer_bytes.saturating_add(t.path.len());
+                            t.slots.push((t.path.clone(), hash.clone()));
+                            t.path.truncate(base_len);
+                        }
+                    }
                     out.push(LogBlob {
                         hash,
                         media_type: media_type.clone(),
                         data,
                         bytes,
                     });
+                } else if let Some(t) = tracker.as_deref_mut() {
+                    let seg_len = escaped_segment_len(k);
+                    if base_len.saturating_add(seg_len) < t.remaining_bytes() {
+                        t.path.truncate(base_len);
+                        push_pointer_segment(&mut t.path, k);
+                        extract_blobs_into(val, out, Some(&mut *t));
+                        t.path.truncate(base_len);
+                    } else {
+                        extract_blobs_into(val, out, None);
+                    }
                 } else {
-                    extract_blobs_into(val, out);
+                    extract_blobs_into(val, out, None);
+                }
+            }
+            if let Some(t) = tracker {
+                t.path.truncate(base_len);
+            }
+        }
+        Value::Array(a) => {
+            if let Some(t) = tracker {
+                let base_len = t.path.len();
+                for (idx, x) in a.iter_mut().enumerate() {
+                    let seg_len = 1 + decimal_len(idx);
+                    if base_len.saturating_add(seg_len) < t.remaining_bytes() {
+                        t.path.truncate(base_len);
+                        t.path.push('/');
+                        use std::fmt::Write;
+                        let _ = write!(&mut t.path, "{idx}");
+                        extract_blobs_into(x, out, Some(&mut *t));
+                        t.path.truncate(base_len);
+                    } else {
+                        extract_blobs_into(x, out, None);
+                    }
+                }
+                t.path.truncate(base_len);
+            } else {
+                for x in a.iter_mut() {
+                    extract_blobs_into(x, out, None);
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|x| extract_blobs_into(x, out)),
         _ => {}
     }
 }
@@ -333,6 +516,8 @@ pub struct RequestLog {
     pub client_key_id: String,
     /// 下游标注的终端用户(同 [`UsageRecord::end_user`])。
     pub end_user: String,
+    /// 执行通道(`provider.family()`,同 [`UsageRecord::lane`])。
+    pub lane: String,
     pub account_id: String,
     pub model: String,
     /// 客户端是否请求流式。
@@ -375,6 +560,12 @@ pub struct RequestLogRow {
     pub client_key_id: String,
     /// 下游标注的终端用户(旧日志 / 没带 = 空串)。
     pub end_user: String,
+    /// 执行通道(`provider.family()`;旧日志 = 空串)。
+    #[serde(default)]
+    pub lane: String,
+    /// 实际生效的服务档位（如 Codex 上游回传的 `"priority"` / `"flex"` / `"default"`；旧日志 = 空串）。
+    #[serde(default)]
+    pub service_tier: String,
     pub account_id: String,
     pub model: String,
     pub stream: bool,
@@ -407,6 +598,65 @@ pub struct RequestLogDetail {
     pub blobs: Vec<LogBlob>,
 }
 
+/// 请求日志的一份报文列(详情接口按它单独取正文)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogPayloadKind {
+    /// 用户原始请求体(`client_payload`)。
+    Client,
+    /// 发往上游前的请求体(`kiro_payload`)。
+    Upstream,
+    /// 模型回复 / 客户端实收错误体(`response_payload`)。
+    Response,
+}
+
+impl LogPayloadKind {
+    /// URL 段名,与旧详情 JSON 的字段前缀一致(`client` / `kiro` / `response`)。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "client" => Some(Self::Client),
+            "kiro" => Some(Self::Upstream),
+            "response" => Some(Self::Response),
+            _ => None,
+        }
+    }
+}
+
+/// 一份报文的体积(不含正文)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct LogPayloadSize {
+    /// 解压后的字节数(gzip 行取尾部 ISIZE,旧明文行即原长);0 = 空报文。
+    pub bytes: i64,
+    /// 库内实际存储字节数(gzip 压缩后)。
+    pub stored_bytes: i64,
+}
+
+/// 三份报文的体积。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct LogPayloadSizes {
+    pub client: LogPayloadSize,
+    pub kiro: LogPayloadSize,
+    pub response: LogPayloadSize,
+}
+
+/// 媒体 blob 的元数据(不含 base64 正文;正文按 hash 单独取)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogBlobMeta {
+    pub hash: String,
+    pub media_type: String,
+    /// base64 文本字节数。
+    pub bytes: i64,
+}
+
+/// 请求日志详情的轻量形态:元数据 + 各报文体积 + 引用媒体的 hash/大小。
+/// 报文与媒体正文都不在其中,由前端按需单独拉取。
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestLogMeta {
+    #[serde(flatten)]
+    pub row: RequestLogRow,
+    pub payloads: LogPayloadSizes,
+    pub blobs: Vec<LogBlobMeta>,
+}
+
 /// 请求日志筛选(列表查询)。
 #[derive(Debug, Clone, Default)]
 pub struct RequestLogFilter {
@@ -416,6 +666,8 @@ pub struct RequestLogFilter {
     pub model: Option<String>,
     /// `Some(true)`=只看成功;`Some(false)`=只看失败;`None`=全部。
     pub success: Option<bool>,
+    /// 按执行通道筛选(精确匹配;`None` 或空串 = 不限)。
+    pub lane: Option<String>,
     /// 返回条数上限(0 或负 → 用调用方默认)。
     pub limit: i64,
     /// 分页偏移(跳过前 N 条,id 降序;0=第一页)。
@@ -494,5 +746,83 @@ mod tests {
         let s = serde_json::to_string(&v).unwrap();
         assert!(s.contains("The quick brown fox."));
         assert!(s.contains("c2hvcnQ="));
+    }
+
+    #[test]
+    fn restore_log_blobs_roundtrips_media_and_ignores_unextracted_literals() {
+        let img = "QUJD".repeat(100);
+        let kiro_bytes = "Qk0".to_string() + &"B".repeat(LOG_BLOB_MIN_LEN);
+        let img_hash = sha256_hex(img.as_bytes());
+        let literal_ref = format!("blob:{img_hash}");
+        let original = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": literal_ref },
+                    // 客户在媒体字段里直接传了短字面量 `blob:<hash>`:未被抽取,还原时不得改写或放大。
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": literal_ref } },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": img } }
+                ]
+            }],
+            "special~key/with/slash": { "bytes": kiro_bytes }
+        });
+        let mut mutated = original.clone();
+        let (blobs, slots) = extract_log_blobs_tracked(&mut mutated);
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(slots.len(), 2);
+        assert_ne!(mutated, original);
+
+        restore_log_blobs_at(&mut mutated, &blobs, &slots);
+        assert_eq!(mutated, original);
+    }
+
+    #[test]
+    fn extract_log_blobs_without_slots_and_tracked_respects_pointer_byte_cap() {
+        let img = "QUJD".repeat(64); // 256 bytes == LOG_BLOB_MIN_LEN
+        let items: Vec<Value> = (0..150)
+            .map(|_| serde_json::json!({ "source": { "bytes": img } }))
+            .collect();
+        // 20 层 × 1024 字节键名 → 公共前缀 > 20 KiB,150 个媒体字段累计指针超 3 MiB(> 2 MiB 上限)。
+        let long_key = "k".repeat(1024);
+        let mut deep = Value::Array(items);
+        for _ in 0..20 {
+            let mut m = serde_json::Map::new();
+            m.insert(long_key.clone(), deep);
+            deep = Value::Object(m);
+        }
+
+        // 普通路径:无 slot 追踪,所有媒体照常抽出并替换为 blob:<hash>。
+        let mut untracked = deep.clone();
+        let plain_blobs = extract_log_blobs(&mut untracked);
+        assert_eq!(plain_blobs.len(), 150);
+        let plain_json = serde_json::to_string(&untracked).unwrap();
+        assert!(!plain_json.contains(&img));
+
+        // 追踪路径:所有媒体照常抽出,但累计指针字节严格受 MAX_TRACKED_POINTER_BYTES 限制。
+        let mut tracked = deep.clone();
+        let (tracked_blobs, slots) = extract_log_blobs_tracked(&mut tracked);
+        assert_eq!(tracked_blobs.len(), 150);
+        assert!(!slots.is_empty() && slots.len() < 150, "应触发指针上限截断: slots={}", slots.len());
+        let total_ptr_bytes: usize = slots.iter().map(|(p, _)| p.len()).sum();
+        assert!(
+            total_ptr_bytes <= MAX_TRACKED_POINTER_BYTES,
+            "total_ptr_bytes={total_ptr_bytes} > {MAX_TRACKED_POINTER_BYTES}"
+        );
+        // 已记录的槽位仍可精确还原回原始 base64。
+        restore_log_blobs_at(&mut tracked, &tracked_blobs, &slots);
+        for (ptr, _) in &slots {
+            assert_eq!(tracked.pointer(ptr).and_then(Value::as_str), Some(img.as_str()));
+        }
+
+        // 超长键名子树无法追踪时,不应污染或阻断后续短路径兄弟节点的追踪。
+        let mut mixed = serde_json::json!({
+            "a_huge": { "nested": { "bytes": img.clone() } },
+            "z_ok": { "bytes": img.clone() }
+        });
+        // cap=20 字节: "/a_huge/nested/bytes"(20) 放得下,把 cap 收紧到 14 让前者超限、"/z_ok/bytes"(11) 仍可记录。
+        let (mixed_blobs, mixed_slots) = extract_log_blobs_tracked_with_cap(&mut mixed, 14);
+        assert_eq!(mixed_blobs.len(), 2);
+        assert_eq!(mixed_slots.len(), 1);
+        assert_eq!(mixed_slots[0].0, "/z_ok/bytes");
     }
 }

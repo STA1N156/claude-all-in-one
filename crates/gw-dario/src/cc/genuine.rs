@@ -1,4 +1,4 @@
-//! 「真 Claude Code」判据,逐字照搬 dario `cc-template.ts::isGenuineCCClient`。
+//! Claude Code 请求形状判据,与 dario `cc-template.ts::isGenuineCCClient` 对齐。
 //!
 //! 两边必须一致:caio 判为真 CC 的请求原样交给 dario,dario 也得判为真 CC 才会走透传;
 //! caio 翻译出来的报文,也必须让 dario 判为真 CC(否则 dario 会再套一遍自己的模板)。
@@ -14,8 +14,11 @@ const CC_ORIGIN_SYSTEM_OPENERS: [&str; 5] = [
     "You are a security monitor for autonomous AI coding agents",
 ];
 
-/// system 是至少两块的数组,第一块含计费头,第二块以 CC 开场白开头或提到 Claude Agent SDK。
+/// 计费块与 CC 身份块只证明请求形状；明确的 Pi 框架身份不能绕过专用适配。
 pub(crate) fn is_genuine_cc(body: &Value) -> bool {
+    if super::has_pi_identity_in_body(body) {
+        return false;
+    }
     let Some(sys) = body.get("system").and_then(Value::as_array) else {
         return false;
     };

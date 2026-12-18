@@ -4,11 +4,14 @@
 //! 由它独占刷新;caio 只负责交接、同步出口、按号路由。见 [`supervisor`]。
 mod cc;
 mod chat;
+mod account_issue;
 mod credentials;
 mod datefmt;
+mod nodes;
 pub mod oauth;
 pub mod supervisor;
 mod token;
+mod usage;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -66,6 +69,9 @@ pub const DEFAULT_SUPERVISOR_URL: &str = "http://127.0.0.1:8788";
 pub struct DarioConfig {
     /// dario-supervisor 地址(历史键名;以前指单个注入式 sidecar)。
     pub sidecar_url: String,
+    /// 子机 hub 的本地口(子机号经它访问子机上的管理器)。来自 system.yaml 顶层
+    /// `node_hub_url`,不在 `dario` 段里(该段带 deny_unknown_fields,见 gw-core config)。
+    pub hub_url: String,
     /// 管理器鉴权与各 dario 进程的 DARIO_API_KEY 共用。
     pub api_key: String,
     /// dario 的 CC 模板数据文件(翻译成 Claude Code 报文用,见 [`cc`])。空 = 不翻译。
@@ -79,6 +85,8 @@ impl DarioConfig {
             sidecar_url: d.and_then(|v| v.get("sidecar_url")).and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SUPERVISOR_URL).to_string(),
             api_key: d.and_then(|v| v.get("api_key")).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            hub_url: cfg.get("node_hub_url").and_then(|v| v.as_str()).map(str::trim)
+                .filter(|s| !s.is_empty()).unwrap_or(gw_core::node::DEFAULT_HUB_URL).to_string(),
             // 顶层键(见 gw-core `SystemConfig::dario_cc_template_path`:dario 段带 deny_unknown_fields)。
             cc_template_path: cfg.get("dario_cc_template_path").and_then(|v| v.as_str())
                 .unwrap_or_default().trim().to_string(),
@@ -98,8 +106,10 @@ pub struct DarioProvider {
     proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
     /// dario-supervisor 客户端:交接、出口同步、按号拿端口。
     sup: supervisor::Supervisor,
+    /// 子机上的号(`extra.dario_node`):经 hub 路由到子机上的管理器,并维护子机在线快照。
+    nodes: nodes::NodeRouter,
     /// 每账号 5h/7d 利用率快照:chat 从 sidecar 透传的 Anthropic 限额头捕获写入,
-    /// `account_quota` 只读返回(OAuth/Max 无只读用量接口,只能从真实流量捕获)。
+    /// `account_quota` 与 supervisor 的 OAuth 用量缓存合并。
     ratelimit: chat::RateLimitStore,
 }
 
@@ -122,6 +132,43 @@ impl DarioProvider {
         })
     }
 
+    /// `body` 已按本号标准化。先写成字节并释放 body,再交接 / ensure / 发送:等待这些往返时
+    /// 不再持有请求树。
+    async fn send(
+        &self,
+        body: std::borrow::Cow<'_, serde_json::Value>,
+        anthropic_beta: Option<&str>,
+        ctx: &CallCtx,
+    ) -> Result<ChatStream, UpstreamError> {
+        // 翻译成 Claude Code 报文(开关 off 时原样)。不支持的客户端在这里就本地拒绝,不交接、不发上游。
+        let cc::Prepared { bytes, reverse, client, native_passthrough } = self.prepare_cc(&body)?;
+        let outbound = chat::Outbound {
+            body: bytes.unwrap_or_else(|| chat::forwarded_body_bytes(&body)),
+            reverse,
+            client,
+            anthropic_beta: anthropic_beta.filter(|_| native_passthrough),
+        };
+        drop(body);
+        if let Some(node) = gw_core::node::account_node(&ctx.account) {
+            // 子机号:交接走子机上的管理器;对话由子机在本机 ensure 后转给 dario(省一个往返)。
+            let sup = self.nodes.supervisor(node)?;
+            sup.provision(&ctx.account).await?;
+            let url = sup.node_chat_url(&ctx.account.account_id, "/v1/messages");
+            let res = chat::chat_via_sidecar(&self.cfg, &self.sidecar_client, self.ratelimit.clone(), outbound, ctx, &url).await;
+            if let Err(e) = &res {
+                // 没发出去的失败(子机离线、管理器里没这个号……):下次重新核对交接状态。
+                if !e.delivery.may_have_executed() {
+                    sup.forget(&ctx.account.account_id);
+                }
+            }
+            return res;
+        }
+        self.sup.provision(&ctx.account).await?;
+        let port = self.sup.ensure(&ctx.account.account_id).await?;
+        let url = self.sup.process_url(port, "/v1/messages");
+        chat::chat_via_sidecar(&self.cfg, &self.sidecar_client, self.ratelimit.clone(), outbound, ctx, &url).await
+    }
+
     pub fn new(cfg: DarioConfig) -> Self {
         Self::with_clients(cfg, reqwest::Client::new(), reqwest::Client::new())
     }
@@ -132,12 +179,17 @@ impl DarioProvider {
             supervisor::Supervisor::new(DEFAULT_SUPERVISOR_URL, &cfg.api_key, sidecar_client.clone())
                 .expect("默认管理器地址合法")
         });
+        let hub_url = if cfg.hub_url.trim().is_empty() { gw_core::node::DEFAULT_HUB_URL } else { cfg.hub_url.as_str() };
+        let nodes = nodes::NodeRouter::new(hub_url, &cfg.api_key, sidecar_client.clone());
+        // 在 worker 的运行时里构造时就开始拉子机状态,第一个请求到来时快照已就绪。
+        nodes.ensure_poller();
         Self {
             cfg,
             sidecar_client,
             egress_client,
             proxy_clients: Mutex::new(HashMap::new()),
             sup,
+            nodes,
             ratelimit: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -214,6 +266,26 @@ impl DarioProvider {
 impl Provider for DarioProvider {
     fn family(&self) -> &'static str { "claude-dario" }
 
+    async fn redeem_reset_card(&self, account: &Account, request: &gw_core::provider::ResetCardRequest)
+        -> Result<gw_core::provider::ResetCardResult, UpstreamError> {
+        request.validate().map_err(UpstreamError::bad_request)?;
+        let result = match gw_core::node::account_node(account) {
+            Some(node) => {
+                let sup = self.nodes.supervisor(node)?;
+                sup.provision(account).await?;
+                sup.redeem_reset_card(&account.account_id, request).await?
+            }
+            None => {
+                self.sup.provision(account).await?;
+                self.sup.redeem_reset_card(&account.account_id, request).await?
+            }
+        };
+        if result.result == "reset" || result.result == "already_used" {
+            self.ratelimit.lock().unwrap_or_else(|p| p.into_inner()).remove(&account.account_id);
+        }
+        Ok(result)
+    }
+
     /// 令牌已交接给该号自己的 dario 进程独占刷新(见 `supervisor`)。caio 再刷新同一条
     /// refresh token 会被 Anthropic 判为复用、整族作废。
     fn refresh_exempt(&self, _account: &Account) -> bool {
@@ -247,7 +319,10 @@ impl Provider for DarioProvider {
             m.display_name = Some(d.into()); m.context_length = Some(200_000);
             m.supports_thinking = true; m.supports_tools = true; m.supports_vision = true; m
         };
+        let mut fable = mk("claude-fable-5-2", "Claude Fable 5.2 (dario)");
+        fable.context_length = Some(1_000_000);
         Ok(vec![
+            fable,
             // 订阅直连是 passthrough(上游认什么就能跑什么),清单按当前订阅实际可用维护:
             // 5.5 全系 2026-10-12 实测可用(opus/sonnet/haiku,含 adaptive thinking)。
             mk("claude-opus-5-5", "Claude Opus 5.5 (dario)"),
@@ -260,13 +335,26 @@ impl Provider for DarioProvider {
     }
 
     /// 会话亲和键:优先取 `metadata.user_id` 里的 Claude Code 原生 session_id(UUID),
-    /// 回退首条用户消息文本哈希。多号下让同一会话钉到组内同账号,最大化 Anthropic
+    /// 回退完整首条用户内容哈希。多号下让同一会话钉到组内同账号,最大化 Anthropic
     /// prompt cache 命中(按账号隔离)。详见 [`chat::affinity_key_from_body`]。
     ///
-    /// 注:session_id 在请求 **body** 内(`metadata.user_id`),不受 caio router 第一跳
-    /// 丢客户端 header 影响,故无需依赖 `CallCtx::session_id` 下发。
+    /// worker 的可信显式会话头优先于此处的 body 派生。
     fn affinity_key(&self, req: &ChatRequest) -> Option<String> {
         chat::affinity_key_from_body(&req.body)
+    }
+
+    fn affinity_scoped_by_client(&self) -> bool { true }
+
+    async fn account_issue_events(&self, accounts: &[Arc<Account>]) -> Vec<(String, gw_core::error::AccountIssue, i64)> {
+        let mut events = self.sup.account_issue_events().await;
+        let nodes: std::collections::HashSet<&str> = accounts.iter().filter_map(|a| gw_core::node::account_node(a)).collect();
+        for node in nodes {
+            if let Ok(sup) = self.nodes.supervisor(node) {
+                events.extend(sup.account_issue_events().await);
+            }
+        }
+        events.retain(|(id, _, _)| accounts.iter().any(|a| !a.disabled && a.account_id == *id));
+        events
     }
 
     async fn chat(&self, mut req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
@@ -276,12 +364,21 @@ impl Provider for DarioProvider {
         // 报文环境标准化(按当次号的人设;dario 不改客户端系统提示词里的环境段,只能在这里做)。
         // 纯改 body、不碰网络,放在最前面:翻译要基于标准化之后的报文。
         gw_core::envnorm::apply_for(self.family(), &mut req.body, &ctx.account);
-        // 翻译成 Claude Code 报文(开关 off 时原样)。不支持的客户端在这里就本地拒绝,不交接、不发上游。
-        let prepared = self.prepare_cc(&req.body)?;
-        self.sup.provision(&ctx.account).await?;
-        let port = self.sup.ensure(&ctx.account.account_id).await?;
-        let url = self.sup.process_url(port, "/v1/messages");
-        chat::chat_via_sidecar(&self.cfg, &self.sidecar_client, self.ratelimit.clone(), req, prepared, ctx, &url).await
+        let body = std::mem::take(&mut req.body);
+        self.send(std::borrow::Cow::Owned(body), req.anthropic_beta(), ctx).await
+    }
+
+    /// worker 保留原请求做重试与日志；只有要改正文时才复制。
+    async fn chat_ref(&self, req: &ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
+        let body = if has_agy_wire_thinking(&req.body) {
+            let mut body = req.body.clone();
+            strip_agy_wire_thinking(&mut body);
+            gw_core::envnorm::apply_for(self.family(), &mut body, &ctx.account);
+            std::borrow::Cow::Owned(body)
+        } else {
+            gw_core::envnorm::apply_for_cow(self.family(), &req.body, &ctx.account)
+        };
+        self.send(body, req.anthropic_beta(), ctx).await
     }
 
     /// 只读本线路自己的开关 `dario_cc_translate`。缓存计费、图像压缩等 provider 级设置 dario 仍然
@@ -314,22 +411,48 @@ impl Provider for DarioProvider {
         m
     }
 
-    /// 配额是本地廉价读(从聊天流量捕获的内存快照,无上游往返)→ 告诉 gw-app 别拿"昂贵调用"
-    /// 的 TTL 节流(尤其别让陈旧 None 挡住刚捕获的快照,见 Provider::quota_is_local)。
+    /// 子机号:所在子机在线且没被排空才参与选号(快照每 2 秒从 hub 拉一次)。本机号恒可用。
+    fn account_routable(&self, account: &Account) -> bool {
+        match gw_core::node::account_node(account) {
+            Some(node) => self.nodes.routable(node),
+            None => true,
+        }
+    }
+
+    /// 上游读取由 supervisor 按小时节流；worker 可随时合并本地聊天快照。
     fn quota_is_local(&self) -> bool {
         true
     }
 
-    /// 只读返回该账号最近一次从聊天流量捕获的 5h/7d 利用率快照(无积分概念,见 [`chat::DarioRateLimit`])。
-    /// 未发过请求的号返回 `None`(面板显示「—」),因 Anthropic OAuth/Max 无只读用量接口、
-    /// 且红线禁止真号探测,只能从真实流量响应头捕获。worker 配额缓存按 TTL 调本方法,纯读不发包。
-    ///
-    /// worker 每 4-5 分钟对每个号扫一次额度:借这个机会做交接,号创建后几分钟内令牌就归 dario,
-    /// 不必等第一个请求(Provider 没有「号新增」钩子)。交接失败只记日志,不影响读快照。
+    fn cached_account_quota(&self, account_id: &str) -> Option<gw_core::provider::AccountQuota> {
+        self.ratelimit.lock().unwrap_or_else(|p| p.into_inner())
+            .get(account_id).and_then(|s| s.to_quota())
+    }
+
+    /// 经托管凭据的 supervisor 读取用量、各窗口重置时间与重置卡，再合并更新的聊天利用率。
+    /// 查询失败不进入账号健康/刷新体系；仍可显示已捕获的聊天快照。
     async fn account_quota(&self, account: &Account) -> Result<Option<gw_core::provider::AccountQuota>, UpstreamError> {
         if !account.disabled {
-            if let Err(e) = self.sup.provision(account).await {
-                tracing::warn!(account = %account.account_id, error = %e, "dario 交接/出口同步失败(下次轮询重试)");
+            let read = async |sup: &supervisor::Supervisor| {
+                sup.provision(account).await?;
+                sup.usage(&account.account_id).await
+            };
+            let res = match gw_core::node::account_node(account) {
+                Some(node) if !self.nodes.routable(node) => Ok(None),
+                Some(node) => match self.nodes.supervisor(node) {
+                    Ok(sup) => read(&sup).await,
+                    Err(e) => Err(e),
+                },
+                None => read(&self.sup).await,
+            };
+            match res {
+                Ok(Some(snapshot)) => {
+                    let m = self.ratelimit.lock().unwrap_or_else(|p| p.into_inner());
+                    return Ok(Some(snapshot.into_quota(m.get(&account.account_id))));
+                }
+                Err(e) if e.account_issue.is_some() => return Err(e),
+                Err(e) => tracing::debug!(account = %account.account_id, error = %e, "dario 用量查询失败，沿用聊天快照"),
+                Ok(None) => {}
             }
         }
         let m = self.ratelimit.lock().unwrap_or_else(|p| p.into_inner());
@@ -344,7 +467,9 @@ impl Provider for DarioProvider {
 
     /// 交接成功后待落库的 extra 增量:清空 refresh_token、记 dario_rev / 交接时间。
     fn poll_token_updates(&self) -> Vec<(String, std::collections::BTreeMap<String, serde_json::Value>)> {
-        self.sup.drain_updates()
+        let mut all = self.sup.drain_updates();
+        all.extend(self.nodes.drain_updates());
+        all
     }
 
     /// OAuth 上号:`authorization_code` → token set。
@@ -371,6 +496,13 @@ mod tests {
     use gw_core::provider::Provider;
     #[test] fn family_is_claude_dario() {
         assert_eq!(DarioProvider::new(DarioConfig::default()).family(), "claude-dario");
+    }
+    #[tokio::test]
+    async fn catalog_advertises_fable_52_with_native_context_and_tools() {
+        let models = DarioProvider::new(DarioConfig::default()).list_models().await.unwrap();
+        let model = models.iter().find(|m| m.id == "claude-fable-5-2").unwrap();
+        assert_eq!(model.context_length, Some(1_000_000));
+        assert!(model.supports_thinking && model.supports_tools && model.supports_vision);
     }
     #[test] fn schema_has_required_refresh_token() {
         let p = DarioProvider::new(DarioConfig::default());
@@ -469,26 +601,32 @@ mod tests {
         let headers = seen.lock().unwrap().clone();
         let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(h("x-api-key").as_deref(), Some("k-in"));
-        assert_eq!(h("x-session-id").as_deref(), Some("sess-1"));        for gone in ["x-dario-upstream-token", "x-dario-device-id", "x-dario-account-uuid", "x-dario-upstream-proxy", "authorization"] {
+        let expected = format!("caio-session-v1-{}", gw_core::routing::short_hash(&["dario-sidecar-v1", "sess-1"]));
+        assert_eq!(h("x-session-id").as_deref(), Some(expected.as_str()));
+        for gone in ["x-dario-upstream-token", "x-dario-device-id", "x-dario-account-uuid", "x-dario-upstream-proxy", "authorization"] {
             assert!(h(gone).is_none(), "{gone} 不应再发给 dario");
         }
         assert_eq!(body_seen.lock().unwrap()["stream"], true, "仍强制流式");
         // 额度快照仍从响应头捕获。
         let q = p.account_quota(&account).await.unwrap();
         assert!(q.is_some());
+        let cached = p.cached_account_quota(&account.account_id).unwrap();
+        assert_eq!(cached.windows, q.unwrap().windows);
+        assert!(cached.windows.iter().all(|w| w.observed_at.is_some_and(|at| at > 0)));
+        assert!(p.cached_account_quota("unknown-account").is_none());
         // 令牌归 dario:refresh_auth 原样返回,不发任何请求。
         let same = p.refresh_auth(&account).await.unwrap();
         assert_eq!(same.extra, account.extra);
 
-        // 回归:会话键带 NUL(组命名空间亲和键「组\0键」)→ 进 x-session-id 头前折叠,
-        // 不能再让 reqwest builder error(2026-10-12 dario 组经 router 全灭)。
+        // 含 NUL 的会话键仍能发到 sidecar，摘要不丢命名空间区别。
         let ctx2 = CallCtx { account, session_id: "DGRP\0sess-2".into(), cache_key: String::new() };
         let req2 = ChatRequest::from_anthropic_body(serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 8, "stream": false, "messages": [{"role": "user", "content": "hi"}]}));
         let items2: Vec<_> = p.chat(req2, &ctx2).await.unwrap().collect().await;
         assert!(items2.iter().all(|i| i.is_ok()), "带 NUL 的会话键必须能发出去: {items2:?}");
         let headers2 = seen.lock().unwrap().clone();
         let sent = headers2.iter().find(|(n, _)| n == "x-session-id").map(|(_, v)| v.clone());
-        assert_eq!(sent.as_deref(), Some("DGRP~sess-2"), "NUL 折叠成 '~'");
+        let expected = format!("caio-session-v1-{}", gw_core::routing::short_hash(&["dario-sidecar-v1", &ctx2.session_id]));
+        assert_eq!(sent.as_deref(), Some(expected.as_str()));
         assert!(!sent.as_deref().unwrap_or_default().contains('\0'));
     }
 
@@ -516,28 +654,234 @@ mod tests {
 }
 
 
-/// 剥掉历史里带 `agyw1.` 签名包(agy 协议模式的谷歌签名)的 thinking 块;只剩这一块的 assistant
-/// 消息补一个空文本块,保持消息结构合法。
-pub fn strip_agy_wire_thinking(body: &mut serde_json::Value) {
-    let Some(msgs) = body.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
-        return;
-    };
-    for m in msgs.iter_mut() {
-        if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+static STRIP_THINKING_DOWNGRADE_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 累计因剥离跨通道思考块而自动关闭 `thinking` / 降档 `output_config.effort` 的次数（可观测性计数）。
+pub fn thinking_downgrade_count() -> u64 {
+    STRIP_THINKING_DOWNGRADE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_agy_wire_thinking(block: &serde_json::Value) -> bool {
+    if block.get("type").and_then(serde_json::Value::as_str) != Some("thinking") {
+        return false;
+    }
+    match block
+        .get("signature")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+    {
+        None | Some("") => true,
+        Some(s) => s.starts_with("agyw1.") || s.starts_with("gplan1.") || s.starts_with("Eg_1"),
+    }
+}
+
+fn is_valid_thinking_block(block: &serde_json::Value) -> bool {
+    matches!(
+        block.get("type").and_then(serde_json::Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+fn is_tool_result_only_user(msg: &serde_json::Value) -> bool {
+    if msg.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return false;
+    }
+    msg.get("content")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks
+                    .iter()
+                    .all(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))
+        })
+}
+
+fn content_into_blocks(content: serde_json::Value) -> Vec<serde_json::Value> {
+    match content {
+        serde_json::Value::String(s) if !s.is_empty() => {
+            vec![serde_json::json!({"type": "text", "text": s})]
+        }
+        serde_json::Value::Array(blocks) => blocks,
+        _ => Vec::new(),
+    }
+}
+
+fn take_content_blocks(msg: &mut serde_json::Value) -> Vec<serde_json::Value> {
+    let content = msg
+        .as_object_mut()
+        .and_then(|o| o.get_mut("content"))
+        .map(std::mem::take)
+        .unwrap_or(serde_json::Value::Null);
+    content_into_blocks(content)
+}
+
+fn merge_adjacent_same_role(msgs: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(msgs.len());
+    let mut iter = msgs.into_iter().peekable();
+    while let Some(mut first) = iter.next() {
+        let role = first
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if role.is_empty()
+            || iter
+                .peek()
+                .and_then(|next| next.get("role").and_then(serde_json::Value::as_str))
+                != Some(role.as_str())
+        {
+            out.push(first);
             continue;
         }
-        let Some(blocks) = m.get_mut("content").and_then(serde_json::Value::as_array_mut) else {
-            continue;
+        let mut blocks = take_content_blocks(&mut first);
+        while iter
+            .peek()
+            .and_then(|next| next.get("role").and_then(serde_json::Value::as_str))
+            == Some(role.as_str())
+        {
+            let mut next = iter.next().expect("peeked Some");
+            blocks.extend(take_content_blocks(&mut next));
+        }
+        if role == "user" {
+            // Anthropic 1P 要求 user 消息里的 tool_result 必须位于普通内容块之前（每段仅分区一次，O(N)）
+            let (mut results, rest): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| {
+                b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+            });
+            results.extend(rest);
+            first["content"] = serde_json::Value::Array(results);
+        } else {
+            first["content"] = serde_json::Value::Array(blocks);
+        }
+        out.push(first);
+    }
+    out
+}
+
+fn has_agy_wire_thinking(body: &serde_json::Value) -> bool {
+    body.get("messages").and_then(serde_json::Value::as_array).is_some_and(|messages| {
+        messages.iter().any(|m| {
+            m.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                && m.get("content").and_then(serde_json::Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(is_agy_wire_thinking))
+        })
+    })
+}
+
+/// 剥掉历史里带 `agyw1.` / `gplan1.` / `Eg_1` 签名包（谷歌/3P 通道签名）或无签名的 thinking 块（M6.3）：
+/// - assistant 回合被剥空时直接移除该空回合，并合并因此相邻的同角色消息
+///   （既不向 Anthropic 1P 注入非法空 `text: ""`，也不注入人工占位痕迹 `"(thinking omitted)"`）；
+/// - 若请求开启了 thinking（`enabled` / `adaptive`），且当前在途尾段（最近一条非纯 `tool_result` 的
+///   user 消息之后）的 assistant 回合（如 `[thinking(gplan1.), tool_use]`）因剥离而不再以合法
+///   `thinking` / `redacted_thinking` 开头，则自动把本次请求的 `thinking` 收敛为 `{"type": "disabled"}`
+///   （若 `output_config.effort` 为 `xhigh`/`max` 则同步降到 `high`），避免 Anthropic 1P 返回 400。
+pub fn strip_agy_wire_thinking(body: &mut serde_json::Value) {
+    let active_turn_lost_thinking = {
+        let Some(msgs) = body.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
+            return;
         };
-        let before = blocks.len();
-        blocks.retain(|b| {
-            !(b.get("type").and_then(serde_json::Value::as_str) == Some("thinking")
-                && b.get("signature")
+        let mut any_stripped = false;
+        let mut any_dropped = false;
+        let mut keep: Vec<serde_json::Value> = Vec::with_capacity(msgs.len());
+        for m in std::mem::take(msgs) {
+            if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+                keep.push(m);
+                continue;
+            }
+            let mut m = m;
+            let mut emptied = false;
+            if let Some(blocks) = m.get_mut("content").and_then(serde_json::Value::as_array_mut) {
+                let before = blocks.len();
+                blocks.retain(|b| !is_agy_wire_thinking(b));
+                if blocks.len() < before {
+                    any_stripped = true;
+                }
+                emptied = before > 0 && blocks.is_empty();
+            }
+            if emptied {
+                any_dropped = true;
+                continue;
+            }
+            keep.push(m);
+        }
+        if any_dropped {
+            *msgs = merge_adjacent_same_role(keep);
+        } else {
+            *msgs = keep;
+        }
+
+        if !any_stripped {
+            false
+        } else {
+            // 定位最近一条「非纯 tool_result」的 user 消息，其后全部属于当前在途 assistant/tool 回合。
+            let active_start = msgs
+                .iter()
+                .rposition(|m| {
+                    m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                        && !is_tool_result_only_user(m)
+                })
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            msgs[active_start..].iter().enumerate().any(|(rel, m)| {
+                if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+                    return false;
+                }
+                let abs = active_start + rel;
+                let is_last = abs + 1 == msgs.len();
+                let blocks = m.get("content").and_then(serde_json::Value::as_array);
+                let starts_with_thinking = blocks
+                    .and_then(|b| b.first())
+                    .is_some_and(is_valid_thinking_block);
+                let has_tool_use = blocks.is_some_and(|b| {
+                    b.iter().any(|blk| {
+                        blk.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+                    })
+                });
+                !starts_with_thinking && (has_tool_use || is_last)
+            })
+        }
+    };
+
+    if active_turn_lost_thinking {
+        let thinking_active = matches!(
+            body.pointer("/thinking/type").and_then(serde_json::Value::as_str),
+            Some("enabled" | "adaptive")
+        );
+        if thinking_active {
+            if let Some(obj) = body.as_object_mut() {
+                let prev_thinking_type = obj
+                    .get("thinking")
+                    .and_then(|v| v.get("type"))
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| s.starts_with("agyw1.")))
-        });
-        if before > 0 && blocks.is_empty() {
-            blocks.push(serde_json::json!({"type": "text", "text": ""}));
+                    .unwrap_or("unknown")
+                    .to_string();
+                obj.insert(
+                    "thinking".to_string(),
+                    serde_json::json!({"type": "disabled"}),
+                );
+                let mut effort_downgraded_from: Option<String> = None;
+                if let Some(effort) = obj
+                    .get_mut("output_config")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|oc| oc.get_mut("effort"))
+                {
+                    if let Some(prev) = effort.as_str() {
+                        if matches!(prev, "xhigh" | "max") {
+                            effort_downgraded_from = Some(prev.to_string());
+                            *effort = serde_json::json!("high");
+                        }
+                    }
+                }
+                let total = STRIP_THINKING_DOWNGRADE_COUNT
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                tracing::warn!(
+                    prev_thinking_type = %prev_thinking_type,
+                    effort_downgraded_from = ?effort_downgraded_from,
+                    downgrade_count = total,
+                    "dario 剥离跨通道非法思考签名后，在途尾段失去合法 thinking 开头，自动关闭本次请求 thinking 并收敛高档 effort 避免上游 400"
+                );
+            }
         }
     }
 }
@@ -545,7 +889,7 @@ pub fn strip_agy_wire_thinking(body: &mut serde_json::Value) {
 #[cfg(test)]
 mod agy_wire_strip_tests {
     #[test]
-    fn 剥掉_agy_协议模式签名的思考块_其他不动() {
+    fn 剥掉_agy_协议模式签名的思考块_空尾回合直接移除不补空文本() {
         let mut body = serde_json::json!({"messages": [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": [
@@ -555,10 +899,262 @@ mod agy_wire_strip_tests {
             ]},
             {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": "agyw1.x.y"}]}
         ]});
+        assert!(super::has_agy_wire_thinking(&body));
         super::strip_agy_wire_thinking(&mut body);
-        let a = &body["messages"][1]["content"];
+        assert!(!super::has_agy_wire_thinking(&body));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "剥空的尾 assistant 回合直接移除，不得留空 text");
+        let a = &msgs[1]["content"];
         assert_eq!(a.as_array().unwrap().len(), 2);
         assert_eq!(a[0]["signature"], "ErUBCkYICBgC", "Anthropic 自家签名保留");
-        assert_eq!(body["messages"][2]["content"][0]["type"], "text", "只剩被剥块时补空文本");
+        assert_eq!(a[1]["text"], "a");
+    }
+
+    #[test]
+    fn 剥掉_gplan1_与_eg1_不透明签名思考块_保留_anthropic_签名() {
+        let mut body = serde_json::json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "gp", "signature": "gplan1.abc.def"},
+                {"type": "thinking", "thinking": "aead", "signature": "Eg_1aBcDeFgHiJk"},
+                {"type": "thinking", "thinking": "c", "signature": "ErUBCkYICBgC"},
+                {"type": "text", "text": "a"}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "Eg_1onlyopaque"}
+            ]}
+        ]});
+        assert!(super::has_agy_wire_thinking(&body));
+        super::strip_agy_wire_thinking(&mut body);
+        assert!(!super::has_agy_wire_thinking(&body));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "仅剩被剥块的尾回合直接移除，不产生 text:\"\"");
+        let a = &msgs[1]["content"];
+        assert_eq!(a.as_array().unwrap().len(), 2);
+        assert_eq!(a[0]["type"], "thinking");
+        assert_eq!(a[0]["signature"], "ErUBCkYICBgC", "Anthropic 自家签名保留");
+        assert_eq!(a[1]["type"], "text");
+        assert_eq!(a[1]["text"], "a");
+    }
+
+    #[test]
+    fn 剥掉无签名思考块_非末尾空回合移除并合并相邻用户消息无人工痕迹() {
+        let mut body = serde_json::json!({"messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "unsigned 1"},
+                {"type": "thinking", "thinking": "unsigned 2", "signature": "   "},
+                {"type": "thinking", "thinking": "gplan only", "signature": "gplan1.x.y"}
+            ]},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "unsigned 3", "signature": null},
+                {"type": "thinking", "thinking": "claude ok", "signature": "ErUBCkYICBgC"},
+                {"type": "text", "text": "ans"}
+            ]}
+        ]});
+        assert!(super::has_agy_wire_thinking(&body));
+        super::strip_agy_wire_thinking(&mut body);
+        assert!(!super::has_agy_wire_thinking(&body));
+
+        let serialized = body.to_string();
+        assert!(!serialized.contains("(thinking omitted)"), "不得注入人工占位痕迹");
+        assert!(!serialized.contains("\"text\":\"\""), "不得生成空文本块");
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "移除空中间 assistant 后相邻 user 合并保持交替");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"][0]["text"], "q1");
+        assert_eq!(msgs[0]["content"][1]["text"], "q2");
+
+        let last = &msgs[1]["content"];
+        assert_eq!(last.as_array().unwrap().len(), 2);
+        assert_eq!(last[0]["signature"], "ErUBCkYICBgC");
+        assert_eq!(last[1]["text"], "ans");
+    }
+
+    #[test]
+    fn 开启思考且当前工具回合剥掉_3p_思考块时自动降级_thinking_防_anthropic_400() {
+        let mut body = serde_json::json!({
+            "model": "claude-opus-4-8",
+            "thinking": {"type": "enabled", "budget_tokens": 10000},
+            "output_config": {"effort": "max"},
+            "messages": [
+                {"role": "user", "content": "read foo.rs"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "gplan1.abc.def"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "foo.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "fn main() {}"}
+                ]}
+            ]
+        });
+        super::strip_agy_wire_thinking(&mut body);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+        assert_eq!(body["output_config"]["effort"], "high");
+        let asst_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks.len(), 1);
+        assert_eq!(asst_blocks[0]["type"], "tool_use");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn 自适应思考遇到_eg1_工具回合同样收敛_disabled() {
+        let mut body = serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "thinking": {"type": "adaptive", "display": "omitted"},
+            "messages": [
+                {"role": "user", "content": "run tests"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "Eg_1opaque"},
+                    {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {"cmd": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ok"}
+                ]}
+            ]
+        });
+        super::strip_agy_wire_thinking(&mut body);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn 早期历史回合剥掉_3p_思考不影响当前新回合继续开启思考() {
+        let mut body = serde_json::json!({
+            "model": "claude-opus-4-8",
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "old", "signature": "gplan1.old.sig"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "data"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "turn 2"}
+            ]
+        });
+        super::strip_agy_wire_thinking(&mut body);
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 8000}),
+            "当前在途回合未失去 thinking，必须保留客户端开启的 thinking"
+        );
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn 当前工具回合若仍以合法_anthropic_思考开头则保持开启思考() {
+        let mut body = serde_json::json!({
+            "model": "claude-opus-4-8",
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "messages": [
+                {"role": "user", "content": "check"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "bad", "signature": "gplan1.drop.me"},
+                    {"type": "thinking", "thinking": "valid", "signature": "ErUBCkYICBgC"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                ]}
+            ]
+        });
+        super::strip_agy_wire_thinking(&mut body);
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 8000})
+        );
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["signature"], "ErUBCkYICBgC");
+        assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn 合并相邻用户消息时_tool_result_保持排在文本块之前() {
+        let mut body = serde_json::json!({"messages": [
+            {"role": "user", "content": "intro"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "dropped", "signature": "gplan1.x.y"}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "res"},
+                {"type": "text", "text": "follow"}
+            ]}
+        ]});
+        super::strip_agy_wire_thinking(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        let blocks = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result", "合并后 tool_result 必须在最前");
+        assert_eq!(blocks[1]["text"], "intro");
+        assert_eq!(blocks[2]["text"], "follow");
+    }
+
+    #[test]
+    fn 连续多段同角色消息合并保序且_tool_result_全置顶() {
+        let mut body = serde_json::json!({"messages": [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "d1", "signature": "gplan1.1"}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "u2"},
+                {"type": "tool_result", "tool_use_id": "t1", "content": "r1"}
+            ]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "d2", "signature": "gplan1.2"}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "content": "r2"},
+                {"type": "text", "text": "u3"}
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+            {"role": "assistant", "content": "a2"}
+        ]});
+        super::strip_agy_wire_thinking(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        let u_blocks = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(u_blocks.len(), 5);
+        assert_eq!(u_blocks[0]["tool_use_id"], "t1");
+        assert_eq!(u_blocks[1]["tool_use_id"], "t2");
+        assert_eq!(u_blocks[2]["text"], "u1");
+        assert_eq!(u_blocks[3]["text"], "u2");
+        assert_eq!(u_blocks[4]["text"], "u3");
+        let a_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(a_blocks.len(), 2);
+        assert_eq!(a_blocks[0]["text"], "a1");
+        assert_eq!(a_blocks[1]["text"], "a2");
+    }
+
+    #[test]
+    fn 降级关闭_thinking_时递增可观测计数() {
+        let before = super::thinking_downgrade_count();
+        let mut body = serde_json::json!({
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "output_config": {"effort": "max"},
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "gplan1.abc"},
+                    {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]}
+            ]
+        });
+        super::strip_agy_wire_thinking(&mut body);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert!(
+            super::thinking_downgrade_count() > before,
+            "降级关闭 thinking 必须递增 thinking_downgrade_count"
+        );
     }
 }

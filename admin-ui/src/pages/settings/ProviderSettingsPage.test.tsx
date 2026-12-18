@@ -100,4 +100,67 @@ describe('渠道设置未保存草稿', () => {
     expect(confirm).toHaveBeenCalledTimes(2)
     expect(container!.textContent).toContain('通用设置页')
   })
+
+  it('AGY 设置页渲染第三方通道总开关与默认额度优先级并提交改动', () => {
+    mocks.data = settings({
+      agy_third_party_enabled: true,
+      agy_third_party_priority: 'third_party_first',
+      agy_web_search: true,
+    })
+    render()
+
+    expect(container!.textContent).toContain('第三方 Agent 通道总开关')
+    expect(container!.textContent).toContain('默认额度优先级')
+    expect(container!.textContent).toContain('新会话按主号分组优先级升序分层调度')
+    expect(container!.textContent).toContain('保留原亲和账号')
+    expect(container!.textContent).toContain('同优先级 / 同号内')
+
+    const toggle = container!.querySelector<HTMLInputElement>('input[data-setting-key="agy_third_party_enabled"]')!
+    expect(toggle).not.toBeNull()
+    expect(toggle.getAttribute('role')).toBe('switch')
+    expect(toggle.checked).toBe(true)
+
+    const select = container!.querySelector<HTMLSelectElement>('select[data-setting-key="agy_third_party_priority"]')!
+    expect(select).not.toBeNull()
+    expect(select.value).toBe('third_party_first')
+    const optionTexts = [...select.options].map((o) => o.textContent)
+    expect(optionTexts).toEqual(['优先走第三方额度', '优先走 AGY 额度'])
+
+    act(() => {
+      toggle.click()
+    })
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, 'agy_first')
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    act(() => {
+      container!.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+
+    expect(mocks.mutate).toHaveBeenCalledTimes(1)
+    expect(mocks.mutate.mock.calls[0][0]).toEqual({
+      agy_third_party_enabled: false,
+      agy_third_party_priority: 'agy_first',
+    })
+  })
+
+  it('直接访问已内嵌的 /settings/providers/google-plan 时重定向回通用设置页', () => {
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={['/settings/providers/google-plan']}>
+            <Routes>
+              <Route path="/settings/providers/:id" element={<ProviderSettingsPage />} />
+              <Route path="/settings/general" element={<p>通用设置页</p>} />
+            </Routes>
+          </MemoryRouter>
+        </I18nProvider>,
+      )
+    })
+    expect(container.textContent).toContain('通用设置页')
+  })
 })

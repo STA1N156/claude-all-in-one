@@ -90,8 +90,8 @@ struct SocialRefreshResponse {
 struct IdcRefreshRequest {
     client_id: String,
     client_secret: String,
-    refresh_token: String,
     grant_type: String,
+    refresh_token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,20 +172,35 @@ async fn refresh_social(
     let machine = machine_id::generate_from_account(account);
     let version = crate::headers::kiro_version(account);
 
-    let resp = client
-        .post(&url)
-        .header("Accept", "application/json, text/plain, */*")
-        .header("Content-Type", "application/json")
-        .header("User-Agent", format!("KiroIDE-{version}-{machine}"))
-        .header("Accept-Encoding", "gzip, compress, deflate, br")
-        .header("host", &domain)
-        .header("Connection", "close")
-        .json(&SocialRefreshRequest {
-            refresh_token: refresh_token.to_string(),
-        })
+    let request = SocialRefreshRequest {
+        refresh_token: refresh_token.to_string(),
+    };
+    let resp = if crate::endpoint::account_uses_1_6_42(account) {
+        let body = serde_json::to_string(&request)
+            .map_err(|e| UpstreamError::network(format!("social 刷新请求体序列化失败: {e}")))?;
+        crate::wire_1642::apply_social_refresh_headers(
+            client.post(&url),
+            &domain,
+            &machine,
+            body.len(),
+        )
+        .body(body)
         .send()
         .await
-        .map_err(|e| UpstreamError::network(format!("social 刷新请求失败: {e}")))?;
+    } else {
+        client
+            .post(&url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", format!("KiroIDE-{version}-{machine}"))
+            .header("Accept-Encoding", "gzip, compress, deflate, br")
+            .header("host", &domain)
+            .header("Connection", "close")
+            .json(&request)
+            .send()
+            .await
+    }
+    .map_err(|e| UpstreamError::network(format!("social 刷新请求失败: {e}")))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -215,20 +230,27 @@ async fn refresh_idc(
     let url = format!("https://oidc.{region}.amazonaws.com/token");
     let client_id = account.extra_str("client_id").unwrap_or_default();
     let client_secret = account.extra_str("client_secret").unwrap_or_default();
-    // IdC 刷新头集合/顺序/UA 逐字对齐 static_flow refresh_idc(含 accept: */*)。
-    let version = crate::headers::kiro_version(account);
-    let rb = crate::headers::apply_idc_refresh_headers(client.post(&url), &region, &version);
-
-    let resp = rb
-        .json(&IdcRefreshRequest {
-            client_id: client_id.to_string(),
-            client_secret: client_secret.to_string(),
-            refresh_token: refresh_token.to_string(),
-            grant_type: "refresh_token".to_string(),
-        })
-        .send()
-        .await
-        .map_err(|e| UpstreamError::network(format!("IdC 刷新请求失败: {e}")))?;
+    let request = IdcRefreshRequest {
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        grant_type: "refresh_token".to_string(),
+        refresh_token: refresh_token.to_string(),
+    };
+    let resp = if crate::endpoint::account_uses_1_6_42(account) {
+        let body = serde_json::to_string(&request)
+            .map_err(|e| UpstreamError::network(format!("IdC 刷新请求体序列化失败: {e}")))?;
+        crate::wire_1642::apply_idc_refresh_headers(client.post(&url), &region, body.len())
+            .body(body)
+            .send()
+            .await
+    } else {
+        let version = crate::headers::kiro_version(account);
+        crate::headers::apply_idc_refresh_headers(client.post(&url), &region, &version)
+            .json(&request)
+            .send()
+            .await
+    }
+    .map_err(|e| UpstreamError::network(format!("IdC 刷新请求失败: {e}")))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -511,6 +533,27 @@ mod tests {
             created_at: 0,
             extra: map,
         }
+    }
+
+    #[test]
+    fn 真机_1_6_42_刷新body原始json成员序() {
+        let idc = IdcRefreshRequest {
+            client_id: "client-placeholder".into(),
+            client_secret: "secret-placeholder".into(),
+            grant_type: "refresh_token".into(),
+            refresh_token: "refresh-placeholder".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&idc).unwrap(),
+            r#"{"clientId":"client-placeholder","clientSecret":"secret-placeholder","grantType":"refresh_token","refreshToken":"refresh-placeholder"}"#
+        );
+        let social = SocialRefreshRequest {
+            refresh_token: "refresh-placeholder".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&social).unwrap(),
+            r#"{"refreshToken":"refresh-placeholder"}"#
+        );
     }
 
     #[test]

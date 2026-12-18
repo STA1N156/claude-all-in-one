@@ -89,6 +89,11 @@ fn harness() -> Harness {
         egress_desc: String::new(),
         group: String::new(),
         provider,
+        breaker: None,
+        third_party: ThirdPartySlot::none(),
+        extra_write_prefix: None,
+        third_party_policy: Arc::new(parking_lot::RwLock::new(ThirdPartyPolicy::default())),
+        control_routes_enabled: true,
         settings_sync: parking_lot::RwLock::new(SettingsSync::default()),
         scheduler: AccountScheduler::new(
             vec![expired_account()],
@@ -104,7 +109,7 @@ fn harness() -> Harness {
         quota_inflight: parking_lot::Mutex::new(std::collections::HashSet::new()),
         quota_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_lock: tokio::sync::Mutex::new(()),
-        group_views: parking_lot::RwLock::new(std::collections::HashMap::new()),
+        group_views: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         max_body_bytes: gw_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES,
         _client: reqwest::Client::new(),
     });

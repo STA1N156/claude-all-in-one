@@ -10,8 +10,10 @@ import {
   LogOut,
   Moon,
   ScrollText,
+  Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sun,
   Users,
   Zap,
@@ -19,7 +21,7 @@ import {
 } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 
-import { clearToken } from '@/lib/api'
+import { clearToken, useAuthSnapshot } from '@/lib/api'
 import { useI18n, type I18nKey } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
 import { useTheme } from '@/lib/theme'
@@ -52,6 +54,7 @@ const navSections: Array<{ labelKey: I18nKey; items: NavItem[] }> = [
   { labelKey: 'nav.section.upstream', items: [
     { to: '/accounts', labelKey: 'nav.accounts', icon: Users },
     { to: '/groups', labelKey: 'nav.groups', icon: FolderKanban },
+    { to: '/nodes', labelKey: 'nav.nodes', icon: Server },
   ] },
   { labelKey: 'nav.section.customers', items: [
     { to: '/keys', labelKey: 'nav.apiKeys', icon: KeyRound },
@@ -101,6 +104,7 @@ export function Sidebar({ mobileOpen, onMobileClose }: SidebarProps) {
   const { dark, toggleTheme } = useTheme()
   const navigate = useNavigate()
   const location = useLocation()
+  const auth = useAuthSnapshot()
 
   // On mobile the sidebar is a full-label off-canvas drawer; the desktop-only
   // collapse state must never hide labels there.
@@ -278,12 +282,25 @@ export function Sidebar({ mobileOpen, onMobileClose }: SidebarProps) {
           collapsed={effectiveCollapsed}
           onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
         />
-        <FooterButton
-          icon={LogOut}
-          label={t('nav.logout')}
-          collapsed={effectiveCollapsed}
-          onClick={handleLogout}
-        />
+        {auth.mode === 'proxy' ? (
+          <div
+            title={t('nav.proxyAuth')}
+            className={cn(
+              'w-full flex items-center rounded-xl text-xs font-medium text-acid/85',
+              effectiveCollapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2',
+            )}
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            {!effectiveCollapsed && <span className="whitespace-nowrap">{t('nav.proxyAuth')}</span>}
+          </div>
+        ) : (
+          <FooterButton
+            icon={LogOut}
+            label={t('nav.logout')}
+            collapsed={effectiveCollapsed}
+            onClick={handleLogout}
+          />
+        )}
       </div>
 
       {/* Collapse toggle — desktop only (the mobile drawer is always full-width). */}

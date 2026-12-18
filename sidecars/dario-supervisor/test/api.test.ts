@@ -218,12 +218,15 @@ describe('死号判定', () => {
     writeFileSync(join(r.store.homeDir(r.store.get(ID)!), 'fake.json'), JSON.stringify({ action: 'regrant' }));
     await r.pm.pollHealth();
     expect(r.store.get(ID)!.needsRelogin).toBe(true);
+    expect(r.store.get(ID)!.accountIssue?.kind).toBe('credential_invalid');
     expect(r.pm.view(ID).state).toBe('stopped');
     const e = await req(r, 'POST', `/accounts/${enc}/ensure`);
     expect(e.status).toBe(409);
+    expect((await e.json() as any).account_issue.kind).toBe('credential_invalid');
     // 重新登录（新 rev）清除死号标记。
     await req(r, 'PUT', `/accounts/${enc}`, handover('r2'));
     expect(r.store.get(ID)!.needsRelogin).toBe(false);
+    expect(r.store.get(ID)!.accountIssue).toBeUndefined();
     expect((await req(r, 'POST', `/accounts/${enc}/ensure`)).status).toBe(200);
   });
 
@@ -238,6 +241,7 @@ describe('死号判定', () => {
     expect(r.store.get(ID)!.needsRelogin).toBe(false);
     await r.pm.pollHealth(t0 + 21 * 60_000);
     expect(r.store.get(ID)!.needsRelogin).toBe(true);
+    expect(r.store.get(ID)!.accountIssue).toBeUndefined();
   });
 
   test('状态里带 dario 的额度读数，且从不返回令牌', async () => {

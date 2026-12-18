@@ -224,6 +224,25 @@ pub fn materialize_documents(body: &mut Value, dir: &Path, owner: Option<(u32, u
     stored
 }
 
+/// 只落盘 tool_result 里的二进制文档,保留普通用户消息中的 PDF 给 ACP resource 通道。
+pub fn materialize_tool_result_documents(body: &mut Value, dir: &Path, owner: Option<(u32, u32)>) -> usize {
+    let mut stored = 0;
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in msgs.iter_mut() {
+            if let Some(arr) = m.get_mut("content").and_then(Value::as_array_mut) {
+                for b in arr.iter_mut() {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        if let Some(inner) = b.get_mut("content").and_then(Value::as_array_mut) {
+                            materialize_array(inner, dir, owner, &mut stored);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stored
+}
+
 /// 请求体里是否有需要落盘处理的 document 块(快路径:没有就不碰磁盘)。
 pub fn has_binary_documents(body: &Value) -> bool {
     fn arr_has(arr: &[Value]) -> bool {

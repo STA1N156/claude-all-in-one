@@ -12,14 +12,29 @@ export interface MobileQuotaPool {
 }
 
 const trailingWindow = /(?:\s*[-–—:：]?\s*)(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|week(?:ly)?)\s*$/i
+const leadingWindow = /^(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|week(?:ly)?)(?:\s*[-–—:：]\s*|\s+)(.+)$/i
+
+export function isAuthLifetimeWindow(provider: string, window: Pick<QuotaWindow, 'label'>): boolean {
+  return provider === 'google-plan' || window.label.includes('授权寿命')
+}
 
 export function splitWindowLabel(label: string): { poolName: string; slot: MobileWindowSlot } | null {
-  const match = label.trim().match(trailingWindow)
-  if (!match || match.index === undefined) return null
-  return {
-    poolName: label.trim().slice(0, match.index).trim(),
-    slot: /^5/i.test(match[1]) ? 'fiveHour' : 'weekly',
+  const trimmed = label.trim()
+  const trailing = trimmed.match(trailingWindow)
+  if (trailing && trailing.index !== undefined) {
+    return {
+      poolName: trimmed.slice(0, trailing.index).trim(),
+      slot: /^5/i.test(trailing[1]) ? 'fiveHour' : 'weekly',
+    }
   }
+  const leading = trimmed.match(leadingWindow)
+  if (leading) {
+    return {
+      poolName: leading[2].trim(),
+      slot: /^5/i.test(leading[1]) ? 'fiveHour' : 'weekly',
+    }
+  }
+  return null
 }
 
 export function groupMobileQuotaPools(windows: QuotaWindow[], fallbackPoolName: string): MobileQuotaPool[] {

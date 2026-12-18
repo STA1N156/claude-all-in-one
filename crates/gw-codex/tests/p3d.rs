@@ -242,69 +242,247 @@ async fn formal_write_failure_does_not_replay_over_http() {
 }
 
 #[tokio::test]
-async fn concurrent_401_refreshes_only_once() {
-    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ws_addr = ws_listener.local_addr().unwrap();
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-    let refreshes = Arc::new(AtomicUsize::new(0));
-    let refresh_count = refreshes.clone();
-    let http_task = tokio::spawn(async move {
-        for index in 0..3 {
-            let (mut stream, _) = http_listener.accept().await.unwrap();
-            let (headers, _) = read_http_request(&mut stream).await;
-            let path = header(&headers, "x-unused");
-            let _ = path;
-            if index < 2 {
-                write_http(&mut stream, 401, r#"{"error":{"code":"unauthorized"}}"#, "")
-                    .await;
-            } else {
-                refresh_count.fetch_add(1, Ordering::SeqCst);
-                write_http(
-                    &mut stream,
-                    200,
-                    &json!({
-                        "access_token": jwt(),
-                        "refresh_token": "new-refresh",
-                        "id_token": "new-id"
-                    })
-                    .to_string(),
-                    "",
-                )
-                .await;
+async fn ws_401_and_429_do_not_fallback_to_http_replay() {
+    for (status, reason, expected_kind) in [
+        (401_u16, "Unauthorized", gw_core::error::UpstreamErrorKind::TokenInvalid),
+        (429_u16, "Too Many Requests", gw_core::error::UpstreamErrorKind::RateLimited),
+    ] {
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_clone = http_hits.clone();
+        let http_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = http_listener.accept().await {
+                http_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                write_http(&mut stream, status, r#"{"error":{"code":"rejected"}}"#, "").await;
             }
-        }
-    });
-    let ws_task = tokio::spawn(async move {
-        for _ in 0..2 {
+        });
+        let ws_task = tokio::spawn(async move {
             let (mut stream, _) = ws_listener.accept().await.unwrap();
             let _ = read_http_request(&mut stream).await;
-            stream
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await
-                .unwrap();
-        }
-        let mut workers = Vec::new();
-        for index in 0..2 {
-            let (stream, _) = ws_listener.accept().await.unwrap();
-            workers.push(tokio::spawn(serve_ws(stream, index, vec![Action::Complete])));
-        }
-        for worker in workers {
-            worker.await.unwrap();
-        }
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let mut config = test_config(ws_addr);
+        config.chatgpt_base_url = format!("http://{http_addr}/backend-api/");
+        let provider = Arc::new(CodexProvider::new(config));
+        let error = run_turn(provider, test_context(&format!("no-fb-{status}")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, expected_kind, "status {status} 应映射为 {expected_kind:?}: {error:?}");
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "WS {status} 严禁回退 HTTP 重放"
+        );
+        http_task.abort();
+        ws_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ws_426_upgrade_required_falls_back_to_http() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_task = tokio::spawn(async move {
+        let (mut stream, _) = ws_listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
     });
+    let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-426\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}}\n\n".to_owned();
+    let (http_addr, http_task) = spawn_http(vec![sse], "response.completed", 0).await;
     let mut config = test_config(ws_addr);
     config.chatgpt_base_url = format!("http://{http_addr}/backend-api/");
-    config.auth_base_url = format!("http://{http_addr}");
     let provider = Arc::new(CodexProvider::new(config));
-    let first = tokio::spawn(run_turn(provider.clone(), test_context("refresh-a")));
-    let second = tokio::spawn(run_turn(provider, test_context("refresh-b")));
-    let (first, second) = tokio::join!(first, second);
-    first.unwrap().unwrap();
-    second.unwrap().unwrap();
-    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    let items = run_turn(provider, test_context("ws-426")).await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, NativeItem::Frame(_))));
     ws_task.await.unwrap();
     http_task.await.unwrap();
+}
+
+/// P1 #8：HTTP 服务端回了 200 SSE 响应头后迟迟不发首事件时，prime() 必须受 deadline 约束及时失败，绝不无限持锁。
+#[tokio::test]
+async fn http_prime_timeout_bounds_stalled_server_after_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // 响应头后悬挂不发任何 SSE 事件
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    });
+    let provider = Arc::new(test_http_provider(addr, 60));
+    let err = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        run_turn(provider, test_context("http-prime-stall")),
+    )
+    .await
+    .expect("HTTP prime 必须在超时内返回，不得无限持锁")
+    .unwrap_err();
+    assert!(matches!(err.kind, gw_core::error::UpstreamErrorKind::Network));
+    assert!(
+        err.delivery.may_have_executed(),
+        "HTTP 已返回 200 响应头后 prime 超时属于送达未知: {err:?}"
+    );
+    http_task.abort();
+}
+
+/// P2 #25：连续返回 previous_response_not_found 或 websocket_connection_limit_reached 时，
+/// 单次请求各自最多恢复 1 次即报错终止，绝不死循环。
+#[tokio::test]
+async fn ws_recovery_loops_are_bounded_to_at_most_one_retry_each() {
+    // 1) 连续两次 previous_response_not_found -> 第 1 次重试全量，第 2 次直接返回错误
+    let (addr, server, forms) = spawn_ws(vec![vec![
+        Action::Complete,
+        Action::PreviousNotFound,
+        Action::PreviousNotFound,
+    ]])
+    .await;
+    let provider = Arc::new(test_provider(addr, 2_000));
+    let ctx = test_context("bounded-prev-not-found");
+    run_turn(provider.clone(), ctx.clone()).await.unwrap();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        run_turn(provider, ctx),
+    )
+    .await
+    .expect("连续 previous_response_not_found 必须在 1 次恢复后终止")
+    .unwrap_err();
+    assert!(err.delivery.may_have_executed());
+    server.await.unwrap();
+    assert_eq!(
+        forms.lock().unwrap().len(),
+        3,
+        "Turn 1 (1帧) + Turn 2 首次 + 最多 1 次全量恢复 = 共 3 帧"
+    );
+
+    // 2) 连续两次 websocket_connection_limit_reached -> 第 1 次重连，第 2 次直接返回错误
+    let (addr2, server2, forms2) = spawn_ws(vec![
+        vec![Action::Complete, Action::ConnectionLimit],
+        vec![Action::ConnectionLimit],
+    ])
+    .await;
+    let provider2 = Arc::new(test_provider(addr2, 2_000));
+    let ctx2 = test_context("bounded-conn-limit");
+    run_turn(provider2.clone(), ctx2.clone()).await.unwrap();
+    let err2 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        run_turn(provider2, ctx2),
+    )
+    .await
+    .expect("连续 connection_limit 必须在 1 次重连后终止")
+    .unwrap_err();
+    assert!(err2.delivery.may_have_executed());
+    server2.await.unwrap();
+    assert_eq!(
+        forms2.lock().unwrap().len(),
+        3,
+        "Turn 1 (1帧) + Turn 2 首次 + 最多 1 次重连 = 共 3 帧"
+    );
+}
+
+/// New P1 #5：HTTP 200 SSE 首事件即返回显式生成前拒绝（401 / 429），
+/// 不得被包进 RequestWritten（may_have_executed 须为 false），以保留 401 刷新与配额切号恢复能力。
+#[tokio::test]
+async fn http_200_sse_explicit_pre_generation_rejection_preserves_recovery() {
+    let sse = "event: error\ndata: {\"type\":\"error\",\"status\":401,\"error\":{\"type\":\"authentication_error\",\"code\":\"token_expired\",\"message\":\"expired\"}}\n\n".to_owned();
+    let (addr, http_task) = spawn_http(vec![sse], "error", 0).await;
+    let provider = Arc::new(test_http_provider(addr, 500));
+    let err = run_turn(provider, test_context("http-sse-401"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, gw_core::error::UpstreamErrorKind::TokenInvalid);
+    assert!(
+        !err.delivery.may_have_executed(),
+        "HTTP 200 SSE 首事件显式 401 拒绝属于生成前失败，不得标为 Unknown: {err:?}"
+    );
+    http_task.await.unwrap();
+}
+
+/// R1 P2：HTTP SSE 携带截断的 zstd 流（在 response.completed 之后截断帧尾）必须报错，不得静默成功。
+#[tokio::test]
+async fn http_sse_truncated_zstd_after_completed_returns_error() {
+    let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-zstd\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}}\n\n";
+    // 流式压缩并 flush 让 response.completed 提前落盘，然后去掉 zstd 结束帧尾模拟截断。
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    std::io::Write::write_all(&mut encoder, sse.as_bytes()).unwrap();
+    std::io::Write::flush(&mut encoder).unwrap();
+    let full = encoder.finish().unwrap();
+    let truncated = full[..full.len().saturating_sub(3)].to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-encoding: zstd\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            truncated.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&truncated).await.unwrap();
+    });
+    let provider = Arc::new(test_http_provider(addr, 500));
+    let err = run_turn(provider, test_context("http-trunc-zstd"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.kind, gw_core::error::UpstreamErrorKind::Network),
+        "截断 zstd 帧尾必须在完成前触发网络/解压错误: {err:?}"
+    );
+    http_task.await.unwrap();
+}
+
+/// P2 #3：压缩 HTTP SSE 流在收到 response.completed 后若迟迟不闭合（超 EOF 宽限），
+/// 必须返回错误，绝不能把未校验帧尾的压缩流当作干净成功。
+#[tokio::test]
+async fn http_sse_compressed_eof_timeout_after_completed_returns_error() {
+    let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-zstd-hang\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}}\n\n";
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    std::io::Write::write_all(&mut encoder, sse.as_bytes()).unwrap();
+    std::io::Write::flush(&mut encoder).unwrap();
+    let partial = encoder.get_ref().clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        // 分块传输发送已 flush 的 response.completed 压缩块，随后悬挂不发送 0-chunk EOF 与 zstd 帧尾
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-encoding: zstd\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let chunk_hdr = format!("{:x}\r\n", partial.len());
+        stream.write_all(chunk_hdr.as_bytes()).await.unwrap();
+        stream.write_all(&partial).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    });
+    let provider = Arc::new(test_http_provider(addr, 4_000));
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_turn(provider, test_context("http-zstd-eof-timeout")),
+    )
+    .await
+    .expect("压缩流 EOF 宽限超时必须返回错误而非悬挂")
+    .unwrap_err();
+    assert!(
+        matches!(err.kind, gw_core::error::UpstreamErrorKind::Network),
+        "压缩流未到 EOF 不得记为成功: {err:?}"
+    );
+    http_task.abort();
 }
 
 async fn run_turn(
@@ -373,8 +551,8 @@ fn test_http_provider(addr: std::net::SocketAddr, idle_ms: u64) -> CodexProvider
 fn test_account(proxy: std::net::SocketAddr) -> Account {
     let identity = CodexIdentity {
         installation_id: "0cc826ea-0d19-44bd-8a8f-6adbe61bfc80".to_owned(),
-        originator: "codex_exec".to_owned(),
-        client_version: "0.170.0".to_owned(),
+        originator: gw_codex::identity::DEFAULT_CODEX_ORIGINATOR.to_owned(),
+        client_version: "0.177.3".to_owned(),
         os_type: "Debian".to_owned(),
         os_version: "13.0.0".to_owned(),
         arch: "x86_64".to_owned(),
@@ -431,11 +609,6 @@ async fn spawn_ws(
         }
     });
     (addr, task, forms)
-}
-
-async fn serve_ws(stream: TcpStream, index: usize, actions: Vec<Action>) {
-    let forms = Arc::new(Mutex::new(Vec::new()));
-    serve_ws_with_forms(stream, index, actions, forms).await;
 }
 
 async fn serve_ws_with_forms(

@@ -1,3 +1,4 @@
+import type { I18nKey } from '@/lib/i18n'
 import type { SystemSettings, SystemSettingsPatch } from './types'
 
 export type SettingFieldType = 'boolean' | 'number' | 'text' | 'json' | 'stringList' | 'select' | 'promptRewrites'
@@ -5,13 +6,16 @@ export type SettingFieldType = 'boolean' | 'number' | 'text' | 'json' | 'stringL
 export interface SettingField {
   key: string
   name: string
+  nameKey?: I18nKey
   type: SettingFieldType
   description: string
+  descriptionKey?: I18nKey
   min?: number
   max?: number
   integer?: boolean
   maxChars?: number
   options?: string[]
+  optionLabelKeys?: Record<string, I18nKey>
   raw?: boolean
 }
 
@@ -24,13 +28,30 @@ const integer = (key: string, name: string, description: string, min: number, ma
 export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
   kiro: [
     { key: 'kiro_extra_models', name: '追加模型', type: 'json', description: 'Kiro 模型对象数组；每条继承 like 指定的内置模型，空数组表示不追加。' },
+    { key: 'kiro_system_suffix', name: '系统提示末尾附加', type: 'text', maxChars: 2000, description: '追加到 Kiro 系统提示末尾的网关文字；空串恢复内置默认，off 表示不加。尽量短。' },
   ],
   dario: [
     { key: 'dario_cc_translate', name: 'Claude Code 报文翻译', type: 'select', options: ['off', 'observe', 'on'], description: 'off 关闭，observe 只记录，on 实际翻译；空串由后端按 off 处理。' },
   ],
   codex: [
-    { key: 'codex_prices', name: '模型价格表', type: 'json', description: '按模型配置每百万 token 的 input / cached_input / output 美元价格；空表表示成本记 0。' },
+    {
+      key: 'codex_allow_fast_tier',
+      name: '允许 Fast 加速档',
+      type: 'boolean',
+      description: '开启后允许客户端通过 service_tier="priority"/"fast" 使用 Codex Fast 2x 加速档（会加倍消耗号池额度）；关闭时自动剥离该字段回退标准档，默认关闭。',
+    },
+    {
+      key: 'codex_prices',
+      name: '模型价格表',
+      type: 'json',
+      description: '按模型配置每百万 token 的 input / cached_input / output 美元价格，可选 long_context、priority_multiplier（默认 2）与 flex_multiplier（默认 0.5）；空表表示成本记 0。',
+    },
     integer('codex_overload_steer_secs', '过载避让窗口(秒)', '号报过上游过载后，这段时间内新会话优先挑没报过过载的号；0 关闭，默认 300。', 0, 86400),
+    integer('codex_max_active_threads', '单号活跃会话上限', '近 30 分钟内单号允许同时挂靠的不同会话/子线程数；0 表示不限（默认 0）。可用账号 extra.max_active_threads 单独覆盖。', 0, 1000),
+    integer('codex_max_ws_per_account', '单号最大 WS 连接数', '单号最多同时保持的活跃 WebSocket 连接数；空闲连接按 LRU 回收，默认 3。', 1, 100),
+    integer('codex_start_spacing_ms', '单号起跑最小间隔(毫秒)', '同一 Codex 账号两次请求起跑的最小间隔基准（叠 ±20% 抖动）；0 关闭，默认 3500。', 0, 60000),
+    integer('codex_default_max_concurrency', '默认单号并发上限', '新建或未显式指定并发的 Codex 账号采用的默认并发上限，默认 1。', 1, 100),
+    integer('codex_default_affinity_hold_ms', '默认亲和等待预算(毫秒)', '全局亲和等待为 0 时，Codex 账号并发满原地等原号的最长预算；0 不等，默认 20000。', 0, 120000),
   ],
   cursor: [
     { key: 'cursor_extra_models', name: '追加模型目录', type: 'json', description: 'Cursor 模型对象数组，同名条目整体覆盖内置项；menu=false 仅作探测位。' },
@@ -43,6 +64,27 @@ export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
     { key: 'cursor_context_report_mult', name: '上下文上报倍数', type: 'number', min: 1, max: 4, description: '有限数 1–4，只改发给客户端的上下文用量，不改入库用量。' },
   ],
   agy: [
+    {
+      key: 'agy_third_party_enabled',
+      name: '第三方 Agent 通道总开关',
+      nameKey: 'settings.agy.thirdPartyEnabled',
+      type: 'boolean',
+      description: '开启后，已绑定 3P 授权的 AGY 账号可通过第三方 Agent 通道服务。',
+      descriptionKey: 'settings.agy.thirdPartyEnabledHint',
+    },
+    {
+      key: 'agy_third_party_priority',
+      name: '默认额度优先级',
+      nameKey: 'settings.agy.thirdPartyPriority',
+      type: 'select',
+      options: ['third_party_first', 'agy_first'],
+      optionLabelKeys: {
+        third_party_first: 'settings.agy.priorityThirdPartyFirst',
+        agy_first: 'settings.agy.priorityAgyFirst',
+      },
+      description: '新会话按主号分组优先级升序分层调度（如 0 → 1 → 49 → 100；进行中的健康会话保留原亲和账号，除非开启向上迁移）；仅在同优先级 / 同号内决定优先走 3P 还是 AGY（单账号设为「跟随全局」时生效）。',
+      descriptionKey: 'settings.agy.thirdPartyPriorityHint',
+    },
     { key: 'agy_binary_path', name: 'CLI 二进制路径', type: 'text', description: '空串表示按环境变量和常见安装路径自动探测。' },
     { key: 'agy_extra_models', name: '追加模型', type: 'stringList', description: '每行一个 Gemini 模型 ID，与内置目录及账号动态模型取并集。' },
     { key: 'agy_web_search', name: '联网搜索', type: 'boolean', description: '是否放行原生 search_web 工具。' },

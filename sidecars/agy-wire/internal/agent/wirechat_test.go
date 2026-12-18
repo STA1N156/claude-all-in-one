@@ -168,7 +168,9 @@ func TestWireToolRoundTripWithMonitors(t *testing.T) {
 	}
 	v := view(t, fg.bodies[1])
 	last := v.Request.Contents[len(v.Request.Contents)-1]
-	if last.Role != "model" || len(last.Parts) != 2 || !strings.Contains(string(last.Parts[0]), "Created At: ") ||
+	// 官方 1.5.28:MCP 成功结果只有工具原文,不带 Created/Completed 时间戳
+	if last.Role != "model" || len(last.Parts) != 2 || !strings.Contains(string(last.Parts[0]), `"response":{"output":"a.txt"}`) ||
+		strings.Contains(string(last.Parts[0]), "Created At") ||
 		!strings.Contains(string(last.Parts[1]), `"error":"Encountered error in tool execution: /w"`) {
 		t.Fatalf("functionResponse 写回不对: %s", last.Parts)
 	}
@@ -270,12 +272,11 @@ func TestWireContractWithRustFixture(t *testing.T) {
 		`"inlineData":{"mimeType":"image/png"`,         // 图片
 		`"functionCall":{"id":"call_9","name":"mcp_c_H_Bash","args":{"command":"ls","toolSummary":"List files"}}`,
 		`"thoughtSignature":"GSIG"`,
-		`"functionResponse":{"id":"call_9","name":"mcp_c_H_Bash","response":{"output":"Created At: `,
-		`a.txt"}}`,
-		`},{"name":"mcp_c_H_Bash","description":"This is a tool from the`, // 1.5.18:MCP 工具接在内置工具后面,同一个包装里
+		`"functionResponse":{"id":"call_9","name":"mcp_c_H_Bash","response":{"output":"a.txt"}}`, // 不带时间戳(1.5.28)
+		`},{"name":"mcp_c_H_Bash","description":"This is a tool from the`,                        // 1.5.18:MCP 工具接在内置工具后面,同一个包装里
 	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("请求里缺少 %q", want)
+		if !strings.Contains(body, sp(want)) {
+			t.Errorf("请求里缺少 %q", sp(want))
 		}
 	}
 }

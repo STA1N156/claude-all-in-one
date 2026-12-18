@@ -44,6 +44,15 @@ fn tool_turn() -> Vec<Message> {
     ]
 }
 
+/// 原生客户端的工具回合(没有 `...` 占位)。
+fn native_tool_turn() -> Vec<Message> {
+    vec![
+        msg("user", json!("开始")),
+        msg("assistant", json!([{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}])),
+        msg("user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}])),
+    ]
+}
+
 fn kind_of(r: &MessagesRequest) -> ClientKind {
     translate(r, &r.messages).kind
 }
@@ -115,19 +124,69 @@ fn claude_code_wins_over_later_links() {
 
 #[test]
 fn unknown_client_falls_back_without_copying() {
-    let r = req(Some("You are ZCode."), &[], tool_turn());
+    let r = req(Some("You are ZCode."), &[], native_tool_turn());
     let t = translate(&r, &r.messages);
     assert_eq!(t.kind, ClientKind::Fallback);
-    assert!(t.messages.is_none(), "兜底且没有 system/developer 消息时零拷贝");
+    assert_eq!(t.origin, WireOrigin::Native);
+    assert!(t.messages.is_none(), "兜底、原生协议、没有 system/developer 消息时零拷贝");
     assert!(t.promoted_system.is_empty());
 }
 
 #[test]
-fn fallback_keeps_assistant_placeholder_text() {
-    // 兜底逐字节保持今天的行为:`...` 不清理。
-    let r = req(Some("You are ZCode."), &[], tool_turn());
+fn converted_request_drops_placeholder_for_any_client() {
+    // 12-10:转换来的请求不管是哪家客户端都删 `...`(以前兜底 / OpenCode 都不删,招来上游拒答)。
+    for sys in [
+        "You are ZCode.",
+        "You are OpenCode, the best coding agent on the planet.",
+        "你是由主控代理调度的独立审稿专家。",
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+    ] {
+        let r = req(Some(sys), &[], tool_turn());
+        let t = translate(&r, &r.messages);
+        assert_eq!(t.origin, WireOrigin::OpenAiConverted, "{sys}");
+        assert_eq!(
+            assistant_blocks(&t, &r.messages),
+            json!([{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]),
+            "{sys}: 工具回合只剩 tool_use"
+        );
+    }
+}
+
+#[test]
+fn converted_request_keeps_lone_placeholder_and_real_text() {
+    // 没有 tool_use 的 `...` 是那一回合唯一的内容,不动;工具回合里的真话也不动。
+    let mut m = tool_turn();
+    m.push(msg("assistant", json!([{"type": "text", "text": "..."}])));
+    m.push(msg("user", json!("下一句")));
+    m.push(msg(
+        "assistant",
+        json!([{"type": "text", "text": "先看看目录"}, {"type": "tool_use", "id": "t2", "name": "ls", "input": {}}]),
+    ));
+    m.push(msg("user", json!([{"type": "tool_result", "tool_use_id": "t2", "content": "a"}])));
+    let r = req(Some("You are ZCode."), &[], m);
     let t = translate(&r, &r.messages);
-    assert_eq!(assistant_blocks(&t, &r.messages)[0]["text"], "...");
+    let msgs = t.messages.as_deref().unwrap();
+    assert_eq!(msgs[1].content[0]["type"], "tool_use");
+    assert_eq!(msgs[3].content, json!([{"type": "text", "text": "..."}]));
+    assert_eq!(msgs[5].content[0]["text"], "先看看目录");
+}
+
+#[test]
+fn origin_needs_placeholder_beside_tool_use() {
+    // 单独一条 `...` 的 assistant(用户自己打的也可能)不算转换痕迹,不改任何东西。
+    let m = vec![
+        msg("user", json!("你好")),
+        msg("assistant", json!([{"type": "text", "text": "..."}])),
+        msg("user", json!("继续")),
+    ];
+    let r = req(Some("You are ZCode."), &[], m);
+    let t = translate(&r, &r.messages);
+    assert_eq!(t.origin, WireOrigin::Native);
+    assert!(t.messages.is_none());
+    // Claude Code 原生工具回合同样认作原生。
+    let cc = "You are Claude Code, Anthropic's official CLI for Claude.";
+    let r = req(Some(cc), &[], native_tool_turn());
+    assert_eq!(translate(&r, &r.messages).origin, WireOrigin::Native);
 }
 
 #[test]
@@ -152,4 +211,41 @@ fn developer_role_promotes_prompt_and_drops_placeholders() {
     let msgs = t.messages.as_deref().unwrap();
     assert_eq!(msgs[0].content, json!("开始"), "开头的 `...` 占位去掉");
     assert_eq!(msgs[1].content[0]["type"], "tool_use", "工具回合的 `...` 去掉");
+}
+
+#[test]
+fn origin_ignores_string_content_and_accepts_unicode_ellipsis() {
+    // 字符串形式的 `...`(带不了 tool_use)不算转换痕迹。
+    let mut m = native_tool_turn();
+    m.push(msg("assistant", json!("...")));
+    m.push(msg("user", json!("继续")));
+    let r = req(Some("You are ZCode."), &[], m);
+    let t = translate(&r, &r.messages);
+    assert_eq!(t.origin, WireOrigin::Native);
+    assert!(t.messages.is_none());
+    // 单字符省略号 `…` 与 tool_use 同在:认作转换来的,同样删掉。
+    let m = vec![
+        msg("user", json!("开始")),
+        msg("assistant", json!([{"type": "text", "text": "…"}, {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}])),
+        msg("user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}])),
+    ];
+    let r = req(Some("You are ZCode."), &[], m);
+    let t = translate(&r, &r.messages);
+    assert_eq!(t.origin, WireOrigin::OpenAiConverted);
+    assert_eq!(assistant_blocks(&t, &r.messages)[0]["type"], "tool_use");
+}
+
+#[test]
+fn pi_with_converter_placeholder_is_idempotent() {
+    // pi 自己的步骤删过一次,协议来源层再跑一遍:结果与只删一次相同。
+    let mut m = vec![msg("user", json!([{"type": "text", "text": "..."}])), msg("developer", json!("You are pi."))];
+    m.extend(tool_turn());
+    let r = req(None, &[], m);
+    let t = translate(&r, &r.messages);
+    assert_eq!(t.kind, ClientKind::DeveloperRole);
+    assert_eq!(t.origin, WireOrigin::OpenAiConverted);
+    let msgs = t.messages.as_deref().unwrap();
+    assert_eq!(msgs[1].content, json!([{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]));
+    let mut again = msgs.to_vec();
+    assert!(!steps::drop_assistant_placeholder_text(&mut again), "再删一次没有可删的");
 }

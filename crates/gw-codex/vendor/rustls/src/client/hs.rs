@@ -26,7 +26,7 @@ use crate::enums::{
 use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
-use crate::msgs::base::Payload;
+use crate::msgs::base::{Payload, PayloadU8};
 use crate::msgs::enums::{Compression, ExtensionType};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
@@ -378,20 +378,46 @@ fn emit_client_hello_for_retry(
     // but they also need to keep the same order as the previous ClientHello
     exts.order_seed = input.hello.extension_order_seed;
 
-    let mut cipher_suites: Vec<_> = config
-        .provider
-        .cipher_suites
-        .iter()
-        .filter_map(|cs| match cs.usable_for_protocol(cx.common.protocol) {
-            true => Some(cs.suite()),
-            false => None,
-        })
-        .collect();
+    let cipher_suites = if let Some(profile) = &config.client_hello_profile {
+        exts.named_groups = Some(profile.named_groups.clone());
+        exts.signature_schemes = Some(profile.signature_schemes.clone());
+        if !supported_versions.tls13 && profile.omit_supported_versions_on_tls12 {
+            exts.supported_versions = None;
+        }
+        exts.certificate_status_request = profile
+            .include_status_request
+            .then(CertificateStatusRequest::build_ocsp);
+        exts.renegotiation_info = profile
+            .include_renegotiation_info
+            .then(PayloadU8::empty);
+        exts.encrypt_then_mac = profile.include_encrypt_then_mac.then_some(());
+        exts.signed_certificate_timestamp = profile.include_sct.then_some(());
+        if profile.include_empty_session_ticket {
+            if exts.session_ticket.is_none() {
+                exts.session_ticket = Some(ClientSessionTicket::Request);
+            }
+        } else if matches!(exts.session_ticket, Some(ClientSessionTicket::Request)) {
+            exts.session_ticket = None;
+        }
+        exts.fixed_order = Some(profile.extension_order.clone());
+        profile.cipher_suites.clone()
+    } else {
+        let mut cipher_suites: Vec<_> = config
+            .provider
+            .cipher_suites
+            .iter()
+            .filter_map(|cs| match cs.usable_for_protocol(cx.common.protocol) {
+                true => Some(cs.suite()),
+                false => None,
+            })
+            .collect();
 
-    if supported_versions.tls12 {
-        // We don't do renegotiation at all, in fact.
-        cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
-    }
+        if supported_versions.tls12 {
+            // We don't do renegotiation at all, in fact.
+            cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+        }
+        cipher_suites
+    };
 
     let mut chp_payload = ClientHelloPayload {
         client_version: ProtocolVersion::TLSv1_2,
@@ -478,7 +504,11 @@ fn emit_client_hello_for_retry(
             // 0x0301 for compatibility purposes"
             //
             // (retryreq == None means we're in the "initial ClientHello" case)
-            None => ProtocolVersion::TLSv1_0,
+            None => config
+                .client_hello_profile
+                .as_ref()
+                .map(|p| p.initial_record_version)
+                .unwrap_or(ProtocolVersion::TLSv1_0),
         },
         payload: MessagePayload::handshake(chp),
     };

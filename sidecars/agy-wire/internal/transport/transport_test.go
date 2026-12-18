@@ -56,8 +56,8 @@ func TestGenerateRequestHeaderOrderMatchesAgy(t *testing.T) {
 	c := &http.Client{Transport: newCloudCodeTransport(nil)}
 	req, err := Build(context.Background(), Spec{
 		Method: "POST", URL: "http://" + addr + "/v1internal:streamGenerateContent?alt=sse",
-		Body: []byte(`{"a":1}`), Mode: BodyChunked, BearerToken: "x",
-		UserAgent: UserAgent, ContentType: "application/json",
+		Body: []byte("compressed"), Mode: BodyLength, BearerToken: "x",
+		UserAgent: UserAgent, ContentType: "application/json", ContentEncoding: "gzip",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestGenerateRequestHeaderOrderMatchesAgy(t *testing.T) {
 	}
 	resp.Body.Close()
 	lines := <-got
-	want := []string{"Host", "User-Agent", "Transfer-Encoding", "Authorization", "Content-Type", "Accept-Encoding"}
+	want := []string{"Host", "User-Agent", "Content-Length", "Authorization", "Content-Encoding", "Content-Type", "Accept-Encoding"}
 	if g := headerNames(lines); strings.Join(g, ",") != strings.Join(want, ",") {
 		t.Fatalf("头顺序 = %v, 想要 %v", g, want)
 	}
@@ -111,5 +111,47 @@ func TestALPNHasNoH2(t *testing.T) {
 	}
 	if len(tr.TLSNextProto) != 0 {
 		t.Fatal("TLSNextProto 应为空 map(禁用 HTTP/2)")
+	}
+}
+
+// unified 令牌:X-Aicode-Account-Track 落在 Content-Type 之后、Accept-Encoding 之前(官方 1.5.30 抓包顺序)。
+func TestAccountTrackHeaderOrderMatchesAgyUnified(t *testing.T) {
+	cases := []struct {
+		name string
+		spec Spec
+		want []string
+	}{
+		{"控制面", Spec{Method: "POST", Body: []byte(`{"project":"aicode-consumers"}`), Mode: BodyLength,
+			BearerToken: "x", UserAgent: UserAgent, ContentType: "application/json", AccountTrack: "consumer"},
+			[]string{"Host", "User-Agent", "Content-Length", "Authorization", "Content-Type", "X-Aicode-Account-Track", "Accept-Encoding"}},
+		{"fetchConfig GET", Spec{Method: "GET", BearerToken: "x", UserAgent: UserAgent, AccountTrack: "consumer"},
+			[]string{"Host", "User-Agent", "Authorization", "X-Aicode-Account-Track", "Accept-Encoding"}},
+	}
+	for _, tc := range cases {
+		addr, got := rawHeaderServer(t)
+		c := &http.Client{Transport: newCloudCodeTransport(nil)}
+		tc.spec.URL = "http://" + addr + "/v1internal:loadCodeAssist"
+		req, err := Build(context.Background(), tc.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		lines := <-got
+		if g := headerNames(lines); strings.Join(g, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("%s 头顺序 = %v, 想要 %v", tc.name, g, tc.want)
+		}
+		found := false
+		for _, l := range lines {
+			if l == "X-Aicode-Account-Track: consumer" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s 没有 X-Aicode-Account-Track: consumer: %v", tc.name, lines)
+		}
 	}
 }

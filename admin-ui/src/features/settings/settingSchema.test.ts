@@ -63,6 +63,58 @@ describe('渠道设置描述表', () => {
     draft.agy_prompt_rewrites = '{}'
     expect(buildSettingPatch(fields, draft, data).errors.agy_prompt_rewrites).toContain('须为规则数组')
   })
+
+  it('AGY 全局 3P 开关与默认优先级归入已描述字段并生成精确 patch', () => {
+    const data = settings({ agy_third_party_enabled: true, agy_third_party_priority: 'third_party_first' })
+    const visible = visibleSettingFields(data, PROVIDER_SETTING_FIELDS.agy)
+    expect(visible.map((f) => f.key)).toEqual(['agy_third_party_enabled', 'agy_third_party_priority'])
+    expect(rawProviderFields(data, 'agy_', PROVIDER_SETTING_FIELDS.agy)).toEqual([])
+
+    const draft = createSettingDraft(data, visible)
+    draft.agy_third_party_enabled = false
+    draft.agy_third_party_priority = 'agy_first'
+    const result = buildSettingPatch(visible, draft, data)
+    expect(result.errors).toEqual({})
+    expect(result.patch).toEqual({
+      agy_third_party_enabled: false,
+      agy_third_party_priority: 'agy_first',
+    })
+  })
+
+  it('Codex Fast 加速档开关与活跃会话上限归入已描述字段并校验范围', () => {
+    const data = settings({
+      codex_allow_fast_tier: false,
+      codex_overload_steer_secs: 300,
+      codex_max_active_threads: 0,
+      codex_max_ws_per_account: 3,
+      codex_start_spacing_ms: 3500,
+      codex_default_max_concurrency: 1,
+      codex_default_affinity_hold_ms: 20000,
+    })
+    const visible = visibleSettingFields(data, PROVIDER_SETTING_FIELDS.codex)
+    expect(visible.map((f) => f.key)).toEqual([
+      'codex_allow_fast_tier',
+      'codex_overload_steer_secs',
+      'codex_max_active_threads',
+      'codex_max_ws_per_account',
+      'codex_start_spacing_ms',
+      'codex_default_max_concurrency',
+      'codex_default_affinity_hold_ms',
+    ])
+    expect(rawProviderFields(data, 'codex_', PROVIDER_SETTING_FIELDS.codex)).toEqual([])
+
+    const draft = createSettingDraft(data, visible)
+    expect(draft.codex_allow_fast_tier).toBe(false)
+    expect(draft.codex_max_active_threads).toBe('0')
+    draft.codex_allow_fast_tier = true
+    draft.codex_max_active_threads = '10'
+    const result = buildSettingPatch(visible, draft, data)
+    expect(result.errors).toEqual({})
+    expect(result.patch).toEqual({ codex_allow_fast_tier: true, codex_max_active_threads: 10 })
+
+    draft.codex_max_active_threads = '-1'
+    expect(buildSettingPatch(visible, draft, data).errors.codex_max_active_threads).toBeTruthy()
+  })
 })
 
 describe('12-03 新增设置项', () => {

@@ -6,13 +6,16 @@
  *   POST   /accounts/:id/ensure   确保进程在跑 → {port}
  *   DELETE /accounts/:id          停进程、删目录
  *   GET    /accounts[/:id]        状态（从不返回令牌）
+ *   GET    /accounts/:id/usage    用量、重置时间与重置卡缓存
+ *   POST   /accounts/:id/reset-card  管理员确认后兑换一次
  *
- * 同一个号的所有操作（含 ensure）串行执行，避免「正在替换凭证时被拉起」。
+ * 同号凭据改动、ensure 与兑换串行执行；只读用量查询在 UsageReader 内合并。
  */
 import { timingSafeEqual } from 'node:crypto';
 import type { Config } from './config.ts';
 import type { ProcessManager } from './procman.ts';
 import type { AccountRecord, Credentials, Store } from './store.ts';
+import { UsageReader } from './usage.ts';
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -55,6 +58,7 @@ export class Api {
     private readonly store: Store,
     private readonly pm: ProcessManager,
     private readonly log: (msg: string) => void = (m) => console.log(m),
+    private readonly usage = new UsageReader(store),
   ) {
     this.keyBuf = Buffer.from(cfg.apiKey);
   }
@@ -82,6 +86,7 @@ export class Api {
       port: rec.port,
       proxy: rec.proxy,
       needsRelogin: rec.needsRelogin,
+      accountIssue: rec.accountIssue ?? null,
       deviceId: rec.deviceId ?? null,
       accountUuid: rec.accountUuid ?? null,
       createdAt: rec.createdAt,
@@ -97,7 +102,7 @@ export class Api {
     if (url.pathname === '/accounts' && req.method === 'GET') {
       return json(200, { accounts: this.store.all().map((r) => this.view(r)) });
     }
-    const m = url.pathname.match(/^\/accounts\/([^/]+)(\/ensure)?$/);
+    const m = url.pathname.match(/^\/accounts\/([^/]+)(\/ensure|\/usage|\/reset-card)?$/);
     if (!m) return json(404, { error: 'not found' });
     let id: string;
     try {
@@ -107,13 +112,39 @@ export class Api {
     }
     if (id.length === 0 || id.length > 256) return json(400, { error: 'bad account id' });
 
-    if (m[2]) {
+    if (m[2] === '/usage') {
+      if (req.method !== 'GET') return json(405, { error: 'method not allowed' });
+      const rec = this.store.get(id);
+      if (!rec) return json(404, { error: 'not_found' });
+      if (rec.accountIssue) return json(409, { account_issue: rec.accountIssue });
+      const value = await this.usage.read(rec);
+      const issue = this.store.get(id)?.accountIssue;
+      return issue ? json(409, { account_issue: issue }) : json(200, value);
+    }
+
+    if (m[2] === '/reset-card') {
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' });
+      const body = await this.body(req);
+      if (body?.confirmed !== true || typeof body.grant_id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.grant_id)
+        || typeof body.request_id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.request_id)) {
+        return json(400, { error: { message: '须确认使用，并提供 grant_id 和 request_id' } });
+      }
+      return this.withLock(id, async () => {
+        const rec = this.store.get(id);
+        return rec ? json(200, await this.usage.redeem(rec, body.grant_id as string, body.request_id as string))
+          : json(404, { error: 'not_found' });
+      });
+    }
+
+    if (m[2] === '/ensure') {
       if (req.method !== 'POST') return json(405, { error: 'method not allowed' });
       const r = await this.withLock(id, () => this.pm.ensure(id));
       if (r.ok) return json(200, { port: r.port });
       const status = r.code === 'not_found' ? 404 : r.code === 'needs_relogin' ? 409 : 503;
       const headers: Record<string, string> = r.retryAfterMs ? { 'retry-after': String(Math.ceil(r.retryAfterMs / 1000)) } : {};
-      return json(status, { error: r.code, message: r.message, ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) }, headers);
+      return json(status, { error: r.code, message: r.message,
+        account_issue: this.store.get(id)?.accountIssue ?? null,
+        ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}) }, headers);
     }
 
     switch (req.method) {
@@ -130,6 +161,7 @@ export class Api {
           if (!this.store.get(id)) return json(404, { error: 'not_found' });
           await this.pm.stop(id);
           this.store.remove(id);
+          this.usage.forget(id);
           this.pm.resetRuntime(id);
           this.log(`[supervisor] ${id}: 已删除`);
           return json(200, { id, removed: true });

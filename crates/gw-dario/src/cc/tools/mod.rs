@@ -24,9 +24,11 @@ use super::template::CcTemplate;
 
 mod copilot;
 mod opencode;
+mod pi;
 
 pub(crate) use copilot::TABLE as COPILOT;
 pub(crate) use opencode::TABLE as OPENCODE;
+pub(crate) use pi::TABLE as PI;
 
 pub(crate) type Args = Map<String, Value>;
 
@@ -482,7 +484,7 @@ mod tests {
 
     fn template_json_with_read_props(props: &[&str]) -> String {
         let p: Map<String, Value> = props.iter().map(|k| (k.to_string(), json!({}))).collect();
-        json!({"_version": "9", "agent_identity": "x",
+        json!({"_version": "9", "agent_identity": "x", "system_prompt": "Synthetic CC prompt.",
                "tools": [{"name": "Read", "description": "d", "input_schema": {"properties": p}}],
                "body_field_order": ["model", "messages"]}).to_string()
     }

@@ -344,3 +344,313 @@ fn 列表最多记四项() {
     assert_eq!(short_list(&serde_json::json!([])), None);
     assert_eq!(short_list(&serde_json::json!("cyber")), None);
 }
+
+// ── 结构化降智观测与 Drop 补刷 ──
+
+#[test]
+fn 捕获service_tier_incomplete_details_reasoning_tokens与user_risk() {
+    let mut d = diag();
+    d.set_context("codex-acct-1", Some("high".into()), "ws");
+    d.observe(
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","delta":"ok","safety_buffering":{"use_cases":["cyber"],"reasons":["probes","user_risk"]}}"#,
+    );
+    d.observe(
+        "response.incomplete",
+        r#"{"type":"response.incomplete","response":{"model":"gpt-6.2-astra","service_tier":"priority","incomplete_details":{"reason":"max_output_tokens"},"reasoning":{"effort":"high"},"usage":{"output_tokens":120,"output_tokens_details":{"reasoning_tokens":45}}}}"#,
+    );
+    assert_eq!(d.service_tier(), Some("priority"));
+    assert_eq!(d.incomplete_details(), Some("max_output_tokens"));
+    assert_eq!(d.reasoning_output_tokens(), Some(45));
+    assert_eq!(d.sb_engaged(), 1);
+    assert_eq!(d.sb_reasons(), Some("probes,user_risk"));
+    assert!(d.is_user_risk());
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), None));
+    let snap = d.snapshot(Some("high"), "ws", None);
+    assert!(snap.user_risk);
+    assert_eq!(snap.service_tier.as_deref(), Some("priority"));
+    assert_eq!(snap.incomplete_details.as_deref(), Some("max_output_tokens"));
+    assert_eq!(snap.reasoning_output_tokens, Some(45));
+    assert_eq!(snap.output_tokens, 120);
+}
+
+#[test]
+fn chatgpt_oauth_default_echo_preserves_requested_fast_or_flex_tier() {
+    // 复现真实 ChatGPT OAuth 后端行为：出站发 priority，上游 response.completed 仍回显 default
+    let mut fast = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    fast.set_requested_service_tier(Some("priority".into()));
+    fast.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"default","reasoning":{"effort":"high"},"usage":{"output_tokens":100}}}"#,
+    );
+    assert_eq!(fast.service_tier(), Some("priority"));
+    assert_eq!(
+        fast.snapshot(Some("high"), "ws", None).service_tier.as_deref(),
+        Some("priority")
+    );
+
+    // 上游回显 auto 时同样保留出站 flex
+    let mut flex = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    flex.set_requested_service_tier(Some("flex".into()));
+    flex.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"auto","usage":{"output_tokens":20}}}"#,
+    );
+    assert_eq!(flex.service_tier(), Some("flex"));
+
+    // 未发 service_tier（标准档或开关关闭已剥离）时，忠实保留上游回显的 default
+    let mut std_req = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    std_req.set_requested_service_tier(None);
+    std_req.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","service_tier":"default","usage":{"output_tokens":50}}}"#,
+    );
+    assert_eq!(std_req.service_tier(), Some("default"));
+    assert_eq!(
+        std_req.snapshot(Some("high"), "ws", None).service_tier.as_deref(),
+        Some("default")
+    );
+
+    // 流中途断开未收到 response.completed 时，snapshot 仍保留出站 priority
+    let mut aborted = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    aborted.set_requested_service_tier(Some("priority".into()));
+    assert_eq!(
+        aborted.snapshot(Some("high"), "ws", None).service_tier.as_deref(),
+        Some("priority")
+    );
+}
+
+#[test]
+fn zero_reasoning_collapse_lite要求high以上且超200tokens_非lite保留medium以上() {
+    // Lite 模型（gpt-6.2-astra / gpt-6.3-astra）：effort=medium 合法返回 0 reasoning（含 314 tokens 终答），
+    // 仅 effort >= high 且输出 >= 200 tokens 时判定塌陷。
+    let mut d = diag();
+    d.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"usage":{"output_tokens":200,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(
+        !d.is_zero_reasoning_collapse(Some("medium"), None),
+        "Lite 模型 effort=medium 不应误报 0-reasoning 塌陷"
+    );
+    assert!(d.is_zero_reasoning_collapse(Some("high"), None));
+    assert!(d.is_zero_reasoning_collapse(Some("persistent"), None));
+    assert!(!d.is_zero_reasoning_collapse(Some("low"), None));
+
+    // 复现真实官方 0.178.0 与 yjh-jph 健康样本：gpt-6.3-astra effort=medium, output=314, reasoning=0
+    let mut d_astra = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d_astra.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"},"output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Healthy answer"}]}],"usage":{"output_tokens":314,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(!d_astra.is_zero_reasoning_collapse(Some("medium"), None));
+    assert!(d_astra.is_zero_reasoning_collapse(Some("high"), None));
+
+    // 非 Lite 推理模型（gpt-5.4）：effort=medium 且 >=200 tokens 仍判定塌陷；<200 tokens 不触发
+    let mut d_non_lite = CodexDiag::new(Instant::now(), &[], "gpt-5.4");
+    d_non_lite.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-5.4","reasoning":{"effort":"medium"},"usage":{"output_tokens":200,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(d_non_lite.is_zero_reasoning_collapse(Some("medium"), None));
+    assert!(d_non_lite.is_zero_reasoning_collapse(Some("high"), None));
+    assert!(!d_non_lite.is_zero_reasoning_collapse(Some("low"), None));
+
+    let usage_below_floor = Usage {
+        input_tokens: 100,
+        cached_input_tokens: 0,
+        output_tokens: 199,
+        reasoning_output_tokens: Some(0),
+    };
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_below_floor)));
+    assert!(!d_non_lite.is_zero_reasoning_collapse(Some("medium"), Some(&usage_below_floor)));
+
+    let usage_with_reasoning = Usage {
+        input_tokens: 100,
+        cached_input_tokens: 0,
+        output_tokens: 240,
+        reasoning_output_tokens: Some(12),
+    };
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_with_reasoning)));
+}
+
+#[test]
+fn 缺失reasoning_tokens时保留none且不误判零思考塌陷() {
+    let mut d = diag();
+    d.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"usage":{"output_tokens":220}}}"#,
+    );
+    assert_eq!(d.reasoning_output_tokens(), None);
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), None));
+
+    let usage_missing = Usage {
+        input_tokens: 100,
+        cached_input_tokens: 0,
+        output_tokens: 220,
+        reasoning_output_tokens: None,
+    };
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_missing)));
+    let snap = d.snapshot(Some("high"), "ws", Some(&usage_missing));
+    assert_eq!(snap.reasoning_output_tokens, None);
+    assert!(!snap.zero_reasoning_collapse);
+    let native = snap.to_native_diagnostics();
+    assert_eq!(native.reasoning_output_tokens, None);
+    assert!(!native.is_zero_reasoning_collapse);
+
+    let usage_explicit_zero = Usage {
+        input_tokens: 100,
+        cached_input_tokens: 0,
+        output_tokens: 220,
+        reasoning_output_tokens: Some(0),
+    };
+    assert!(d.is_zero_reasoning_collapse(Some("high"), Some(&usage_explicit_zero)));
+
+    // 极短工具调用中间轮（如 read/bash 20~25 tokens）即使 reasoning=0 也不误判塌陷
+    let usage_short_tool_hop = Usage {
+        input_tokens: 500,
+        cached_input_tokens: 0,
+        output_tokens: 23,
+        reasoning_output_tokens: Some(0),
+    };
+    assert!(!d.is_zero_reasoning_collapse(Some("medium"), Some(&usage_short_tool_hop)));
+    assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_short_tool_hop)));
+}
+
+#[test]
+fn drop_提前中止时补刷且正常log后不重复() {
+    let mut d = diag();
+    d.set_context("codex-drop", Some("medium".into()), "ws");
+    d.observe(
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+    );
+    assert!(!d.logged.load(Ordering::Relaxed));
+    drop(d); // 不应 panic，且进入 Drop 补刷逻辑
+
+    let d2 = diag();
+    let snap = d2.log("codex-ok", Some("low"), "http", None);
+    assert!(d2.logged.load(Ordering::Relaxed));
+    assert_eq!(snap.end, "unfinished");
+}
+
+#[test]
+fn sse事件名与json_type不一致时仍识别metadata与completed() {
+    let mut d = diag();
+    d.observe(
+        "message",
+        r#"{"type":"response.metadata","response":{"headers":{"openai-model":"gpt-6-luna","x-codex-turn-state":"ticket123"}}}"#,
+    );
+    assert_eq!(d.meta_turn_state_len, 9);
+    assert!(d.rerouted("ws"));
+
+    d.observe(
+        "message",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"usage":{"output_tokens":42,"output_tokens_details":{"reasoning_tokens":7}}}}"#,
+    );
+    assert_eq!(d.end, "completed");
+    assert_eq!(d.reasoning_output_tokens(), Some(7));
+}
+
+#[test]
+fn 工具中间轮_commentary加custom_tool_call即使超80tokens也不误报零思考塌陷() {
+    // 复现真实 gpt-6.3-astra effort=medium: commentary + custom_tool_call 共 88 tokens, reasoning=0
+    let mut d1 = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d1.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"},"output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking workspace files first."}]},{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"await tools.exec_command({cmd:'ls -la'})"}],"usage":{"output_tokens":88,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(d1.is_tool_turn());
+    assert!(!d1.is_zero_reasoning_collapse(Some("medium"), None));
+    assert!(!d1.is_zero_reasoning_collapse(Some("high"), None));
+    assert!(!d1.snapshot(Some("medium"), "ws", None).zero_reasoning_collapse);
+
+    // 大型补丁工具中间轮（420 tokens, reasoning=0）且仅通过 response.output_item.done 上报、completed.output=[]
+    let mut d2 = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d2.observe(
+        "response.output_item.done",
+        r#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Applying patch."}]}}"#,
+    );
+    d2.observe(
+        "response.output_item.done",
+        r#"{"type":"response.output_item.done","item":{"type":"custom_tool_call","call_id":"call_2","name":"apply_patch","input":"*** Begin Patch\n..."}}"#,
+    );
+    d2.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output":[],"usage":{"output_tokens":420,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(d2.is_tool_turn());
+    assert!(!d2.is_zero_reasoning_collapse(Some("high"), None));
+
+    // 所有客户端工具调用类型均应识别为工具中间轮
+    for tool_type in [
+        "function_call",
+        "custom_tool_call",
+        "local_shell_call",
+        "tool_search_call",
+        "computer_call",
+    ] {
+        let mut d = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+        d.observe(
+            "response.completed",
+            &format!(
+                r#"{{"type":"response.completed","response":{{"model":"gpt-6.3-astra","reasoning":{{"effort":"medium"}},"output":[{{"type":"{tool_type}","call_id":"c1"}}],"usage":{{"output_tokens":150,"output_tokens_details":{{"reasoning_tokens":0}}}}}}}}"#
+            ),
+        );
+        assert!(d.is_tool_turn(), "{tool_type} should be tool_turn");
+        assert!(!d.is_zero_reasoning_collapse(Some("medium"), None), "{tool_type}");
+    }
+}
+
+#[test]
+fn 非工具轮与服务端搜索加final_answer在零思考时仍正常命中塌陷() {
+    // 1. 纯 final_answer：gpt-6.3-astra 在 effort=medium 下（即使 260 tokens）豁免，但在 effort=high 下命中塌陷
+    let mut d1 = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d1.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Long degraded answer..."}]}],"usage":{"output_tokens":260,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(!d1.is_tool_turn());
+    assert!(!d1.is_zero_reasoning_collapse(Some("medium"), None));
+    assert!(d1.is_zero_reasoning_collapse(Some("high"), None));
+
+    // 2. 服务端 web_search_call + final_answer（high, 240 tokens, reasoning=0）不属于客户端工具中间轮，仍命中塌陷
+    let mut d2 = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d2.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output":[{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Summary..."}]}],"usage":{"output_tokens":240,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(!d2.is_tool_turn());
+    assert!(d2.is_zero_reasoning_collapse(Some("high"), None));
+
+    // 3. 混合输出：即使出现客户端工具调用，同轮同时产出显式 final_answer 也不豁免（high >= 200 tokens 仍命中）
+    let mut d3 = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    d3.observe(
+        "response.completed",
+        r#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output":[{"type":"function_call","call_id":"c1","name":"noop","arguments":"{}"},{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final..."}]}],"usage":{"output_tokens":210,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+    );
+    assert!(!d3.is_tool_turn());
+    assert!(!d3.is_zero_reasoning_collapse(Some("medium"), None));
+    assert!(d3.is_zero_reasoning_collapse(Some("high"), None));
+}
+
+#[test]
+fn codex_response_metadata_提取逐轮票长与安全缓冲头() {
+    let mut d = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    let raw = r#"{"type":"codex.response.metadata","headers":{"x-models-etag":"W/\"abc\"","x-codex-turn-state":"opaque-turn-state-ticket","x-codex-safety-buffering-enabled":"true","x-codex-safety-buffering-faster-model":"gpt-6-luna"}}"#;
+    assert!(needs_parse("codex.response.metadata", raw));
+    d.observe("codex.response.metadata", raw);
+    assert_eq!(d.meta_turn_state_len, "opaque-turn-state-ticket".len());
+    assert!(d
+        .headers
+        .iter()
+        .any(|(k, v)| k == "x-codex-safety-buffering-enabled" && v == "true"));
+    assert!(d
+        .headers
+        .iter()
+        .any(|(k, v)| k == "x-codex-safety-buffering-faster-model" && v == "gpt-6-luna"));
+    assert!(
+        !d.headers.iter().any(|(k, _)| k == "x-models-etag" || k == "x-codex-turn-state"),
+        "非白名单头与票原文不得进入 headers 列表"
+    );
+}
