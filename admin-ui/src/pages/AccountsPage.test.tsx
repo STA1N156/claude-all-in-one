@@ -35,6 +35,7 @@ const queryState = vi.hoisted(() => ({
   } | null,
   syncEgressMutate: vi.fn(),
   accountsOverride: null as AccountRow[] | null,
+  runtimeOverride: null as AccountRuntimeInstance[] | null,
   lastWindowCostCall: null as {
     keys: string[]
     items: WindowCostRequest[]
@@ -49,6 +50,7 @@ vi.mock('@/features/accounts/hooks', () => ({
   useAccounts: () => ({
     data: queryState.noAccounts ? [] : (queryState.accountsOverride ?? [account]),
     isPending: false,
+    isSuccess: true,
     isError: false,
     error: null,
   }),
@@ -57,9 +59,10 @@ vi.mock('@/features/accounts/hooks', () => ({
     : queryState.runtime === 'error'
       ? { data: undefined, dataUpdatedAt: 0, isPending: false, isError: true, error: new Error('500') }
       : {
-        data: runtime,
+        data: queryState.runtimeOverride ?? runtime,
         dataUpdatedAt: staleDataUpdatedAt,
         isPending: false,
+        isSuccess: queryState.runtime === 'ready',
         isError: queryState.runtime === 'stale',
         error: queryState.runtime === 'stale' ? new Error('poll failed') : null,
       },
@@ -117,6 +120,7 @@ beforeEach(() => {
   queryState.egressPoolStatus = null
   queryState.syncEgressMutate.mockReset()
   queryState.accountsOverride = null
+  queryState.runtimeOverride = null
   queryState.lastWindowCostCall = null
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
@@ -152,6 +156,36 @@ function changeSelect(index: number, value: string) {
 }
 
 describe('账号页巡检集成', () => {
+  it('顶部只汇总在线、启用且有剩余积分的 Kiro 账号', () => {
+    const ids = ['available', 'exhausted', 'pending', 'disabled', 'offline', 'runtime-disabled']
+    queryState.accountsOverride = [
+      account,
+      ...ids.map((id) => ({ ...account, account_id: id, provider: 'kiro', disabled: id === 'disabled' })),
+    ]
+    const status = runtime[0].accounts_status![0]
+    queryState.runtimeOverride = ids.map((id, index) => ({
+      ...runtime[0],
+      instance: String(index),
+      online: id !== 'offline',
+      accounts_status: [{
+        ...status,
+        account_id: id,
+        disabled: id === 'runtime-disabled',
+        quota: id === 'pending' ? null : {
+          limit: 100, used: id === 'exhausted' ? 100 : 25,
+          remaining: id === 'exhausted' ? 0 : 75, percent_used: id === 'exhausted' ? 100 : 25,
+        },
+      }],
+    }))
+    render()
+    const card = container!.querySelector('[role="progressbar"][aria-label="可用账号总额度"]')!.closest('section')!
+    expect(card.textContent).toContain('已用 25 / 100 · 1 个账号')
+    expect(card.textContent).toContain('剩余 75 点')
+    expect(card.textContent).toContain('1 个账号额度待同步')
+    changeSelect(1, 'agy')
+    expect(container!.textContent).not.toContain('可用账号总额度')
+  })
+
   it('手机上号按钮只显示一个加号', () => {
     render()
     expect(container!.querySelector('summary')!.textContent).toBe('＋ 上号')
