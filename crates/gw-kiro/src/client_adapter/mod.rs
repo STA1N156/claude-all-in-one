@@ -218,7 +218,7 @@ impl AdapterClient {
     }
 }
 
-/// 默认白名单常量；账号可用 `kiro_client_allowlist` 缩减或恢复其中的项目。
+/// 支持专用适配的客户端；账号可用 `kiro_client_allowlist` 限定来源。
 pub const SUPPORTED_CLIENTS: &[&str] = &[
     "claude_code",
     "claude_agent_sdk",
@@ -435,8 +435,7 @@ fn is_chatbox(req: &MessagesRequest, signals: &ClientSignals) -> bool {
 }
 
 /// OpenCode 内置子代理:system 以某个内置子代理提示词的精确开头起始,且 tools 非空、
-/// 每个工具名都是 OpenCode 内置工具名。两条同时满足才认;任何一条不满足维持 Unknown,照旧被拒。
-/// 白名单口径不放宽:只多认「精确开头 + 全内置工具面」这一种形态。
+/// 每个工具名都是 OpenCode 内置工具名。两条同时满足才认成 OpenCode。
 fn is_opencode_subagent(_req: &MessagesRequest, signals: &ClientSignals) -> bool {
     let system = signals.system_text.trim_start();
     if !OPENCODE_SUBAGENT_PROMPT_PREFIXES
@@ -481,34 +480,23 @@ fn authorize(
         .get(ALLOW_PLAIN_CHAT_KEY)
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    // 只放行「无工具且无 system」的纯对话。认不出的客户端带 system 的无工具请求正是批量脚本的形态,
-    // 必须拒(防批量)。已知客户端的起标题请求在进来之前已被 `title::rewrite_third_party_title`
-    // 改写成无 system 的 Kiro 原生标题请求,走这条放行。
-    if no_tools && no_system && allow_plain {
+    let unknown_without_allowlist =
+        client == AdapterClient::Unknown && !account.extra.contains_key(CLIENT_ALLOWLIST_KEY);
+    if allow_plain && ((no_tools && no_system) || unknown_without_allowlist) {
         return Ok(());
     }
-    if client == AdapterClient::Unknown {
-        return Err(rejection(mode, client, "无法识别来源客户端"));
-    }
     if !allowed_clients(account).contains(&client.as_str()) {
-        return Err(rejection(mode, client, "不在账号白名单内"));
+        return Err(format!(
+            "Kiro 客户端适配模式 {} 拒绝请求：不在账号白名单内（识别结果 {}）。请检查该账号的客户端访问设置",
+            mode.as_str(),
+            client.as_str(),
+        ));
     }
     Ok(())
 }
 
-fn rejection(mode: KiroSystemMode, client: AdapterClient, reason: &str) -> String {
-    format!(
-        "Kiro 客户端适配模式 {} 拒绝请求：{}（识别结果 {}）。支持列表为 {}；可调整账号 extra.{}，或改回 legacy",
-        mode.as_str(),
-        reason,
-        client.as_str(),
-        SUPPORTED_CLIENTS.join("、"),
-        CLIENT_ALLOWLIST_KEY,
-    )
-}
-
 /// 读取账号覆盖。缺省是 [`SUPPORTED_CLIENTS`]；JSON 数组或逗号分隔字符串均可。
-/// 未识别名称会忽略，空数组因此表示「全部拒绝」；`fallback` 永远不能绕过识别要求。
+/// 未识别名称会忽略，空数组会关闭依赖白名单的访问。
 fn allowed_clients(account: &Account) -> Vec<&'static str> {
     let Some(raw) = account.extra.get(CLIENT_ALLOWLIST_KEY) else {
         return SUPPORTED_CLIENTS.to_vec();
@@ -618,30 +606,23 @@ mod tests {
     }
 
     #[test]
-    fn 白名单拒绝未知和被账号排除的客户端() {
+    fn 默认放行未知客户端且遵守账号白名单() {
         let mut account = account("kiro_ide");
         let read_tool: crate::anthropic_types::Tool = serde_json::from_value(
             json!({"name": "read", "description": "r", "input_schema": {"type": "object"}}),
         )
         .unwrap();
-        let unknown = AdapterContext::for_account(
-            &account,
-            &json!({}),
-            &request(Some("An unrecognized custom client prompt"), Some(vec![read_tool.clone()])),
+        let unknown = request(
+            Some("An unrecognized custom client prompt"),
+            Some(vec![read_tool]),
         );
-        assert!(unknown.unwrap_err().contains("无法识别"));
-        // 不带工具但带 system 的未知客户端同样拒(批量脚本形态,防批量)。
-        assert!(AdapterContext::for_account(
-            &account,
-            &json!({}),
-            &request(Some("An unrecognized custom client prompt"), None),
-        )
-        .unwrap_err()
-        .contains("无法识别"));
+        let context = AdapterContext::for_account(&account, &json!({}), &unknown).unwrap();
+        assert_eq!(context.client, AdapterClient::Unknown);
 
         account
             .extra
             .insert(CLIENT_ALLOWLIST_KEY.into(), json!(["claude_code"]));
+        assert!(AdapterContext::for_account(&account, &json!({}), &unknown).is_err());
         let excluded = AdapterContext::for_account(
             &account,
             &json!({}),
@@ -706,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn chatbox两种辅助请求识别为chatbox而相似开头仍被拒() {
+    fn chatbox两种辅助请求识别为chatbox而相似开头走通用适配() {
         let account = account("kiro_ide");
         let bodies = [
             json!({
@@ -737,16 +718,14 @@ mod tests {
             assert!(crate::client_adapter::title::rewrite_third_party_title(&req).is_none());
         }
 
-        // 开头相似但不是这两个精确开头的未知请求仍然拒。
         for system in [
             "Decide whether this first user message should be answered in Agent mode.",
             "You are deciding whether a web search would help answer the user query.",
         ] {
             let req = request(Some(system), None);
             assert_eq!(recognize_client(&req), AdapterClient::Unknown, "{system}");
-            assert!(AdapterContext::for_account(&account, &json!({}), &req)
-                .unwrap_err()
-                .contains("无法识别"));
+            let context = AdapterContext::for_account(&account, &json!({}), &req).unwrap();
+            assert_eq!(context.client, AdapterClient::Unknown);
         }
     }
 
@@ -801,23 +780,6 @@ mod tests {
                 ClientKind::Fallback
             );
         }
-        let unknown = request(Some("You are a helpful assistant."), None);
-        assert_eq!(recognize_client(&unknown), AdapterClient::Unknown);
-        assert!(
-            AdapterContext::for_account(&account("kiro_ide"), &json!({}), &unknown)
-                .unwrap_err()
-                .contains("无法识别")
-        );
-        let tool: crate::anthropic_types::Tool = serde_json::from_value(
-            json!({"name": "shell", "description": "s", "input_schema": {"type": "object"}}),
-        )
-        .unwrap();
-        let unknown_with_tools = request(Some("You are a helpful assistant."), Some(vec![tool]));
-        assert!(
-            AdapterContext::for_account(&account("kiro_ide"), &json!({}), &unknown_with_tools)
-                .unwrap_err()
-                .contains("无法识别")
-        );
     }
 
     #[test]
@@ -901,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode子代理判据不放宽其余形态仍被拒() {
+    fn opencode子代理判据之外的形态走通用适配() {
         let account = account("kiro_ide");
         let prefix = OPENCODE_SUBAGENT_PROMPT_PREFIXES[0];
         let mut cases: Vec<(String, Vec<&str>)> = Vec::new();
@@ -949,11 +911,11 @@ mod tests {
         for (system, tools) in cases {
             let (body, req) = subagent_body(&system, &tools);
             assert_eq!(recognize_client(&req), AdapterClient::Unknown, "{system}");
-            let error = AdapterContext::for_account(&account, &body, &req).unwrap_err();
-            assert!(error.contains("无法识别"), "{system} -> {error}");
+            let context = AdapterContext::for_account(&account, &body, &req).unwrap();
+            assert_eq!(context.client, AdapterClient::Unknown, "{system}");
         }
 
-        // 开头精确但不带工具:带 system 的无工具请求仍拒(防批量)。
+        // 工具字段缺失或为空时，都按通用客户端处理。
         for body in [
             json!({
                 "model": "claude-opus-5-5", "max_tokens": 128,
@@ -969,8 +931,8 @@ mod tests {
         ] {
             let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
             assert_eq!(recognize_client(&req), AdapterClient::Unknown);
-            let error = AdapterContext::for_account(&account, &body, &req).unwrap_err();
-            assert!(error.contains("无法识别"), "{error}");
+            let context = AdapterContext::for_account(&account, &body, &req).unwrap();
+            assert_eq!(context.client, AdapterClient::Unknown);
         }
     }
 }

@@ -1052,7 +1052,10 @@ async fn kiro_client_whitelist_rejection_is_logged_before_any_upstream_call() {
     use gw_core::store::RequestLogFilter;
 
     let provider = kiro_p();
-    let account = Arc::new(acct(&[("kiro_system_mode", "kiro_ide")]));
+    let account = Arc::new(acct(&[
+        ("kiro_system_mode", "kiro_ide"),
+        ("kiro_client_allowlist", "claude_code"),
+    ]));
     let req = ChatRequest::from_anthropic_body(serde_json::json!({
         "model": "claude-opus-5-5",
         "max_tokens": 128,

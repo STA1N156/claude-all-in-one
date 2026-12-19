@@ -396,7 +396,10 @@ fn 日志副本与实际转换共享系统块前缀和工具() {
 
 #[test]
 fn 白名单拒绝也进入日志渲染的错误占位() {
-    let account = account("kiro_ide", "responses");
+    let mut account = account("kiro_ide", "responses");
+    account
+        .extra
+        .insert(CLIENT_ALLOWLIST_KEY.into(), json!(["claude_code"]));
     let body = json!({
         "model":"claude-opus-5-5", "max_tokens":128,
         "system":"An unrecognized custom client prompt.",
@@ -1242,14 +1245,17 @@ fn opencode新版标题请求不再被拒且走kiro标题通道() {
 }
 
 #[test]
-fn 未知客户端不带工具但带system的请求仍拒绝() {
-    // 防批量:认不出的客户端带 system 的无工具请求正是批量脚本形态。
+fn 未知客户端带system的请求可正常转换() {
+    let system = "Answer in a single sentence.";
     let body = json!({
         "model": "claude-sonnet-5-5",
-        "max_tokens": 4096,
-        "system": "You are judging one planned coding-agent action.\nAssess the exact action's intrinsic risk.",
-        "messages": [{"role": "user", "content": "rm -rf build/"}]
+        "max_tokens": 128,
+        "system": system,
+        "messages": [{"role": "user", "content": "What is the capital of France?"}]
     });
+    let kept = convert(&body, "kiro_ide", ConvertWire::Responses);
+    assert!(first_real_user_content(&kept).contains(system));
+
     let acct = account("kiro_ide", "responses");
     let rendered = crate::chat::render_kiro_payload(
         &ChatRequest::from_anthropic_body(body),
@@ -1257,5 +1263,6 @@ fn 未知客户端不带工具但带system的请求仍拒绝() {
         &crate::feature_config::FeatureConfigService::new(),
         &crate::model_catalog::ModelCatalogService::new(),
     );
-    assert!(rendered.contains("拒绝请求"), "{rendered}");
+    let upstream: Value = serde_json::from_str(&rendered).unwrap();
+    assert!(upstream["input"].to_string().contains("What is the capital of France?"));
 }

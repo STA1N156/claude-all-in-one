@@ -56,12 +56,11 @@ fn request_of(system: &str, tools: &[Value]) -> (Value, MessagesRequest) {
     (body, req)
 }
 
-/// 断言仍是 Unknown 且被 authorize 拒（错误含「无法识别」）。
-fn assert_rejected(system: &str, tools: &[Value], label: &str) {
+fn assert_generic_adapter(system: &str, tools: &[Value], label: &str) {
     let (body, req) = request_of(system, tools);
     assert_eq!(recognize_client(&req), AdapterClient::Unknown, "{label}");
-    let error = AdapterContext::for_account(&account(), &body, &req).unwrap_err();
-    assert!(error.contains("无法识别"), "{label} -> {error}");
+    let context = AdapterContext::for_account(&account(), &body, &req).unwrap();
+    assert_eq!(context.client, AdapterClient::Unknown, "{label}");
 }
 
 // ---- 签名形状（照抄签名表，供各用例复用） ----
@@ -527,9 +526,9 @@ fn collect_tool_names(value: &Value, out: &mut Vec<String>) {
 }
 
 #[test]
-fn 反例命中数不足或占比不足仍被拒() {
+fn 反例命中数不足或占比不足走通用适配() {
     // 只命中 2 个签名工具。
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool("read", &["limit", "offset", "path"]),
@@ -540,7 +539,7 @@ fn 反例命中数不足或占比不足仍被拒() {
         "只命中 2 个",
     );
     // 命中 3 个，但另有 4 个自定义工具：不满足「占一半」。
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool("read", &["limit", "offset", "path"]),
@@ -556,9 +555,9 @@ fn 反例命中数不足或占比不足仍被拒() {
 }
 
 #[test]
-fn 反例两家命中数打平仍被拒() {
+fn 反例两家命中数打平走通用适配() {
     // glob / grep 是 OpenCode 1.x 与 DeepSeek 共有的形状，各再带一个独有工具 → 3 : 3 打平。
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool("glob", &["path", "pattern"]),
@@ -582,9 +581,9 @@ fn 反例两家命中数打平仍被拒() {
 }
 
 #[test]
-fn 反例工具名大小写不对仍被拒() {
+fn 反例工具名大小写不对走通用适配() {
     // OpenCode 1.x 的工具名全部首字母大写：名字大小写敏感，一个都命中不了。
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool("Read", &["filePath", "limit", "offset"]),
@@ -598,9 +597,9 @@ fn 反例工具名大小写不对仍被拒() {
 }
 
 #[test]
-fn 反例参数集合差太多仍被拒() {
+fn 反例参数集合差太多走通用适配() {
     // 工具名对得上，但参数名集合与签名差太多（Jaccard < 0.8）。
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool("read", &["target", "from", "count"]),
@@ -614,7 +613,7 @@ fn 反例参数集合差太多仍被拒() {
 }
 
 #[test]
-fn 反例明确不在白名单的客户端不走工具形状() {
+fn 反例有明确排除提示词时不走工具形状() {
     let cases: [(&str, Vec<Value>); 4] = [
         ("You are Kilo, an interactive CLI coding agent.", opencode_1x()),
         ("You are Codex, a coding agent running in the terminal.", claude_code()),
@@ -628,9 +627,9 @@ fn 反例明确不在白名单的客户端不走工具形状() {
         ),
     ];
     for (system, tools) in cases {
-        assert_rejected(system, &tools, system);
+        assert_generic_adapter(system, &tools, system);
     }
-    // 同一批工具换成自定义 system 就能认出来，说明拒的原因确实来自排除名单。
+    // 同一批工具配合普通 system 可以识别出 OpenCode。
     let (body, req) = request_of(CUSTOM_SYSTEM, &opencode_1x());
     assert_eq!(recognize_client(&req), AdapterClient::OpenCode);
     assert!(AdapterContext::for_account(&account(), &body, &req).is_ok());
@@ -638,7 +637,7 @@ fn 反例明确不在白名单的客户端不走工具形状() {
 
 #[test]
 fn 反例cursor真实工具组合仍未知() {
-    assert_rejected(
+    assert_generic_adapter(
         CUSTOM_SYSTEM,
         &[
             tool(
@@ -670,21 +669,6 @@ fn 反例cursor真实工具组合仍未知() {
         ],
         "Cursor 真实工具组合",
     );
-}
-
-#[test]
-fn 反例不带工具加自定义system仍拒() {
-    // 防批量口径不变：无工具但带 system 的未知客户端照旧被拒。
-    assert_rejected(CUSTOM_SYSTEM, &[], "不带工具");
-    let (body, req) = request_of(CUSTOM_SYSTEM, &[]);
-    let mut without_tools = body.clone();
-    without_tools.as_object_mut().unwrap().remove("tools");
-    let req_without_tools: MessagesRequest = serde_json::from_value(without_tools.clone()).unwrap();
-    assert_eq!(recognize_client(&req_without_tools), AdapterClient::Unknown);
-    assert!(AdapterContext::for_account(&account(), &without_tools, &req_without_tools)
-        .unwrap_err()
-        .contains("无法识别"));
-    let _ = req;
 }
 
 #[test]
