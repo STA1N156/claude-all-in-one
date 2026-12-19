@@ -793,10 +793,10 @@ describe('preferredLoadText / kiroEndpointValue', () => {
     expect(preferredLoadText(0)).toBe('')
     expect(preferredLoadText(1.5)).toBe('1.5')
   })
-  it('端点值规范成小写，缺失 = 默认', () => {
+  it('端点值规范成小写，缺失 = 默认（残留旧值照原值回显）', () => {
     expect(kiroEndpointValue(null)).toBe('')
     expect(kiroEndpointValue(undefined)).toBe('')
-    expect(kiroEndpointValue('Q')).toBe('q')
+    expect(kiroEndpointValue('Q-REST')).toBe('q-rest')
     expect(kiroEndpointValue('q-rest')).toBe('q-rest')
   })
 })

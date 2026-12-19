@@ -464,6 +464,10 @@ pub async fn run(
         if let Err(e) = gw_core::envnorm::set_config(&effective_system.env_normalize) {
             tracing::error!("报文环境标准化配置启动初载失败,本进程保持关闭: {e}");
         }
+        // 认不出的客户端系统提示的去留:进程级全局,启动即载入(不载的话头 30s 按默认 drop_unknown 跑)。
+        if let Err(e) = apply_client_system_policy(&effective_system.client_system_policy) {
+            tracing::error!("客户端系统提示策略启动初载失败,本进程沿用默认(drop_unknown): {e}");
+        }
         // 自动模式分类器开关:同样是进程级全局,启动即载入(不载的话头 30s 按默认 off 跑)。
         if let Err(e) = gates::automode::set_config(&effective_system.auto_mode_classifier) {
             tracing::error!("自动模式分类器配置启动初载失败,本进程保持关闭: {e}");
@@ -948,6 +952,15 @@ pub async fn run(
                                 if apply_err.is_empty() { msg } else { format!("{apply_err}; {msg}") }
                             }
                         };
+                        // 认不出的客户端系统提示的去留:同一条原则(失败保留上一份 + 说出来)。
+                        let apply_err = match apply_client_system_policy(&eff.client_system_policy) {
+                            Ok(()) => apply_err,
+                            Err(e) => {
+                                tracing::error!("客户端系统提示策略未应用(沿用上一份有效值): {e}");
+                                let msg = format!("客户端系统提示策略未应用: {e}");
+                                if apply_err.is_empty() { msg } else { format!("{apply_err}; {msg}") }
+                            }
+                        };
                         // 自动模式分类器开关:同一条原则。热切 allow/haiku/off 即时生效。
                         let apply_err = match gates::automode::set_config(&eff.auto_mode_classifier) {
                             Ok(()) => apply_err,
@@ -1196,6 +1209,21 @@ pub async fn run(
             }
         })
         .await?;
+
+/// 把全局设定 `client_system_policy` 换进本进程(所有线路共用一个值,见
+/// [`gw_core::clients::ClientSystemPolicy`])。值不合法时不换、返回原因;值变了才打日志。
+fn apply_client_system_policy(raw: &str) -> Result<(), String> {
+    let policy = gw_core::clients::ClientSystemPolicy::parse(raw)?;
+    let before = gw_core::clients::ClientSystemPolicy::set_current(policy);
+    if before != policy {
+        tracing::info!(
+            from = before.as_str(),
+            to = policy.as_str(),
+            "客户端系统提示策略已切换(认不出的客户端的系统提示: drop_unknown=不发上游, keep=照发)"
+        );
+    }
+    Ok(())
+}
 
     if !state.refresh_flights.close_and_wait(SHUTDOWN_REFRESH_WAIT).await {
         tracing::warn!(

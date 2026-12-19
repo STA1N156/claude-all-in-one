@@ -23,8 +23,6 @@ pub mod converter;
 mod endpoint;
 mod feature_config;
 mod generate_body;
-#[cfg(test)]
-mod legacy_wire_tests;
 mod protocol;
 mod wire_1642;
 #[cfg(test)]
@@ -54,7 +52,6 @@ pub mod responses;
 mod responses_golden_tests;
 pub mod signature;
 pub mod stream;
-mod system_injection;
 pub mod text_tokens;
 pub mod thinking_policy;
 pub mod tool_repair;
@@ -502,10 +499,6 @@ impl Provider for KiroProvider {
     fn settings_fingerprints(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("kiro_extra_models_active".into(), serde_json::json!(converter::active_extra_ids()));
-        m.insert(
-            "kiro_system_suffix_active".into(),
-            serde_json::json!(converter::system_suffix::current().fingerprint()),
-        );
         m
     }
 
@@ -544,28 +537,12 @@ impl Provider for KiroProvider {
             }
         }
 
-        // 系统提示末尾网关文字(present 才处理;from_effective 总会带,空串 = 内置默认)。
-        let mut system_suffix_error: Option<String> = None;
-        match settings.get("kiro_system_suffix") {
-            None => {}
-            Some(serde_json::Value::String(raw)) => match converter::system_suffix::apply(raw) {
-                Ok(true) => tracing::info!(
-                    active = %converter::system_suffix::current().fingerprint(),
-                    "kiro_system_suffix 已生效"
-                ),
-                Ok(false) => {}
-                Err(e) => system_suffix_error = Some(e),
-            },
-            Some(other) => {
-                system_suffix_error = Some(format!("kiro_system_suffix 须为字符串,收到 {other},未生效"))
-            }
-        }
-
         // 图像压缩(present 字段才覆盖;实现在 gw-media,与 cursor 共用)。
         image::apply_settings(&mut self.image_cfg.write(), settings);
 
-        // 实验开关(tools_in_prefix / cache_point / agent_continuation)。from_effective 总会带这些
+        // 实验开关(tools_in_prefix / cache_point)。from_effective 总会带这些
         // 字段;缺失时退回 false(不覆盖到危险开启)。改写进程级实验全局,converter 下轮即读到。
+        // `agent_continuation` 已不再读取:新档案恒发稳定 agentContinuationId,该开关只在旧入口生效。
         {
             let tools_in_prefix = settings
                 .get("tools_in_prefix")
@@ -575,29 +552,13 @@ impl Provider for KiroProvider {
                 .get("cache_point")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let agent_continuation = settings
-                .get("agent_continuation")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             // thinking_signature 缺省 **true**(保留现状:带签名);只有显式 false 才关掉。
-            // 与上面三个开关相反——它们危险默认关,这个安全默认开。
+            // 与上面两个开关相反——它们危险默认关,这个安全默认开。
             let thinking_signature = settings
                 .get("thinking_signature")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            // q_endpoint 与前三个开关同款:危险默认关(缺失→false=现状 runtime.kiro.dev),
-            // 显式 true 才切旧 q.amazonaws.com 端点。
-            let q_endpoint = settings
-                .get("q_endpoint")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            crate::converter::set_experimental_flags(
-                tools_in_prefix,
-                cache_point,
-                agent_continuation,
-                thinking_signature,
-                q_endpoint,
-            );
+            crate::converter::set_experimental_flags(tools_in_prefix, cache_point, thinking_signature);
         }
 
         // 默认思考档位(客户端没指定 effort 时用哪档)。字段缺失 = 不动当前值,**不**回落编译期
@@ -644,7 +605,7 @@ impl Provider for KiroProvider {
             prompt_cache::set_max_sessions(v as usize);
         }
         // 多条错误合并上报(面板上都能看到);其余设置已照常生效。
-        let errors: Vec<String> = [extra_models_error, system_suffix_error].into_iter().flatten().collect();
+        let errors: Vec<String> = [extra_models_error].into_iter().flatten().collect();
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 

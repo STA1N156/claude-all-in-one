@@ -96,7 +96,7 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
   // 池钉(extra.pool,cursor 专用):'' = 缺省混合(推理面为主),'bot' = 只烧
   // Bot 周池,'api' = 只烧月池(auto/api)。
   const [pool, setPool] = useState('')
-  // Kiro 专属:上游端点(extra.kiro_endpoint,'' = 默认/新端点,'q' = 老端点)与
+  // Kiro 专属:上游端点(extra.kiro_endpoint,'' = 未指定,普通号一律走 responses)与
   // 中档优先目标负载(extra.preferred_load,输入框文本,空 = 关闭)。
   const [kiroEndpoint, setKiroEndpoint] = useState('')
   const [preferredLoad, setPreferredLoad] = useState('')

@@ -289,11 +289,12 @@ pub(crate) fn build_wire_params(
     policies: &crate::context::ContextPolicies,
     cwd: &str,
     route_id: &str,
+    // 认不出的客户端不发系统提示(全局设定 `client_system_policy=keep` 可应急恢复,见 ClientSystemPolicy)。
+    // 线上传 `ClientSystemPolicy::current()`;做成参数是为了测试不去改进程级全局。
+    system_policy: gw_core::clients::ClientSystemPolicy,
 ) -> Result<WireParams, UpstreamError> {
     let refresh_token = account.extra.get("refresh_token").and_then(Value::as_str).unwrap_or("");
     let sig_key = wire_sig::key_for_refresh_token(refresh_token);
-    // 认不出的客户端不发系统提示(账号 extra `client_system_policy=keep` 可应急恢复,见 ClientSystemPolicy)
-    let system_policy = gw_core::clients::ClientSystemPolicy::for_account(account);
     let client_system = crate::context::client_system_for_upstream(body, policies, system_policy);
     let client_tools: Vec<Value> = body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
     let (specs, mcp_to_orig) = build_mcp_tools(&client_tools);
@@ -393,6 +394,7 @@ pub(crate) async fn chat_via_wire(
         &policies,
         &daemon.empty_cwd.to_string_lossy(),
         &route_id,
+        gw_core::clients::ClientSystemPolicy::current(),
     )?;
     let WireParams { mut params, sig_key, mcp_to_orig, builtin_xlate } = built;
     // 同一请求上一轮已在通用 429 上撞满重试:让 agy-wire 连续 3 次就判内容拦截(见 prompt_suspect)。
@@ -918,7 +920,8 @@ mod tests {
             ]
         });
         let built = build_wire_params(&mut body, &account, "conv-k", "gemini-3.8-flash-high", false,
-            &crate::context::ContextPolicies::default(), "/w", "route-1").unwrap();
+            &crate::context::ContextPolicies::default(), "/w", "route-1",
+            gw_core::clients::ClientSystemPolicy::DropUnknown).unwrap();
         let turns = built.params["turns"].as_array().unwrap();
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[1]["signature"], "GSIG");
@@ -932,12 +935,11 @@ mod tests {
     }
 
     /// 2026-11-22:Codex 桌面版身份句让 gemini-4-carbon 一律 429,协议模式首条输入里要换成中性说法。
-    /// 12-11 起 Codex(认不出的客户端)默认不发系统提示;这里开应急开关 keep,验证改写本身仍然生效。
+    /// 12-11 起 Codex(认不出的客户端)默认不发系统提示;这里按全局设定 keep 来跑,验证改写本身仍然生效。
     #[test]
     fn 协议模式首条输入里的客户端身份句被固定替换() {
         let account: Account = serde_json::from_value(json!({
-            "account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test",
-            "client_system_policy": "keep"
+            "account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test"
         }))
         .unwrap();
         let build = |extra_turns: bool| {
@@ -951,7 +953,8 @@ mod tests {
                 "messages": msgs
             });
             let built = build_wire_params(&mut body, &account, "conv-k", "gemini-4-carbon-high", false,
-                &crate::context::ContextPolicies::default(), "/w", "route-1").unwrap();
+                &crate::context::ContextPolicies::default(), "/w", "route-1",
+                gw_core::clients::ClientSystemPolicy::KeepAll).unwrap();
             built.params["turns"][0]["text"].as_str().unwrap().to_string()
         };
         let first = build(false);
@@ -960,13 +963,13 @@ mod tests {
         assert_eq!(build(true), first, "续轮时首条输入逐字节不变,缓存前缀稳定");
     }
 
-    fn first_turn_text(body: Value, extra: Value) -> String {
-        let mut acc = json!({"account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test"});
-        acc.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let account: Account = serde_json::from_value(acc).unwrap();
+    fn first_turn_text(body: Value, system_policy: gw_core::clients::ClientSystemPolicy) -> String {
+        let account: Account =
+            serde_json::from_value(json!({"account_id": "agy-test", "provider": "agy", "refresh_token": "rt-test"}))
+                .unwrap();
         let mut body = body;
         let built = build_wire_params(&mut body, &account, "conv-k", "gemini-4-neon-high", false,
-            &crate::context::ContextPolicies::default(), "/w", "route-1").unwrap();
+            &crate::context::ContextPolicies::default(), "/w", "route-1", system_policy).unwrap();
         built.params["turns"][0]["text"].as_str().unwrap().to_string()
     }
 
@@ -977,9 +980,9 @@ mod tests {
             "system": [{"type": "text", "text": "You are a helpful translator. Status: 3 files open."}],
             "messages": [{"role": "user", "content": "翻译这段话"}]
         });
-        let t = first_turn_text(body(), json!({}));
+        let t = first_turn_text(body(), gw_core::clients::ClientSystemPolicy::DropUnknown);
         assert_eq!(t, "翻译这段话", "认不出的客户端:首条输入只有用户原话");
-        let kept = first_turn_text(body(), json!({"client_system_policy": "keep"}));
+        let kept = first_turn_text(body(), gw_core::clients::ClientSystemPolicy::KeepAll);
         assert!(kept.starts_with("<client_system_instructions>\nYou are a helpful translator."), "{kept}");
         assert!(kept.ends_with("翻译这段话"), "{kept}");
     }
@@ -989,21 +992,21 @@ mod tests {
         let dsh = first_turn_text(json!({
             "system": "You are an AI agent powered by DeepSeek Harness. Be concise.",
             "messages": [{"role": "user", "content": "看看项目"}]
-        }), json!({}));
+        }), gw_core::clients::ClientSystemPolicy::DropUnknown);
         // 保留(产品身份句照旧被改写规则换成中性说法)
         assert!(dsh.starts_with("<client_system_instructions>\nYou are an AI agent") && dsh.contains("Be concise."), "{dsh}");
         // pi:没有 top-level system,系统提示在第一条 assistant 之前的 developer 消息里
         let pi = first_turn_text(json!({
             "messages": [{"role": "user", "content": "..."}, {"role": "developer", "content": "PI-RULES"},
                          {"role": "user", "content": "首句"}]
-        }), json!({}));
+        }), gw_core::clients::ClientSystemPolicy::DropUnknown);
         // pi 的 developer 排在 `...` 占位之后,按既有归一化并进首条输入的 [System note](仍在用户输入里)
         assert!(pi.contains("PI-RULES"), "{pi}");
         let cc = first_turn_text(json!({
             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1;"},
                        {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.\nCC-RULES"}],
             "messages": [{"role": "user", "content": "hi"}]
-        }), json!({}));
+        }), gw_core::clients::ClientSystemPolicy::DropUnknown);
         assert!(cc.contains("CC-RULES"), "{cc}");
     }
 

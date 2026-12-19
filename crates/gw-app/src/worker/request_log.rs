@@ -146,7 +146,7 @@ pub(super) fn prepare_log_value_gz(
 fn prepare_log_value_gz_tracked(
     mut value: serde_json::Value,
     keep_untruncated: bool,
-) -> (Vec<u8>, Option<Vec<u8>>, Vec<gw_core::store::LogBlob>, Vec<(String, String)>) {
+) -> (Vec<u8>, Option<Vec<u8>>, Vec<gw_core::store::LogBlob>, Vec<gw_core::store::LogBlobSlot>) {
     let (blobs, slots) = gw_core::store::extract_log_blobs_tracked(&mut value);
     if let Some(gz) = gw_store::gzip_log_json(&value, MAX_LOG_PAYLOAD_BYTES) {
         return (gz, None, blobs, slots);
@@ -249,7 +249,7 @@ pub(super) struct PreparedRequestLog {
     upstream: Vec<u8>,
     pub(super) blobs: Vec<gw_core::store::LogBlob>,
     /// 实际被抽取的媒体字段 JSON Pointer + hash(还原证据时仅替换这些位置)。
-    pub(super) blob_slots: Vec<(String, String)>,
+    pub(super) blob_slots: Vec<gw_core::store::LogBlobSlot>,
 }
 
 /// 消费请求,生成请求侧日志正文。序列化 + 压缩,只能在 blocking 线程跑。
@@ -658,19 +658,29 @@ pub(super) fn write_native_request_log_with_diag(
     provider: &dyn Provider,
 ) {
     let usage = usage.unwrap_or_default();
-    let (account_id, upstream_payload) = match &account {
+    let (account_id, rendered_upstream) = match &account {
         Some(account) => (
             account.account_id.clone(),
-            provider
-                .render_native_upstream_payload(&req, account)
-                .map(truncate_log_payload)
-                .unwrap_or_default(),
+            provider.render_native_upstream_payload(&req, account),
         ),
-        None => (String::new(), String::new()),
+        None => (String::new(), None),
+    };
+    // 抽出客户端/上游报文里的内联媒体（如 OpenAI Responses 的 input_image / input_file data URI）
+    // 存入去重表 log_blobs，正文仅保留 `blob:<hash>` 引用，避免多轮对话截图把 request_logs 撑爆。
+    let (client, client_blobs) = prepare_log_payload_gz(req.body);
+    let mut blobs = Vec::with_capacity(client_blobs.len());
+    merge_log_blobs(&mut blobs, client_blobs);
+    let upstream = match rendered_upstream {
+        Some(raw) => {
+            let (payload, upstream_blobs) = prepare_log_payload_gz(raw);
+            merge_log_blobs(&mut blobs, upstream_blobs);
+            payload
+        }
+        None => gw_store::gzip_log_payload(String::new()),
     };
     let payloads = gw_store::GzippedLogPayloads {
-        client: gw_store::gzip_log_payload(truncate_log_payload(req.body)),
-        upstream: gw_store::gzip_log_payload(upstream_payload),
+        client,
+        upstream,
         response: gw_store::gzip_log_payload(
             response_payload.map(truncate_log_payload).unwrap_or_default(),
         ),
@@ -697,7 +707,7 @@ pub(super) fn write_native_request_log_with_diag(
         client_payload: String::new(),
         kiro_payload: String::new(),
         response_payload: String::new(),
-        blobs: Vec::new(),
+        blobs,
     };
     if let Err(error) =
         store.insert_request_log_gzipped_with_diag(&log, &payloads, diag.as_ref(), REQUEST_LOG_CAP)

@@ -601,6 +601,28 @@ async fn put_settings(
             }
             continue;
         }
+        // client_system_policy:认不出的客户端的系统提示发不发上游,全局一份。只接受已知取值,
+        // 落规范写法;空串 = 清掉 overlay 回基线(默认 drop_unknown)。
+        if k == gw_core::clients::CLIENT_SYSTEM_POLICY_KEY {
+            match v.as_str() {
+                Some(s) if s.trim().is_empty() => {
+                    overlay_map.remove(&k);
+                }
+                Some(s) => match gw_core::clients::ClientSystemPolicy::parse(s) {
+                    Ok(p) => {
+                        overlay_map.insert(k, serde_json::json!(p.as_str()));
+                    }
+                    Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+                },
+                None => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "client_system_policy 须为字符串(drop_unknown 或 keep)",
+                    )
+                }
+            }
+            continue;
+        }
         // cache_strategy:同 scheduler_algorithm,只接受已知取值。
         if k == "cache_strategy" {
             let ok = v.as_str().and_then(|s| {
@@ -1364,6 +1386,34 @@ mod tests {
         )
         .await;
         assert_eq!(v3["kiro_extra_models"], serde_json::json!([]), "null 清掉 overlay → 回 yaml 基线(空)");
+    }
+
+    /// client_system_policy:全局一份。默认回显 drop_unknown;合法值落规范写法;
+    /// 不认识的值和非字符串 400 且不改已存值;空串清回默认。
+    #[tokio::test]
+    async fn client_system_policy_roundtrip_and_validation() {
+        let (app, _store) = app();
+        let v0 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v0["client_system_policy"], "drop_unknown", "默认:认不出的客户端系统提示不发上游");
+        let resp = app
+            .clone()
+            .oneshot(req("PUT", "/settings", Some(r#"{"client_system_policy": " Keep "}"#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(body_json(resp).await["client_system_policy"], "keep", "落规范写法");
+        for bad in [r#""drop""#, r#""keep_all""#, "1", "true"] {
+            let body = format!(r#"{{"client_system_policy": {bad}}}"#);
+            let resp = app.clone().oneshot(req("PUT", "/settings", Some(&body))).await.unwrap();
+            assert_eq!(resp.status(), 400, "{bad} 应 400");
+        }
+        let v1 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v1["client_system_policy"], "keep", "非法写入不改动已存值");
+        let resp = app
+            .oneshot(req("PUT", "/settings", Some(r#"{"client_system_policy": ""}"#)))
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await["client_system_policy"], "drop_unknown", "空串清掉 overlay → 回默认");
     }
 
     /// kiro_system_suffix:字符串去空白落库、空串清回默认、超长与非字符串 400 且不改已存值。

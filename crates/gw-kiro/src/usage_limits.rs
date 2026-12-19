@@ -31,56 +31,8 @@ pub async fn get_account_quota(
     if machine_id::is_api_key_credential(account) {
         return get_account_quota_cli39(client, account).await;
     }
-    if crate::endpoint::account_uses_1_6_42(account) {
-        return get_account_quota_desktop_1642(client, account).await;
-    }
-    let access_token = headers::bearer_token(account).ok_or_else(|| {
-        UpstreamError::new(
-            UpstreamErrorKind::TokenInvalid,
-            "配额查询缺少凭据(access_token / kiro_api_key)",
-        )
-    })?;
-
-    let region = account
-        .extra_str("region")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_REGION);
-    let ep = quota_endpoint(region);
-    let host = ep.host.clone();
-    let machine = machine_id::generate_from_account(account);
-    let version = headers::kiro_version(account);
-    let (x_amz_ua, ua) = if ep.legacy {
-        runtime_user_agents(&version, &machine)
-    } else {
-        control_plane_user_agents(&version, &machine)
-    };
-
-    let url = quota_url(&ep, false, headers::resolve_profile_arn(account).as_deref())?;
-
-    let rb = client
-        .get(url)
-        .header("x-amz-user-agent", x_amz_ua)
-        .header("user-agent", ua)
-        .header("host", &host)
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=1")
-        .header("authorization", format!("Bearer {access_token}"))
-        .header("connection", "close");
-    // external_idp(Azure AD)号必须带 TokenType 头,否则 getUsageLimits 吃 403。
-    let rb = headers::apply_external_idp_token_type(rb, account);
-    // API Key 凭据同理:带 `TokenType: API_KEY`,否则上游按 OAuth 处理、报 400「Invalid
-    // profileArn」(实测)。与 external_idp 互斥,bearer 已由 bearer_token 取自 kiro_api_key。
-    let rb = if crate::machine_id::is_api_key_credential(account) {
-        rb.header("TokenType", "API_KEY")
-    } else {
-        rb
-    };
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| UpstreamError::network(format!("配额查询请求失败: {e}")))?;
-
-    parse_quota_response(resp).await
+    // 非 ksk 号恒为 1.6.42 画像,旧配额形态(0.12.155 / 1.0.212 控制面)两边都不走。
+    get_account_quota_desktop_1642(client, account).await
 }
 
 async fn get_account_quota_cli39(
@@ -344,27 +296,6 @@ fn quota_endpoint_from(region: &str, legacy: bool) -> QuotaEndpoint {
     }
 }
 
-/// control-plane UA 对(x-amz-user-agent, user-agent)。
-///
-/// AWS SDK JS 的 UA 中间件(`extension.js:356884-356910`)按固定顺序拼:
-/// `aws-sdk-js/{clientVersion} ua/2.1 os/… lang/js md/nodejs#… api/{serviceId}#{clientVersion}
-///  m/{features} {customUserAgent}`,其中 `api/` 段会被**强制小写**(`:356925`),
-/// `customUserAgent` 里的空格会被转成 `-`(`:356844-356846`)——所以尾巴仍是
-/// `KiroIDE-{ver}-{machineId}` 而不是空格分隔。
-///
-/// 本 client 的 `serviceId = "KiroControlPlaneBearer"`(`:218559`)、
-/// 包版本 `1.0.0`(`@amzn/kiro-control-plane-bearer-client`,`:217301-217303`)。
-pub(crate) fn control_plane_user_agents(version: &str, machine_id: &str) -> (String, String) {
-    let x_amz = format!("aws-sdk-js/1.0.0 KiroIDE-{version}-{machine_id}");
-    let ua = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/kirocontrolplanebearer#1.0.0 \
-         m/N,E KiroIDE-{version}-{machine_id}",
-        headers::DEFAULT_SYSTEM_VERSION,
-        headers::node_version_for(version),
-    );
-    (x_amz, ua)
-}
-
 /// 配额查询用的 runtime UA 对(x-amz-user-agent, user-agent)。对齐 kiro.rs:
 /// 用 `api/codewhispererruntime#1.0.0 m/N,E`(非 streaming 的 codewhispererstreaming)。
 /// `pub(crate)`:ListAvailableProfiles(profiles 模块)同走 runtime UA,复用;
@@ -580,21 +511,6 @@ mod tests {
             r#"{"profileArn":"arn:placeholder","origin":"AI_EDITOR"}"#
         );
         assert_eq!(kas_usage_request_body(None).unwrap(), r#"{"origin":"AI_EDITOR"}"#);
-    }
-
-    #[test]
-    fn control_plane_ua_matches_sdk_assembly_order() {
-        let (x_amz, ua) = control_plane_user_agents("1.0.212", &"a".repeat(64));
-        // x-amz-user-agent 只含 aws-sdk-* 段 + customUserAgent(:356902-356905)。
-        assert_eq!(x_amz, format!("aws-sdk-js/1.0.0 KiroIDE-1.0.212-{}", "a".repeat(64)));
-        // api/ 段被 SDK 强制小写(:356925),且用的是 control-plane 的 serviceId。
-        assert!(ua.contains("api/kirocontrolplanebearer#1.0.0"), "实际={ua}");
-        assert!(!ua.contains("codewhispererruntime"), "别把 runtime 的 serviceId 带到控制面: {ua}");
-        // 顺序不变量:api/ 段在 m/ 之前,customUserAgent 恒在最末(:356894/:356901)。
-        let api = ua.find("api/").expect("缺 api 段");
-        let m = ua.find(" m/").expect("缺 m 段");
-        let kiro = ua.find("KiroIDE-").expect("缺 KiroIDE 尾巴");
-        assert!(api < m && m < kiro, "UA 段序须为 api → m → KiroIDE,实际={ua}");
     }
 
     #[test]

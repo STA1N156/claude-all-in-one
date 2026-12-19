@@ -368,16 +368,14 @@ fn repair_client_input(value: &mut Value, mapping: &ToolMapping) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolFlavor {
     Ide,
-    LegacyCli,
     CliApiKey39,
 }
 
 impl ToolFlavor {
     fn from_mode(mode: KiroSystemMode) -> Self {
         match mode {
-            KiroSystemMode::KiroCli => Self::LegacyCli,
             KiroSystemMode::KiroCliApiKey => Self::CliApiKey39,
-            KiroSystemMode::Legacy | KiroSystemMode::KiroIde => Self::Ide,
+            KiroSystemMode::KiroIde => Self::Ide,
         }
     }
 
@@ -388,7 +386,6 @@ impl ToolFlavor {
 
 #[derive(Debug, Clone)]
 pub struct ToolTranslator {
-    mode: KiroSystemMode,
     client: AdapterClient,
     mappings: Vec<ToolMapping>,
     catalog_names: HashSet<String>,
@@ -448,7 +445,7 @@ impl ToolTranslator {
                     deferred: None,
                 }
             } else {
-                let mut deferred = deferred_name(mode, tool, capability);
+                let mut deferred = deferred_name(tool, capability);
                 // 防止多个客户端工具（如 TodoWrite+TodoRead、list+ls）撞到同一个虚拟 ID 导致覆盖与重复 call_id。
                 if deferred_v2 {
                     if !used_ide_ids.insert(deferred.id.clone()) {
@@ -550,7 +547,6 @@ impl ToolTranslator {
             .map(|resource| (resource.id.clone(), resource))
             .collect();
         Self {
-            mode,
             client,
             mappings,
             catalog_names,
@@ -660,7 +656,7 @@ impl ToolTranslator {
             input_schema: HashMap::new(),
             max_uses: None,
         };
-        let deferred = deferred_name(self.mode, &dummy_tool, capability);
+        let deferred = deferred_name(&dummy_tool, capability);
         ToolMapping {
             client_name: name.to_string(),
             native_name: if self.flavor.deferred_v2() {
@@ -875,14 +871,11 @@ fn minify_json_preserving_order(raw: &str) -> String {
 
 fn native_catalog_entries(mode: KiroSystemMode, wire: ConvertWire) -> Vec<NativeCatalogEntry> {
     let raw = match mode {
-        KiroSystemMode::KiroCli => include_str!("data/cli_tools.json"),
         KiroSystemMode::KiroCliApiKey => include_str!("data/cli39_tools.json"),
-        KiroSystemMode::KiroIde | KiroSystemMode::Legacy if wire == ConvertWire::Responses => {
+        KiroSystemMode::KiroIde if wire == ConvertWire::Responses => {
             include_str!("data/kiro_tools_1743.json")
         }
-        KiroSystemMode::KiroIde | KiroSystemMode::Legacy => {
-            include_str!("data/kiro_tools_1642.json")
-        }
+        KiroSystemMode::KiroIde => include_str!("data/kiro_tools_1642.json"),
     };
     parse_native_catalog(raw, mode)
 }
@@ -1307,19 +1300,11 @@ fn mcp_parts(name: &str) -> Option<(String, String)> {
     (!server.is_empty() && !tool.is_empty()).then(|| (server.to_string(), tool.to_string()))
 }
 
-fn deferred_name(
-    mode: KiroSystemMode,
-    tool: &Tool,
-    capability: Option<Capability>,
-) -> DeferredName {
+fn deferred_name(tool: &Tool, capability: Option<Capability>) -> DeferredName {
     if let Some((server, name)) = mcp_parts(&tool.name) {
-        return if mode == KiroSystemMode::KiroCli {
-            DeferredName { id: name, server }
-        } else {
-            DeferredName {
-                id: format!("tool::{server}::{name}"),
-                server,
-            }
+        return DeferredName {
+            id: format!("tool::{server}::{name}"),
+            server,
         };
     }
     let virtual_name =
@@ -1339,16 +1324,9 @@ fn deferred_name(
     } else {
         virtual_name
     };
-    if mode == KiroSystemMode::KiroCli {
-        DeferredName {
-            id: virtual_name.to_string(),
-            server: "builtin".into(),
-        }
-    } else {
-        DeferredName {
-            id: format!("tool::local::{virtual_name}"),
-            server: "local".into(),
-        }
+    DeferredName {
+        id: format!("tool::local::{virtual_name}"),
+        server: "local".into(),
     }
 }
 
@@ -1798,12 +1776,8 @@ mod tests {
         tool: Tool,
         input: Value,
     ) -> (ToolMapping, Value, Value, ToolTranslator) {
-        let mode = if wire == ConvertWire::Kiro {
-            KiroSystemMode::KiroCli
-        } else {
-            KiroSystemMode::KiroIde
-        };
-        let translator = ToolTranslator::new(mode, wire, client, Some(&vec![tool]));
+        let translator =
+            ToolTranslator::new(KiroSystemMode::KiroIde, wire, client, Some(&vec![tool]));
         let message = Message {
             role: "assistant".into(),
             content: json!([{"type":"tool_use","id":"call-1","name":translator.mappings[0].client_name,"input":input}]),
@@ -1869,11 +1843,7 @@ mod tests {
                 "read_file",
             ),
         ];
-        for wire in [
-            ConvertWire::Responses,
-            ConvertWire::KiroRuntime,
-            ConvertWire::Kiro,
-        ] {
+        for wire in [ConvertWire::Responses, ConvertWire::KiroRuntime] {
             for (client, tool, input, native_name) in &cases {
                 let original = input.clone();
                 let (mapping, native, restored, _) =
@@ -1927,11 +1897,7 @@ mod tests {
                 "execute_bash",
             ),
         ];
-        for wire in [
-            ConvertWire::Responses,
-            ConvertWire::KiroRuntime,
-            ConvertWire::Kiro,
-        ] {
+        for wire in [ConvertWire::Responses, ConvertWire::KiroRuntime] {
             for (client, tool, input, native_name) in &cases {
                 let original = input.clone();
                 let (mapping, native, restored, _) =

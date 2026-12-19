@@ -482,7 +482,7 @@ fn generate与responses的included_rules顺序分别对抓包() {
         let account = account(&format!("cli39-rules-{wire:?}"));
         let adapter = AdapterContext::for_account(&account, &body, &request).unwrap();
         assert_eq!(
-            adapter.profile.as_ref().unwrap().mode,
+            adapter.profile.mode,
             KiroSystemMode::KiroCliApiKey
         );
         let conversion = converter::convert_request_for_upstream_adapted(
@@ -491,7 +491,7 @@ fn generate与responses的included_rules顺序分别对抓包() {
             wire,
             Some("claude-sonnet-4.5"),
             ClientSystemPolicy::KeepAll,
-            Some(&adapter),
+            &adapter,
         )
         .unwrap();
         let content = &conversion

@@ -44,14 +44,7 @@ fn enforce_body_limit(
     body: String,
     max_body_bytes: usize,
 ) -> Result<String, UpstreamError> {
-    enforce_body_limit_with(kiro_req, body, max_body_bytes, |r| {
-        serialize_for_wire_profile(
-            r,
-            false,
-            false,
-            crate::responses::ResponseBodyProfile::default(),
-        )
-    })
+    enforce_body_limit_with(kiro_req, body, max_body_bytes, |r| serde_json::to_string(r))
 }
 
 /// [`enforce_body_limit`] 的通用版:瘦身后用 `serialize` 重新序列化(两种协议各自的请求体)。
@@ -92,22 +85,6 @@ fn enforce_body_limit_with(
     Ok(reshrunk)
 }
 
-#[cfg(test)]
-fn serialize_for_wire_profile(
-    kiro_req: &KiroRequest,
-    responses: bool,
-    modern_generate: bool,
-    profile: crate::responses::ResponseBodyProfile,
-) -> Result<String, serde_json::Error> {
-    serialize_for_wire_profile_and_origin(
-        kiro_req,
-        responses,
-        modern_generate,
-        profile,
-        crate::responses::IDE_ORIGIN,
-    )
-}
-
 fn serialize_for_wire_profile_and_origin(
     kiro_req: &KiroRequest,
     responses: bool,
@@ -115,26 +92,37 @@ fn serialize_for_wire_profile_and_origin(
     profile: crate::responses::ResponseBodyProfile,
     origin: &'static str,
 ) -> Result<String, serde_json::Error> {
+    // `Wire` 只剩 Responses / KiroRuntime 两种(旧 REST / q 端点形态已删除),非 Responses 即 Generate。
+    debug_assert!(responses || modern_generate, "Wire 只剩 Responses / KiroRuntime");
     if responses {
         crate::responses::request_body_with_profile_and_origin(kiro_req, profile, origin)
-    } else if modern_generate {
-        if profile.session_title && !profile.default_v2_mode && profile.is_cli39 {
-            crate::generate_body::request_body_cli39(kiro_req, true)
-        } else {
-            crate::generate_body::request_body(kiro_req)
-        }
+    } else if profile.session_title && !profile.default_v2_mode && profile.is_cli39 {
+        crate::generate_body::request_body_cli39(kiro_req, true)
     } else {
-        serde_json::to_string(kiro_req)
+        crate::generate_body::request_body(kiro_req)
     }
 }
 
+/// 普通号(非 ksk_)只有 Responses 头链。端点解析([`crate::endpoint::resolve_with_protocol`])保证普通号
+/// 恒为 Responses;这里是它万一被改坏时的兜底 —— 请求路径上报错,不 panic。
+fn non_responses_regular_account_error(account: &Account) -> UpstreamError {
+    tracing::error!(
+        account = %account.account_id,
+        "普通号解析出了非 Responses 端点(端点解析不变量被破坏),本次请求拒绝"
+    );
+    UpstreamError::new(
+        UpstreamErrorKind::Other,
+        "内部错误:普通 Kiro 号只支持 /v1/responses 端点",
+    )
+}
+
 fn convert_wire(responses: bool, modern_generate: bool) -> converter::ConvertWire {
+    // 同 `serialize_for_wire_profile_and_origin`:非 Responses 即 Generate。
+    debug_assert!(responses || modern_generate, "Wire 只剩 Responses / KiroRuntime");
     if responses {
         converter::ConvertWire::Responses
-    } else if modern_generate {
-        converter::ConvertWire::KiroRuntime
     } else {
-        converter::ConvertWire::Kiro
+        converter::ConvertWire::KiroRuntime
     }
 }
 
@@ -157,6 +145,10 @@ pub(crate) fn render_kiro_payload(
     let client_explicit_reasoning =
         crate::catalog_reasoning::client_explicit_reasoning(&messages_req);
     crate::thinking_policy::override_thinking_from_model_name(&mut messages_req);
+    // 已知第三方客户端的起标题请求改写成 Kiro IDE 原生标题请求。
+    if let Some(title) = crate::client_adapter::title::rewrite_third_party_title(&messages_req) {
+        messages_req = title.request;
+    }
     // 上游 conversationId 按**账号**加盐:换号必须换 ID,否则同一个 conversationId
     // 会横跨一串 AWS 账号(号 ~50min 就死,而客户端会话跑几小时)——那是账号池最强的
     // 特征之一。调度亲和键不受影响(它走 scope="" 的口径)。
@@ -193,26 +185,10 @@ pub(crate) fn render_kiro_payload(
         account,
         &region,
         crate::headers::env_base_override(),
-        crate::converter::q_endpoint_enabled(),
         auto_responses,
     );
     let responses = endpoint.wire == crate::endpoint::Wire::Responses;
-    let modern = matches!(
-        endpoint.wire,
-        crate::endpoint::Wire::KiroRuntime | crate::endpoint::Wire::Responses
-    );
-    if adapter.profile.is_some() && !modern {
-        return format!(
-            "<Kiro 客户端适配模式 {} 不支持老端点 {:?}，请将账号 endpoint 切到 auto/generate/responses 或改回 legacy>",
-            crate::client_adapter::KiroSystemMode::for_account(account).as_str(),
-            endpoint.wire
-        );
-    }
-    let catalog = if modern {
-        catalog_service.cached(account)
-    } else {
-        None
-    };
+    let catalog = catalog_service.cached(account);
     let catalog_model =
         crate::model_catalog::model_for_request(catalog.as_ref(), &messages_req.model);
     let conversion = match converter::convert_request_for_upstream_adapted(
@@ -223,22 +199,14 @@ pub(crate) fn render_kiro_payload(
             endpoint.wire == crate::endpoint::Wire::KiroRuntime,
         ),
         catalog_model.map(|model| model.model_id.as_str()),
-        gw_core::clients::ClientSystemPolicy::for_account(&account),
-        adapter.profile.as_ref().map(|_| &adapter),
+        gw_core::clients::ClientSystemPolicy::current(),
+        &adapter,
     ) {
         Ok(c) => c,
         Err(e) => return format!("<转换失败: {e}>"),
     };
-    // legacy 线缆形态:思考强度走旧文本标签(结构化字段不发;例外 5.5 系按模型表照发结构化字段),
-    // body 顶层 agentMode 省略(0.12.155 时代没有该字段)。见 wire_profile。
-    // Generate/Responses 都不受历史 legacy 总开关影响。
-    let legacy = crate::wire_profile::legacy_wire()
-        && matches!(
-            endpoint.wire,
-            crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10
-        );
     let subagent = is_subagent_request_for(&conversion.conversation_state, classification);
-    let mut kiro_req = KiroRequest {
+    let kiro_req = KiroRequest {
         conversation_state: conversion.conversation_state,
         profile_arn: (!crate::machine_id::is_api_key_credential(account))
             .then(|| crate::headers::resolve_profile_arn(account))
@@ -248,39 +216,20 @@ pub(crate) fn render_kiro_payload(
         } else {
             crate::catalog_reasoning::wire_additional_model_request_fields(
                 &messages_req,
-                legacy,
+                false,
                 catalog_model,
                 client_explicit_reasoning,
             )
         },
-        agent_mode: request_agent_mode_for_account(
-            account,
-            legacy,
-            adapter.profile.is_some(),
-            classification,
-            subagent,
-        ),
+        agent_mode: request_agent_mode_for_account(account, classification, subagent),
         system_prompt: None,
     };
-    crate::system_injection::apply(
-        &mut kiro_req,
-        adapter.profile.is_none()
-            && feature.system_field_injection()
-            && matches!(
-                endpoint.wire,
-                crate::endpoint::Wire::KiroRuntime | crate::endpoint::Wire::Responses
-            ),
-    );
     if responses {
-        if adapter.profile.is_none() {
-            // legacy 日志的续接 ID 只示意随机形状；新档案保留按文本用户轮次派生的值。
-            crate::responses::fresh_continuation_id(&mut kiro_req);
-        }
         return crate::responses::request_body_with_profile_and_origin(
             &kiro_req,
             crate::responses::ResponseBodyProfile {
-                default_v2_mode: !crate::client_adapter::KiroSystemMode::for_account(account).is_cli_api_key()
-                && (adapter.profile.is_some() || feature.default_v2_mode()),
+                default_v2_mode: !crate::client_adapter::KiroSystemMode::for_account(account)
+                    .is_cli_api_key(),
                 session_title: classification.session_title,
                 is_cli39: crate::machine_id::is_api_key_credential(account),
             },
@@ -290,13 +239,11 @@ pub(crate) fn render_kiro_payload(
         .and_then(|v| serde_json::to_string_pretty(&v))
         .unwrap_or_else(|e| format!("<序列化失败: {e}>"));
     }
-    if endpoint.wire == crate::endpoint::Wire::KiroRuntime {
-        return crate::generate_body::request_body(&kiro_req)
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body))
-            .and_then(|value| serde_json::to_string_pretty(&value))
-            .unwrap_or_else(|e| format!("<序列化失败: {e}>"));
-    }
-    serde_json::to_string_pretty(&kiro_req).unwrap_or_else(|e| format!("<序列化失败: {e}>"))
+    // `Wire` 只剩 Responses / KiroRuntime 两种,走到这里就是 Generate(ksk)。
+    crate::generate_body::request_body(&kiro_req)
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body))
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_else(|e| format!("<序列化失败: {e}>"))
 }
 
 /// 发起一次 generateAssistantResponse,返回 Anthropic SSE 事件流。
@@ -333,10 +280,8 @@ pub(crate) fn is_subagent_request_for(
 }
 
 #[cfg(test)]
-pub(crate) fn request_agent_mode(legacy: bool, adapted: bool, subagent: bool) -> Option<String> {
+pub(crate) fn request_agent_mode(subagent: bool) -> Option<String> {
     request_agent_mode_for(
-        legacy,
-        adapted,
         crate::protocol::CallClassification {
             call_path: crate::endpoint::CallPath::Main,
             session_title: false,
@@ -347,12 +292,10 @@ pub(crate) fn request_agent_mode(legacy: bool, adapted: bool, subagent: bool) ->
 
 fn request_agent_mode_for_account(
     account: &Account,
-    legacy: bool,
-    adapted: bool,
     classification: crate::protocol::CallClassification,
     subagent: bool,
 ) -> Option<String> {
-    let mode = request_agent_mode_for(legacy, adapted, classification, subagent);
+    let mode = request_agent_mode_for(classification, subagent);
     if crate::machine_id::is_api_key_credential(account) && !classification.session_title {
         Some(crate::kiro_types::request::DEFAULT_AGENT_MODE.into())
     } else {
@@ -361,16 +304,10 @@ fn request_agent_mode_for_account(
 }
 
 pub(crate) fn request_agent_mode_for(
-    legacy: bool,
-    adapted: bool,
     classification: crate::protocol::CallClassification,
     subagent: bool,
 ) -> Option<String> {
-    if legacy {
-        None
-    } else if !adapted {
-        Some(crate::kiro_types::request::DEFAULT_AGENT_MODE.into())
-    } else if classification.session_title {
+    if classification.session_title {
         Some(crate::kiro_types::request::SESSION_TITLE_AGENT_MODE.into())
     } else if classification.call_path == crate::endpoint::CallPath::Auxiliary {
         Some(crate::kiro_types::request::DEFAULT_V2_AGENT_MODE.into())
@@ -500,6 +437,12 @@ pub(crate) async fn chat_stream(
     let client_explicit_reasoning =
         crate::catalog_reasoning::client_explicit_reasoning(&messages_req);
     crate::thinking_policy::override_thinking_from_model_name(&mut messages_req);
+    // 已知第三方客户端的起标题请求改写成 Kiro IDE 原生标题请求。
+    let mut title_output = None;
+    if let Some(title) = crate::client_adapter::title::rewrite_third_party_title(&messages_req) {
+        title_output = Some(title.output);
+        messages_req = title.request;
+    }
 
     // auto/generate/responses 先按需取同一份 feature 快照，再同时决定协议、UA 和 metadata。
     let classification = crate::protocol::classify_request(&messages_req);
@@ -536,21 +479,10 @@ pub(crate) async fn chat_stream(
         &account,
         &region,
         crate::headers::env_base_override(),
-        crate::converter::q_endpoint_enabled(),
         auto_responses,
     );
     let responses = endpoint.wire == crate::endpoint::Wire::Responses;
-    let modern = matches!(
-        endpoint.wire,
-        crate::endpoint::Wire::KiroRuntime | crate::endpoint::Wire::Responses
-    );
-    if adapter.profile.is_some() && !modern {
-        return Err(UpstreamError::bad_request_visible(format!(
-            "Kiro 客户端适配模式 {} 不支持老端点 {:?}，请将账号 endpoint 切到 auto/generate/responses 或改回 legacy",
-            crate::client_adapter::KiroSystemMode::for_account(&account).as_str(),
-            endpoint.wire
-        )));
-    }
+
     // 目录预算:CLI39 用**独立**的 5 秒(发现与 InvokeMCP 已移到后台,不再吃掉控制面预算);
     // 非 ksk_ 保持「与 feature 共享 5 秒」的既有口径,首请求时序不变。
     let remaining = if is_cli39 {
@@ -558,13 +490,9 @@ pub(crate) async fn chat_stream(
     } else {
         std::time::Duration::from_secs(5).saturating_sub(control_started.elapsed())
     };
-    let catalog = if modern {
-        catalog_service
-            .resolve(&account, client.clone(), feature.clone(), remaining)
-            .await
-    } else {
-        None
-    };
+    let catalog = catalog_service
+        .resolve(&account, client.clone(), feature.clone(), remaining)
+        .await;
     let catalog_model =
         crate::model_catalog::model_for_request(catalog.as_ref(), &messages_req.model);
 
@@ -577,8 +505,8 @@ pub(crate) async fn chat_stream(
             endpoint.wire == crate::endpoint::Wire::KiroRuntime,
         ),
         catalog_model.map(|model| model.model_id.as_str()),
-        gw_core::clients::ClientSystemPolicy::for_account(&account),
-        adapter.profile.as_ref().map(|_| &adapter),
+        gw_core::clients::ClientSystemPolicy::current(),
+        &adapter,
     )
     .map_err(|e| {
         // UnsupportedModel / EmptyMessages 都是请求本身问题 → BadRequest(不换号)。
@@ -602,21 +530,13 @@ pub(crate) async fn chat_stream(
     } else {
         crate::headers::resolve_profile_arn(&account)
     };
-    // 思考强度走 1.0.212 的结构化字段(旧的正文文本标签见 converter::history 的开关)。
-    // legacy 线缆形态:结构化字段与 body 顶层 agentMode 都不发(见 wire_profile);
-    // 例外:模型表 structured_effort_only 的模型(opus-5.5 / sonnet-5.5)照发 additionalModelRequestFields。
-    // 1.6.42 的 KiroRuntime/Responses 都不受历史 legacy 总开关影响。
-    let legacy = crate::wire_profile::legacy_wire()
-        && matches!(
-            endpoint.wire,
-            crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10
-        );
+    // 思考强度走 1.0.212 的结构化字段。
     let amrf = if crate::machine_id::is_api_key_credential(&account) {
         None
     } else {
         crate::catalog_reasoning::wire_additional_model_request_fields(
             &messages_req,
-            legacy,
+            false,
             catalog_model,
             client_explicit_reasoning,
         )
@@ -629,29 +549,13 @@ pub(crate) async fn chat_stream(
         conversation_state: conversion.conversation_state,
         profile_arn: profile_arn.clone(),
         additional_model_request_fields: amrf,
-        agent_mode: request_agent_mode_for_account(
-            &account,
-            legacy,
-            adapter.profile.is_some(),
-            classification,
-            subagent,
-        ),
+        agent_mode: request_agent_mode_for_account(&account, classification, subagent),
         system_prompt: None,
     };
     let modern_generate = endpoint.wire == crate::endpoint::Wire::KiroRuntime;
-    crate::system_injection::apply(
-        &mut kiro_req,
-        adapter.profile.is_none()
-            && feature.system_field_injection()
-            && (modern_generate || responses),
-    );
-    if responses && adapter.profile.is_none() {
-        // legacy 每个请求随机一个新 ID；新档案的文本轮次 ID 已在 converter 中派生。
-        crate::responses::fresh_continuation_id(&mut kiro_req);
-    }
     let response_profile = crate::responses::ResponseBodyProfile {
-        default_v2_mode: !crate::client_adapter::KiroSystemMode::for_account(&account).is_cli_api_key()
-            && (adapter.profile.is_some() || feature.default_v2_mode()),
+        default_v2_mode: !crate::client_adapter::KiroSystemMode::for_account(&account)
+            .is_cli_api_key(),
         session_title: classification.session_title,
         is_cli39,
     };
@@ -723,9 +627,8 @@ pub(crate) async fn chat_stream(
         })?
         .to_string();
 
-    // 5. 发包：R23 版本画像与历史手选端点分别使用各自完整的头链和 UA。
+    // 5. 发包：ksk 与普通号各自使用各自完整的头链和 UA。
     let url = endpoint.url();
-    let version = crate::headers::kiro_version(&account);
     let op = if responses {
         "/v1/responses"
     } else {
@@ -733,20 +636,12 @@ pub(crate) async fn chat_stream(
     };
     let body_len = body.len();
     let ua_group = feature.ua_group();
-    let mode_identifier = if adapter.profile.is_some() || feature.default_v2_mode() {
-        "default-v2"
-    } else {
-        "vibe"
-    };
     let ide_version = (crate::client_adapter::KiroSystemMode::for_account(&account)
         == crate::client_adapter::KiroSystemMode::KiroIde)
-        .then(|| {
-            if responses {
-                crate::client_adapter::IdeVersion::V1743
-            } else {
-                crate::client_adapter::IdeVersion::V1642
-            }
-        });
+        .then_some(crate::client_adapter::IdeVersion::V1743);
+    if !responses && !crate::machine_id::is_api_key_credential(&account) {
+        return Err(non_responses_regular_account_error(&account));
+    }
     let build = || {
         if crate::machine_id::is_api_key_credential(&account) {
             let invocation_id = uuid::Uuid::new_v4().to_string();
@@ -766,9 +661,6 @@ pub(crate) async fn chat_stream(
                     &invocation_id,
                     if classification.session_title { 1 } else { 3 },
                 ),
-                crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10 => {
-                    unreachable!("ksk_ legacy 端点在账号校验阶段拒绝")
-                }
             };
         }
         match endpoint.wire {
@@ -784,28 +676,8 @@ pub(crate) async fn chat_stream(
                 ua_group,
                 ide_version,
             ),
-            crate::endpoint::Wire::KiroRuntime => crate::wire_1642::apply_generate_headers_with_ide(
-                client.post(&url),
-                &account,
-                &endpoint,
-                &access_token,
-                &machine_id,
-                body_len,
-                classification.session_title,
-                mode_identifier,
-                ua_group,
-                ide_version,
-            ),
-            crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10 => {
-                crate::headers::apply_streaming_headers(
-                    client.post(&url),
-                    &account,
-                    &endpoint,
-                    &access_token,
-                    &machine_id,
-                    &version,
-                )
-            }
+            // 普通号的 Generate 头链已随旧形态删除;上面已先行拦截并报错,这里走不到。
+            crate::endpoint::Wire::KiroRuntime => unreachable!("已在构造请求头之前拦截"),
         }
     };
     let classify = |status: u16, body: &str| {
@@ -879,62 +751,42 @@ pub(crate) async fn chat_stream(
     } else {
         crate::stream::aws_events(byte_stream)
     };
-    if adapter
-        .profile
-        .as_ref()
-        .is_some_and(|profile| matches!(
-            profile.mode,
-            crate::client_adapter::KiroSystemMode::KiroIde
-                | crate::client_adapter::KiroSystemMode::KiroCliApiKey
-        ))
-    {
-        let initial_user_index = messages_req
-            .messages
-            .iter()
-            .rposition(|message| message.role == "user")
-            .map(|last| {
-                crate::client_adapter::user_turn_count(&messages_req.messages[..=last])
-                    .saturating_sub(1)
-            })
-            .unwrap_or(0);
-        let continuation = HttpContinuation {
-            client: client.clone(),
-            account: account.clone(),
-            endpoint: endpoint.clone(),
-            access_token: access_token.clone(),
-            machine_id: machine_id.clone(),
-            profile_arn: profile_arn.clone(),
-            classification,
-            response_profile,
-            target_origin,
-            responses,
-            modern_generate,
-            max_body_bytes,
-            ua_group,
-            mode_identifier,
-            ide_version,
-        };
-        return Ok(Box::pin(adapted_ide_stream(
-            events,
-            kiro_req,
-            initial_user_index,
-            model,
-            thinking_enabled,
-            billing,
-            tool_repair_fields,
-            tool_name_map,
-            tool_restorer,
-            continuation,
-        )));
-    }
-    Ok(Box::pin(eventstream_to_anthropic_with_restorer(
+    let initial_user_index = messages_req
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .map(|last| {
+            crate::client_adapter::user_turn_count(&messages_req.messages[..=last]).saturating_sub(1)
+        })
+        .unwrap_or(0);
+    let continuation = HttpContinuation {
+        client: client.clone(),
+        account: account.clone(),
+        endpoint: endpoint.clone(),
+        access_token: access_token.clone(),
+        machine_id: machine_id.clone(),
+        profile_arn: profile_arn.clone(),
+        classification,
+        response_profile,
+        target_origin,
+        responses,
+        modern_generate,
+        max_body_bytes,
+        ua_group,
+        ide_version,
+    };
+    Ok(Box::pin(adapted_ide_stream(
         events,
+        kiro_req,
+        initial_user_index,
         model,
         thinking_enabled,
         billing,
         tool_repair_fields,
         tool_name_map,
         tool_restorer,
+        title_output,
+        continuation,
     )))
 }
 
@@ -975,7 +827,6 @@ struct HttpContinuation {
     modern_generate: bool,
     max_body_bytes: usize,
     ua_group: crate::client_profile::UaGroup,
-    mode_identifier: &'static str,
     ide_version: Option<crate::client_adapter::IdeVersion>,
 }
 
@@ -1036,6 +887,9 @@ impl ContinuationSender for HttpContinuation {
             }
             let url = self.endpoint.url();
             let body_len = body.len();
+            if !self.responses && !crate::machine_id::is_api_key_credential(&self.account) {
+                return Err(non_responses_regular_account_error(&self.account));
+            }
             let builder = if crate::machine_id::is_api_key_credential(&self.account) {
                 let invocation_id = uuid::Uuid::new_v4().to_string();
                 match self.endpoint.wire {
@@ -1058,11 +912,6 @@ impl ContinuationSender for HttpContinuation {
                             if self.classification.session_title { 1 } else { 3 },
                         )
                     }
-                    crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10 => {
-                        return Err(UpstreamError::bad_request(
-                            "ksk_ 服务端工具续发不支持 legacy 端点",
-                        ));
-                    }
                 }
             } else {
                 match self.endpoint.wire {
@@ -1080,26 +929,8 @@ impl ContinuationSender for HttpContinuation {
                             self.ide_version,
                         )
                     }
-                    crate::endpoint::Wire::KiroRuntime => {
-                        crate::wire_1642::apply_generate_headers_with_ide(
-                            self.client.post(&url),
-                            &self.account,
-                            &self.endpoint,
-                            &self.access_token,
-                            &self.machine_id,
-                            body_len,
-                            self.classification.session_title,
-                            self.mode_identifier,
-                            self.ua_group,
-                            self.ide_version,
-                        )
-                    }
-                    crate::endpoint::Wire::Rest | crate::endpoint::Wire::AwsJson10 => {
-                        return Err(UpstreamError::new(
-                            UpstreamErrorKind::Other,
-                            "KiroIde 服务端工具续发不支持老端点",
-                        ));
-                    }
+                    // 同首发:上面已先行拦截并报错,这里走不到。
+                    crate::endpoint::Wire::KiroRuntime => unreachable!("已在构造请求头之前拦截"),
                 }
             };
             let response = builder.body(body).send().await.map_err(|error| {
@@ -1535,6 +1366,7 @@ fn adapted_ide_stream<S>(
     tool_repair_fields: HashMap<String, HashSet<String>>,
     tool_name_map: HashMap<String, String>,
     tool_restorer: crate::client_adapter::ToolRestorer,
+    title_output: Option<crate::client_adapter::title::TitleOutput>,
     mut continuation: S,
 ) -> impl futures::Stream<Item = Result<StreamItem, UpstreamError>> + Send
 where
@@ -1563,6 +1395,7 @@ where
         tracker.set_tool_repair_fields(tool_repair_fields);
         tracker.set_tool_name_map(tool_name_map);
         tracker.set_tool_restorer(tool_restorer.clone());
+        tracker.set_title_output(title_output);
         tracker.set_emit_signature(crate::converter::thinking_signature_enabled());
         let initial_anchor = crate::client_adapter::loaded_cache::anchor_for_parts(
             &kiro_req
@@ -1973,34 +1806,6 @@ where
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
-/// 把上游字节流(AWS eventstream)桥接成 Anthropic SSE StreamItem 流。
-///
-/// 时序:message_start → [thinking 块(reasoningContentEvent / inline `<thinking>`)→
-/// signature_delta → stop] → text 块 → stop → message_delta → message_stop + Usage。
-/// 🔵 reasoning/签名/inline 状态机逻辑搬自 kiro.rs(已上线稳定)stream.rs。
-///
-/// `billing`:模拟器结果 + 计费参数快照,收尾交给 [`crate::billing::finalize`]。
-#[allow(clippy::too_many_arguments)]
-fn eventstream_to_anthropic_with_restorer(
-    events: crate::stream::EventStream,
-    model: String,
-    thinking_enabled: bool,
-    billing: BillingCtx,
-    tool_repair_fields: HashMap<String, HashSet<String>>,
-    tool_name_map: HashMap<String, String>,
-    tool_restorer: crate::client_adapter::ToolRestorer,
-) -> impl futures::Stream<Item = Result<StreamItem, UpstreamError>> + Send {
-    async_stream_like_with_restorer(
-        events,
-        model,
-        thinking_enabled,
-        billing,
-        tool_repair_fields,
-        tool_name_map,
-        tool_restorer,
-    )
-}
-
 /// 流状态机:管理块索引与 thinking/text 块的惰性开闭 + reasoning 签名。
 ///
 /// Anthropic 时序铁律:thinking 块必须在 text 块**之前**且独立闭合;thinking 块 stop 前
@@ -2060,6 +1865,10 @@ struct BlockTracker {
     /// 当前开着的 tool_use 若需修复,缓冲其 input(配待修复字段集)。None = 逐帧透传。
     /// caio 任一时刻至多一个块开着(见 open_tool),故单 Option 即可对应当前工具。
     tool_buf: Option<ToolInputBuffer>,
+    /// 第三方标题请求的原客户端回包格式；非标题请求为 None，正文仍逐帧透传。
+    title_output: Option<crate::client_adapter::title::TitleOutput>,
+    /// 标题很短，整段保留到收尾再清洗和包装。
+    title_raw: String,
     /// 关闭 thinking 块时是否发 `signature_delta`。默认 **true**(现状:带签名)。
     /// prod 路径据 [`crate::converter::thinking_signature_enabled`] 每请求读一次设入;关掉后
     /// thinking 块照常输出但不带签名(多上游反代防 Kiro 合成签名漂到真 Anthropic/Bedrock 被拒)。
@@ -2101,6 +1910,8 @@ impl BlockTracker {
             tool_name_map: HashMap::new(),
             tool_restorer: crate::client_adapter::ToolRestorer::default(),
             tool_buf: None,
+            title_output: None,
+            title_raw: String::new(),
             emit_signature: true,
         }
     }
@@ -2117,6 +1928,10 @@ impl BlockTracker {
 
     fn set_tool_restorer(&mut self, restorer: crate::client_adapter::ToolRestorer) {
         self.tool_restorer = restorer;
+    }
+
+    fn set_title_output(&mut self, output: Option<crate::client_adapter::title::TitleOutput>) {
+        self.title_output = output;
     }
 
     /// 设置是否在 thinking 块上附 signature。prod 路径每请求据进程级热开关
@@ -2311,27 +2126,61 @@ impl BlockTracker {
         events
     }
 
-    /// 开 text 块(若未开)+ 发 text_delta。开块前关掉任何开着的 reasoning/tool 块。
+    /// 开 text 块(若未开)+ 发 text_delta。Plain 标题请求逐帧透传(OpenCode 已上线,字节不变);
+    /// 要重新包装的标题请求(Json / Tagged)只累积,收尾时一次性发一个 text 块。
     fn push_text(&mut self, text: &str) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        if self.text_index.is_none() {
-            events.extend(self.close_active_block());
-            let idx = self.next_index;
-            self.next_index += 1;
-            self.text_index = Some(idx);
-            self.text_opened = true;
-            events.push(SseEvent::new(
-                "content_block_start",
-                json!({"type":"content_block_start","index":idx,
-                       "content_block":{"type":"text","text":""}}),
-            ));
+        if self.title_output.is_some_and(|output| output.buffers()) {
+            self.title_raw.push_str(text);
+            if !text.is_empty() {
+                self.text_opened = true;
+            }
+            return Vec::new();
         }
-        let idx = self.text_index.unwrap();
+        let mut events = self.open_text_block_if_needed();
+        events.push(self.text_delta(text));
+        events
+    }
+
+    /// 开 text 块(若未开)。开块前关掉任何开着的 reasoning/tool 块(块不可交错)。
+    fn open_text_block_if_needed(&mut self) -> Vec<SseEvent> {
+        if self.text_index.is_some() {
+            return Vec::new();
+        }
+        let mut events = self.close_active_block();
+        let idx = self.next_index;
+        self.next_index += 1;
+        self.text_index = Some(idx);
+        self.text_opened = true;
         events.push(SseEvent::new(
+            "content_block_start",
+            json!({"type":"content_block_start","index":idx,
+                   "content_block":{"type":"text","text":""}}),
+        ));
+        events
+    }
+
+    /// 发一个 text_delta(块须已开)。
+    fn text_delta(&self, text: &str) -> SseEvent {
+        let idx = self.text_index.unwrap_or(0);
+        SseEvent::new(
             "content_block_delta",
             json!({"type":"content_block_delta","index":idx,
                    "delta":{"type":"text_delta","text":text}}),
-        ));
+        )
+    }
+
+    /// 标题请求收尾:把缓冲的原始标题按原客户端格式包装后一次性发一个 text 块。
+    /// 上游一个字都没给时不补发(交由空响应检测报错),不给客户端一个空标题。
+    fn flush_title(&mut self) -> Vec<SseEvent> {
+        let Some(output) = self.title_output.filter(|output| output.buffers()) else {
+            return Vec::new();
+        };
+        if self.title_raw.is_empty() {
+            return Vec::new();
+        }
+        let text = output.render(&std::mem::take(&mut self.title_raw));
+        let mut events = self.open_text_block_if_needed();
+        events.push(self.text_delta(&text));
         events
     }
 
@@ -2446,16 +2295,6 @@ impl BlockTracker {
         events
     }
 
-    /// 本次响应是否产出过实质内容(正文 token / 工具调用 / 原生 reasoning / inline thinking)。
-    /// 🔵 对齐 kiro.rs produced_any_content;再 OR 上 thinking_opened 覆盖 inline 路径。
-    /// 用于检测"上游 200 但零事件"的空响应。
-    fn produced_any_content(&self) -> bool {
-        !self.output.is_empty()
-            || self.has_tool_use
-            || self.native_reasoning_seen
-            || self.thinking_opened
-    }
-
     /// 处理 assistantResponseEvent 正文。
     /// - 已见 native reasoning:正文是纯文本,直接发(先关 reasoning 块)。
     /// - thinking 启用但无 native:正文里可能含 inline `<thinking>` 标签,过 inline 解析器。
@@ -2520,6 +2359,8 @@ impl BlockTracker {
             self.thinking_only_max_tokens = true;
             events.extend(self.push_text(" "));
         }
+        // 标题包装要在关 text 块之前:它自己可能开一个新 text 块。
+        events.extend(self.flush_title());
         events.extend(self.close_text_if_open());
         events
     }
@@ -2576,531 +2417,6 @@ fn is_model_restriction(explanation: &str) -> bool {
         || e.contains("temporarily limited")
         || e.contains("temporarily suspended")
         || (e.contains("too many") && e.contains("refus"))
-}
-
-/// 用 async-stream 风格手写状态机(不引入 async-stream crate:用 channel + task)。
-#[cfg(test)]
-fn async_stream_like(
-    events: crate::stream::EventStream,
-    model: String,
-    thinking_enabled: bool,
-    billing: BillingCtx,
-    tool_repair_fields: HashMap<String, HashSet<String>>,
-    tool_name_map: HashMap<String, String>,
-) -> impl futures::Stream<Item = Result<StreamItem, UpstreamError>> + Send {
-    async_stream_like_with_restorer(
-        events,
-        model,
-        thinking_enabled,
-        billing,
-        tool_repair_fields,
-        tool_name_map,
-        crate::client_adapter::ToolRestorer::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn async_stream_like_with_restorer(
-    events: crate::stream::EventStream,
-    model: String,
-    thinking_enabled: bool,
-    billing: BillingCtx,
-    tool_repair_fields: HashMap<String, HashSet<String>>,
-    tool_name_map: HashMap<String, String>,
-    tool_restorer: crate::client_adapter::ToolRestorer,
-) -> impl futures::Stream<Item = Result<StreamItem, UpstreamError>> + Send {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamItem, UpstreamError>>(32);
-
-    tokio::spawn(async move {
-        let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        // 模拟器总量作 message_start 的 input_tokens 上估(对齐 kiro.rs:message_start 先给
-        // 本地估算,message_delta 末尾再发权威拆分)。
-        let sim_total = billing.sim.total_tokens.min(i32::MAX as u32) as i32;
-        // --- message_start ---
-        // input_tokens 用 sim_total(本轮上下文总 token 估算);output 先占 1(对齐 kiro.rs)。
-        // 权威计费拆分(uncached/cache_read/cache_creation)在收尾的 message_delta 下发,
-        // NewAPI 以 message_delta 为准——故此处仅作首包 UI 估算,不影响计费。
-        let start = SseEvent::new(
-            "message_start",
-            json!({
-                "type": "message_start",
-                "message": {
-                    "id": msg_id, "type": "message", "role": "assistant",
-                    "model": model, "content": [],
-                    "stop_reason": null, "stop_sequence": null,
-                    "usage": {"input_tokens": sim_total.max(0), "output_tokens": 1}
-                }
-            }),
-        );
-        if tx.send(Ok(StreamItem::Sse(start))).await.is_err() {
-            return;
-        }
-
-        let mut tracker = BlockTracker::new(model.clone(), thinking_enabled);
-        tracker.set_tool_repair_fields(tool_repair_fields);
-        tracker.set_tool_name_map(tool_name_map);
-        tracker.set_tool_restorer(tool_restorer);
-        // 多上游反代:据热开关决定是否给 thinking 块附签名(默认开;关掉防 Kiro 合成签名漂到
-        // 真 Anthropic/Bedrock 通道被拒)。每请求读一次,设置面板改后下个请求即生效。
-        tracker.set_emit_signature(crate::converter::thinking_signature_enabled());
-        // 本响应内已抓样的 redacted 帧序号(对抗评审 r2 #5:样本要能回答"顺序与共存")。
-        let mut reasoning_seq: u32 = 0;
-        // 显式 stop_reason(model_context_window_exceeded / max_tokens)。None = 收尾按
-        // tool_use > end_turn 优先级推导(🔵 kiro.rs stream.rs get_stop_reason)。
-        let mut stop_reason: Option<String> = None;
-
-        // 上游计量信号(tokenUsage / contextUsage / metering),收尾交给 billing::finalize。
-        let mut signals = UsageSignals::default();
-        // upstream_cut 检测(封号前兆软信号,StreamItem::UpstreamCut 的发射条件):
-        // - saw_upstream_payload:见过**真实上游事件帧**(不含我方合成的 message_start;
-        //   合成首帧在读上游字节前就发出,拿它当"上游已接受"会把空响应误判成掐流,
-        //   codex 对抗评审#3)。
-        // - saw_terminal:见过正常终止信号 = metadataEvent(带 stopReason,Kiro 正常
-        //   收尾帧)/ meteringEvent(流末尾的原生计费帧)/ 上游显式 stop 条件
-        //   (ContentLengthExceeded、context 超限 → stop_reason 置位)。
-        // EOF 时 saw_upstream_payload && !saw_terminal → 流是被上游**静默掐断**的。
-        let mut saw_upstream_payload = false;
-        let mut saw_terminal = false;
-        // 上游内容安全分类器拒答(metadataEvent.stopDetails.refusal),收尾时决定形态。
-        let mut refusal: Option<Refusal> = None;
-        // 开头正文扣留:识别「号被限制使用模型」的正文形态提示(见 crate::restriction_text)。
-        let mut opening = crate::restriction_text::OpeningHold::new();
-        // 流中错误(读流失败 / 异常帧 / 错误帧):先跳出循环,收尾时统一处理 —— 已收到
-        // CONTENT_FILTERED 时按拒答报错(不被后续网络错误盖掉),否则先交出扣住的开头文字再报错。
-        let mut stream_err: Option<UpstreamError> = None;
-        let window = crate::converter::get_context_window_size(&model);
-        futures::pin_mut!(events);
-
-        // 两种传输(eventstream 二进制帧 / Responses SSE)已在 crate::stream 归一成同一种事件帧;
-        // Err = 读流失败 / 缓冲溢出 / 上游在流里报错(已分类),原样转给客户端并结束。
-        while let Some(item) = events.next().await {
-            let frame = match item {
-                Ok(frame) => frame,
-                Err(e) => {
-                    stream_err = Some(e);
-                    break;
-                }
-            };
-            // 异常/错误帧按 :message-type 识别——异常帧常无 :event-type,
-            // 只有 :message-type=exception + :exception-type,按 event_type
-            // 匹配会漏进 `_ => {}` 被静默吞掉(🔵 kiro.rs events/base.rs 同路由)。
-            match frame.message_type().unwrap_or("event") {
-                "exception" => {
-                    let ex = frame.exception_type().unwrap_or("unknown");
-                    if ex == "ContentLengthExceededException" {
-                        // 正常 max_tokens 截断:模型已产出内容到上限,非失败,
-                        // 继续收尾(🔵 kiro.rs stream.rs:856-874)。
-                        stop_reason = Some("max_tokens".to_string());
-                    } else {
-                        stream_err = Some(UpstreamError::new(
-                            UpstreamErrorKind::ServerError,
-                            format!("上游异常 {ex}: {}", frame.payload_as_str()),
-                        ));
-                        break;
-                    }
-                    continue;
-                }
-                "error" => {
-                    let code = frame.error_code().unwrap_or("unknown");
-                    stream_err = Some(UpstreamError::new(
-                        UpstreamErrorKind::ServerError,
-                        format!("上游错误 {code}: {}", frame.payload_as_str()),
-                    ));
-                    break;
-                }
-                _ => {}
-            }
-            // 上游保活:不是内容,也不算「见过上游真实数据」(否则只收过保活就 EOF 会被误报成
-            // 掐流);只告诉 worker 上游还活着,刷新它的上游空闲计时(2026-11-24)。
-            if frame.event_type() == Some(crate::stream::KEEPALIVE_EVENT) {
-                if tx.send(Ok(StreamItem::UpstreamKeepAlive)).await.is_err() {
-                    return;
-                }
-                continue;
-            }
-            // 走到这里 = 真实解出的上游事件帧(exception/error 帧已在上面
-            // 提前 return/continue;ContentLengthExceeded 虽 continue 跳过本行,
-            // 但它会置 stop_reason,按终止信号处理,不影响判定)。
-            saw_upstream_payload = true;
-            let evt = frame.event_type().map(|s| s.to_string());
-            // 已收到拒答信号:之后再来的内容帧一律丢弃(不能把扣住的拒答原话冲出去,
-            // 也不能在报错前又下发一段回答)。终止/计量类帧照常处理。
-            if refusal.is_some()
-                && matches!(
-                    evt.as_deref(),
-                    Some("assistantResponseEvent" | "reasoningContentEvent" | "toolUseEvent")
-                )
-            {
-                continue;
-            }
-            match evt.as_deref() {
-                Some("assistantResponseEvent") => {
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        if let Some(text) = v.get("content").and_then(|c| c.as_str()) {
-                            if let Some(out) = opening.push(text) {
-                                for ev in tracker.on_text(&out) {
-                                    if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some("reasoningContentEvent") => {
-                    // 推理不是正文:还没扣住文字时继续等正文开头(拒答原话常跟在推理后面)。
-                    let held = opening.on_reasoning();
-                    if !held.is_empty() {
-                        for ev in tracker.on_text(&held) {
-                            if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
-                        let sig = v.get("signature").and_then(|s| s.as_str());
-                        // 抓样(2026-08-20,对抗评审 #1 + 用户决策"先监视不处理"):
-                        // `redactedContent` 是 `ReasoningContent` union 的一支,
-                        // **搭在本事件 payload 里**、不需要独立事件类型 —— 拆包
-                        // 1.0.369 的客户端确实从响应读 `reasoningRedactedContent`
-                        // (见 `oe12` / `withReasoningContent` 第 4 参)。
-                        // 我方**尚未实现该支下行**(Anthropic 文档只给非流式块形状,
-                        // 未描述 SSE 形状,猜错=发畸形流),所以这里只存证不处理:
-                        // 本段推理仍会被下方 `on_reasoning` 在 text 为空处丢弃。
-                        // 详见 crate::redacted_probe 的模块文档。
-                        let has_redacted = crate::redacted_probe::payload_has_redacted(&v);
-                        if has_redacted {
-                            crate::redacted_probe::capture(
-                                &v,
-                                &model,
-                                reasoning_seq,
-                                tracker.reasoning_block_open(),
-                            );
-                            reasoning_seq += 1;
-                        }
-                        // 【对抗评审 r2 #1 High】redacted 帧的 `signature` **绝不能**
-                        // 进 tracker。`on_reasoning` 在 `text.is_empty()` **之前**就捕获
-                        // 签名,所以序列
-                        //   thinking A → signature A → redacted R + signature R
-                        // 会让 R 的签名覆盖 A,收尾下发「thinking A + signature R」——
-                        // 这不是丢一段推理,是**制造错误的密文归属**:客户端把它写进历史,
-                        // 下一轮上行验签失败 → 400 THINKING_SIGNATURE_INVALID → 剥全部
-                        // 历史 reasoning 重试。比缺失严重得多。
-                        // 「只观测不处理」必须**真的**零副作用:text 照常透传(若有),
-                        // 但签名按 None 处理。
-                        let sig = if has_redacted { None } else { sig };
-                        for ev in tracker.on_reasoning(text, sig) {
-                            if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                Some("toolUseEvent") => {
-                    let held = opening.release();
-                    if !held.is_empty() {
-                        for ev in tracker.on_text(&held) {
-                            if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    // 上游 payload(camelCase):{name, toolUseId,
-                    // input(String,默认"",可增量部分 JSON), stop(bool,默认 false)}。
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                        let id = v.get("toolUseId").and_then(|x| x.as_str()).unwrap_or("");
-                        let input = v.get("input").and_then(|x| x.as_str()).unwrap_or("");
-                        let stop = v.get("stop").and_then(|x| x.as_bool()).unwrap_or(false);
-                        if id.is_empty() {
-                            tracing::warn!("toolUseEvent 缺 toolUseId,已丢弃");
-                        } else {
-                            for ev in tracker.on_tool_use(name, id, input, stop) {
-                                if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some("tokenUsageEvent") => {
-                    // Kiro 精确 token 计量(含 thinking)。🔵 对齐 kiro.rs stream.rs:822——
-                    // 总输入真值 = uncached+cacheRead,覆盖 contextUsage 推算。
-                    // cacheWrite 不取:v53 统一模型不单列 cache_creation(见收尾),取了
-                    // 反而会被 build_usage_json 从 uncached 再减一遍 → 过度计费。
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        let uncached = v
-                            .get("uncachedInputTokens")
-                            .and_then(|x| x.as_i64())
-                            .unwrap_or(0);
-                        let cr = v
-                            .get("cacheReadInputTokens")
-                            .and_then(|x| x.as_i64())
-                            .unwrap_or(0);
-                        signals.record_token_usage(uncached, cr);
-                    }
-                }
-                Some("contextUsageEvent") => {
-                    // 据上下文占比推算 input token(tokenUsage 缺席时的回退基准)。
-                    // 🔵 对齐 kiro.rs stream.rs:803——pct×窗口;100% 触发上下文超限。
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        let pct = v
-                            .get("contextUsagePercentage")
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(0.0);
-                        // 真值优先:tokenUsage 出现即覆盖估算;用 contextUsage 时收尾减本轮输出(见 UsageSignals::billed_input)。
-                        signals.record_context_usage((pct * window as f64 / 100.0) as i32);
-                        if pct >= 100.0 {
-                            stop_reason = Some("model_context_window_exceeded".to_string());
-                        }
-                    }
-                }
-                Some("meteringEvent") => {
-                    // Kiro 原生计费(真号本次真实积分消耗,单位通常 "credit"),落请求日志
-                    // 的"credit"列。流末尾帧:见过它 = 上游完整跑完了本次计费,视作正常终止信号。
-                    saw_terminal = true;
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        if let Some(u) = v.get("usage").and_then(|x| x.as_f64()) {
-                            signals.record_metering(u);
-                        }
-                    }
-                }
-                Some("metadataEvent") => {
-                    // Kiro 正常收尾帧(带 stopReason):**正常终止信号**。
-                    // 它的缺席正是「静默掐流」的判据(见收尾处 UpstreamCut 发射)。
-                    // MAX_TOKENS 映射为客户端 max_tokens；CONTENT_FILTERED 走拒答分类，
-                    // 其余 stopReason 仍按既有优先级推导。
-                    saw_terminal = true;
-                    if let Ok(v) = frame.payload_as_json::<serde_json::Value>() {
-                        crate::upstream_watch::observe_metadata(&v);
-                        if v.get("stopReason").and_then(|reason| reason.as_str())
-                            == Some("MAX_TOKENS")
-                        {
-                            stop_reason = Some("max_tokens".to_string());
-                        }
-                        if let Some(r) = parse_refusal(&v) {
-                            refusal = Some(r);
-                        }
-                    }
-                }
-                // event-type 异常名兜底(:message-type=event 但 event-type 是异常名
-                // 的奇异帧;常规异常帧已在上方按 :message-type 路由)。
-                // ContentLengthExceeded 同样按 max_tokens 正常收尾,其余报错终止,
-                // 不再补发 message_delta/message_stop/Usage:避免「error 后又正常
-                // 收尾计费」的自相矛盾序列(🔵 对齐 kiro.rs stream.rs:1394 注释)。
-                Some(other) if other.contains("xception") || other.contains("rror") => {
-                    if other.contains("ContentLengthExceeded") {
-                        stop_reason = Some("max_tokens".to_string());
-                    } else {
-                        stream_err = Some(UpstreamError::new(
-                            UpstreamErrorKind::ServerError,
-                            format!("上游异常事件 {other}: {}", frame.payload_as_str()),
-                        ));
-                        break;
-                    }
-                }
-                Some(other) => crate::upstream_watch::observe_event(other, &frame.payload_as_str()),
-                None => {}
-            }
-        }
-
-        // 流中错误:已收到 CONTENT_FILTERED → 落到下面的拒答收尾(拒答优先,见 ④');
-        // 否则交出扣住的开头文字(不能吞掉正文)后原样报错并结束。
-        if let Some(e) = stream_err {
-            if refusal.is_none() {
-                let held = opening.release();
-                if !held.is_empty() {
-                    for ev in tracker.on_text(&held) {
-                        if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let _ = tx.send(Err(e)).await;
-                return;
-            }
-            tracing::warn!(model = %model, "拒答信号之后上游流又报错,按拒答处理: {e}");
-        }
-
-        // --- upstream_cut 发射(封号前兆软信号,only-EOF 路径)---
-        // 判定:见过真实上游事件帧,但直到底层 EOF 都没见到任何正常终止信号
-        // (metadataEvent / meteringEvent / 显式 stop 条件)→ 流是被上游静默掐断的,
-        // 而非正常收尾。实测这种流之后 4-20 分钟账号吃 TEMPORARILY_SUSPENDED。
-        // worker 收到后只记录 + 软冷却,不转发客户端;下方 finish 合成收尾照常发出
-        // (客户端仍拿到完整形态的消息,掐流事实由 error_kind=upstream_cut 落库)。
-        // 只发一次;正常 finish 路径(有终止信号)不发。
-        // 传输错误(读流 Err)不发:那条路已有 Err → report_failure 的既有口径兜底,
-        // 再发会让同一次故障进两套体系(codex 对抗评审#2:隔离原则)。
-        if saw_upstream_payload && !saw_terminal && stop_reason.is_none() {
-            tracing::warn!(model = %model,
-                "上游静默掐流:见过 payload 但无终止事件就 EOF,上报 upstream_cut");
-            let _ = tx.send(Ok(StreamItem::UpstreamCut)).await;
-        }
-
-        // 扣住的开头就是「号被限制使用模型」提示:不下发,按模型不可用处理(标记号+模型、换号),
-        // 不当成功计费、不记违规。必须在 answered / finish 之前判。
-        if opening.is_restriction() {
-            tracing::warn!(model = %model, held = %opening.held_preview(),
-                "上游以正文返回「号被限制使用此模型」,按模型不可用处理(换号,不下发)");
-            let _ = tx
-                .send(Err(UpstreamError::new(
-                    UpstreamErrorKind::ModelNotAvailable,
-                    "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)",
-                )
-                .with_status(400)
-                .as_model_restriction()))
-                .await;
-            return;
-        }
-        // 上游给了 CONTENT_FILTERED:扣住的文字一律不下发(扣着的只可能是提示的开头);是拒答原话
-        // (12-06 正文形态,全句或只到一部分)就作为拒答说明走下面的报错(上游这时多半不带 explanation)。
-        let held_refusal = match &refusal {
-            Some(_) => opening.refusal_text().map(str::to_owned),
-            None => None,
-        };
-        let held = opening.release();
-        if refusal.is_none() && !held.is_empty() {
-            for ev in tracker.on_text(&held) {
-                if tx.send(Ok(StreamItem::Sse(ev))).await.is_err() {
-                    return;
-                }
-            }
-        }
-
-        // ④' 分类器拒答:**一律报错**(2026-12-06 用户定「被拒绝一定要报错给用户」)。以前已有
-        // 正文/工具调用时按 `stop_reason=refusal` 正常收尾,客户拿到 200 + 半截回答(或一句拒答
-        // 原话)且照常计费,看不出被拒。现在终态都是 Err(ContentFiltered):首包前 = 400,
-        // 已开流 = SSE error(invalid_request_error,客户端不自动重试);不发 Usage、不计费。
-        // 文案带上游类别与说明(说明缺席时用扣住的拒答原话)。账号不受罚、不换号(见
-        // UpstreamErrorKind 注释);会话拦截 / 号级冷却按 error_kind 照常记账。
-        // 必须排在空响应检测之前:否则零产出拒答又会落回笼统的 EmptyResponse。
-        if let Some(r) = &refusal {
-            let explanation = match (&r.explanation, &held_refusal) {
-                (e, Some(text)) if e.is_empty() => text.clone(),
-                (e, _) => e.clone(),
-            };
-            // 说明原文是上游给的(不是客户内容),记下来:11-29 追查时它是唯一线索、却没落日志。
-            let shown: String = explanation.chars().take(300).collect();
-            let answered = tracker.text_opened || tracker.has_tool_use;
-            tracing::warn!(model = %model, category = %r.category, answered,
-                text_form = held_refusal.is_some(), explanation = %shown, "上游分类器拒答");
-            if is_model_restriction(&explanation) {
-                tracing::warn!(model = %model, "上游:该号因拒答过多被暂时限制使用此模型,按模型不可用处理(换号,不记违规)");
-                let _ = tx
-                    .send(Err(UpstreamError::new(
-                        UpstreamErrorKind::ModelNotAvailable,
-                        format!(
-                            "kiro 模型访问被暂时限制(拒答过多): {} {}",
-                            r.category, shown
-                        ),
-                    )
-                    .with_status(400)
-                    .as_model_restriction()))
-                    .await;
-                return;
-            }
-            let _ = tx
-                .send(Err(UpstreamError::content_filtered(
-                    &r.category,
-                    &explanation,
-                )))
-                .await;
-            return;
-        }
-
-        // --- 收尾:关掉任何开着的块(thinking/text)+ thinking-only 兜底 ---
-        let finish_events = tracker.finish();
-
-        // ⑤ 空响应检测(v60 契约):到达此处 = 流无失败;零实质产出且无显式 stop_reason
-        // (max_tokens/context 超限的零产出是合法退化,不算空)→ 终态 Err(EmptyResponse),
-        // 跳过 message_delta/message_stop/Usage(message_start 已急发无妨,不构成非法序列)。
-        // worker 的 Err 路径会 report_failure → scheduler v58 阈值冷却,并向客户端转发
-        // 终态 SSE error,Anthropic 客户端自行重试。不做任何换 ID 重发(v60 已删,有害)。
-        if !tracker.produced_any_content() && stop_reason.is_none() {
-            tracing::warn!("检测到空响应:上游 200 但零内容产出");
-            let _ = tx
-                .send(Err(UpstreamError::new(
-                    UpstreamErrorKind::EmptyResponse,
-                    "上游空响应(零内容产出)",
-                )))
-                .await;
-            return;
-        }
-        for ev in finish_events {
-            let _ = tx.send(Ok(StreamItem::Sse(ev))).await;
-        }
-        // thinking-only:finish() 判定整流只有 thinking 块 → max_tokens(模型把预算耗在思考上)。
-        // 仅在无显式 stop_reason 时填:context 超限(model_context_window_exceeded)等显式终态
-        // 优先,不被 thinking-only 兜底覆盖(显式 stop_reason 优先契约)。
-        if tracker.thinking_only_max_tokens && stop_reason.is_none() {
-            stop_reason = Some("max_tokens".to_string());
-        }
-        // stop_reason 优先级:显式 > tool_use > end_turn(🔵 kiro.rs get_stop_reason)。
-        let stop_reason = stop_reason.unwrap_or_else(|| {
-            if tracker.has_tool_use {
-                "tool_use".to_string()
-            } else {
-                "end_turn".to_string()
-            }
-        });
-
-        // --- 计费收尾(见 crate::billing)---
-        // 零产出保护:本轮没交付任何实质内容(正文/工具调用/思考)则不计缓存
-        // (用户没拿到东西不该为缓存付费)。
-        //
-        // ⚠️ 判据必须是 `produced_any_content()` 而不是「输出 token 为 0」:
-        // 裸工具调用(空参数 `{}` 的 tool_use)输出恰为 0,但用户实实在在
-        // 收到了 tool_use 并据此执行 —— 旧判据会把整轮的缓存折扣误清。
-        // (2026-08-24 生产实测:agentbridge 轮询循环里 get_messages({}) 每轮 327k
-        // 输入被全价计费,panel 显示"无缓存命中",而上游明明有缓存。)
-        // 真正的零事件空流自有 EmptyResponse 兜底(400,见零产出窥探)。
-        let outcome = crate::billing::finalize(
-            &signals,
-            &billing,
-            crate::billing::OutputCounts {
-                tokenized: tracker
-                    .output
-                    .tokens(crate::converter::tokenizer_for_kiro_model(
-                        &billing.kiro_model,
-                    )),
-                legacy: tracker.legacy_output_tokens,
-            },
-            tracker.produced_any_content(),
-        );
-        tracing::debug!(
-            model = %model,
-            context = ?signals.context_usage_est,
-            input = outcome.input_total,
-            output = outcome.output_tokens,
-            cache_read = outcome.cache_read,
-            credit = ?signals.metering_credit,
-            decision = ?outcome.decision,
-            "缓存计费收尾"
-        );
-        let usage_json = outcome.usage_json();
-        let _ = tx
-            .send(Ok(StreamItem::Sse(SseEvent::new(
-                "message_delta",
-                json!({"type":"message_delta",
-                       "delta":{"stop_reason":stop_reason,"stop_sequence":null},
-                       "usage": usage_json}),
-            ))))
-            .await;
-        let _ = tx
-            .send(Ok(StreamItem::Sse(SseEvent::new(
-                "message_stop",
-                json!({"type":"message_stop"}),
-            ))))
-            .await;
-        // 结构化 usage(gw-app 路由到 UsageSink 入库):input_tokens 取计费输入总量(含缓存部分、
-        // 不含本轮输出;与 SSE 的 uncached 拆分口径不同——SSE 给客户端看拆分,库记总账)。
-        let _ = tx
-            .send(Ok(StreamItem::Usage(outcome.chat_usage(&signals))))
-            .await;
-    });
-
-    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 #[cfg(test)]
@@ -3285,7 +2601,7 @@ mod tests {
     /// `on_reasoning` 在 `text.is_empty()` **之前**捕获签名,所以若把 R 的签名喂进来,
     /// 收尾会下发「thinking A + signature R」—— 制造错误的密文归属,客户端写进历史后
     /// 下一轮上行验签失败 → 400 → 剥全历史 reasoning 重试。比丢一段推理严重得多。
-    /// 调用点(`async_stream_like` 的 reasoningContentEvent 分支)据 `payload_has_redacted`
+    /// 调用点(`adapted_ide_stream` 的 reasoningContentEvent 分支)据 `payload_has_redacted`
     /// 把该帧的 sig 置 None,本测试锁住"置 None 后归属正确"。
     #[test]
     fn redacted_frame_signature_must_not_overwrite_thinking_signature() {
@@ -3809,7 +3125,6 @@ mod tests {
         let evs = t.on_tool_use("", "t1", "{}", true);
         assert!(evs.is_empty(), "缺 name 的新 tool 帧应被丢弃");
         assert!(!t.has_tool_use, "丢弃的 tool 不应置 has_tool_use");
-        assert!(!t.produced_any_content());
     }
 
     #[test]
@@ -3897,20 +3212,6 @@ mod tests {
 
     // ---- ⑤D 空响应判定 ----
 
-    #[test]
-    fn produced_any_content_false_for_untouched_tracker() {
-        let mut t = BlockTracker::new("claude-opus-4-8".to_string(), false);
-        let _ = t.finish();
-        assert!(!t.produced_any_content());
-    }
-
-    #[test]
-    fn produced_any_content_true_after_tool_use_only() {
-        let mut t = BlockTracker::new("claude-opus-4-8".to_string(), false);
-        t.on_tool_use("f", "t1", "", false);
-        assert!(t.produced_any_content());
-    }
-
     // ---- E thinking-only → max_tokens 兜底 ----
 
     #[test]
@@ -3982,7 +3283,58 @@ mod tests {
         msg
     }
 
-    /// 把若干帧字节作为上游流跑完整 async_stream_like,收集所有产物。
+    /// 现在的唯一流入口 `adapted_ide_stream` 的测试外壳:流里没有服务端工具,续发不会被触发。
+    async fn run_adapted(
+        events: crate::stream::EventStream,
+        model: String,
+        thinking: bool,
+        billing: BillingCtx,
+        title_output: Option<crate::client_adapter::title::TitleOutput>,
+    ) -> Vec<Result<StreamItem, UpstreamError>> {
+        struct NoContinuation;
+
+        impl ContinuationSender for NoContinuation {
+            fn send<'a>(
+                &'a mut self,
+                _request: &'a mut KiroRequest,
+            ) -> futures::future::BoxFuture<'a, Result<RoundTransport, UpstreamError>> {
+                Box::pin(async {
+                    Err(UpstreamError::new(
+                        UpstreamErrorKind::Other,
+                        "测试流不应触发服务端工具续发",
+                    ))
+                })
+            }
+        }
+
+        let state = crate::kiro_types::conversation::ConversationState::new("conv")
+            .with_current_message(crate::kiro_types::conversation::CurrentMessage::new(
+                crate::kiro_types::conversation::UserInputMessage::new("hi", "claude-opus-4.8"),
+            ));
+        let kiro_req = KiroRequest {
+            conversation_state: state,
+            profile_arn: None,
+            additional_model_request_fields: None,
+            agent_mode: Some("default-v2".into()),
+            system_prompt: None,
+        };
+        let s = adapted_ide_stream(
+            events,
+            kiro_req,
+            0,
+            model,
+            thinking,
+            billing,
+            HashMap::new(),
+            HashMap::new(),
+            crate::client_adapter::ToolRestorer::default(),
+            title_output,
+            NoContinuation,
+        );
+        futures::StreamExt::collect::<Vec<_>>(s).await
+    }
+
+    /// 把若干帧字节作为上游流跑完整 adapted_ide_stream,收集所有产物。
     async fn run_stream(
         frames: Vec<Vec<u8>>,
         thinking: bool,
@@ -4000,7 +3352,7 @@ mod tests {
             .map(|f| Ok(bytes::Bytes::from(f)))
             .collect();
         let byte_stream = futures::stream::iter(chunks);
-        let s = async_stream_like(
+        run_adapted(
             crate::stream::aws_events(byte_stream),
             "claude-opus-4-8".to_string(),
             thinking,
@@ -4015,10 +3367,9 @@ mod tests {
                 kiro_model: "claude-opus-4.8".into(),
                 enterprise: false,
             },
-            HashMap::new(),
-            HashMap::new(),
-        );
-        futures::StreamExt::collect::<Vec<_>>(s).await
+            None,
+        )
+        .await
     }
 
     /// 把一段 `/v1/responses` SSE 原文(按 17 字节切块)跑完整条状态机。
@@ -4028,7 +3379,7 @@ mod tests {
             .chunks(17)
             .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
             .collect();
-        let s = async_stream_like(
+        run_adapted(
             crate::stream::responses_events(futures::stream::iter(chunks)),
             "claude-opus-5-5".to_string(),
             false,
@@ -4043,10 +3394,9 @@ mod tests {
                 kiro_model: "claude-opus-5.5".into(),
                 enterprise: false,
             },
-            HashMap::new(),
-            HashMap::new(),
-        );
-        futures::StreamExt::collect::<Vec<_>>(s).await
+            None,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -4151,31 +3501,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_function_call_reaches_tool_use_finale() {
-        let items = run_responses_stream(concat!(
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"path\\\":\"}\n\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\"a.rs\\\"}\"}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\",\"status\":\"completed\"}}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
-        ))
-        .await;
-        assert!(items.iter().all(Result::is_ok), "{items:?}");
-        let evs = sse_events(&items);
-        assert!(evs.iter().any(|e| e.event == "content_block_start"
-            && e.data["content_block"]["type"] == "tool_use"
-            && e.data["content_block"]["name"] == "read_file"));
-        let args: String = evs
-            .iter()
-            .filter(|e| e.event == "content_block_delta")
-            .filter_map(|e| e.data["delta"]["partial_json"].as_str())
-            .collect();
-        assert_eq!(args, "{\"path\":\"a.rs\"}");
-        let delta = evs.iter().find(|e| e.event == "message_delta").unwrap();
-        assert_eq!(delta.data["delta"]["stop_reason"], "tool_use");
-    }
-
-    #[tokio::test]
     async fn responses_content_filter_without_answer_is_content_filtered_error() {
         let items = run_responses_stream(
             "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
@@ -4197,6 +3522,260 @@ mod tests {
         .await;
         let err = items.iter().find_map(|i| i.as_ref().err()).unwrap();
         assert_eq!(err.kind, UpstreamErrorKind::QuotaExhausted);
+    }
+
+    // ===== 第三方标题请求的回包包装(Plain / Json / Tagged)=====
+
+    fn title_billing() -> BillingCtx {
+        BillingCtx {
+            cache_profile: None,
+            cache_managed: false,
+            sim: SimResult {
+                cache_read_tokens: 0,
+                total_tokens: 100,
+            },
+            policy: CachePolicy::default(),
+            kiro_model: "claude-opus-5.5".into(),
+            enterprise: false,
+        }
+    }
+
+    /// Responses 线缆(`/v1/responses` SSE)跑完整状态机,可选带上标题回包格式。
+    async fn run_title_responses_stream(
+        raw: &str,
+        title_output: Option<crate::client_adapter::title::TitleOutput>,
+    ) -> Vec<SseEvent> {
+        let chunks: Vec<Result<bytes::Bytes, reqwest::Error>> = raw
+            .as_bytes()
+            .chunks(17)
+            .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+            .collect();
+        let items = run_adapted(
+            crate::stream::responses_events(futures::stream::iter(chunks)),
+            "claude-opus-5-5".to_string(),
+            false,
+            title_billing(),
+            title_output,
+        )
+        .await;
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        sse_events(&items)
+    }
+
+    /// Generate 线缆(eventstream 帧)跑完整状态机,可选带上标题回包格式。
+    async fn run_title_generate_stream(
+        texts: &[&str],
+        title_output: Option<crate::client_adapter::title::TitleOutput>,
+    ) -> Vec<SseEvent> {
+        let mut frames: Vec<Vec<u8>> = texts
+            .iter()
+            .map(|text| {
+                es_frame(
+                    &[
+                        (":message-type", "event"),
+                        (":event-type", "assistantResponseEvent"),
+                    ],
+                    serde_json::to_vec(&json!({"content": text})).unwrap().as_slice(),
+                )
+            })
+            .collect();
+        frames.push(es_frame(
+            &[(":message-type", "event"), (":event-type", "metadataEvent")],
+            br#"{"stopReason":"end_turn"}"#,
+        ));
+        let chunks: Vec<Result<bytes::Bytes, reqwest::Error>> = frames
+            .into_iter()
+            .map(|frame| Ok(bytes::Bytes::from(frame)))
+            .collect();
+        let items = run_adapted(
+            crate::stream::aws_events(futures::stream::iter(chunks)),
+            "claude-opus-5-5".to_string(),
+            false,
+            title_billing(),
+            title_output,
+        )
+        .await;
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+        sse_events(&items)
+    }
+
+    fn text_deltas(events: &[SseEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event.event == "content_block_delta")
+            .filter_map(|event| event.data["delta"]["text"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// 非流式:gw-core 把同一串 SSE 折叠成单个 Messages 响应。
+    fn folded_text(events: &[SseEvent]) -> String {
+        let message = gw_core::fold::fold_sse_to_message(events).expect("应折叠成功");
+        message["content"]
+            .as_array()
+            .expect("content 应为数组")
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// 两种线缆、两种回包形态都要对:流式 SSE 与折叠后的非流式结果。
+    async fn assert_title_outputs<F, Fut>(events_for: F, original: &str)
+    where
+        F: Fn(Option<crate::client_adapter::title::TitleOutput>) -> Fut,
+        Fut: std::future::Future<Output = Vec<SseEvent>>,
+    {
+        use crate::client_adapter::title::TitleOutput;
+        let title = r#"Fix "OAuth" \ path"#;
+
+        let none = events_for(None).await;
+        let plain = events_for(Some(TitleOutput::Plain)).await;
+        assert_eq!(
+            text_deltas(&plain),
+            text_deltas(&none),
+            "Plain 必须逐帧透传,字节与非标题请求一致"
+        );
+        assert_eq!(plain.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), none.iter().map(|e| e.event.as_str()).collect::<Vec<_>>());
+        assert_eq!(text_deltas(&none).concat(), original);
+        assert_eq!(folded_text(&plain), original);
+
+        let json = events_for(Some(TitleOutput::Json)).await;
+        let json_deltas = text_deltas(&json);
+        assert_eq!(json_deltas.len(), 1, "JSON 标题只发一个 text 块");
+        let parsed: serde_json::Value = serde_json::from_str(&json_deltas[0]).expect("必须是合法 JSON");
+        assert_eq!(parsed["title"], title);
+        let folded_json = folded_text(&json);
+        let parsed: serde_json::Value = serde_json::from_str(&folded_json).expect("折叠后仍是合法 JSON");
+        assert_eq!(parsed["title"], title);
+
+        let tagged = events_for(Some(TitleOutput::Tagged)).await;
+        let expected = format!("<title>{title}</title>");
+        assert_eq!(text_deltas(&tagged), vec![expected.clone()]);
+        assert_eq!(folded_text(&tagged), expected);
+
+        // usage / stop_reason 等其他事件不变。
+        for events in [&plain, &json, &tagged] {
+            let delta = events.iter().find(|e| e.event == "message_delta").unwrap();
+            assert_eq!(delta.data["delta"]["stop_reason"], "end_turn");
+            assert!(events.iter().any(|e| e.event == "message_stop"));
+        }
+    }
+
+    #[tokio::test]
+    async fn responses线缆标题回包按原客户端格式包装() {
+        let raw = "data: {\"type\":\"response.created\"}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"  \\\"Fix \\\"OAuth\\\" \\\\ path\\\"  \"}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\nsecond line\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{}}}\n\n";
+        let original = "  \"Fix \"OAuth\" \\ path\"  \nsecond line";
+        assert_title_outputs(
+            |output| run_title_responses_stream(raw, output),
+            original,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn generate线缆标题回包按原客户端格式包装() {
+        let texts = ["  \"Fix ", "\"OAuth\" \\ path\"  \nsecond line"];
+        let original = texts.concat();
+        assert_title_outputs(
+            |output| run_title_generate_stream(&texts, output),
+            &original,
+        )
+        .await;
+    }
+
+    #[test]
+    fn 标题请求上行是kiro原生标题请求且不带第三方提示词() {
+        use crate::client_adapter::title::TitleOutput;
+        let feature_service = crate::feature_config::FeatureConfigService::new();
+        let catalog_service = crate::model_catalog::ModelCatalogService::new();
+        let bodies = [
+            (
+                json!({
+                    "model": "claude-opus-5-5", "max_tokens": 128, "stream": true,
+                    "system": "x-anthropic-billing-header: placeholder\nYou are Claude Code, Anthropic's official CLI for Claude.\nYou are naming a coding session so the user can pick it out of a long list of sessions. Return JSON with a single title field.",
+                    "messages": [{"role": "user", "content": "<session>\n排查 OAuth 刷新令牌失效\n</session>\nWrite the title."}],
+                    "output_config": {"format": {"type": "json_schema", "schema": {
+                        "type": "object",
+                        "properties": {"title": {"type": "string"}},
+                        "required": ["title"],
+                        "additionalProperties": false
+                    }}}
+                }),
+                TitleOutput::Json,
+            ),
+            (
+                json!({
+                    "model": "claude-opus-5-5", "max_tokens": 128, "stream": true,
+                    "system": "Generate a concise title for this coding session.\n\nThis is a title-generation task, not a conversation.\nReturn exactly one valid JSON object with no surrounding text: {\"title\":\"...\"}",
+                    "messages": [{"role": "user", "content": "排查 OAuth 刷新令牌失效"}]
+                }),
+                TitleOutput::Json,
+            ),
+            (
+                json!({
+                    "model": "claude-opus-5-5", "max_tokens": 128, "stream": true,
+                    "system": "You write short session titles. Reply with only the tagged fields the prompt asks for.",
+                    "messages": [{"role": "user", "content": "Wrap the title in <title> tags.\nHere is the session description:\n<description>排查 OAuth 刷新令牌失效</description>"}]
+                }),
+                TitleOutput::Tagged,
+            ),
+            (
+                json!({
+                    "model": "claude-opus-5-5", "max_tokens": 128, "stream": true,
+                    "messages": [{"role": "user", "content": "Based on the chat history, give this conversation a name.\nUse 简体中文.\n\nHere's the conversation:\n\n```\n排查 OAuth 刷新令牌失效\n\n---------\n\n好的\n\n```\n\nThe name is:"}]
+                }),
+                TitleOutput::Plain,
+            ),
+        ];
+        for endpoint in ["generate", "responses"] {
+            for (body, output) in &bodies {
+                let account = Account {
+                    account_id: "title-test".into(),
+                    provider: "kiro".into(),
+                    max_concurrency: 1,
+                    disabled: false,
+                    created_at: 0,
+                    extra: json!({"kiro_system_mode": "kiro_ide", "kiro_endpoint": endpoint})
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                        .into_iter()
+                        .collect(),
+                };
+                let rewritten: crate::anthropic_types::MessagesRequest =
+                    serde_json::from_value(body.clone()).unwrap();
+                let rewritten =
+                    crate::client_adapter::title::rewrite_third_party_title(&rewritten)
+                        .expect("应识别为标题请求");
+                assert_eq!(rewritten.output, *output);
+
+                let payload = render_kiro_payload(
+                    &ChatRequest::from_anthropic_body(body.clone()),
+                    &account,
+                    &feature_service,
+                    &catalog_service,
+                );
+                assert!(!payload.starts_with('<'), "{endpoint} 上行渲染失败: {payload}");
+                assert!(
+                    payload.contains("session-title"),
+                    "{endpoint} 应走 Kiro 标题通道: {payload}"
+                );
+                assert!(payload.contains("排查 OAuth 刷新令牌失效"), "{payload}");
+                for leaked in [
+                    "You are naming a coding session",
+                    "Generate a concise title for this coding session",
+                    "You write short session titles",
+                    "Based on the chat history",
+                    "Wrap the title in",
+                ] {
+                    assert!(!payload.contains(leaked), "{endpoint} 上行不得带第三方提示词 {leaked}");
+                }
+            }
+        }
     }
 
     fn sse_events(items: &[Result<StreamItem, UpstreamError>]) -> Vec<SseEvent> {
@@ -4277,88 +3856,6 @@ mod tests {
                 .any(|i| matches!(i, Ok(StreamItem::UpstreamCut))),
             "拒答有终止帧,不算掐流"
         );
-    }
-
-    const RESTRICTED_TEXT: &str = "Your access to this model is restricted. You can continue using other available models. Contact support if you believe this is a mistake.";
-
-    #[tokio::test]
-    async fn 正文形态的号被限制提示_不下发_报模型不可用() {
-        // 12-03 实测形态:提示作为正文分片流下来,随后 metadataEvent 带 CONTENT_FILTERED。
-        for with_refusal_meta in [false, true] {
-            let mut frames = vec![
-                es_frame(
-                    &[
-                        (":message-type", "event"),
-                        (":event-type", "assistantResponseEvent"),
-                    ],
-                    br#"{"content":"Your access to this model"}"#,
-                ),
-                es_frame(
-                    &[
-                        (":message-type", "event"),
-                        (":event-type", "assistantResponseEvent"),
-                    ],
-                    format!(
-                        r#"{{"content":"{}"}}"#,
-                        &RESTRICTED_TEXT["Your access to this model".len()..]
-                    )
-                    .as_bytes(),
-                ),
-            ];
-            if with_refusal_meta {
-                frames.push(es_frame(
-                    &[(":message-type", "event"), (":event-type", "metadataEvent")],
-                    br#"{"stopReason":"CONTENT_FILTERED"}"#,
-                ));
-            }
-            let items = run_stream(frames, false).await;
-            let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
-            assert_eq!(
-                err.kind,
-                UpstreamErrorKind::ModelNotAvailable,
-                "meta={with_refusal_meta}"
-            );
-            assert!(
-                err.model_restriction,
-                "要带「号被限制」标志,号池熔断靠它计数"
-            );
-            let evs = sse_events(&items);
-            assert!(
-                !evs.iter()
-                    .any(|e| e.event == "content_block_delta" || e.event == "content_block_start"),
-                "提示原文不能下发给客户: {evs:?}"
-            );
-            assert!(
-                !items.iter().any(|i| matches!(i, Ok(StreamItem::Usage(_)))),
-                "不能计费"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn 以同一单词开头的正常回答_完整下发() {
-        let f1 = es_frame(
-            &[
-                (":message-type", "event"),
-                (":event-type", "assistantResponseEvent"),
-            ],
-            br#"{"content":"Your"}"#,
-        );
-        let f2 = es_frame(
-            &[
-                (":message-type", "event"),
-                (":event-type", "assistantResponseEvent"),
-            ],
-            br#"{"content":" tests pass now."}"#,
-        );
-        let items = run_stream(vec![f1, f2], false).await;
-        assert!(items.iter().all(|i| i.is_ok()));
-        let text: String = sse_events(&items)
-            .iter()
-            .filter(|e| e.event == "content_block_delta")
-            .filter_map(|e| e.data["delta"]["text"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(text, "Your tests pass now.");
     }
 
     fn text_frame(text: &str) -> Vec<u8> {
@@ -4493,21 +3990,6 @@ mod tests {
         assert_eq!(streamed_text(&items), "");
     }
 
-    /// 审查应修项:扣住的开头文字遇到流错误要先交出来,不能吞掉。
-    #[tokio::test]
-    async fn 扣住开头时流出错_先交出文字再报错() {
-        let items = run_stream(vec![text_frame("The"), exception_frame()], false).await;
-        assert_eq!(streamed_text(&items), "The");
-        let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
-        assert_eq!(err.kind, UpstreamErrorKind::ServerError);
-        let first_err = items.iter().position(|i| i.is_err()).unwrap();
-        let last_text = items
-            .iter()
-            .rposition(|i| matches!(i, Ok(StreamItem::Sse(e)) if e.event == "content_block_delta"))
-            .unwrap();
-        assert!(last_text < first_err, "文字要在错误之前");
-    }
-
     /// 审查二轮阻断项:拒答信号到达时原话只到一部分,也不能下发;之后的迟到内容帧也不下发。
     #[tokio::test]
     async fn 拒答原话只到一部分或拒答后还有内容帧_都不下发() {
@@ -4567,6 +4049,52 @@ mod tests {
         assert_eq!(err.kind, UpstreamErrorKind::ModelNotAvailable);
         assert!(err.model_restriction);
         assert_eq!(streamed_text(&items), "");
+    }
+
+    /// 限制提示的第一种说法(12-03 实测形态):正文分片流下来,随后 metadataEvent 带 CONTENT_FILTERED。
+    /// 提示原文不下发、不计费,报模型不可用并带「号被限制」标志(号池熔断靠它计数)。
+    #[tokio::test]
+    async fn 正文形态的号被限制提示_分片到达_不下发_报模型不可用() {
+        const RESTRICTED_TEXT: &str = "Your access to this model is restricted. You can continue using other available models. Contact support if you believe this is a mistake.";
+        let head = "Your access to this model";
+        let items = run_stream(
+            vec![
+                text_frame(head),
+                text_frame(&RESTRICTED_TEXT[head.len()..]),
+                meta_frame(r#"{"stopReason":"CONTENT_FILTERED"}"#),
+            ],
+            false,
+        )
+        .await;
+        let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
+        assert_eq!(err.kind, UpstreamErrorKind::ModelNotAvailable);
+        assert!(err.model_restriction, "要带「号被限制」标志,号池熔断靠它计数");
+        let evs = sse_events(&items);
+        assert!(
+            !evs.iter()
+                .any(|e| e.event == "content_block_delta" || e.event == "content_block_start"),
+            "提示原文不能下发给客户: {evs:?}"
+        );
+        assert!(
+            !items.iter().any(|i| matches!(i, Ok(StreamItem::Usage(_)))),
+            "不能计费"
+        );
+    }
+
+    /// 与限制提示同一个单词开头的正常回答:开头被扣住比对后完整下发,一个字不丢。
+    #[tokio::test]
+    async fn 以同一单词开头的正常回答_完整下发() {
+        let items = run_stream(
+            vec![
+                text_frame("Your"),
+                text_frame(" tests pass now."),
+                meta_frame(r#"{"stopReason":"end_turn"}"#),
+            ],
+            false,
+        )
+        .await;
+        assert!(items.iter().all(|i| i.is_ok()));
+        assert_eq!(streamed_text(&items), "Your tests pass now.");
     }
 
     #[tokio::test]
@@ -4783,53 +4311,7 @@ mod tests {
         assert_eq!(err.kind, UpstreamErrorKind::ServerError);
     }
 
-    #[tokio::test]
-    async fn tool_use_event_end_to_end_sets_stop_reason_tool_use() {
-        let f = es_frame(
-            &[(":message-type", "event"), (":event-type", "toolUseEvent")],
-            br#"{"name":"get_weather","toolUseId":"t1","input":"{\"city\":\"sf\"}","stop":true}"#,
-        );
-        let items = run_stream(vec![f], false).await;
-        let evs = sse_events(&items);
-        assert!(
-            evs.iter().any(|e| e.event == "content_block_start"
-                && e.data["content_block"]["type"] == "tool_use"),
-            "toolUseEvent 应转成 tool_use 块"
-        );
-        let delta = evs.iter().find(|e| e.event == "message_delta").unwrap();
-        assert_eq!(delta.data["delta"]["stop_reason"], "tool_use");
-        assert!(items.iter().any(|i| matches!(i, Ok(StreamItem::Usage(_)))));
-    }
-
     // ---- upstream_cut(静默掐流前兆)发射条件 ----
-
-    #[tokio::test]
-    async fn silent_cut_after_payload_emits_upstream_cut_once() {
-        // 掐流形态:见过真实上游 payload,但无终止事件就 EOF。
-        let f = es_frame(
-            &[
-                (":message-type", "event"),
-                (":event-type", "assistantResponseEvent"),
-            ],
-            r#"{"content":"半截回答"}"#.as_bytes(),
-        );
-        let items = run_stream(vec![f], false).await;
-        let cuts = items
-            .iter()
-            .filter(|i| matches!(i, Ok(StreamItem::UpstreamCut)))
-            .count();
-        assert_eq!(cuts, 1, "掐流应恰好上报一次 UpstreamCut");
-        // UpstreamCut 在合成收尾之前发出;客户端侧 finale 仍完整(行为不变)。
-        let pos_cut = items
-            .iter()
-            .position(|i| matches!(i, Ok(StreamItem::UpstreamCut)))
-            .unwrap();
-        let pos_stop = items
-            .iter()
-            .position(|i| matches!(i, Ok(StreamItem::Sse(e)) if e.event == "message_stop"))
-            .expect("掐流后仍合成 message_stop 收尾");
-        assert!(pos_cut < pos_stop, "UpstreamCut 必须先于合成收尾");
-    }
 
     #[tokio::test]
     async fn normal_finale_with_metadata_event_emits_no_cut() {
@@ -5276,6 +4758,7 @@ mod tests {
                 HashMap::new(),
                 HashMap::new(),
                 restorer.clone(),
+                None,
                 continuation,
             )
             .collect::<Vec<_>>()
@@ -5739,10 +5222,11 @@ mod tests {
             let b = body(false);
             let req: crate::anthropic_types::MessagesRequest = serde_json::from_value(b.clone()).unwrap();
             let id = |eu: &str| {
-                crate::converter::convert_request(&req, &account_scope("acct-1", "mid", &b, eu))
-                    .unwrap()
-                    .conversation_state
-                    .conversation_id
+                crate::converter::derive_conversation_id(
+                    &req,
+                    &req.messages,
+                    &account_scope("acct-1", "mid", &b, eu),
+                )
             };
             assert_ne!(id("dog:1"), id("yapi:2"));
             assert_eq!(id("dog:1"), id("dog:1"), "同一终端用户稳定");

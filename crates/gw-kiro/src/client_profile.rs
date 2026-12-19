@@ -89,21 +89,6 @@ pub(crate) fn responses_user_agent_r23(
     format!("KiroIDE {ide} {machine_id} KAS/{kas} acp-client/kiro-ide")
 }
 
-pub(crate) fn sdk_user_agents_r23(
-    version: crate::client_adapter::IdeVersion,
-    service: SdkService,
-    machine_id: &str,
-) -> (String, String) {
-    let (ide, kas) = version.numbers();
-    let custom = format!("KiroIDE-{ide}-{machine_id}-KAS/{kas} acp-client/kiro-ide");
-    let x_amz = format!("aws-sdk-js/{KIRO_SDK_VERSION} {custom}");
-    let user_agent = format!(
-        "aws-sdk-js/{KIRO_SDK_VERSION} ua/2.1 os/linux#7.0.0-43-generic lang/js md/nodejs#{NODE_VERSION} api/{}#{KIRO_SDK_VERSION} m/N {custom}",
-        service.api_name()
-    );
-    (x_amz, user_agent)
-}
-
 pub(crate) fn responses_user_agent(machine_id: &str, group: UaGroup) -> String {
     match group {
         UaGroup::Control => format!(

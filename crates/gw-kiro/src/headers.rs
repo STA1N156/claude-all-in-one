@@ -49,8 +49,6 @@ pub(crate) fn node_version_for(version: &str) -> &'static str {
     }
 }
 
-/// IdC(AWS SSO OIDC)刷新用的 AWS SDK 版本。对齐 static_flow `KIRO_IDC_AWS_SDK_VERSION`。
-pub(crate) const IDC_AWS_SDK_VERSION: &str = "3.980.0";
 
 /// Social(GitHub/Google)免费层共享 profileArn。对齐 static_flow `KIRO_SOCIAL_SIGN_IN_PROFILE_ARN`。
 pub(crate) const SOCIAL_PROFILE_ARN: &str =
@@ -97,19 +95,6 @@ pub(crate) fn streaming_user_agents(version: &str, machine_id: &str) -> (String,
         "aws-sdk-js/{AWS_SDK_VERSION} ua/2.1 os/{DEFAULT_SYSTEM_VERSION} lang/js \
          md/nodejs#{node} api/codewhispererstreaming#{AWS_SDK_VERSION} \
          KiroIDE-{version}-{machine_id}"
-    );
-    (x_amz, ua)
-}
-
-/// IdC 刷新 UA 对(x-amz-user-agent, user-agent),逐字对齐 static_flow:
-/// - x-amz 带版本 `KiroIDE-{ver}`;
-/// - user-agent **无** `api/sso-oidc`、**无**尾部 `KiroIDE`,带 `m/E`。
-pub(crate) fn idc_refresh_user_agents(version: &str) -> (String, String) {
-    let x_amz = format!("aws-sdk-js/{IDC_AWS_SDK_VERSION} KiroIDE-{version}");
-    let node = node_version_for(version);
-    let ua = format!(
-        "aws-sdk-js/{IDC_AWS_SDK_VERSION} ua/2.1 os/{DEFAULT_SYSTEM_VERSION} lang/js \
-         md/nodejs#{node} m/E"
     );
     (x_amz, ua)
 }
@@ -176,47 +161,6 @@ fn warn_version_mismatch(v: &str, wire_default: &'static str) {
              这是现实中不存在的组合。除非确知在做什么，否则请清掉该字段。"
         );
     }
-}
-
-/// 把主推理金标准头加到请求上(顺序对齐 static_flow `add_kiro_headers`)。
-/// `access_token` / `machine_id` / `version` 由调用方算好传入。
-pub(crate) fn apply_streaming_headers(
-    rb: reqwest::RequestBuilder,
-    account: &Account,
-    endpoint: &crate::endpoint::Endpoint,
-    access_token: &str,
-    machine_id: &str,
-    version: &str,
-) -> reqwest::RequestBuilder {
-    let (x_amz_ua, ua) = streaming_user_agents(version, machine_id);
-    // content-type 与 x-amz-target 随报文形态走(REST:application/json、无 target;
-    // 老端点 RPC:application/x-amz-json-1.0 + target)。顺序与实测跑通的报文一致。
-    let mut rb = rb.header("content-type", endpoint.content_type());
-    if let Some(target) = endpoint.amz_target() {
-        rb = rb.header("x-amz-target", target);
-    }
-    let mut rb = rb
-        .header("accept", "application/vnd.amazon.eventstream")
-        .header("x-amzn-kiro-agent-mode", "vibe")
-        .header("x-amzn-codewhisperer-optout", "true");
-    // 条件头(顺序对齐 static_flow:在 UA 之前)。
-    // API Key 凭据:`TokenType: API_KEY` —— 官方 Kiro CLI headless 模式的真实客户端形态,
-    // **服务端强制要求**(实测:缺此头则 ksk_ 被当普通 OAuth token,报 400「profileArn is
-    // required」;带此头则免 profileArn、直接放行)。api_key 与 external_idp 互斥。
-    if crate::machine_id::is_api_key_credential(account) {
-        rb = rb.header("TokenType", "API_KEY");
-    } else if is_external_idp(account) {
-        rb = rb.header("TokenType", "EXTERNAL_IDP");
-    }
-    if is_internal_provider(account) {
-        rb = rb.header("redirect-for-internal", "true");
-    }
-    rb.header("x-amz-user-agent", x_amz_ua)
-        .header("user-agent", ua)
-        .header("host", host_header(&endpoint.base_url))
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=3")
-        .header("authorization", format!("Bearer {access_token}"))
 }
 
 /// 兼容旧调用名的 1.6.42 Responses control UA。
@@ -310,11 +254,6 @@ pub fn is_enterprise_priced(account: &Account) -> bool {
         && account.extra_str("client_secret").is_some_and(|s| !s.is_empty())
 }
 
-/// 条件头判定:Kiro idp == "internal"(大小写不敏感)。
-fn is_internal_provider(account: &Account) -> bool {
-    kiro_idp(account).is_some_and(|v| v.eq_ignore_ascii_case("internal"))
-}
-
 /// 缺失 profileArn 时的固定兜底(对齐 static_flow `fixed_profile_arn`):
 /// github/google → social 共享 ARN;builderid/aws → builder 共享 ARN;其余(企业/内部/
 /// external_idp)需动态 ListAvailableProfiles(未实现),返回 None 即省略 profileArn。
@@ -363,24 +302,6 @@ pub(crate) fn bearer_token(account: &Account) -> Option<&str> {
         "access_token"
     };
     account.extra_str(field).filter(|s| !s.is_empty())
-}
-
-/// 把 IdC(AWS SSO OIDC)刷新金标准头加到请求上(头集合 + 值逐字对齐 static_flow
-/// `refresh_idc`;含 `accept: */*`)。请求体由调用方 `.json(...)` 附加。
-pub(crate) fn apply_idc_refresh_headers(
-    rb: reqwest::RequestBuilder,
-    region: &str,
-    version: &str,
-) -> reqwest::RequestBuilder {
-    let (x_amz_ua, ua) = idc_refresh_user_agents(version);
-    rb.header("content-type", "application/json")
-        .header("host", format!("oidc.{region}.amazonaws.com"))
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=4")
-        .header("connection", "close")
-        .header("x-amz-user-agent", x_amz_ua)
-        .header("accept", "*/*")
-        .header("user-agent", ua)
 }
 
 #[cfg(test)]
@@ -470,36 +391,9 @@ mod tests {
     }
 
     #[test]
-    fn streaming_headers_full_golden_set() {
-        let acc = account_with(json!({}));
-        let rb = reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/generateAssistantResponse");
-        let rb = apply_streaming_headers(
-            rb,
-            &acc,
-            &crate::endpoint::Endpoint::rest("https://runtime.us-east-1.kiro.dev"),
-            "tok-123",
-            &"b".repeat(64),
-            "0.12.155",
-        );
-        let req = rb.build().unwrap();
-        let h = req.headers();
-        assert_eq!(h.get("content-type").unwrap(), "application/json");
-        assert_eq!(h.get("accept").unwrap(), "application/vnd.amazon.eventstream");
-        assert_eq!(h.get("x-amzn-kiro-agent-mode").unwrap(), "vibe");
-        assert_eq!(h.get("x-amzn-codewhisperer-optout").unwrap(), "true");
-        assert_eq!(h.get("host").unwrap(), "runtime.us-east-1.kiro.dev");
-        assert_eq!(h.get("amz-sdk-request").unwrap(), "attempt=1; max=3");
-        assert_eq!(h.get("authorization").unwrap(), "Bearer tok-123");
-        assert!(h.get("amz-sdk-invocation-id").is_some());
-        // 默认账号(非 external_idp、非 internal)不应带条件头。
-        assert!(h.get("TokenType").is_none());
-        assert!(h.get("redirect-for-internal").is_none());
-    }
-
-    #[test]
     fn responses_headers_match_ide_1_6_42_capture() {
         let acc = account_with(json!({"kiro_endpoint": "responses"}));
-        let ep = crate::endpoint::resolve_with(&acc, "us-east-1", None, false);
+        let ep = crate::endpoint::resolve_with(&acc, "us-east-1", None);
         let mid = "7".repeat(64);
         let req = crate::wire_1642::apply_responses_headers(
             reqwest::Client::new().post(ep.url()),
@@ -542,91 +436,19 @@ mod tests {
     }
 
     #[test]
-    fn 现代取值统一1_6_42且历史取值不变() {
-        for choice in ["responses", "auto", "generate"] {
+    fn 普通号任何端点取值都报1_6_42() {
+        for choice in ["responses", "auto", "generate", "runtime", "q", "q-rest", "junk"] {
             let acc = account_with(json!({"kiro_endpoint": choice}));
-            assert_eq!(kiro_version(&acc), "1.6.42");
+            assert_eq!(kiro_version(&acc), "1.6.42", "{choice}");
             assert_eq!(node_version_for(&kiro_version(&acc)), "24.22.3");
         }
+        let plain = account_with(json!({}));
+        assert_eq!(kiro_version(&plain), "1.6.42", "没写端点也走 1.6.42");
         let overridden = account_with(json!({"kiro_endpoint":"auto", "kiro_version":"0.0.1"}));
         assert_eq!(kiro_version(&overridden), "1.6.42", "现代端点不允许版本号与头链混搭");
-        let plain = account_with(json!({"kiro_endpoint": "q"}));
-        assert_eq!(kiro_version(&plain), default_kiro_version());
         assert_eq!(node_version_for(default_kiro_version()), "22.22.0");
         assert_eq!(node_version_for("0.12.155"), "22.22.0");
     }
-
-    #[test]
-    fn streaming_headers_rest_form_has_no_amz_target() {
-        // 防回归:默认(REST)形态不得带 x-amz-target,content-type 仍是 application/json。
-        let acc = account_with(json!({}));
-        let ep = crate::endpoint::Endpoint::rest("https://runtime.us-east-1.kiro.dev");
-        let rb = reqwest::Client::new().post(ep.url());
-        let req = apply_streaming_headers(rb, &acc, &ep, "t", &"e".repeat(64), "1.0.212")
-            .build()
-            .unwrap();
-        assert!(req.headers().get("x-amz-target").is_none());
-        assert_eq!(req.headers().get("content-type").unwrap(), "application/json");
-        assert_eq!(
-            req.url().as_str(),
-            "https://runtime.us-east-1.kiro.dev/generateAssistantResponse"
-        );
-    }
-
-    #[test]
-    fn streaming_headers_legacy_rpc_form_matches_verified_wire() {
-        // 老端点 RPC 形态(2026-11-06 实测 opus-5.5 返回 200 的那组):
-        // POST q 域名根路径 + x-amz-json-1.0 + x-amz-target,其余头与 REST 形态一致。
-        let acc = account_with(json!({"kiro_endpoint": "q"}));
-        let ep = crate::endpoint::resolve_with(&acc, "us-east-1", None, false);
-        let rb = reqwest::Client::new().post(ep.url());
-        let req = apply_streaming_headers(rb, &acc, &ep, "tok-9", &"f".repeat(64), "1.0.212")
-            .build()
-            .unwrap();
-        let h = req.headers();
-        assert_eq!(req.url().as_str(), "https://q.us-east-1.amazonaws.com/");
-        assert_eq!(h.get("content-type").unwrap(), "application/x-amz-json-1.0");
-        assert_eq!(
-            h.get("x-amz-target").unwrap(),
-            "AmazonCodeWhispererStreamingService.GenerateAssistantResponse"
-        );
-        assert_eq!(h.get("host").unwrap(), "q.us-east-1.amazonaws.com");
-        // 其余金标准头不受影响。
-        assert_eq!(h.get("accept").unwrap(), "application/vnd.amazon.eventstream");
-        assert_eq!(h.get("x-amzn-kiro-agent-mode").unwrap(), "vibe");
-        assert_eq!(h.get("x-amzn-codewhisperer-optout").unwrap(), "true");
-        assert_eq!(h.get("amz-sdk-request").unwrap(), "attempt=1; max=3");
-        assert_eq!(h.get("authorization").unwrap(), "Bearer tok-9");
-        assert!(h.get("TokenType").is_none());
-    }
-
-    #[test]
-    fn idc_refresh_ua_matches_static_flow_exactly() {
-        let (x_amz, ua) = idc_refresh_user_agents("0.12.155");
-        assert_eq!(x_amz, "aws-sdk-js/3.980.0 KiroIDE-0.12.155");
-        assert_eq!(
-            ua,
-            "aws-sdk-js/3.980.0 ua/2.1 os/darwin#24.6.0 lang/js md/nodejs#22.22.0 m/E"
-        );
-        assert!(!ua.contains("api/sso-oidc"), "IdC UA 不应含 api/sso-oidc:{ua}");
-    }
-
-    #[test]
-    fn idc_refresh_headers_full_golden_set() {
-        let rb = reqwest::Client::new().post("https://oidc.us-east-1.amazonaws.com/token");
-        let req = apply_idc_refresh_headers(rb, "us-east-1", "0.12.155").build().unwrap();
-        let h = req.headers();
-        assert_eq!(h.get("content-type").unwrap(), "application/json");
-        assert_eq!(h.get("host").unwrap(), "oidc.us-east-1.amazonaws.com");
-        assert_eq!(h.get("amz-sdk-request").unwrap(), "attempt=1; max=4");
-        assert_eq!(h.get("connection").unwrap(), "close");
-        assert_eq!(h.get("x-amz-user-agent").unwrap(), "aws-sdk-js/3.980.0 KiroIDE-0.12.155");
-        // static_flow IdC 刷新带 accept: */*(此前缺失,审查 Skeptic#3/Architect#3)。
-        assert_eq!(h.get("accept").unwrap(), "*/*");
-        assert!(h.get("amz-sdk-invocation-id").is_some());
-        assert!(!h.get("user-agent").unwrap().to_str().unwrap().contains("api/sso-oidc"));
-    }
-
     #[test]
     fn profile_arn_explicit_wins_then_fixed_fallback() {
         // 显式 profile_arn 优先。
@@ -642,33 +464,6 @@ mod tests {
         assert_eq!(resolve_profile_arn(&unknown), None);
         let none = account_with(json!({}));
         assert_eq!(resolve_profile_arn(&none), None);
-    }
-
-    #[test]
-    fn internal_provider_reads_kiro_provider_not_top_level() {
-        // 撞名修复:用 kiro_provider 而非 extra["provider"]。
-        let acc = account_with(json!({"kiro_provider": "Internal"}));
-        let rb = reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/x");
-        let req = apply_streaming_headers(rb, &acc, &crate::endpoint::Endpoint::rest("https://runtime.us-east-1.kiro.dev"), "t", &"d".repeat(64), "0.12.155").build().unwrap();
-        assert_eq!(req.headers().get("redirect-for-internal").unwrap(), "true");
-    }
-
-    #[test]
-    fn external_idp_and_internal_conditional_headers() {
-        let acc = account_with(json!({"auth_method": "external_idp", "kiro_provider": "Internal"}));
-        let rb = reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/x");
-        let rb = apply_streaming_headers(
-            rb,
-            &acc,
-            &crate::endpoint::Endpoint::rest("https://runtime.us-east-1.kiro.dev"),
-            "tok",
-            &"c".repeat(64),
-            "0.12.155",
-        );
-        let req = rb.build().unwrap();
-        let h = req.headers();
-        assert_eq!(h.get("TokenType").unwrap(), "EXTERNAL_IDP");
-        assert_eq!(h.get("redirect-for-internal").unwrap(), "true");
     }
 
     #[test]
@@ -695,26 +490,6 @@ mod tests {
             let req = apply_external_idp_token_type(rb, &acc).build().unwrap();
             assert!(req.headers().get("TokenType").is_none());
         }
-    }
-
-    #[test]
-    fn api_key_account_sets_tokentype_api_key_header() {
-        // 实测:runtime.kiro.dev 需要 `TokenType: API_KEY` 才免 profileArn。
-        let acc = account_with(json!({"kiro_api_key": "ksk_abc", "auth_method": "api_key"}));
-        let rb = reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/x");
-        let req = apply_streaming_headers(
-            rb,
-            &acc,
-            &crate::endpoint::Endpoint::rest("https://runtime.us-east-1.kiro.dev"),
-            "ksk_abc", // bearer = 镜像的 ksk_
-            &"a".repeat(64),
-            "0.12.155",
-        )
-        .build()
-        .unwrap();
-        let h = req.headers();
-        assert_eq!(h.get("TokenType").unwrap(), "API_KEY");
-        assert_eq!(h.get("authorization").unwrap(), "Bearer ksk_abc");
     }
 
     #[test]

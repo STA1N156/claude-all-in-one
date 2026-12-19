@@ -645,7 +645,7 @@ fn normalize_kiro_endpoint(raw: &str) -> Result<serde_json::Value, String> {
         return Ok(serde_json::json!(v));
     }
     Err(format!(
-        "未知 Kiro 端点 {raw:?};只接受 {} 或 \"\"(清除,回默认;\"q\" = 老端点)",
+        "未知 Kiro 端点 {raw:?};只接受 {} 或 \"\"(清除,回默认;普通号一律按 responses 处理)",
         gw_kiro::ENDPOINT_CHOICES.map(|c| format!("{c:?}")).join("、")
     ))
 }
@@ -1156,6 +1156,11 @@ async fn create_account(
     let mut extra_map = body.extra.clone().unwrap_or_default();
     if let Err(resp) = reject_server_managed_egress_keys(&extra_map) {
         return resp;
+    }
+    // 新建普通 Kiro 号默认走 responses 端点:输入显式给了 kiro_endpoint 就原样保留,
+    // ksk_ API Key 号不写(它恒走 CLI 3.9.0 画像,不看这个字段)。
+    if provider == "kiro" {
+        gw_kiro::import::ensure_new_account_endpoint(&mut extra_map);
     }
     if provider != "agy" && has_embedded_gp_extra_keys(&extra_map) {
         return api_error(
@@ -2660,6 +2665,12 @@ async fn finish_oauth_account_inner(
             gw_core::account::GOOGLE_PLAN_REV_KEY.to_string(),
             serde_json::json!(uuid::Uuid::new_v4().to_string()),
         );
+    }
+    // 新建普通 Kiro 号默认走 responses 端点(换码响应显式带了 kiro_endpoint 就原样保留;
+    // ksk_ 号不写)。当前 OAuth 上号只建 claude-dario / google-plan,这里是防漏的兜底:
+    // 哪天 OAuth 放开 Kiro,新号也不会悄悄落到旧 runtime 协议。续签(reauth)绝不碰已有号的端点。
+    if !pending.reauth && pending.provider == "kiro" {
+        gw_kiro::import::ensure_new_account_endpoint(&mut extra_map);
     }
     let extra_json = match serde_json::to_string(&extra_map) {
         Ok(s) => s,
@@ -4362,6 +4373,11 @@ async fn import_accounts(
         for (k, v) in &imp.extra {
             if MERGE_SKIP_TOKEN_FIELDS.contains(&k.as_str()) {
                 continue; // token 仅创建时写,合并不碰。
+            }
+            if k == gw_kiro::ENDPOINT_KEY {
+                // 端点只对**新建**号生效:判重命中已有号时一律不动它的 kiro_endpoint
+                // (导入侧给新建号补的默认 responses 不得顺着「只补缺失字段」灌进老号)。
+                continue;
             }
             if k == "api_region" && existing_region_pinned {
                 continue; // 见上:不让耦合字段单边落地。
@@ -7774,18 +7790,18 @@ mod tests {
             .create_account("acc1", "G0", "kiro", 2, r#"{"refresh_token":"rt-secret"}"#)
             .unwrap();
 
-        let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": "q"})).await;
+        let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": "auto"})).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(view["kiro_endpoint"], serde_json::json!("q"), "顶层应回显 q: {view}");
+        assert_eq!(view["kiro_endpoint"], serde_json::json!("auto"), "顶层应回显 auto: {view}");
         let row = store.get_account("acc1").unwrap().unwrap();
-        assert!(row.extra.contains(r#""kiro_endpoint":"q""#), "应落库: {}", row.extra);
+        assert!(row.extra.contains(r#""kiro_endpoint":"auto""#), "应落库: {}", row.extra);
         assert!(row.extra.contains("rt-secret"), "凭据不得被定点合并冲掉");
 
-        let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": " Q-REST "})).await;
+        let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": " RESPONSES "})).await;
         assert_eq!(st, StatusCode::OK, "读侧大小写不敏感,写侧收下并规范成小写");
-        assert_eq!(view["kiro_endpoint"], serde_json::json!("q-rest"));
+        assert_eq!(view["kiro_endpoint"], serde_json::json!("responses"));
 
-        for bad in ["legacy", "amazonaws", "q.us-east-1.amazonaws.com"] {
+        for bad in ["legacy", "amazonaws", "q.us-east-1.amazonaws.com", "q", "q-rest", "runtime"] {
             let (st, _) = patch_acc1(
                 &app,
                 serde_json::json!({"kiro_endpoint": bad, "max_concurrency": 9}),
@@ -7794,7 +7810,7 @@ mod tests {
             assert_eq!(st, StatusCode::BAD_REQUEST, "{bad:?} 应被拒");
         }
         let row = store.get_account("acc1").unwrap().unwrap();
-        assert!(row.extra.contains(r#""kiro_endpoint":"q-rest""#), "被拒后端点不动: {}", row.extra);
+        assert!(row.extra.contains(r#""kiro_endpoint":"responses""#), "被拒后端点不动: {}", row.extra);
         assert_eq!(row.max_concurrency, 2, "整单 400:同一请求里的并发改动也不能落库");
 
         let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": ""})).await;
@@ -7887,9 +7903,9 @@ mod tests {
             "报错文案应给出同单清空端点的示例: {message}"
         );
 
-        // 真改端点:同样校验。
-        let (st, _) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": "q"})).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // 真改端点:旧取值已不可写(写侧白名单只留 responses / auto / generate),同样 400。
+        let (st, view) = patch_acc1(&app, serde_json::json!({"kiro_endpoint": "q-rest"})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{view}");
 
         // 同单清空端点后再启用:通过。
         let (st, _) =
@@ -7953,10 +7969,12 @@ mod tests {
         use serde_json::{json, Value};
         assert_eq!(super::normalize_kiro_endpoint("").unwrap(), Value::Null);
         assert_eq!(super::normalize_kiro_endpoint("  ").unwrap(), Value::Null);
-        assert_eq!(super::normalize_kiro_endpoint("q").unwrap(), json!("q"));
+        assert!(super::normalize_kiro_endpoint("q").is_err(), "旧端点 q 不再可写");
+        assert!(super::normalize_kiro_endpoint("runtime").is_err(), "旧端点 runtime 不再可写");
+        assert!(super::normalize_kiro_endpoint("q-rest").is_err(), "旧端点 q-rest 不再可写");
+        assert_eq!(super::normalize_kiro_endpoint("Responses").unwrap(), json!("responses"));
         assert_eq!(super::normalize_kiro_endpoint("auto").unwrap(), json!("auto"));
         assert_eq!(super::normalize_kiro_endpoint(" Generate ").unwrap(), json!("generate"));
-        assert_eq!(super::normalize_kiro_endpoint("Runtime").unwrap(), json!("runtime"));
         assert!(super::normalize_kiro_endpoint("q rest").is_err());
         assert_eq!(super::normalize_preferred_load(0.0).unwrap(), Value::Null);
         assert_eq!(super::normalize_preferred_load(64.0).unwrap(), json!(64.0));
@@ -9467,6 +9485,108 @@ mod tests {
         // 同一 state 重试 → 会话已消费 → 400(不可重放)。
         let (s2, _) = complete(&app, &state, "expiredcode").await;
         assert_eq!(s2, StatusCode::BAD_REQUEST, "上游拒后会话应已消费");
+    }
+
+    // ── 新建普通 Kiro 号默认走 responses 端点(2026-12-19) ──
+
+    /// 导入不带 `kiro_endpoint` 的普通号 → 新建时 extra 落 `responses`
+    /// (缺省 = 旧 runtime 协议,正是要消灭的默认值)。
+    #[tokio::test]
+    async fn import_new_kiro_account_defaults_to_responses_endpoint() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        let export = serde_json::json!({
+            "accounts": [{
+                "email": "endpoint-default@example.com",
+                "credentials": {"refreshToken": "rt-default", "region": "us-east-1", "provider": "BuilderId"}
+            }]
+        });
+        let body = serde_json::json!({"group_name": "G0", "json": export.to_string()}).to_string();
+        let resp = app.oneshot(req("POST", "/accounts/import", Some(&body))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row = store.get_account("endpoint-default-example.com").unwrap().unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        assert_eq!(extra["kiro_endpoint"], "responses", "新建普通号默认走 responses: {extra}");
+    }
+
+    /// 输入显式给了 `kiro_endpoint` → 原样保留,不被默认值覆盖。
+    #[tokio::test]
+    async fn import_keeps_explicit_kiro_endpoint() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        let export = serde_json::json!([{
+            "email": "endpoint-explicit@example.com",
+            "refresh_token": "rt-explicit",
+            "kiro_endpoint": "q"
+        }]);
+        let body = serde_json::json!({"group_name": "G0", "json": export.to_string()}).to_string();
+        let resp = app.oneshot(req("POST", "/accounts/import", Some(&body))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row = store.get_account("endpoint-explicit-example.com").unwrap().unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        assert_eq!(extra["kiro_endpoint"], "q", "显式端点必须原样保留: {extra}");
+    }
+
+    /// 判重命中已有号(已有号 `kiro_endpoint` 缺省)→ 仍缺省:端点只对新建生效,
+    /// 导入侧给新号补的默认值不得顺着「只补缺失字段」灌进老号。
+    #[tokio::test]
+    async fn import_merge_does_not_touch_existing_endpoint() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        // 已有号的 account_id 是导入侧清洗后的形态(邮箱里的 @ 变 -),否则判重命不中。
+        store
+            .create_account(
+                "legacy-endpoint-example.com",
+                "G0",
+                "kiro",
+                1,
+                r#"{"refresh_token":"rt-server-rolled","region":"us-east-1"}"#,
+            )
+            .unwrap();
+        let export = serde_json::json!({
+            "accounts": [{
+                "email": "legacy-endpoint@example.com",
+                "machineId": "c".repeat(64),
+                "credentials": {"refreshToken": "rt-export-STALE", "region": "us-east-1", "provider": "BuilderId"}
+            }]
+        });
+        let body = serde_json::json!({"group_name": "G0", "json": export.to_string()}).to_string();
+        let resp = app.oneshot(req("POST", "/accounts/import", Some(&body))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["merged"], 1, "应走合并路径: {v}");
+        let row = store.get_account("legacy-endpoint-example.com").unwrap().unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        assert!(
+            extra.get("kiro_endpoint").is_none(),
+            "已有号的端点一律不动: {extra}"
+        );
+        // 其余缺失字段照旧补齐(证明走的是合并路径而不是整条跳过)。
+        assert!(row.extra.contains(&"c".repeat(64)), "machineId 应补齐");
+    }
+
+    /// `ksk_` API Key 导入不写 `kiro_endpoint`:它恒走 CLI 3.9.0 画像,不看这个字段。
+    #[tokio::test]
+    async fn import_apikeys_does_not_write_kiro_endpoint() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        let body = serde_json::json!({
+            "group_name": "G0",
+            "keys": "ksk_TESTONLY_NOT_A_REAL_KEY_0001"
+        })
+        .to_string();
+        let resp = app
+            .oneshot(req("POST", "/accounts/import-apikeys", Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rows = store.list_accounts().unwrap();
+        assert_eq!(rows.len(), 1, "应建出 1 个 apikey 号");
+        let extra: serde_json::Value = serde_json::from_str(&rows[0].extra).unwrap();
+        assert!(
+            extra.get("kiro_endpoint").is_none(),
+            "ksk_ 号不得写 kiro_endpoint: {extra}"
+        );
     }
 }
 

@@ -991,6 +991,11 @@ pub struct SystemConfig {
     /// 2026-12-01 起取代原先写死的身份覆盖 / 隐私策略 / 「静默服从」四段注入。
     #[serde(default)]
     pub kiro_system_suffix: String,
+    /// 认不出的客户端带来的系统提示怎么处理,全局一份(所有线路、所有账号同一个值)。
+    /// 空 / `drop_unknown` = 不发上游(默认);`keep` = 照发(应急回退)。
+    /// 认得出的客户端不受它影响。见 [`crate::clients::ClientSystemPolicy`]。
+    #[serde(default)]
+    pub client_system_policy: String,
     /// Codex 是否上报 analytics-events（默认 `false`，匹配官方 `[analytics] enabled = false`）。
     #[serde(default)]
     pub codex_analytics_enabled: bool,
@@ -1057,6 +1062,7 @@ impl Default for SystemConfig {
             agy_third_party_enabled: false,
             agy_third_party_priority: default_agy_third_party_priority(),
             kiro_system_suffix: Default::default(),
+            client_system_policy: Default::default(),
             codex_analytics_enabled: false,
             codex_allow_fast_tier: false,
             codex_default_reasoning_effort: default_codex_default_reasoning_effort(),
@@ -1231,6 +1237,7 @@ pub struct ExperimentalConfig {
     /// kiro.rs 走 q.amazonaws.com 端点真实命中 82-92%(报文/账号/亲和完全一致,唯一变量是端点)。
     /// ⚠️ 切旧端点更省积分,但客户端指纹偏离当前 Kiro,理论封号风险略升(kiro.rs 长期用它在跑);
     /// 可经设置面板热切,出问题一键切回。env `KIRO_Q_ENDPOINT=1` 作启动默认。
+    /// **已废弃,gw-kiro 不再读取**:库里仍存这个键(别的进程认识它),但它不再有任何效果。
     #[serde(default = "default_q_endpoint")]
     pub q_endpoint: bool,
 }
@@ -2498,6 +2505,8 @@ pub struct SystemSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiro_system_suffix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_system_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_analytics_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_allow_fast_tier: Option<bool>,
@@ -2789,6 +2798,12 @@ impl SystemSettings {
         if let Some(v) = &self.kiro_system_suffix {
             base.kiro_system_suffix = v.clone();
         }
+        // 只认合法值(写侧已校验;这里再挡一道,库里被手改成别的值时保留基线,不当成某一种)。
+        if let Some(v) = &self.client_system_policy {
+            if let Ok(p) = crate::clients::ClientSystemPolicy::parse(v) {
+                base.client_system_policy = p.as_str().to_string();
+            }
+        }
         if let Some(v) = self.codex_analytics_enabled {
             base.codex_analytics_enabled = v;
         }
@@ -2967,6 +2982,13 @@ impl SystemSettings {
             ),
             // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认文字。
             kiro_system_suffix: Some(cfg.kiro_system_suffix.clone()),
+            // 总带规范写法(基线空串或写错 = 默认 drop_unknown):面板和各 worker 回显的是实际生效值。
+            client_system_policy: Some(
+                crate::clients::ClientSystemPolicy::parse(&cfg.client_system_policy)
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
             codex_analytics_enabled: Some(cfg.codex_analytics_enabled),
             codex_allow_fast_tier: Some(cfg.codex_allow_fast_tier),
             codex_default_reasoning_effort: Some(
@@ -3613,6 +3635,31 @@ workers:
         assert_eq!(echo["model_unavailable_ttl_secs"], 21600);
         assert_eq!(echo["batch_guard_screen_repeat_min"], 3);
         assert_eq!(echo["refusal_guard_evidence_max_mb"], 300);
+    }
+
+    #[test]
+    fn settings_client_system_policy_overlay_roundtrip() {
+        let mut base = SystemConfig::default();
+        assert_eq!(base.client_system_policy, "");
+        let full_default = SystemSettings::from_effective(&base, None);
+        assert_eq!(
+            full_default.client_system_policy.as_deref(),
+            Some("drop_unknown"),
+            "默认也要带规范写法"
+        );
+        SystemSettings::default().apply_to(&mut base);
+        assert_eq!(base.client_system_policy, "", "None 时保留基线");
+        let s = SystemSettings { client_system_policy: Some(" Keep ".into()), ..Default::default() };
+        s.apply_to(&mut base);
+        assert_eq!(base.client_system_policy, "keep", "落规范写法");
+        assert_eq!(
+            SystemSettings::from_effective(&base, None).client_system_policy.as_deref(),
+            Some("keep")
+        );
+        // 库里被手改成不认识的值:保留上一份,不当成某一种。
+        let bad = SystemSettings { client_system_policy: Some("drop".into()), ..Default::default() };
+        bad.apply_to(&mut base);
+        assert_eq!(base.client_system_policy, "keep");
     }
 
     #[test]

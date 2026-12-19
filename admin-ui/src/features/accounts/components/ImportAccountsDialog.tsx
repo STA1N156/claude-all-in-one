@@ -810,6 +810,14 @@ export function ImportAccountsDialog({ open, onClose }: ImportAccountsDialogProp
             {mode === 'apikeys' ? t('accounts.import.keysHint') : t('accounts.import.hint')}
           </p>
 
+          {/* 新号默认端点：只在 JSON 导入时说明（ksk_ 号不看这个字段）。 */}
+          {mode === 'json' && (
+            <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              {t('accounts.import.kiroEndpointNote')}
+            </p>
+          )}
+
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="ghost" onClick={safeClose}>
               {t('common.cancel')}

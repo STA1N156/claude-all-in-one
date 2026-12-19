@@ -278,12 +278,7 @@ export function AccountTableRow({
               {t('table.poolApi')}
             </Badge>
           )}
-          {/* Kiro 老端点 / 中档优先徽章:这两个开关会改变号的落点和接单量,列表上要一眼看得到。 */}
-          {row.provider === 'kiro' && row.kiro_endpoint === 'q' && (
-            <Badge variant="muted" title={t('table.kiroEndpointQHint')}>
-              {t('table.kiroEndpointQ')}
-            </Badge>
-          )}
+          {/* Kiro 端点 / 中档优先徽章:这两个开关会改变号的落点和接单量,列表上要一眼看得到。 */}
           {row.provider === 'kiro' && row.kiro_endpoint === 'responses' && (
             <Badge variant="muted" title={t('table.kiroEndpointResponsesHint')}>
               {t('table.kiroEndpointResponses')}
@@ -291,7 +286,6 @@ export function AccountTableRow({
           )}
           {row.provider === 'kiro' &&
             typeof row.kiro_endpoint === 'string' &&
-            row.kiro_endpoint !== 'q' &&
             row.kiro_endpoint !== 'responses' && (
               <Badge variant="warning" title={t('table.kiroEndpointOtherHint')}>
                 {row.kiro_endpoint}

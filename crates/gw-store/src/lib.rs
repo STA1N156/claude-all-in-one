@@ -4296,12 +4296,34 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
 
     /// 列表查询(按筛选,id 降序;不含 payload)。`limit<=0` 时用 `default_limit`;
     /// `filter.offset>0` 时跳过前 N 条(分页)。
+    ///
+    /// **性能约束**:`end_user` / `lane` / `service_tier` 是后续增量加在三个大 gzip payload 列之后的尾部列;
+    /// SQLite 读取尾部列时必须走完前面 payload 的全部溢出页链表。
+    /// - 无 `lane` 筛选时使用**延迟关联**:内层先仅靠覆盖索引 / 前置列挑出当页最多 `limit` 个 `id`
+    ///   (零溢出页读),外层再按主键回表只取这 `limit` 行,避免 `idx_reqlog_created + TEMP B-TREE`
+    ///   在排序前扫完整个 2000 行大表溢出页。
+    /// - 仅按 `lane` 筛选(无 `account_id`)时用 `+created_at` 禁用 `idx_reqlog_created`,让 SQLite
+    ///   直接按主键 `id DESC` 倒序扫描并在凑满 `offset + limit` 行后立即停扫(无 `TEMP B-TREE`,
+    ///   命中行溢出链最多走一次)。
     pub fn list_request_logs(
         &self,
         filter: &RequestLogFilter,
         default_limit: i64,
     ) -> anyhow::Result<Vec<RequestLogRow>> {
-        let (where_, mut params) = Self::reqlog_filter_where(filter);
+        let (sql, params) = Self::list_request_logs_sql(filter, default_limit);
+        let conn = self.stats_conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), Self::row_to_reqlog_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn list_request_logs_sql(filter: &RequestLogFilter, default_limit: i64) -> (String, Vec<Value>) {
+        let has_lane = filter.lane.as_deref().is_some_and(|l| !l.is_empty());
+        let has_account = filter.account_id.is_some();
+        let suppress_created_idx = has_lane && !has_account;
+        let (where_, mut params) = Self::reqlog_filter_where_inner(filter, suppress_created_idx);
         let limit = if filter.limit > 0 {
             filter.limit
         } else {
@@ -4310,19 +4332,27 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
         params.push(Value::Integer(limit));
         let limit_ph = params.len();
         params.push(Value::Integer(filter.offset.max(0)));
-        let sql = format!(
-            "SELECT {} FROM request_logs WHERE {} ORDER BY id DESC LIMIT ?{} OFFSET ?{}",
-            Self::REQLOG_ROW_COLS,
-            where_,
-            limit_ph,
-            params.len()
-        );
-        let conn = self.stats_conn.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), Self::row_to_reqlog_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let offset_ph = params.len();
+        let sql = if !has_lane {
+            format!(
+                "SELECT {} FROM request_logs \
+                 WHERE id IN (SELECT id FROM request_logs WHERE {} ORDER BY id DESC LIMIT ?{} OFFSET ?{}) \
+                 ORDER BY id DESC",
+                Self::REQLOG_ROW_COLS,
+                where_,
+                limit_ph,
+                offset_ph
+            )
+        } else {
+            format!(
+                "SELECT {} FROM request_logs WHERE {} ORDER BY id DESC LIMIT ?{} OFFSET ?{}",
+                Self::REQLOG_ROW_COLS,
+                where_,
+                limit_ph,
+                offset_ph
+            )
+        };
+        (sql, params)
     }
 
     /// 同筛选下的总条数(分页用,不受 limit/offset 影响)。
@@ -4494,9 +4524,20 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
 
     /// request_logs 的 WHERE 子句 + 参数(占位符从 ?1 起;调用方可继续 push LIMIT)。
     fn reqlog_filter_where(f: &RequestLogFilter) -> (String, Vec<Value>) {
+        Self::reqlog_filter_where_inner(f, false)
+    }
+
+    fn reqlog_filter_where_inner(
+        f: &RequestLogFilter,
+        suppress_created_idx: bool,
+    ) -> (String, Vec<Value>) {
         let since = f.since_unix.unwrap_or(0);
         let until = f.until_unix.unwrap_or(i64::MAX);
-        let mut clause = String::from("created_at >= ?1 AND created_at < ?2");
+        let mut clause = if suppress_created_idx {
+            String::from("+created_at >= ?1 AND +created_at < ?2")
+        } else {
+            String::from("created_at >= ?1 AND created_at < ?2")
+        };
         let mut params = vec![Value::Integer(since), Value::Integer(until)];
         if let Some(a) = &f.account_id {
             params.push(Value::Text(a.clone()));
@@ -7266,6 +7307,161 @@ groups:
             .list_request_logs(&RequestLogFilter { limit: 1, ..Default::default() }, 100)
             .unwrap();
         assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn list_request_logs_query_plan_avoids_full_table_overflow_sort() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let explain = |f: &RequestLogFilter| -> Vec<String> {
+            let (sql, params) = SqliteStore::list_request_logs_sql(f, 50);
+            let conn = store.stats_conn.lock();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(rusqlite::params_from_iter(params), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        // 1) 默认 7 天分页：内层仅用覆盖索引 idx_reqlog_created 挑 id，外层按 INTEGER PRIMARY KEY 回表，
+        //    绝不在排序阶段读取位于 payload 后的 end_user/lane/service_tier 溢出页。
+        let default_plan = explain(&RequestLogFilter {
+            since_unix: Some(1_700_000_000),
+            limit: 50,
+            ..Default::default()
+        });
+        assert!(
+            default_plan.iter().any(|d| d.contains("COVERING INDEX idx_reqlog_created")),
+            "默认查询内层必须命中覆盖索引: {default_plan:?}"
+        );
+        assert!(
+            default_plan.iter().any(|d| d.contains("INTEGER PRIMARY KEY (rowid=?)")),
+            "默认查询外层必须按主键回表: {default_plan:?}"
+        );
+
+        // 2) 按账号筛选：内层命中覆盖索引 idx_reqlog_account，外层主键回表。
+        let acct_plan = explain(&RequestLogFilter {
+            since_unix: Some(1_700_000_000),
+            account_id: Some("codex-1".into()),
+            limit: 50,
+            ..Default::default()
+        });
+        assert!(
+            acct_plan.iter().any(|d| d.contains("COVERING INDEX idx_reqlog_account")),
+            "按账号查询内层必须命中覆盖索引: {acct_plan:?}"
+        );
+        assert!(
+            acct_plan.iter().any(|d| d.contains("INTEGER PRIMARY KEY (rowid=?)")),
+            "按账号查询外层必须按主键回表: {acct_plan:?}"
+        );
+
+        // 3) 按 model/success 筛选（前置列）：仍走延迟关联主键回表。
+        let model_plan = explain(&RequestLogFilter {
+            since_unix: Some(1_700_000_000),
+            model: Some("gpt-6.3-astra".into()),
+            success: Some(true),
+            limit: 50,
+            ..Default::default()
+        });
+        assert!(
+            model_plan.iter().any(|d| d.contains("INTEGER PRIMARY KEY (rowid=?)")),
+            "model/success 筛选必须走延迟关联: {model_plan:?}"
+        );
+
+        // 4) 仅按 lane 筛选（无 account_id）：走主键倒序扫描，禁止 TEMP B-TREE（凑满 limit 即停扫）。
+        let lane_plan = explain(&RequestLogFilter {
+            since_unix: Some(1_700_000_000),
+            lane: Some("codex".into()),
+            limit: 50,
+            ..Default::default()
+        });
+        assert!(
+            lane_plan.iter().all(|d| !d.contains("TEMP B-TREE")),
+            "仅按 lane 筛选不得触发 TEMP B-TREE 全表排完再截断: {lane_plan:?}"
+        );
+    }
+
+    #[test]
+    fn list_request_logs_deferred_join_and_lane_scan_preserve_exact_filtering_and_paging() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let specs = [
+            ("acc-a", "gpt-6.3-astra", "codex", "u1", "priority", true),
+            ("acc-b", "gemini-4-neon", "agy", "u2", "", true),
+            ("acc-a", "gpt-6.3-astra", "codex", "u1", "flex", false),
+            ("acc-c", "gpt-6.3-astra", "codex", "u3", "default", true),
+            ("acc-b", "gemini-4-carbon", "google-plan", "u2", "", true),
+            ("acc-a", "gpt-6.3-astra", "codex", "u1", "priority", true),
+        ];
+        for (idx, (acc, model, lane, end_user, tier, ok)) in specs.iter().enumerate() {
+            let mut log = mk_log(acc, model, *ok);
+            log.lane = (*lane).into();
+            log.end_user = (*end_user).into();
+            // 放入一定体积的 payload，模拟大 BLOB 之后的尾部列读取。
+            log.client_payload = format!(r#"{{"idx":{idx},"pad":"{}"}}"#, "X".repeat(32_768));
+            let diag = if tier.is_empty() {
+                None
+            } else {
+                Some(gw_core::provider::NativeDiagnostics {
+                    service_tier: Some((*tier).into()),
+                    ..Default::default()
+                })
+            };
+            store.insert_request_log_with_diag(&log, diag.as_ref(), 2000).unwrap();
+        }
+
+        // 默认分页：验证 id 严格降序且尾部列（end_user/lane/service_tier）完整无误。
+        let p1 = store
+            .list_request_logs(&RequestLogFilter { limit: 2, offset: 0, ..Default::default() }, 50)
+            .unwrap();
+        assert_eq!(p1.len(), 2);
+        assert!(p1[0].id > p1[1].id);
+        assert_eq!((p1[0].lane.as_str(), p1[0].end_user.as_str(), p1[0].service_tier.as_str()), ("codex", "u1", "priority"));
+        assert_eq!((p1[1].lane.as_str(), p1[1].end_user.as_str(), p1[1].service_tier.as_str()), ("google-plan", "u2", ""));
+
+        // 仅按 lane 筛选（走 +created_at 主键倒序扫描）+ 分页偏移：与 count 完全一致。
+        let lane_filter = RequestLogFilter {
+            lane: Some("codex".into()),
+            limit: 2,
+            offset: 1,
+            ..Default::default()
+        };
+        assert_eq!(store.count_request_logs(&lane_filter).unwrap(), 4);
+        let lane_rows = store.list_request_logs(&lane_filter, 50).unwrap();
+        assert_eq!(lane_rows.len(), 2);
+        assert!(lane_rows[0].id > lane_rows[1].id);
+        assert_eq!(lane_rows[0].account_id, "acc-c");
+        assert_eq!(lane_rows[1].account_id, "acc-a");
+        assert!(!lane_rows[1].success);
+
+        // account_id + lane 组合筛选。
+        let combo_filter = RequestLogFilter {
+            account_id: Some("acc-a".into()),
+            lane: Some("codex".into()),
+            success: Some(true),
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(store.count_request_logs(&combo_filter).unwrap(), 2);
+        let combo_rows = store.list_request_logs(&combo_filter, 50).unwrap();
+        assert_eq!(combo_rows.len(), 2);
+        assert!(combo_rows[0].id > combo_rows[1].id);
+
+        // 越界分页与空时间窗口返回空集。
+        assert!(store
+            .list_request_logs(&RequestLogFilter { limit: 10, offset: 99, ..Default::default() }, 50)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_request_logs(
+                &RequestLogFilter {
+                    since_unix: Some(i64::MAX - 1),
+                    lane: Some("codex".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap()
+            .is_empty());
     }
 
     // ───────── 分组归属与鉴权 ─────────

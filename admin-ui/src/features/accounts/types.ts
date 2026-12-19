@@ -76,10 +76,10 @@ export interface AccountRow {
   pool?: string | null
   /**
    * Kiro 上游端点（`extra.kiro_endpoint`，后端顶层回显，已规范成小写）。
-   * - `'q'` = 老端点（q 域名 + RPC 形态；降级 FREE 号靠它跑 opus）
    * - `'responses'` = Kiro IDE 1.6.42 的 /v1/responses 协议
-   * - `'runtime'` / `'q-rest'` = 排查用的显式取值
-   * - null / 缺失 = 默认（跟随全局，现状是新端点）
+   * - `'auto'` / `'generate'` = 只对 ksk_ API Key 号有意义的 1.6.42 取值
+   * - `'runtime'` / `'q'` / `'q-rest'` = 残留旧取值（已不可写；普通号一律按 responses 处理）
+   * - null / 缺失 = 未指定（普通号按 responses 处理）
    *
    * **只对 kiro 号有意义**。旧缓存响应可能缺失 → 视为默认。
    */
@@ -220,7 +220,8 @@ export interface UpdateAccountPayload {
    */
   pool?: string
   /**
-   * Kiro 上游端点。`'q'` = 老端点；空字符串 `""` = 清除（回默认）；不传 = 不动。
+   * Kiro 上游端点。空字符串 `""` = 清除（回未指定）；不传 = 不动。
+   * 可写取值只有 responses / auto / generate，旧端点 q 等旧取值后端 400。
    * 走后端定点合并，绝不碰凭据；认不出的值后端 400。
    */
   kiro_endpoint?: string

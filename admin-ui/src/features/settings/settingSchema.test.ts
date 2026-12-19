@@ -117,6 +117,24 @@ describe('渠道设置描述表', () => {
   })
 })
 
+describe('12-19 认不出的客户端的系统提示（全局设定）', () => {
+  it('后端返回才显示；改成 keep 进补丁；没改不进补丁', () => {
+    const oldBackend = { refusal_guard_mode: 'observe' } as unknown as SystemSettings
+    expect(visibleSettingFields(oldBackend, GUARD_SETTING_FIELDS).map((f) => f.key)).not.toContain('client_system_policy')
+
+    const original = { client_system_policy: 'drop_unknown' } as unknown as SystemSettings
+    const fields = visibleSettingFields(original, GUARD_SETTING_FIELDS)
+    expect(fields.map((f) => f.key)).toEqual(['client_system_policy'])
+    expect(fields[0].options).toEqual(['drop_unknown', 'keep'])
+
+    const untouched = buildSettingPatch(fields, createSettingDraft(original, fields), original)
+    expect(untouched.patch).toEqual({})
+    const changed = buildSettingPatch(fields, { ...createSettingDraft(original, fields), client_system_policy: 'keep' }, original)
+    expect(changed.patch).toEqual({ client_system_policy: 'keep' })
+    expect(changed.errors).toEqual({})
+  })
+})
+
 describe('12-03 新增设置项', () => {
   it('号级拒答冷却与调度补充项可见、越界报错、合法值进补丁', () => {
     const original = {

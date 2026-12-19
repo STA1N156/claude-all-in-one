@@ -1009,7 +1009,7 @@ impl Provider for AgyProvider {
                     &self.session_registry,
                     &self.echo_ring,
                     &self.policies,
-                    gw_core::clients::ClientSystemPolicy::for_account(&ctx.account),
+                    gw_core::clients::ClientSystemPolicy::current(),
                 );
                 // 温热会话加载在另一个 agy 进程实例里(每小时换令牌的进程轮换、崩溃重启):
                 // 对话库还在盘上,在当前进程里恢复它,历史不用重发
@@ -1055,7 +1055,7 @@ impl Provider for AgyProvider {
                                 &self.session_registry,
                                 &self.echo_ring,
                                 &self.policies,
-                                gw_core::clients::ClientSystemPolicy::for_account(&ctx.account),
+                                gw_core::clients::ClientSystemPolicy::current(),
                             );
                             p.system_append = system;
                         }

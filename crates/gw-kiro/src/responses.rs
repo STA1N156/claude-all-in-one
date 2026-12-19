@@ -193,9 +193,8 @@ pub(crate) fn request_body_with_profile_and_origin(
 /// 每个用户轮次一个新的 `agent_continuation_id`(客户端 `_I()` = randomUUID,处理每条新用户消息时
 /// 重置);同一次请求内的重试复用(调用方在第一次序列化前调用一次即可,已有则不动)。
 ///
-/// 注意:converter 在 `agent_continuation` 开关打开时会填一个**稳定**派生值,那是给旧协议的
-/// A/B;走 /v1/responses 时以客户端行为为准,所以这里不看已有值是谁写的 —— 只有调用方
-/// 在同一请求内重复调用时才保留。
+/// 注意:converter 恒会填一个按文本用户轮次派生的**稳定**值,现役发包路径用的就是那个值,
+/// 不再调用本函数(调用点已随旧上行形态删除,只剩本文件的测试在用)。
 pub fn fresh_continuation_id(request: &mut KiroRequest) {
     request.conversation_state.agent_continuation_id = Some(uuid::Uuid::new_v4().to_string());
 }

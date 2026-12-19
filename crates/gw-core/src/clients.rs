@@ -186,11 +186,19 @@ pub fn is_desktop_gateway_body(body: &Value) -> bool {
         .is_some_and(|text| text.contains(BILLING_HEADER) && RE.is_match(text))
 }
 
-/// 账号 extra 里的应急开关:客户端系统提示怎么处理(管理接口 PATCH 账号 extra,30 秒热同步,不用重启)。
-/// 值为 `keep` 时一律保留(回到 12-11 之前的行为);缺省或其它值 = [`ClientSystemPolicy::DropUnknown`]。
+/// 系统热设置的键名:客户端系统提示怎么处理(全局一份,所有线路、所有账号同一个值)。
+///
+/// 取值 `drop_unknown`(默认)或 `keep`。2026-12-19 之前这是**账号 extra** 上的开关,
+/// 一个号一个值,既没法一眼看出全局是什么行为,也容易出现一部分号放行、一部分号不放行。
+/// 现在只认这一份全局设定;账号 extra 里残留的同名字段不再读。
 pub const CLIENT_SYSTEM_POLICY_KEY: &str = "client_system_policy";
 
-/// 客户端系统提示的去留(2026-12-11 用户定)。
+/// [`ClientSystemPolicy::DropUnknown`] 的设置值。
+pub const CLIENT_SYSTEM_POLICY_DROP_UNKNOWN: &str = "drop_unknown";
+/// [`ClientSystemPolicy::KeepAll`] 的设置值。
+pub const CLIENT_SYSTEM_POLICY_KEEP: &str = "keep";
+
+/// 客户端系统提示的去留(2026-12-11 用户定;12-19 起是全局设定)。
 ///
 /// 网关从不把客户端系统提示放在上游的系统提示位置:agy 包成 `<client_system_instructions>` 放进第一条
 /// 用户输入,Kiro 折成历史最前面的一对 user/assistant。这里决定的是**放不放进去**:认得出的客户端
@@ -205,17 +213,52 @@ pub enum ClientSystemPolicy {
     KeepAll,
 }
 
+/// 本进程当前生效的策略(0 = DropUnknown,1 = KeepAll)。worker 启动和每轮设置同步时写,
+/// 各线路在发请求前读。进程级全局的理由同 [`crate::envnorm`]:这是所有线路共用的一个开关。
+static CURRENT_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 impl ClientSystemPolicy {
-    /// 按账号 extra 的 [`CLIENT_SYSTEM_POLICY_KEY`] 取值。
-    pub fn from_extra(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("keep") => ClientSystemPolicy::KeepAll,
+    /// 解析设置值。空串 = 默认([`ClientSystemPolicy::DropUnknown`]);不认识的值报错,
+    /// 不悄悄当成某一种(写错了应该在写的时候就知道)。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let v = raw.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case(CLIENT_SYSTEM_POLICY_DROP_UNKNOWN) {
+            Ok(ClientSystemPolicy::DropUnknown)
+        } else if v.eq_ignore_ascii_case(CLIENT_SYSTEM_POLICY_KEEP) {
+            Ok(ClientSystemPolicy::KeepAll)
+        } else {
+            Err(format!(
+                "{CLIENT_SYSTEM_POLICY_KEY} 只能是 {CLIENT_SYSTEM_POLICY_DROP_UNKNOWN} 或 {CLIENT_SYSTEM_POLICY_KEEP},收到 {v:?}"
+            ))
+        }
+    }
+
+    /// 设置值的规范写法。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClientSystemPolicy::DropUnknown => CLIENT_SYSTEM_POLICY_DROP_UNKNOWN,
+            ClientSystemPolicy::KeepAll => CLIENT_SYSTEM_POLICY_KEEP,
+        }
+    }
+
+    /// 本进程当前生效的全局策略。
+    pub fn current() -> Self {
+        match CURRENT_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => ClientSystemPolicy::KeepAll,
             _ => ClientSystemPolicy::DropUnknown,
         }
     }
 
-    pub fn for_account(account: &crate::Account) -> Self {
-        Self::from_extra(account.extra_str(CLIENT_SYSTEM_POLICY_KEY))
+    /// 换上新的全局策略,返回换之前的值(调用方据此决定要不要打日志)。
+    pub fn set_current(policy: Self) -> Self {
+        let raw = match policy {
+            ClientSystemPolicy::DropUnknown => 0,
+            ClientSystemPolicy::KeepAll => 1,
+        };
+        match CURRENT_POLICY.swap(raw, std::sync::atomic::Ordering::Relaxed) {
+            1 => ClientSystemPolicy::KeepAll,
+            _ => ClientSystemPolicy::DropUnknown,
+        }
     }
 
     /// 这家客户端的系统提示要不要发给上游。
@@ -451,23 +494,35 @@ mod tests {
         assert!(ClientSystemPolicy::KeepAll.keeps(ClientKind::Fallback));
     }
 
+    /// 全局当前值:换上去读得到,`set_current` 返回换之前的值。
+    /// (本 crate 的其它测试都不读全局值,这里改完恢复,不影响并行跑的测试。)
     #[test]
-    fn client_system_policy_from_account_extra() {
+    fn client_system_policy_global_swap_roundtrip() {
+        let before = ClientSystemPolicy::set_current(ClientSystemPolicy::KeepAll);
+        assert_eq!(ClientSystemPolicy::current(), ClientSystemPolicy::KeepAll);
         assert_eq!(
-            ClientSystemPolicy::from_extra(None),
-            ClientSystemPolicy::DropUnknown
-        );
-        assert_eq!(
-            ClientSystemPolicy::from_extra(Some(" Keep ")),
+            ClientSystemPolicy::set_current(ClientSystemPolicy::DropUnknown),
             ClientSystemPolicy::KeepAll
         );
-        assert_eq!(
-            ClientSystemPolicy::from_extra(Some("drop")),
-            ClientSystemPolicy::DropUnknown
-        );
-        assert_eq!(
-            ClientSystemPolicy::from_extra(Some("")),
-            ClientSystemPolicy::DropUnknown
-        );
+        assert_eq!(ClientSystemPolicy::current(), ClientSystemPolicy::DropUnknown);
+        ClientSystemPolicy::set_current(before);
+    }
+
+    #[test]
+    fn client_system_policy_parses_setting_values() {
+        for raw in ["", "  ", "drop_unknown", " Drop_Unknown "] {
+            assert_eq!(ClientSystemPolicy::parse(raw), Ok(ClientSystemPolicy::DropUnknown), "{raw:?}");
+        }
+        for raw in ["keep", " Keep "] {
+            assert_eq!(ClientSystemPolicy::parse(raw), Ok(ClientSystemPolicy::KeepAll), "{raw:?}");
+        }
+        // 不认识的值报错,不悄悄当成某一种(旧的账号开关把 `drop` 之类一律当默认)。
+        for raw in ["drop", "keep_all", "on", "1"] {
+            let err = ClientSystemPolicy::parse(raw).unwrap_err();
+            assert!(err.contains("client_system_policy"), "{err}");
+        }
+        for policy in [ClientSystemPolicy::DropUnknown, ClientSystemPolicy::KeepAll] {
+            assert_eq!(ClientSystemPolicy::parse(policy.as_str()), Ok(policy));
+        }
     }
 }

@@ -64,6 +64,8 @@ export interface SystemSettings {
   batch_guard_block_prefixes?: string[]
   /** 命中即放行的模板开头。 */
   batch_guard_allow_prefixes?: string[]
+  /** 认不出的客户端的系统提示发不发上游，全局一份。旧后端不返回 → 设置页不显示这一项。 */
+  client_system_policy?: 'drop_unknown' | 'keep'
   /** 号池熔断：off / observe（只记录）/ enforce（暂停接单）。旧后端不返回 → 视同 enforce。 */
   pool_breaker_mode?: BatchGuardMode
   /** 熔断计数窗口（秒）。 */

@@ -296,40 +296,57 @@ pub struct LogBlob {
 /// 媒体 blob 抽取阈值:base64 字符串短于此(典型 1x1 占位/小图标)不抽,留原样省去引用开销。
 const LOG_BLOB_MIN_LEN: usize = 256;
 
+/// Base64 `data:` URI 前缀（`data:<mime>[;...];base64,`）的上限字节数，防止畸形超长参数头放大内存。
+const MAX_DATA_URI_PREFIX_LEN: usize = 256;
+
 /// [`extract_log_blobs_tracked`] 记录 JSON Pointer 字符串的累计字节硬上限(2 MiB)。
 /// 防止恶意深嵌套/超长键名叠加大量媒体字段导致 O(depth × count) 内存放大与 OOM;
 /// 触顶后停止记录后续槽位指针(媒体抽取本身照常执行,已记录的槽位仍可精确还原)。
 const MAX_TRACKED_POINTER_BYTES: usize = 2 * 1024 * 1024;
 
+/// [`extract_log_blobs_tracked`] 记录的单个媒体抽取槽位：RFC 6901 JSON Pointer、内容 hash，
+/// 以及原值为 `data:<mime>;base64,...` 时的精确前缀（供 [`restore_log_blobs_at`] 字节级无损还原）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogBlobSlot {
+    pub pointer: String,
+    pub hash: String,
+    pub data_uri_prefix: Option<String>,
+}
+
 /// 从 JSON 报文里**就地**抽出媒体 base64,替换为 `"blob:<hash>"` 短引用,返回抽出的 blob 列表
 /// (未去重;去重在入库时按 hash 做)。
 ///
-/// **字段感知**:只动键为 `data` / `bytes` 的长字符串值——Anthropic `image/document.source.data`、
-/// Kiro `source.bytes`、`images[].source.bytes`。对话正文走 `text` 键,**绝不会被误抽**(修正
-/// 旧版按字符集猜测会误伤无空格长正文的问题)。`media_type` 取同级字段(Anthropic 有;Kiro
-/// 线缆无 → 留空,前端按 base64 magic 字节兜底推断)。
+/// **字段感知**:
+/// - Anthropic `image/document.source.data`（需同级有 `media_type` 或 `type=="base64"`）、
+///   Kiro `source.bytes`、`images[].source.bytes`；
+/// - OpenAI Responses / Chat Completions 的 `image_url`（字符串或其子对象 `image_url.url` 为
+///   `data:<mime>;base64,...`）与 `input_file.file_data`（`data:<mime>;base64,...` 或同级
+///   `type=="input_file"` 下的纯 base64 长串）。
+///
+/// 对话正文走 `text` 键、普通 HTTP(S) 图片链接、非媒体对象下的 `data`/`url` **绝不会被误抽**。
+/// `data:` URI 会剥离前缀、存纯 base64 与归一化小写 `media_type`，与 Anthropic 抽取结果共享同一套
+/// `sha256` 去重口径与前端 `MediaView` 渲染契约。
 ///
 /// 普通日志路径完全不构造或克隆 JSON Pointer 字符串。
 pub fn extract_log_blobs(v: &mut Value) -> Vec<LogBlob> {
     let mut out = Vec::new();
-    extract_blobs_into(v, &mut out, None);
+    extract_blobs_into(v, &mut out, None, false);
     out
 }
 
-/// 同 [`extract_log_blobs`],同时记录每个实际被抽取字段的 RFC 6901 JSON Pointer 与对应 hash
-/// (`Vec<(pointer, hash)>`),供 [`restore_log_blobs_at`] 精确还原而不误伤客户原本提交的
-/// 字面量 `"blob:<hash>"` 或触发重复放大。
+/// 同 [`extract_log_blobs`],同时记录每个实际被抽取字段的 [`LogBlobSlot`]，
+/// 供 [`restore_log_blobs_at`] 精确还原而不误伤客户原本提交的字面量 `"blob:<hash>"` 或触发重复放大。
 ///
-/// 累计记录的指针字节数受 [`MAX_TRACKED_POINTER_BYTES`] 硬上限约束;超限时跳过后续指针记录,
+/// 累计记录的指针与前缀字节数受 [`MAX_TRACKED_POINTER_BYTES`] 硬上限约束;超限时跳过后续槽位记录,
 /// 但所有媒体字段仍照常抽取为 `blob:<hash>`。
-pub fn extract_log_blobs_tracked(v: &mut Value) -> (Vec<LogBlob>, Vec<(String, String)>) {
+pub fn extract_log_blobs_tracked(v: &mut Value) -> (Vec<LogBlob>, Vec<LogBlobSlot>) {
     extract_log_blobs_tracked_with_cap(v, MAX_TRACKED_POINTER_BYTES)
 }
 
 fn extract_log_blobs_tracked_with_cap(
     v: &mut Value,
     max_pointer_bytes: usize,
-) -> (Vec<LogBlob>, Vec<(String, String)>) {
+) -> (Vec<LogBlob>, Vec<LogBlobSlot>) {
     let mut out = Vec::new();
     let mut tracker = SlotTracker {
         path: String::new(),
@@ -337,13 +354,13 @@ fn extract_log_blobs_tracked_with_cap(
         pointer_bytes: 0,
         max_pointer_bytes,
     };
-    extract_blobs_into(v, &mut out, Some(&mut tracker));
+    extract_blobs_into(v, &mut out, Some(&mut tracker), false);
     (out, tracker.slots)
 }
 
 struct SlotTracker {
     path: String,
-    slots: Vec<(String, String)>,
+    slots: Vec<LogBlobSlot>,
     pointer_bytes: usize,
     max_pointer_bytes: usize,
 }
@@ -368,22 +385,62 @@ fn decimal_len(mut n: usize) -> usize {
     digits
 }
 
+/// 解析 RFC 2397 base64 `data:` URI（如 `data:image/png;base64,<b64>`）。
+/// 仅在 payload 达到 [`LOG_BLOB_MIN_LEN`] 且 MIME 合法（可为空）时返回 `(lowercase_media_type, comma_byte_idx)`；
+/// 非 `data:` URI、非 `;base64`、畸形 MIME 或过短 payload 一律返回 `None`。
+fn parse_base64_data_uri(s: &str) -> Option<(String, usize)> {
+    if s.len() < 13 || !s.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+        return None;
+    }
+    let search_end = s.len().min(MAX_DATA_URI_PREFIX_LEN);
+    let comma = s.as_bytes()[..search_end].iter().position(|&b| b == b',')?;
+    let payload = &s[comma + 1..];
+    if payload.len() < LOG_BLOB_MIN_LEN {
+        return None;
+    }
+    let meta = &s[5..comma];
+    let (before_b64, b64_tag) = meta.rsplit_once(';')?;
+    if !b64_tag.trim().eq_ignore_ascii_case("base64") {
+        return None;
+    }
+    let raw_mime = before_b64.split(';').next().unwrap_or("").trim();
+    if raw_mime.is_empty() {
+        return Some((String::new(), comma));
+    }
+    let (top, sub) = raw_mime.split_once('/')?;
+    let valid_token = |t: &str| {
+        !t.is_empty()
+            && t.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+            })
+    };
+    if !valid_token(top) || !valid_token(sub) {
+        return None;
+    }
+    Some((raw_mime.to_ascii_lowercase(), comma))
+}
+
 /// [`extract_log_blobs_tracked`] 的精确逆操作:仅按记录的 JSON Pointer 位置把实际被抽取过的
-/// 媒体字段还原回原始 base64;客户原始请求里自己写的字面量 `"blob:<hash>"`(包括在 `data` /
-/// `bytes` 字段里)绝不会被改写或重复展开。
-pub fn restore_log_blobs_at(v: &mut Value, blobs: &[LogBlob], slots: &[(String, String)]) {
+/// 媒体字段还原回原始值(含 `data:<mime>;base64,` 前缀);客户原始请求里自己写的字面量
+/// `"blob:<hash>"`(包括在 `data` / `bytes` / `image_url` / `file_data` 字段里)绝不会被改写或重复展开。
+pub fn restore_log_blobs_at(v: &mut Value, blobs: &[LogBlob], slots: &[LogBlobSlot]) {
     if blobs.is_empty() || slots.is_empty() {
         return;
     }
     let by_hash: std::collections::HashMap<&str, &str> =
         blobs.iter().map(|b| (b.hash.as_str(), b.data.as_str())).collect();
-    for (ptr, hash) in slots {
-        let Some(&data) = by_hash.get(hash.as_str()) else {
+    for slot in slots {
+        let Some(&data) = by_hash.get(slot.hash.as_str()) else {
             continue;
         };
-        if let Some(target) = v.pointer_mut(ptr) {
-            if target.as_str().and_then(|s| s.strip_prefix("blob:")) == Some(hash.as_str()) {
-                *target = Value::String(data.to_string());
+        if let Some(target) = v.pointer_mut(&slot.pointer) {
+            if target.as_str().and_then(|s| s.strip_prefix("blob:")) == Some(slot.hash.as_str()) {
+                let restored = match &slot.data_uri_prefix {
+                    Some(prefix) => format!("{prefix}{data}"),
+                    None => data.to_string(),
+                };
+                *target = Value::String(restored);
             }
         }
     }
@@ -404,6 +461,7 @@ fn extract_blobs_into(
     v: &mut Value,
     out: &mut Vec<LogBlob>,
     mut tracker: Option<&mut SlotTracker>,
+    in_image_url: bool,
 ) {
     match v {
         Value::Object(map) => {
@@ -413,56 +471,103 @@ fn extract_blobs_into(
                 .and_then(|m| m.as_str())
                 .unwrap_or("")
                 .to_string();
+            let obj_type = map.get("type").and_then(|t| t.as_str());
             // 是否为媒体 source 对象:有 media_type 或 type=="base64"。用于收紧 "data" 抽取——
             // 只有真正的 image/document.source 才抽,避免把工具入参里名为 "data" 的长正文误抽。
-            let looks_like_source = !media_type.is_empty()
-                || map.get("type").and_then(|t| t.as_str()) == Some("base64");
+            let looks_like_source = !media_type.is_empty() || obj_type == Some("base64");
+            let is_input_file = obj_type == Some("input_file");
+            let is_image_obj = in_image_url || matches!(obj_type, Some("image_url" | "input_image"));
             let base_len = tracker.as_ref().map_or(0, |t| t.path.len());
             for (k, val) in map.iter_mut() {
-                // "bytes":Kiro source.bytes(该键几乎只用于二进制),按长度判即可。
-                // "data":Anthropic source.data,需同级是媒体 source 才抽(防误伤同名正文)。
-                let is_media_field = ((k == "bytes") || (k == "data" && looks_like_source))
-                    && val.as_str().is_some_and(|s| s.len() >= LOG_BLOB_MIN_LEN);
-                if is_media_field {
-                    // 取出原 base64 文本(替换为 Null 释放借用),再回填 blob 引用。
-                    let data = match std::mem::replace(val, Value::Null) {
+                // 返回 Some((blob_media_type, Option<data_uri_comma_idx>)) 表示命中媒体字段。
+                let extraction = val.as_str().and_then(|s| {
+                    if (k == "bytes" || (k == "data" && looks_like_source))
+                        && s.len() >= LOG_BLOB_MIN_LEN
+                    {
+                        Some((media_type.clone(), None))
+                    } else if k == "image_url" || (k == "url" && is_image_obj) {
+                        parse_base64_data_uri(s).map(|(mt, comma)| (mt, Some(comma)))
+                    } else if k == "file_data" {
+                        if let Some((mt, comma)) = parse_base64_data_uri(s) {
+                            Some((mt, Some(comma)))
+                        } else if is_input_file
+                            && s.len() >= LOG_BLOB_MIN_LEN
+                            && !s.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                            && !s.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+                            && !s.as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+                        {
+                            Some((media_type.clone(), None))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some((blob_media_type, data_uri_comma)) = extraction {
+                    // 取出原字符串(替换为 Null 释放借用),再回填 blob 引用。
+                    let mut raw = match std::mem::replace(val, Value::Null) {
                         Value::String(s) => s,
                         other => {
                             *val = other;
                             continue;
                         }
                     };
+                    let data_uri_prefix = if let Some(comma) = data_uri_comma {
+                        let prefix = if tracker.is_some() {
+                            Some(raw[..=comma].to_string())
+                        } else {
+                            None
+                        };
+                        raw.drain(..=comma);
+                        prefix
+                    } else {
+                        None
+                    };
+                    let data = raw;
                     let bytes = data.len() as i64;
                     let hash = sha256_hex(data.as_bytes());
                     *val = Value::String(format!("blob:{hash}"));
                     if let Some(t) = tracker.as_deref_mut() {
                         let seg_len = escaped_segment_len(k);
-                        if base_len.saturating_add(seg_len) <= t.remaining_bytes() {
+                        let prefix_len = data_uri_prefix.as_ref().map_or(0, String::len);
+                        let slot_bytes = base_len.saturating_add(seg_len).saturating_add(prefix_len);
+                        if slot_bytes <= t.remaining_bytes() {
                             t.path.truncate(base_len);
                             push_pointer_segment(&mut t.path, k);
-                            t.pointer_bytes = t.pointer_bytes.saturating_add(t.path.len());
-                            t.slots.push((t.path.clone(), hash.clone()));
+                            t.pointer_bytes = t.pointer_bytes.saturating_add(
+                                t.path.len().saturating_add(prefix_len),
+                            );
+                            t.slots.push(LogBlobSlot {
+                                pointer: t.path.clone(),
+                                hash: hash.clone(),
+                                data_uri_prefix,
+                            });
                             t.path.truncate(base_len);
                         }
                     }
                     out.push(LogBlob {
                         hash,
-                        media_type: media_type.clone(),
+                        media_type: blob_media_type,
                         data,
                         bytes,
                     });
-                } else if let Some(t) = tracker.as_deref_mut() {
-                    let seg_len = escaped_segment_len(k);
-                    if base_len.saturating_add(seg_len) < t.remaining_bytes() {
-                        t.path.truncate(base_len);
-                        push_pointer_segment(&mut t.path, k);
-                        extract_blobs_into(val, out, Some(&mut *t));
-                        t.path.truncate(base_len);
-                    } else {
-                        extract_blobs_into(val, out, None);
-                    }
                 } else {
-                    extract_blobs_into(val, out, None);
+                    let child_in_image_url = k == "image_url";
+                    if let Some(t) = tracker.as_deref_mut() {
+                        let seg_len = escaped_segment_len(k);
+                        if base_len.saturating_add(seg_len) < t.remaining_bytes() {
+                            t.path.truncate(base_len);
+                            push_pointer_segment(&mut t.path, k);
+                            extract_blobs_into(val, out, Some(&mut *t), child_in_image_url);
+                            t.path.truncate(base_len);
+                        } else {
+                            extract_blobs_into(val, out, None, child_in_image_url);
+                        }
+                    } else {
+                        extract_blobs_into(val, out, None, child_in_image_url);
+                    }
                 }
             }
             if let Some(t) = tracker {
@@ -479,16 +584,16 @@ fn extract_blobs_into(
                         t.path.push('/');
                         use std::fmt::Write;
                         let _ = write!(&mut t.path, "{idx}");
-                        extract_blobs_into(x, out, Some(&mut *t));
+                        extract_blobs_into(x, out, Some(&mut *t), false);
                         t.path.truncate(base_len);
                     } else {
-                        extract_blobs_into(x, out, None);
+                        extract_blobs_into(x, out, None, false);
                     }
                 }
                 t.path.truncate(base_len);
             } else {
                 for x in a.iter_mut() {
-                    extract_blobs_into(x, out, None);
+                    extract_blobs_into(x, out, None, false);
                 }
             }
         }
@@ -803,15 +908,18 @@ mod tests {
         let (tracked_blobs, slots) = extract_log_blobs_tracked(&mut tracked);
         assert_eq!(tracked_blobs.len(), 150);
         assert!(!slots.is_empty() && slots.len() < 150, "应触发指针上限截断: slots={}", slots.len());
-        let total_ptr_bytes: usize = slots.iter().map(|(p, _)| p.len()).sum();
+        let total_ptr_bytes: usize = slots
+            .iter()
+            .map(|s| s.pointer.len() + s.data_uri_prefix.as_ref().map_or(0, String::len))
+            .sum();
         assert!(
             total_ptr_bytes <= MAX_TRACKED_POINTER_BYTES,
             "total_ptr_bytes={total_ptr_bytes} > {MAX_TRACKED_POINTER_BYTES}"
         );
         // 已记录的槽位仍可精确还原回原始 base64。
         restore_log_blobs_at(&mut tracked, &tracked_blobs, &slots);
-        for (ptr, _) in &slots {
-            assert_eq!(tracked.pointer(ptr).and_then(Value::as_str), Some(img.as_str()));
+        for slot in &slots {
+            assert_eq!(tracked.pointer(&slot.pointer).and_then(Value::as_str), Some(img.as_str()));
         }
 
         // 超长键名子树无法追踪时,不应污染或阻断后续短路径兄弟节点的追踪。
@@ -823,6 +931,115 @@ mod tests {
         let (mixed_blobs, mixed_slots) = extract_log_blobs_tracked_with_cap(&mut mixed, 14);
         assert_eq!(mixed_blobs.len(), 2);
         assert_eq!(mixed_slots.len(), 1);
-        assert_eq!(mixed_slots[0].0, "/z_ok/bytes");
+        assert_eq!(mixed_slots[0].pointer, "/z_ok/bytes");
+    }
+
+    #[test]
+    fn extract_pulls_openai_responses_media_and_skips_dirty_or_non_media_fields() {
+        let png_b64 = "iVBORw0K".repeat(40); // 320 bytes >= LOG_BLOB_MIN_LEN
+        let jpeg_b64 = "/9j/4AAQ".repeat(40);
+        let pdf_b64 = "JVBERi0x".repeat(40);
+        let raw_file_b64 = "UEsDBBQA".repeat(40);
+        let png_uri = format!("data:IMAGE/PNG;charset=utf-8;base64,{png_b64}");
+        let jpeg_uri = format!("data:image/jpeg;base64,{jpeg_b64}");
+        let pdf_uri = format!("data:application/pdf;base64,{pdf_b64}");
+        let short_uri = "data:image/png;base64,iVBORw0K".to_string();
+        let plain_text_uri = format!("data:text/plain,{}", "a".repeat(300));
+        let bad_mime_uri = format!("data:image/png<script>;base64,{png_b64}");
+        let huge_prefix_uri = format!("data:image/png;p={};base64,{png_b64}", "x".repeat(300));
+        let non_media_url = format!("data:image/png;base64,{png_b64}");
+        let https_url = "https://example.com/screenshot.png";
+
+        let original = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {
+                    "type": "custom_tool_call_output",
+                    "output": [
+                        { "type": "input_text", "text": png_uri },
+                        { "type": "input_image", "image_url": png_uri, "detail": "original" },
+                        { "type": "input_image", "image_url": https_url },
+                        { "type": "input_image", "image_url": short_uri },
+                        { "type": "input_image", "image_url": plain_text_uri },
+                        { "type": "input_image", "image_url": bad_mime_uri },
+                        { "type": "input_image", "image_url": huge_prefix_uri },
+                        { "type": "input_image", "image_url": { "url": jpeg_uri, "detail": "high" } },
+                        { "type": "input_file", "filename": "a.pdf", "file_data": pdf_uri },
+                        { "type": "input_file", "filename": "b.bin", "file_data": raw_file_b64 },
+                        { "type": "input_file", "filename": "c.pdf", "file_data": https_url },
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "image_url", "image_url": { "url": jpeg_uri } },
+                        // 非媒体对象里的 url 字段，即使长像 data URI 也不应误抽。
+                        { "type": "custom_link", "url": non_media_url },
+                        // 非 input_file 对象的普通长串 file_data 不应误抽。
+                        { "type": "note", "file_data": raw_file_b64 },
+                    ]
+                }
+            ]
+        });
+
+        let mut mutated = original.clone();
+        let (blobs, slots) = extract_log_blobs_tracked(&mut mutated);
+        assert_eq!(blobs.len(), 5, "应抽出 png + 2×jpeg + pdf + raw_file 共 5 处媒体");
+        assert_eq!(slots.len(), 5);
+
+        let png_hash = sha256_hex(png_b64.as_bytes());
+        let jpeg_hash = sha256_hex(jpeg_b64.as_bytes());
+        let pdf_hash = sha256_hex(pdf_b64.as_bytes());
+        let raw_hash = sha256_hex(raw_file_b64.as_bytes());
+
+        // 1) 正文引用替换为 blob:<sha256(pure_b64)>，与 Anthropic 同口径去重。
+        assert_eq!(
+            mutated.pointer("/input/0/output/1/image_url").and_then(Value::as_str),
+            Some(format!("blob:{png_hash}").as_str())
+        );
+        assert_eq!(
+            mutated.pointer("/input/0/output/7/image_url/url").and_then(Value::as_str),
+            Some(format!("blob:{jpeg_hash}").as_str())
+        );
+        assert_eq!(
+            mutated.pointer("/input/0/output/8/file_data").and_then(Value::as_str),
+            Some(format!("blob:{pdf_hash}").as_str())
+        );
+        assert_eq!(
+            mutated.pointer("/input/0/output/9/file_data").and_then(Value::as_str),
+            Some(format!("blob:{raw_hash}").as_str())
+        );
+        assert_eq!(
+            mutated.pointer("/input/1/content/0/image_url/url").and_then(Value::as_str),
+            Some(format!("blob:{jpeg_hash}").as_str())
+        );
+
+        // 2) blob 存纯 base64 + 归一化小写 media_type。
+        assert_eq!(blobs[0].media_type, "image/png");
+        assert_eq!(blobs[0].data, png_b64);
+        assert_eq!(blobs[0].bytes, png_b64.len() as i64);
+        assert_eq!(blobs[1].media_type, "image/jpeg");
+        assert_eq!(blobs[1].data, jpeg_b64);
+        assert_eq!(blobs[2].media_type, "application/pdf");
+        assert_eq!(blobs[2].data, pdf_b64);
+        assert_eq!(blobs[3].media_type, "");
+        assert_eq!(blobs[3].data, raw_file_b64);
+        assert_eq!(blobs[4].hash, blobs[1].hash, "重复图 hash 一致");
+
+        // 3) 脏输入与非媒体字段必须原样保留。
+        assert_eq!(mutated.pointer("/input/0/output/0/text").and_then(Value::as_str), Some(png_uri.as_str()));
+        assert_eq!(mutated.pointer("/input/0/output/2/image_url").and_then(Value::as_str), Some(https_url));
+        assert_eq!(mutated.pointer("/input/0/output/3/image_url").and_then(Value::as_str), Some(short_uri.as_str()));
+        assert_eq!(mutated.pointer("/input/0/output/4/image_url").and_then(Value::as_str), Some(plain_text_uri.as_str()));
+        assert_eq!(mutated.pointer("/input/0/output/5/image_url").and_then(Value::as_str), Some(bad_mime_uri.as_str()));
+        assert_eq!(mutated.pointer("/input/0/output/6/image_url").and_then(Value::as_str), Some(huge_prefix_uri.as_str()));
+        assert_eq!(mutated.pointer("/input/0/output/10/file_data").and_then(Value::as_str), Some(https_url));
+        assert_eq!(mutated.pointer("/input/1/content/1/url").and_then(Value::as_str), Some(non_media_url.as_str()));
+        assert_eq!(mutated.pointer("/input/1/content/2/file_data").and_then(Value::as_str), Some(raw_file_b64.as_str()));
+
+        // 4) restore_log_blobs_at 精确还原（含原始大小写与 charset 参数的 data URI 前缀）。
+        restore_log_blobs_at(&mut mutated, &blobs, &slots);
+        assert_eq!(mutated, original);
     }
 }

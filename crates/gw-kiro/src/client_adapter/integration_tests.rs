@@ -54,7 +54,7 @@ fn convert(body: &Value, mode: &str, wire: ConvertWire) -> converter::Conversion
         wire,
         None,
         ClientSystemPolicy::KeepAll,
-        adapter.profile.as_ref().map(|_| &adapter),
+        &adapter,
     )
     .unwrap()
 }
@@ -193,7 +193,7 @@ fn 标题请求不带档案块或session前缀() {
         crate::protocol::TITLE_PROMPT_PREFIX
     );
     let mut body = body(json!([{"role":"user","content":title}]), json!([]));
-    // 带 session user_id 时会触发 root != conversationId，验证 Generate 仍发 session-title 而非 general-task-execution。
+    // 带 session user_id 时会触发 root != conversationId，验证仍发 session-title 而非 general-task-execution。
     body["metadata"] =
         json!({"user_id": "user_placeholder__session_8bb5523b-ec7c-4540-a9ca-beb6d79f1552"});
     let converted = convert(&body, "kiro_ide", ConvertWire::Responses);
@@ -207,7 +207,7 @@ fn 标题请求不带档案块或session前缀() {
     assert!(!content.contains("Kiro - System Prompt"));
     assert!(!content.contains("<session_context>"));
 
-    // Generate 渲染路径断言 agentMode == "session-title"。
+    // 渲染路径断言 agentMode == "session-title"(普通号恒走 Responses,取值在 metadata 里)。
     let gen_account = account("kiro_ide", "generate");
     let rendered = crate::chat::render_kiro_payload(
         &ChatRequest::from_anthropic_body(body),
@@ -216,11 +216,12 @@ fn 标题请求不带档案块或session前缀() {
         &crate::model_catalog::ModelCatalogService::new(),
     );
     let gen_json: Value = serde_json::from_str(&rendered).unwrap();
-    assert_eq!(gen_json["agentMode"], "session-title");
-    assert!(gen_json["conversationState"]["history"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(gen_json["metadata"]["kiro:agent_mode"], "session-title", "{rendered}");
+    assert_eq!(
+        gen_json["input"].as_array().unwrap().len(),
+        1,
+        "标题请求不带历史: {rendered}"
+    );
 
     // 非标题分类器辅助请求（无工具、带 session user_id）应发 default-v2 而非 general-task-execution。
     let mut aux_body = json!({
@@ -238,7 +239,10 @@ fn 标题请求不带档案块或session前缀() {
         &crate::model_catalog::ModelCatalogService::new(),
     );
     let aux_json: Value = serde_json::from_str(&aux_rendered).unwrap();
-    assert_eq!(aux_json["agentMode"], "default-v2");
+    assert_eq!(
+        aux_json["metadata"]["kiro:agent_mode"], "default-v2",
+        "{aux_rendered}"
+    );
 }
 
 #[test]
@@ -269,24 +273,20 @@ fn 无system无工具纯对话也发档案确认对() {
 }
 
 #[test]
-fn responses与generate共用布局且cli_origin正确() {
+fn responses与generate共用布局() {
+    // 非 ksk_ 的 kiro_cli 形态已不存在,这里按普通号口径(kiro_ide)钉共用布局:
+    // 同一份转换结果喂给两种上行协议,首条真实用户消息必须逐字节相同。
     let body = body(json!([{"role":"user","content":"hello"}]), json!([]));
-    let responses = convert(&body, "kiro_cli", ConvertWire::Responses);
-    let generate = convert(&body, "kiro_cli", ConvertWire::KiroRuntime);
+    let responses = convert(&body, "kiro_ide", ConvertWire::Responses);
+    let generate = convert(&body, "kiro_ide", ConvertWire::KiroRuntime);
     assert_eq!(
         first_real_user_content(&responses),
         first_real_user_content(&generate)
     );
     assert!(first_real_user_content(&responses).contains("保持这条项目规则"));
     assert!(!first_real_user_content(&responses).contains("Claude Code"));
-    let responses = responses_body(responses, "kiro_cli");
-    assert_eq!(responses["origin"], "KIRO_CLI");
-    assert!(responses["input"][0]["content"]
-        .as_str()
-        .unwrap()
-        .starts_with("You are Kiro"));
-    let generate = crate::generate_body::request_body(&kiro_request(generate)).unwrap();
-    assert!(generate.contains(r#""origin":"KIRO_CLI""#));
+    let responses = responses_body(responses, "kiro_ide");
+    assert_eq!(responses["origin"], "AI_EDITOR");
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn 新模式不发送顶层instructions() {
 }
 
 #[test]
-fn 两种模式的身份派生与legacy一致() {
+fn 适配模式的身份派生与纯函数口径一致() {
     let body = body(
         json!([
             {"role":"user","content":"hello"},
@@ -324,26 +324,14 @@ fn 两种模式的身份派生与legacy一致() {
     let expected_affinity = converter::affinity_key_from_body(&body);
     let expected_thread = converter::thread_key_from_body(&body);
     let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
-    let legacy = converter::convert_request_for_upstream(
-        &req,
-        "acct-adapter",
-        ConvertWire::Responses,
-        None,
-        ClientSystemPolicy::KeepAll,
-    )
-    .unwrap();
-    for mode in ["kiro_ide", "kiro_cli"] {
-        let adapted = convert(&body, mode, ConvertWire::Responses);
-        assert_eq!(
-            adapted.conversation_state.conversation_id, legacy.conversation_state.conversation_id,
-            "{mode}"
-        );
-        assert_eq!(
-            adapted.conversation_state.root_conversation_id,
-            legacy.conversation_state.root_conversation_id,
-            "{mode}"
-        );
-    }
+    // 旧入口已删:改为与纯函数派生口径对齐(身份派生与适配档案无关)。
+    let expected_id = converter::derive_conversation_id(&req, &req.messages, "acct-adapter");
+    let adapted = convert(&body, "kiro_ide", ConvertWire::Responses);
+    assert_eq!(adapted.conversation_state.conversation_id, expected_id);
+    assert_eq!(
+        adapted.conversation_state.root_conversation_id.as_deref(),
+        Some(expected_id.as_str())
+    );
     assert_eq!(converter::affinity_key_from_body(&body), expected_affinity);
     assert_eq!(converter::thread_key_from_body(&body), expected_thread);
 }
@@ -354,80 +342,66 @@ fn 日志副本与实际转换共享系统块前缀和工具() {
         json!([{"role":"user","content":"hello"}]),
         json!([{"name":"Glob","description":"查找","input_schema":{"type":"object","properties":{"pattern":{"type":"string"}}}}]),
     );
-    for (mode, endpoint) in [("kiro_ide", "responses"), ("kiro_cli", "generate")] {
-        let account = account(mode, endpoint);
-        let rendered = crate::chat::render_kiro_payload(
-            &ChatRequest::from_anthropic_body(body.clone()),
-            &account,
-            &crate::feature_config::FeatureConfigService::new(),
-            &crate::model_catalog::ModelCatalogService::new(),
-        );
-        let logged: Value = serde_json::from_str(&rendered).unwrap();
-        if endpoint == "responses" {
-            assert_eq!(logged["input"].as_array().unwrap().len(), 3);
-            assert!(!logged["input"].as_array().unwrap().iter().any(|item| {
-                item["type"] == "function_call" && item["name"] == "load_resource"
-            }));
-            assert!(!logged["input"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("保持这条项目规则"));
-            assert!(logged["input"][2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("保持这条项目规则"));
-            assert!(logged["input"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Kiro"));
-            assert_eq!(
-                logged["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|tool| tool["name"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                [
-                    "execute_bash",
-                    "read_file",
-                    "fs_write",
-                    "str_replace",
-                    "web_fetch",
-                    "invoke_sub_agent",
-                    "load_resource",
-                    "tool_call",
-                ]
-            );
-            assert!(logged["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == "read_file"
-                    && tool["parameters"]["required"] == json!(["path"])));
-            assert_eq!(logged["origin"], "AI_EDITOR");
-        } else {
-            assert!(
-                logged["conversationState"]["history"][0]["userInputMessage"]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Kiro")
-            );
-            assert_eq!(logged["origin"], Value::Null);
-            assert_eq!(
-                logged["conversationState"]["currentMessage"]["userInputMessage"]["origin"],
-                "KIRO_CLI"
-            );
-        }
-    }
+    // 普通号恒走 Responses;非 ksk_ 的 kiro_cli + Generate 形态已不存在,只钉 Responses 这一条。
+    let account = account("kiro_ide", "responses");
+    let rendered = crate::chat::render_kiro_payload(
+        &ChatRequest::from_anthropic_body(body),
+        &account,
+        &crate::feature_config::FeatureConfigService::new(),
+        &crate::model_catalog::ModelCatalogService::new(),
+    );
+    let logged: Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(logged["input"].as_array().unwrap().len(), 3);
+    assert!(!logged["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "function_call" && item["name"] == "load_resource"
+    }));
+    assert!(!logged["input"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("保持这条项目规则"));
+    assert!(logged["input"][2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("保持这条项目规则"));
+    assert!(logged["input"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Kiro"));
+    assert_eq!(
+        logged["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "execute_bash",
+            "read_file",
+            "fs_write",
+            "str_replace",
+            "web_fetch",
+            "invoke_sub_agent",
+            "load_resource",
+            "tool_call",
+        ]
+    );
+    assert!(logged["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "read_file"
+            && tool["parameters"]["required"] == json!(["path"])));
+    assert_eq!(logged["origin"], "AI_EDITOR");
 }
 
 #[test]
 fn 白名单拒绝也进入日志渲染的错误占位() {
-    let mut account = account("kiro_ide", "responses");
+    let account = account("kiro_ide", "responses");
     let body = json!({
         "model":"claude-opus-5-5", "max_tokens":128,
         "system":"An unrecognized custom client prompt.",
-        "messages":[{"role":"user","content":"hello"}]
+        "messages":[{"role":"user","content":"hello"}],
+        "tools":[{"name":"read","description":"r","input_schema":{"type":"object"}}]
     });
     let rendered = crate::chat::render_kiro_payload(
         &ChatRequest::from_anthropic_body(body),
@@ -436,19 +410,6 @@ fn 白名单拒绝也进入日志渲染的错误占位() {
         &crate::model_catalog::ModelCatalogService::new(),
     );
     assert!(rendered.contains("拒绝请求"));
-    account
-        .extra
-        .insert("kiro_system_mode".into(), json!("legacy"));
-    let rendered = crate::chat::render_kiro_payload(
-        &ChatRequest::from_anthropic_body(json!({
-            "model":"claude-opus-5-5", "max_tokens":128,
-            "messages":[{"role":"user","content":"hello"}]
-        })),
-        &account,
-        &crate::feature_config::FeatureConfigService::new(),
-        &crate::model_catalog::ModelCatalogService::new(),
-    );
-    assert!(rendered.starts_with('{'));
 }
 
 #[test]
@@ -784,7 +745,7 @@ fn 子代理保持原始身份派生并使用general_task_execution() {
         assert!(!sub_current.contains("<session_context>"));
 
         let mut request = kiro_request(sub);
-        request.agent_mode = crate::chat::request_agent_mode(false, true, true);
+        request.agent_mode = crate::chat::request_agent_mode(true);
         if wire == ConvertWire::Responses {
             let body = crate::responses::request_body_with_profile_and_origin(
                 &request,
@@ -842,7 +803,7 @@ fn 默认drop_unknown策略下traecode和zcode规则仍进入首条用户消息(
             ConvertWire::Responses,
             None,
             ClientSystemPolicy::DropUnknown,
-            Some(&adapter),
+            &adapter,
         )
         .unwrap();
         let crate::kiro_types::conversation::Message::User(h0) =
@@ -863,45 +824,24 @@ fn 默认drop_unknown策略下traecode和zcode规则仍进入首条用户消息(
 }
 
 #[test]
-fn 适配模式搭配老端点被明确拒绝() {
-    let mut acct = account("kiro_ide", "runtime");
-    acct.extra.insert("kiro_endpoint".into(), json!("runtime"));
-    let req_body = body(json!([{"role":"user","content":"hello"}]), json!([]));
-    let rendered = crate::chat::render_kiro_payload(
-        &ChatRequest::from_anthropic_body(req_body),
-        &acct,
-        &crate::feature_config::FeatureConfigService::new(),
-        &crate::model_catalog::ModelCatalogService::new(),
-    );
-    assert!(rendered.contains("不支持老端点"), "实际输出: {rendered}");
-}
-
-#[test]
-fn 现代端点缺省默认开启kiro_ide且显式legacy可回退() {
-    for endpoint in ["auto", "generate", "responses"] {
-        let mut acct = account("kiro_ide", endpoint);
-        acct.extra.remove("kiro_system_mode");
-        assert_eq!(
-            super::KiroSystemMode::for_account(&acct),
-            super::KiroSystemMode::KiroIde,
-            "{endpoint} 缺省应默认开启 kiro_ide"
-        );
-        acct.extra
-            .insert("kiro_system_mode".into(), json!("legacy"));
-        assert_eq!(
-            super::KiroSystemMode::for_account(&acct),
-            super::KiroSystemMode::Legacy,
-            "{endpoint} 显式设 legacy 应可回退"
-        );
-    }
-    for endpoint in ["runtime", "q", "q-rest"] {
-        let mut acct = account("kiro_ide", endpoint);
-        acct.extra.remove("kiro_system_mode");
-        assert_eq!(
-            super::KiroSystemMode::for_account(&acct),
-            super::KiroSystemMode::Legacy,
-            "老端点 {endpoint} 缺省应保持 legacy"
-        );
+fn 普通号任何端点与模式取值都落kiro_ide() {
+    for endpoint in ["auto", "generate", "responses", "runtime", "q", "q-rest", "junk"] {
+        for mode in [None, Some("kiro_ide"), Some("legacy"), Some("kiro_cli")] {
+            let mut acct = account("kiro_ide", endpoint);
+            match mode {
+                Some(m) => {
+                    acct.extra.insert("kiro_system_mode".into(), json!(m));
+                }
+                None => {
+                    acct.extra.remove("kiro_system_mode");
+                }
+            }
+            assert_eq!(
+                super::KiroSystemMode::for_account(&acct),
+                super::KiroSystemMode::KiroIde,
+                "{endpoint} / {mode:?} 一律 kiro_ide"
+            );
+        }
     }
 }
 
@@ -1102,7 +1042,7 @@ fn convert_new_client(body: &Value, case: &NewClientCase) -> converter::Conversi
         ConvertWire::Responses,
         Some("claude-opus-5.5"),
         ClientSystemPolicy::DropUnknown,
-        Some(&adapter),
+        &adapter,
     )
     .unwrap()
 }
@@ -1272,4 +1212,50 @@ fn chatbox带系统无工具纯聊天也按chatbox放行() {
     assert!(rendered
         .get("tools")
         .is_none_or(|tools| tools.as_array().is_some_and(|tools| tools.is_empty())));
+}
+
+#[test]
+fn opencode新版标题请求不再被拒且走kiro标题通道() {
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 32000,
+        "stream": true,
+        "system": "You name conversations so the user can find them later in a list of past sessions.\n\nReply with a title for it and nothing else.",
+        "messages": [{"role": "user", "content": "Here is the first message of the conversation:\n\n<message>\n修一下 fetch.ts 的重试逻辑\n</message>\n\nReply with only the title."}]
+    });
+    for endpoint in ["generate", "responses"] {
+        let acct = account("kiro_ide", endpoint);
+        let rendered = crate::chat::render_kiro_payload(
+            &ChatRequest::from_anthropic_body(body.clone()),
+            &acct,
+            &crate::feature_config::FeatureConfigService::new(),
+            &crate::model_catalog::ModelCatalogService::new(),
+        );
+        assert!(!rendered.contains("拒绝请求"), "{endpoint}: {rendered}");
+        assert!(!rendered.contains("You name conversations"), "{endpoint}: 第三方标题提示词不得上行");
+        assert!(rendered.contains("You write a short title for a coding assistant session"), "{endpoint}");
+        assert!(rendered.contains("修一下 fetch.ts 的重试逻辑"), "{endpoint}");
+        let v: Value = serde_json::from_str(&rendered).unwrap();
+        // 普通号恒走 Responses:即使端点写的是旧值 generate,agentMode 也在 metadata 里。
+        assert_eq!(v["metadata"]["kiro:agent_mode"], "session-title", "{rendered}");
+    }
+}
+
+#[test]
+fn 未知客户端不带工具但带system的请求仍拒绝() {
+    // 防批量:认不出的客户端带 system 的无工具请求正是批量脚本形态。
+    let body = json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 4096,
+        "system": "You are judging one planned coding-agent action.\nAssess the exact action's intrinsic risk.",
+        "messages": [{"role": "user", "content": "rm -rf build/"}]
+    });
+    let acct = account("kiro_ide", "responses");
+    let rendered = crate::chat::render_kiro_payload(
+        &ChatRequest::from_anthropic_body(body),
+        &acct,
+        &crate::feature_config::FeatureConfigService::new(),
+        &crate::model_catalog::ModelCatalogService::new(),
+    );
+    assert!(rendered.contains("拒绝请求"), "{rendered}");
 }

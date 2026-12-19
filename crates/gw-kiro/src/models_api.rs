@@ -103,59 +103,25 @@ pub(crate) async fn list_available_models(
     let base_url = format!("https://{host}");
     let machine = machine_id::generate_from_account(account);
     let profile_arn = headers::resolve_profile_arn(account);
-    let modern = crate::endpoint::account_uses_1_6_42(account);
-    let legacy_version = headers::kiro_version(account);
-    let (legacy_x_amz, legacy_ua) =
-        crate::usage_limits::control_plane_user_agents(&legacy_version, &machine);
 
     let mut models: Vec<UpstreamModel> = Vec::new();
     let mut default_model: Option<String> = None;
     let mut next_token: Option<String> = None;
 
     for page in 0..MAX_PAGES {
-        let rb = if modern {
-            let body = list_models_request_body(next_token.as_deref(), profile_arn.as_deref())
-                .map_err(|e| UpstreamError::network(format!("模型目录请求体序列化失败: {e}")))?;
-            crate::wire_1642::apply_aws_json_headers(
-                client.post(format!("{base_url}/")),
-                account,
-                &base_url,
-                access_token,
-                &machine,
-                body.len(),
-                crate::wire_1642::AwsJsonOperation::ListAvailableModels,
-                feature.ua_group(),
-            )
-            .body(body)
-        } else {
-            let mut url = reqwest::Url::parse(&format!("{base_url}/List-Available-Models"))
-                .map_err(|e| UpstreamError::network(format!("模型目录 URL 构造失败: {e}")))?;
-            {
-                let mut query = url.query_pairs_mut();
-                query.append_pair("origin", "AI_EDITOR");
-                if let Some(arn) = &profile_arn {
-                    query.append_pair("profileArn", arn);
-                }
-                if let Some(token) = &next_token {
-                    query.append_pair("nextToken", token);
-                }
-            }
-            let rb = client
-                .get(url)
-                .header("x-amz-user-agent", &legacy_x_amz)
-                .header("user-agent", &legacy_ua)
-                .header("host", &host)
-                .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-                .header("amz-sdk-request", "attempt=1; max=1")
-                .header("authorization", format!("Bearer {access_token}"))
-                .header("connection", "close");
-            let rb = headers::apply_external_idp_token_type(rb, account);
-            if machine_id::is_api_key_credential(account) {
-                rb.header("TokenType", "API_KEY")
-            } else {
-                rb
-            }
-        };
+        let body = list_models_request_body(next_token.as_deref(), profile_arn.as_deref())
+            .map_err(|e| UpstreamError::network(format!("模型目录请求体序列化失败: {e}")))?;
+let rb = crate::wire_1642::apply_aws_json_headers(
+            client.post(format!("{base_url}/")),
+            account,
+            &base_url,
+            access_token,
+            &machine,
+            body.len(),
+            crate::wire_1642::AwsJsonOperation::ListAvailableModels,
+            feature.ua_group(),
+        )
+        .body(body);
 
         let resp = rb
             .send()

@@ -117,7 +117,7 @@ pub fn save_keyed(
     conv_key: Option<[u8; 32]>,
     client_gz: Vec<u8>,
     blobs: Vec<gw_core::store::LogBlob>,
-    blob_slots: Vec<(String, String)>,
+    blob_slots: Vec<gw_core::store::LogBlobSlot>,
 ) {
     if !super::conv_refusal::enabled() {
         return;

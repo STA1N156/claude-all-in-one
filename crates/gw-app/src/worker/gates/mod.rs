@@ -544,7 +544,7 @@ pub(super) fn save_refusal_evidence_keyed(
     client_message: Option<&str>,
     client_gz: Vec<u8>,
     blobs: Vec<gw_core::store::LogBlob>,
-    blob_slots: Vec<(String, String)>,
+    blob_slots: Vec<gw_core::store::LogBlobSlot>,
 ) {
     let forged_signature = match error_kind {
         Some(k) if k == super::request_log::SIGNATURE_INVALID_KIND => true,

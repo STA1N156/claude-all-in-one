@@ -170,36 +170,22 @@ async fn refresh_social(
     let url = format!("https://prod.{region}.auth.desktop.kiro.dev/refreshToken");
     let domain = format!("prod.{region}.auth.desktop.kiro.dev");
     let machine = machine_id::generate_from_account(account);
-    let version = crate::headers::kiro_version(account);
 
     let request = SocialRefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
-    let resp = if crate::endpoint::account_uses_1_6_42(account) {
-        let body = serde_json::to_string(&request)
-            .map_err(|e| UpstreamError::network(format!("social 刷新请求体序列化失败: {e}")))?;
-        crate::wire_1642::apply_social_refresh_headers(
-            client.post(&url),
-            &domain,
-            &machine,
-            body.len(),
-        )
-        .body(body)
-        .send()
-        .await
-    } else {
-        client
-            .post(&url)
-            .header("Accept", "application/json, text/plain, */*")
-            .header("Content-Type", "application/json")
-            .header("User-Agent", format!("KiroIDE-{version}-{machine}"))
-            .header("Accept-Encoding", "gzip, compress, deflate, br")
-            .header("host", &domain)
-            .header("Connection", "close")
-            .json(&request)
-            .send()
-            .await
-    }
+    // 非 ksk 号恒为 1.6.42 画像(ksk 号在 KiroProvider::refresh_auth 里空操作返回,走不到这里)。
+    let body = serde_json::to_string(&request)
+        .map_err(|e| UpstreamError::network(format!("social 刷新请求体序列化失败: {e}")))?;
+    let resp = crate::wire_1642::apply_social_refresh_headers(
+        client.post(&url),
+        &domain,
+        &machine,
+        body.len(),
+    )
+    .body(body)
+    .send()
+    .await
     .map_err(|e| UpstreamError::network(format!("social 刷新请求失败: {e}")))?;
 
     let status = resp.status();
@@ -236,21 +222,14 @@ async fn refresh_idc(
         grant_type: "refresh_token".to_string(),
         refresh_token: refresh_token.to_string(),
     };
-    let resp = if crate::endpoint::account_uses_1_6_42(account) {
-        let body = serde_json::to_string(&request)
-            .map_err(|e| UpstreamError::network(format!("IdC 刷新请求体序列化失败: {e}")))?;
-        crate::wire_1642::apply_idc_refresh_headers(client.post(&url), &region, body.len())
-            .body(body)
-            .send()
-            .await
-    } else {
-        let version = crate::headers::kiro_version(account);
-        crate::headers::apply_idc_refresh_headers(client.post(&url), &region, &version)
-            .json(&request)
-            .send()
-            .await
-    }
-    .map_err(|e| UpstreamError::network(format!("IdC 刷新请求失败: {e}")))?;
+    // 非 ksk 号恒为 1.6.42 画像(ksk 号在 KiroProvider::refresh_auth 里空操作返回,走不到这里)。
+    let body = serde_json::to_string(&request)
+        .map_err(|e| UpstreamError::network(format!("IdC 刷新请求体序列化失败: {e}")))?;
+    let resp = crate::wire_1642::apply_idc_refresh_headers(client.post(&url), &region, body.len())
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| UpstreamError::network(format!("IdC 刷新请求失败: {e}")))?;
 
     let status = resp.status();
     if !status.is_success() {

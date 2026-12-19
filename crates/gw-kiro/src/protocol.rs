@@ -61,107 +61,11 @@ fn is_classifier(text: &str) -> bool {
     text.contains("</transcript>") && (text.contains("<block>") || text.contains("<severity>"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProtocolPin {
-    main: String,
-    auxiliary: String,
-    last_access: tokio::time::Instant,
-}
-
-#[derive(Default)]
-struct PinState {
-    values: std::collections::HashMap<(String, String), ProtocolPin>,
-    last_sweep: Option<tokio::time::Instant>,
-}
-
-const MAX_SESSION_PINS: usize = 4096;
-const SESSION_PIN_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
-const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-static PINS: std::sync::OnceLock<parking_lot::Mutex<PinState>> = std::sync::OnceLock::new();
-
-fn pins() -> &'static parking_lot::Mutex<PinState> {
-    PINS.get_or_init(|| parking_lot::Mutex::new(PinState::default()))
-}
-
-impl PinState {
-    fn sweep(&mut self, now: tokio::time::Instant) {
-        if self
-            .last_sweep
-            .is_some_and(|previous| now.duration_since(previous) < SWEEP_INTERVAL)
-        {
-            return;
-        }
-        self.values
-            .retain(|_, pin| now.duration_since(pin.last_access) < SESSION_PIN_IDLE_TTL);
-        self.last_sweep = Some(now);
-    }
-
-    fn resolve(
-        &mut self,
-        account_id: &str,
-        session_key: &str,
-        config: &FeatureConfig,
-        now: tokio::time::Instant,
-    ) -> ProtocolPin {
-        self.sweep(now);
-        let key = (account_id.to_string(), session_key.to_string());
-        if let Some(pin) = self.values.get_mut(&key) {
-            pin.last_access = now;
-            return pin.clone();
-        }
-        if self.values.len() >= MAX_SESSION_PINS {
-            if let Some(oldest) = self
-                .values
-                .iter()
-                .min_by_key(|(_, pin)| pin.last_access)
-                .map(|(key, _)| key.clone())
-            {
-                self.values.remove(&oldest);
-            }
-        }
-        let pin = ProtocolPin {
-            main: config
-                .resolve(CREATE_RESPONSE_API)
-                .as_str()
-                .unwrap_or("disabled")
-                .to_string(),
-            auxiliary: config
-                .resolve(CREATE_RESPONSE_API_AUXILIARY)
-                .as_str()
-                .unwrap_or("disabled")
-                .to_string(),
-            last_access: now,
-        };
-        self.values.insert(key, pin.clone());
-        pin
-    }
-}
-
-pub(crate) fn auto_uses_responses(
-    account: &Account,
-    session_key: &str,
-    call_path: CallPath,
-    config: &FeatureConfig,
-) -> bool {
-    let pin = pins().lock().resolve(
-        &account.account_id,
-        session_key,
-        config,
-        tokio::time::Instant::now(),
-    );
-    pin_allows(&pin, call_path)
-}
-
-fn pin_allows(pin: &ProtocolPin, call_path: CallPath) -> bool {
-    pin.main == "create_response"
-        && (call_path == CallPath::Main || pin.auxiliary == "create_response")
-}
-
-/// 日志渲染只读：已有 pin 就复用，没有则按当前快照计算，但绝不创建 pin。
+/// 日志渲染只读:与线上口径同源(普通号恒 Responses;ksk_ 按 feature 快照)。
 pub(crate) fn uses_responses_readonly(
     account: &Account,
-    session_key: &str,
-    call_path: CallPath,
+    _session_key: &str,
+    _call_path: CallPath,
     config: &FeatureConfig,
 ) -> Option<bool> {
     if crate::machine_id::is_api_key_credential(account) {
@@ -171,28 +75,7 @@ pub(crate) fn uses_responses_readonly(
             FeatureEndpoint::Auto => Some(cli39_uses_responses(config)),
         };
     }
-    match crate::endpoint::feature_endpoint(account)? {
-        FeatureEndpoint::Responses => Some(true),
-        FeatureEndpoint::Generate => Some(false),
-        FeatureEndpoint::Auto => {
-            let key = (account.account_id.clone(), session_key.to_string());
-            let existing = pins().lock().values.get(&key).cloned();
-            let pin = existing.unwrap_or_else(|| ProtocolPin {
-                main: config
-                    .resolve(CREATE_RESPONSE_API)
-                    .as_str()
-                    .unwrap_or("disabled")
-                    .to_string(),
-                auxiliary: config
-                    .resolve(CREATE_RESPONSE_API_AUXILIARY)
-                    .as_str()
-                    .unwrap_or("disabled")
-                    .to_string(),
-                last_access: tokio::time::Instant::now(),
-            });
-            Some(pin_allows(&pin, call_path))
-        }
-    }
+    Some(true)
 }
 
 fn cli39_uses_responses(config: &FeatureConfig) -> bool {
@@ -200,10 +83,11 @@ fn cli39_uses_responses(config: &FeatureConfig) -> bool {
         && config.resolve(CREATE_RESPONSE_API_AUXILIARY).as_str() == Some("create_response")
 }
 
+/// 普通号恒走 Responses(不再按 feature 分组选协议、也不钉会话);ksk_ 口径不变。
 pub(crate) fn uses_responses(
     account: &Account,
-    session_key: &str,
-    call_path: CallPath,
+    _session_key: &str,
+    _call_path: CallPath,
     config: &FeatureConfig,
 ) -> Option<bool> {
     if crate::machine_id::is_api_key_credential(account) {
@@ -213,11 +97,7 @@ pub(crate) fn uses_responses(
             FeatureEndpoint::Auto => Some(cli39_uses_responses(config)),
         };
     }
-    match crate::endpoint::feature_endpoint(account)? {
-        FeatureEndpoint::Responses => Some(true),
-        FeatureEndpoint::Generate => Some(false),
-        FeatureEndpoint::Auto => Some(auto_uses_responses(account, session_key, call_path, config)),
-    }
+    Some(true)
 }
 
 #[cfg(test)]
@@ -257,66 +137,24 @@ mod tests {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn auto两种分组与强制落点() {
+    fn 普通号恒走responses且不钉会话() {
         let enabled = config("create_response", "create_response");
-        let main_only = config("create_response", "disabled");
-        let disabled = config("disabled", "create_response");
-        let auto = account("auto");
-        let session = "pin-test";
-        assert_eq!(
-            uses_responses(&auto, session, CallPath::Main, &enabled),
-            Some(true)
-        );
-        assert_eq!(
-            uses_responses(&auto, session, CallPath::Auxiliary, &disabled),
-            Some(true),
-            "会话 pin 不被后续分组变化改写"
-        );
-        let other = "main-only";
-        assert_eq!(
-            uses_responses(&auto, other, CallPath::Main, &main_only),
-            Some(true)
-        );
-        assert_eq!(
-            uses_responses(&auto, other, CallPath::Auxiliary, &main_only),
-            Some(false)
-        );
-        assert_eq!(
-            uses_responses(&auto, "disabled", CallPath::Main, &disabled),
-            Some(false)
-        );
-        assert_eq!(
-            uses_responses(&account("generate"), "g", CallPath::Main, &enabled),
-            Some(false)
-        );
-        assert_eq!(
-            uses_responses(&account("responses"), "r", CallPath::Main, &disabled),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn 日志只读选择不会提前创建会话pin() {
-        let account = account("auto");
-        assert_eq!(
-            uses_responses_readonly(
-                &account,
-                "readonly",
-                CallPath::Main,
-                &config("create_response", "create_response")
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            uses_responses(
-                &account,
-                "readonly",
-                CallPath::Main,
-                &config("disabled", "disabled")
-            ),
-            Some(false),
-            "真正首轮应能使用当时的分组，而不是日志渲染时的旧快照"
-        );
+        let disabled = config("disabled", "disabled");
+        for endpoint in ["auto", "generate", "responses", "q", "junk"] {
+            let acc = account(endpoint);
+            for call_path in [CallPath::Main, CallPath::Auxiliary] {
+                assert_eq!(
+                    uses_responses(&acc, "session", call_path, &disabled),
+                    Some(true),
+                    "{endpoint} / {call_path:?} 恒走 responses"
+                );
+                assert_eq!(
+                    uses_responses_readonly(&acc, "session", call_path, &enabled),
+                    Some(true),
+                    "{endpoint} / {call_path:?} 恒走 responses"
+                );
+            }
+        }
     }
 
     #[test]
@@ -366,86 +204,6 @@ mod tests {
             "messages": [{"role":"user","content":content}]
         }))
         .unwrap()
-    }
-
-    #[test]
-    fn 插满4096后持续访问最早会话仍保持pin() {
-        let mut state = PinState::default();
-        let start = tokio::time::Instant::now();
-        state.resolve(
-            "hot-account",
-            "first-session",
-            &config("create_response", "create_response"),
-            start,
-        );
-        for index in 0..4095 {
-            state.resolve(
-                &format!("cold-account-{index}"),
-                "session",
-                &config("disabled", "disabled"),
-                start + std::time::Duration::from_secs(index as u64),
-            );
-        }
-        let touched = start + std::time::Duration::from_secs(5000);
-        state.resolve(
-            "hot-account",
-            "first-session",
-            &config("create_response", "create_response"),
-            touched,
-        );
-        state.resolve(
-            "overflow-account",
-            "session",
-            &config("disabled", "disabled"),
-            touched + std::time::Duration::from_secs(1),
-        );
-        assert_eq!(state.values.len(), MAX_SESSION_PINS);
-        let retained = state.resolve(
-            "hot-account",
-            "first-session",
-            &config("disabled", "disabled"),
-            touched + std::time::Duration::from_secs(2),
-        );
-        assert!(
-            pin_allows(&retained, CallPath::Main),
-            "活跃最早会话不得被 FIFO 逐出或翻协议"
-        );
-        assert!(!state
-            .values
-            .contains_key(&("cold-account-0".into(), "session".into())));
-    }
-
-    #[test]
-    fn 闲置两小时后旧pin才失效() {
-        let mut state = PinState::default();
-        let start = tokio::time::Instant::now();
-        state.resolve(
-            "idle-account",
-            "session",
-            &config("create_response", "create_response"),
-            start,
-        );
-        let last_access = start + SESSION_PIN_IDLE_TTL - std::time::Duration::from_secs(1);
-        let retained = state.resolve(
-            "idle-account",
-            "session",
-            &config("disabled", "disabled"),
-            last_access,
-        );
-        assert!(pin_allows(&retained, CallPath::Main));
-        state.sweep(start + SESSION_PIN_IDLE_TTL);
-        let still_active = state
-            .values
-            .get(&("idle-account".into(), "session".into()))
-            .expect("中途访问应让 TTL 从最后访问时刻顺延，start+TTL 不能误删");
-        assert!(pin_allows(still_active, CallPath::Main));
-        let expired = state.resolve(
-            "idle-account",
-            "session",
-            &config("disabled", "disabled"),
-            last_access + SESSION_PIN_IDLE_TTL,
-        );
-        assert!(!pin_allows(&expired, CallPath::Main));
     }
 
     #[test]

@@ -3,6 +3,72 @@ use super::*;
 use crate::kiro_types::conversation::{AssistantMessage, HistoryAssistantMessage, HistoryUserMessage, ReasoningContent, UserMessage};
 use crate::kiro_types::tool::ToolResult;
 
+/// 现在的唯一转换入口(带适配上下文)的测试外壳:不经过账号白名单放行,只关心转换本身。
+fn convert_new(req: &MessagesRequest, scope: &str) -> Result<ConversionResult, ConversionError> {
+    let account = gw_core::account::Account {
+        account_id: "acct-converter-test".into(),
+        provider: "kiro".into(),
+        max_concurrency: 1,
+        disabled: false,
+        created_at: 0,
+        extra: serde_json::json!({"kiro_endpoint": "responses"})
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect(),
+    };
+    let adapter = crate::client_adapter::AdapterContext::for_test(&account, &serde_json::json!({}), req);
+    convert_request_for_upstream_adapted(
+        req,
+        scope,
+        ConvertWire::Responses,
+        None,
+        ClientSystemPolicy::KeepAll,
+        &adapter,
+    )
+}
+
+/// 同 [`convert_new`],但可指定客户端 system 去留策略。
+fn convert_new_with_policy(
+    req: &MessagesRequest,
+    policy: ClientSystemPolicy,
+) -> Result<ConversionResult, ConversionError> {
+    let account = gw_core::account::Account {
+        account_id: "acct-converter-test".into(),
+        provider: "kiro".into(),
+        max_concurrency: 1,
+        disabled: false,
+        created_at: 0,
+        extra: serde_json::json!({"kiro_endpoint": "responses"})
+            .as_object()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .collect(),
+    };
+    let adapter = crate::client_adapter::AdapterContext::for_test(&account, &serde_json::json!({}), req);
+    convert_request_for_upstream_adapted(req, "", ConvertWire::Responses, None, policy, &adapter)
+}
+
+/// 新入口会在当前轮与历史 user 消息前注入 <session_context> 块;断言客户端正文时先剥掉它。
+fn strip_session_context(text: &str) -> &str {
+    match text.rfind("</session_context>") {
+        Some(idx) => text[idx + "</session_context>".len()..].trim_start_matches('\n'),
+        None => text,
+    }
+}
+
+/// 当前轮客户端正文(剥掉 <session_context> 前缀)。
+fn current_text(cs: &ConversationState) -> &str {
+    strip_session_context(&cs.current_message.user_input_message.content)
+}
+
+/// 新入口下 history[0]/[1] 恒为档案系统块对,真实历史从下标 2 起。
+fn real_history(cs: &ConversationState) -> &[Message] {
+    cs.history.get(2..).unwrap_or(&[])
+}
+
 #[test]
 fn test_anthropic_message_has_cache_control_detects_block() {
     let v = serde_json::json!([
@@ -270,50 +336,18 @@ fn test_tool_name_mapping_in_convert_request() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
 
-    // 应该有映射
-    assert_eq!(result.tool_name_map.len(), 1);
-
-    // 映射中的值应该是原始名称
-    let (short, original) = result.tool_name_map.iter().next().unwrap();
-    assert_eq!(original, long_tool_name);
-    assert!(short.len() <= TOOL_NAME_MAX_LEN);
-
-    // Kiro 请求中的工具名应该是短名称
+    // 新入口下工具定义由 ToolTranslator 提供(客户端工具名改成 Kiro 原生名 / 延迟资源),
+    // 不再走旧入口 convert_tools 的 63 字节缩短;底线不变:客户端原长名不上行、名字不超 63 字节。
     let tools = &result.conversation_state.current_message.user_input_message
         .user_input_message_context.tools;
-    assert_eq!(tools[0].tool_specification.name, *short);
-}
-
-#[test]
-fn convert_request_omits_agent_continuation_by_default() {
-    // 【默认行为·开关关】agentContinuationId / agentTaskType 默认**不**上 wire(KIRO_AGENT_CONTINUATION
-    // 未设)——部署零行为变化。开启该 env 后会复刻 kiro.rs proven 配置(稳定 agentContinuationId+vibe),
-    // 在生产做可逆 A/B(见 converter::agent_continuation_enabled 注释)。chat_trigger_type=MANUAL 恒发。
-    // 注:本测试不设 env,故断言默认态;启用态的 wire 形状由 conversation.rs 序列化测试覆盖。
-    use crate::anthropic_types::Message as AnthropicMessage;
-    let req = MessagesRequest {
-        model: "claude-opus-4-8".to_string(),
-        max_tokens: 1024,
-        messages: vec![AnthropicMessage {
-            role: "user".to_string(),
-            content: serde_json::json!("Hello"),
-        }],
-        system: None,
-        stream: false,
-        tools: None,
-        thinking: None,
-        tool_choice: None,
-        output_config: None,
-        metadata: None,
-        context_management: None,
-    };
-    let cs = convert_request(&req, "").unwrap().conversation_state;
-    assert_eq!(cs.chat_trigger_type.as_deref(), Some("MANUAL"), "应发 chat_trigger_type=MANUAL");
-    // 默认关:不上 wire(env 未设)。
-    assert!(cs.agent_continuation_id.is_none(), "默认(开关关)不发 agentContinuationId");
-    assert!(cs.agent_task_type.is_none(), "默认(开关关)不发 agentTaskType");
+    assert!(!tools.is_empty(), "工具定义不应为空");
+    for tool in tools {
+        let name = &tool.tool_specification.name;
+        assert_ne!(name, &long_tool_name, "客户端原长名不应出现在工具定义里");
+        assert!(name.len() <= TOOL_NAME_MAX_LEN, "工具名不得超过 63 字节: {name}");
+    }
 }
 
 #[test]
@@ -335,107 +369,6 @@ fn derive_agent_continuation_id_is_stable_distinct_and_uuid_shaped() {
     let parts: Vec<&str> = a.split('-').collect();
     assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12], "UUID 形态");
     assert!(a.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "仅十六进制 + 连字符");
-}
-
-#[test]
-fn with_agent_continuation_metadata_branches() {
-    // 纯函数直接测两个分支(不碰进程级实验全局,避免并行测试污染)。
-    use super::session::derive_agent_continuation_id;
-    use crate::kiro_types::conversation::ConversationState;
-    let cid = "f43b66ef-5291-4a1b-8c2d-0011223344ff";
-
-    // enabled=false:原样,两字段保持 None。
-    let off = with_agent_continuation_metadata(ConversationState::new(cid), false);
-    assert!(off.agent_continuation_id.is_none(), "关:不附 agentContinuationId");
-    assert!(off.agent_task_type.is_none(), "关:不附 agentTaskType");
-
-    // enabled=true:附稳定 agentContinuationId(从 state.conversation_id 派生)+ vibe。
-    let on = with_agent_continuation_metadata(ConversationState::new(cid), true);
-    assert_eq!(
-        on.agent_continuation_id.as_deref(),
-        Some(derive_agent_continuation_id(cid).as_str()),
-        "开:agentContinuationId 须 = derive(conversationId)"
-    );
-    assert_eq!(on.agent_task_type.as_deref(), Some("vibe"), "开:agentTaskType=vibe");
-}
-
-#[test]
-fn agent_continuation_serialization_boundary() {
-    // 序列化边界(真正发往 Kiro 的 JSON)双向断言:
-    use crate::kiro_types::conversation::ConversationState;
-    let cid = "f43b66ef-5291-4a1b-8c2d-0011223344ff";
-
-    // 关(默认):skip_serializing_if 使两 key **完全不出现** → 部署零 wire 变化(A/B 对照组干净)。
-    let off = serde_json::to_value(with_agent_continuation_metadata(ConversationState::new(cid), false)).unwrap();
-    assert!(off.get("agentContinuationId").is_none(), "关:JSON 不含 agentContinuationId");
-    assert!(off.get("agentTaskType").is_none(), "关:JSON 不含 agentTaskType");
-
-    // 开:两 key 出现且值正确(camelCase 命名 + vibe)。
-    let on = serde_json::to_value(with_agent_continuation_metadata(ConversationState::new(cid), true)).unwrap();
-    assert_eq!(
-        on.get("agentContinuationId").and_then(|v| v.as_str()),
-        Some("621628ff-254f-9857-d9ff-8896abccfd4e"),
-        "开:JSON agentContinuationId 须为已知向量(= kiro.rs 公式)"
-    );
-    assert_eq!(on.get("agentTaskType").and_then(|v| v.as_str()), Some("vibe"), "开:JSON agentTaskType=vibe");
-}
-
-#[test]
-fn multimodal_request_downgrades_complex_tool_schema() {
-    // 🟢 static_flow:请求含图片时,带 anyOf/$defs 等关键字的工具 schema 会被 Kiro 400。
-    // 含图 → 整体降级为宽松 object schema;不含图 → 原样保留。
-    use crate::anthropic_types::{Message as AnthropicMessage, Tool as AnthropicTool};
-    let complex_tool = || {
-        let mut schema = std::collections::HashMap::new();
-        schema.insert("type".to_string(), serde_json::json!("object"));
-        schema.insert(
-            "properties".to_string(),
-            serde_json::json!({"x": {"anyOf": [{"type": "string"}, {"type": "number"}]}}),
-        );
-        AnthropicTool {
-            name: "Complex".to_string(),
-            description: "c".to_string(),
-            input_schema: schema,
-            tool_type: None,
-            max_uses: None,
-        }
-    };
-    let mk = |with_image: bool| MessagesRequest {
-        model: "claude-opus-4-8".to_string(),
-        max_tokens: 1024,
-        messages: vec![AnthropicMessage {
-            role: "user".to_string(),
-            content: if with_image {
-                serde_json::json!([
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aaaa"}},
-                    {"type": "text", "text": "what is this"}
-                ])
-            } else {
-                serde_json::json!("what is this")
-            },
-        }],
-        system: None,
-        stream: false,
-        tools: Some(vec![complex_tool()]),
-        thinking: None,
-        tool_choice: None,
-        output_config: None,
-        metadata: None,
-        context_management: None,
-    };
-    let tools_json = |req: &MessagesRequest| {
-        let cs = convert_request_for(req, "", ConvertWire::Responses).unwrap().conversation_state;
-        serde_json::to_string(
-            &cs.current_message.user_input_message.user_input_message_context.tools,
-        )
-        .unwrap()
-    };
-    // 含图:anyOf 应被剥除(降级/清洗后上游不再 400)。
-    assert!(!tools_json(&mk(true)).contains("anyOf"), "含图请求的复杂 schema 应降级");
-    // 不含图:1.6.42 真机的嵌套联合类型原样保留；只有 root 联合才走上游硬限制兜底。
-    let plain = tools_json(&mk(false));
-    assert!(plain.contains("anyOf"), "1.6.42 真机嵌套 anyOf 必须保留");
-    assert!(plain.contains("\"x\""), "清洗后参数 x 应保留");
 }
 
 #[test]
@@ -486,10 +419,10 @@ fn test_tool_name_mapping_in_history() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "").unwrap();
-    let short_name = result.tool_name_map.iter().next().unwrap().0.clone();
+    let result = convert_new(&req, "").unwrap();
 
-    // 历史中 assistant 消息的 tool_use name 也应该被映射
+    // 新入口下历史 tool_use 先经 ToolTranslator 改成 Kiro 原生名,仍超长时再由 map_tool_name 缩短;
+    // 底线不变:客户端原长名不上行,且历史里的名字不超过 63 字节。
     let history = &result.conversation_state.history;
     let mut found = false;
     for msg in history {
@@ -497,7 +430,8 @@ fn test_tool_name_mapping_in_history() {
             if let Some(ref tool_uses) = a.assistant_response_message.tool_uses {
                 for tu in tool_uses {
                     if tu.tool_use_id == "toolu_01" {
-                        assert_eq!(tu.name, short_name, "历史中的 tool_use name 应该是短名称");
+                        assert_ne!(tu.name, long_tool_name, "历史中的 tool_use 不应再暴露客户端原名");
+                        assert!(tu.name.len() <= TOOL_NAME_MAX_LEN, "历史 tool_use 名称不得超过 63 字节");
                         found = true;
                     }
                 }
@@ -534,7 +468,7 @@ fn dup_tool_use_id_rewrite_does_not_perturb_conversation_id() {
     });
     let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
     // 先证改写确实被触发(否则本测试退化为空守卫):转换产物里应出现改写后缀。
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     let renamed_present = result.conversation_state.history.iter().any(|m| {
         matches!(m, Message::Assistant(a)
             if a.assistant_response_message.tool_uses.iter().flatten()
@@ -586,21 +520,35 @@ fn test_history_tools_added_to_tools_list() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
 
-    // 验证 tools 列表中包含了历史中使用的工具的占位符定义
+    // 验证 tools 列表给历史里用到的每个工具名都有定义(原生定义或占位符定义)。
+    // 新入口下历史 tool_use 的名字先被 ToolTranslator 改写,故按「历史里出现的名字」逐个查。
     let tools = &result
         .conversation_state
         .current_message
         .user_input_message
         .user_input_message_context
         .tools;
-
-    assert!(!tools.is_empty(), "tools 列表不应为空");
-    assert!(
-        tools.iter().any(|t| t.tool_specification.name == "read"),
-        "tools 列表应包含 'read' 工具的占位符定义"
-    );
+    let defined: std::collections::HashSet<String> = tools
+        .iter()
+        .map(|t| t.tool_specification.name.to_lowercase())
+        .collect();
+    let mut history_tool_names = Vec::new();
+    for msg in &result.conversation_state.history {
+        if let Message::Assistant(a) = msg {
+            for tu in a.assistant_response_message.tool_uses.iter().flatten() {
+                history_tool_names.push(tu.name.clone());
+            }
+        }
+    }
+    assert!(!history_tool_names.is_empty(), "用例应带历史 tool_use");
+    for name in &history_tool_names {
+        assert!(
+            defined.contains(&name.to_lowercase()),
+            "历史引用的工具 {name} 必须在 tools 列表中有定义"
+        );
+    }
 }
 
 /// 提取 history[0]（系统消息折叠成的 user 消息）的文本内容
@@ -649,8 +597,8 @@ fn test_no_chunked_policy_even_with_write_or_edit_tool() {
     // 2026-12-01 起不再向系统消息注入「静默服从」类分块写入策略(拒答取证的首要嫌疑)。
     for name in ["Write", "Edit"] {
         let req = req_with_system_and_tools(Some(vec![make_named_tool(name)]));
-        let result = convert_request(&req, "").unwrap();
-        let text = first_history_user_text(&result);
+        let result = convert_new(&req, "").unwrap();
+        let text = all_upstream_text(&result.conversation_state);
         assert!(!text.contains("comply silently"), "带 {name} 工具也不应注入分块策略: {text}");
         assert!(text.contains("helpful assistant"), "原始系统提示应原样保留");
     }
@@ -660,8 +608,8 @@ fn test_no_chunked_policy_even_with_write_or_edit_tool() {
 fn test_chunked_policy_absent_for_clean_client() {
     // 无工具的干净客户端（如第三方行为检测）：系统消息不应被污染
     let req = req_with_system_and_tools(None);
-    let result = convert_request(&req, "").unwrap();
-    let text = first_history_user_text(&result);
+    let result = convert_new(&req, "").unwrap();
+    let text = all_upstream_text(&result.conversation_state);
     assert!(
         !text.contains("comply silently"),
         "无 Write/Edit 工具时不应注入分块策略，避免行为污染"
@@ -673,7 +621,7 @@ fn test_chunked_policy_absent_for_clean_client() {
 fn test_chunked_policy_absent_when_only_other_tools() {
     // 带了别的工具（非 Write/Edit）也不应注入
     let req = req_with_system_and_tools(Some(vec![make_named_tool("get_weather")]));
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert!(
         !first_history_user_text(&result).contains("comply silently"),
         "仅含非 Write/Edit 工具时不应注入分块策略"
@@ -702,7 +650,7 @@ fn test_pdf_document_block_maps_to_kiro_documents() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     let docs = &result.conversation_state.current_message.user_input_message.documents;
     assert_eq!(docs.len(), 1, "PDF document 块应转成 1 个 KiroDocument");
     assert_eq!(docs[0].format, "pdf");
@@ -762,7 +710,7 @@ fn test_document_only_message_gets_media_placeholder() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     let cm = &result.conversation_state.current_message.user_input_message;
     assert_eq!(cm.content, MEDIA_ONLY_PLACEHOLDER, "纯文档无文本应补引导语，不能留空");
     assert_eq!(cm.documents.len(), 1, "文档应保留");
@@ -789,7 +737,7 @@ fn test_image_only_message_gets_media_placeholder() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     let cm = &result.conversation_state.current_message.user_input_message;
     assert_eq!(cm.content, MEDIA_ONLY_PLACEHOLDER, "纯图像无文本应补引导语");
     assert_eq!(cm.images.len(), 1, "图像应保留");
@@ -817,9 +765,8 @@ fn test_document_with_text_keeps_text() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
-    let cm = &result.conversation_state.current_message.user_input_message;
-    assert_eq!(cm.content, "总结这个PDF", "有文本时保留用户文本");
+    let result = convert_new(&req, "").unwrap();
+    assert_eq!(current_text(&result.conversation_state), "总结这个PDF", "有文本时保留用户文本");
 }
 
 #[test]
@@ -852,10 +799,11 @@ fn test_structured_output_injects_schema_instruction() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
-    let sys = first_history_user_text(&result);
+    let result = convert_new(&req, "").unwrap();
+    // 新入口下指令随客户端 system 进第一条真实用户消息,不在 history[0] 的档案块里。
+    let sys = serde_json::to_string(&result.conversation_state).unwrap();
     assert!(sys.contains("strictly conforms to this JSON Schema"), "应注入结构化输出指令");
-    assert!(sys.contains("\"expression\""), "指令应含 schema 内容");
+    assert!(sys.contains("expression"), "指令应含 schema 内容");
     // 无系统消息时也应建出系统消息承载指令
     assert!(sys.contains("Output the raw JSON object only"));
 }
@@ -878,61 +826,8 @@ fn test_structured_output_instruction_absent_without_schema() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert!(!first_history_user_text(&result).contains("JSON Schema"), "无 schema 不应注入");
-}
-
-#[test]
-fn test_no_gateway_injected_prompts() {
-    // 2026-12-01:网关不再注入身份覆盖 / 隐私策略 / 强制命令。客户端有 system 时 history[0]
-    // 只含客户端自己的文本;没有 system 时不再凭空造一对 system 消息。
-    const INJECTED: [&str; 5] = [
-        "<identity_override>",
-        "Never claim to be Kiro",
-        "Visible thinking may be shown",
-        "When answering identity, platform, routing",
-        "comply silently",
-    ];
-    let with_sys = req_with_system_and_tools(Some(vec![make_named_tool("Write")]));
-    let result = convert_request(&with_sys, "").unwrap();
-    let h0 = first_history_user_text(&result);
-    // 带工具:客户端 system + 默认工具调用说明(全局设置在测试里从不改动,恒为默认)。
-    assert_eq!(
-        h0,
-        format!("You are a helpful assistant.\n{}", super::system_suffix::DEFAULT_SYSTEM_SUFFIX),
-        "history[0] 应只含客户端 system + 网关工具说明"
-    );
-    let all = serde_json::to_string(&result.conversation_state).unwrap();
-    for needle in INJECTED {
-        assert!(!all.contains(needle), "不应出现网关注入文字 {needle}");
-    }
-
-    let no_sys = MessagesRequest {
-        model: "claude-opus-4-8".to_string(),
-        max_tokens: 256,
-        messages: vec![crate::anthropic_types::Message {
-            role: "user".to_string(),
-            content: serde_json::json!("你是谁"),
-        }],
-        stream: true,
-        system: None,
-        tools: None,
-        tool_choice: None,
-        thinking: None,
-        output_config: None,
-        metadata: None,
-        context_management: None,
-    };
-    let result = convert_request(&no_sys, "").unwrap();
-    assert!(
-        result.conversation_state.history.is_empty(),
-        "无 system、无工具时不应造 system 配对: {:?}",
-        result.conversation_state.history
-    );
-    let all = serde_json::to_string(&result.conversation_state).unwrap();
-    for needle in INJECTED {
-        assert!(!all.contains(needle), "无 system 时也不应注入 {needle}");
-    }
 }
 
 #[test]
@@ -955,8 +850,11 @@ fn test_whitespace_only_system_without_tools_builds_no_pair() {
             metadata: None,
             context_management: None,
         };
-        let result = convert_request(&req, "").unwrap();
-        assert!(result.conversation_state.history.is_empty(), "纯空白 system {sys:?} 不应造系统对");
+        let result = convert_new(&req, "").unwrap();
+        assert!(
+            real_history(&result.conversation_state).is_empty(),
+            "纯空白 system {sys:?} 不应造系统对(档案块对除外)"
+        );
     }
 }
 
@@ -985,9 +883,11 @@ fn test_structured_output_with_empty_system_still_injects() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert!(
-        first_history_user_text(&result).contains("strictly conforms to this JSON Schema"),
+        serde_json::to_string(&result.conversation_state)
+            .unwrap()
+            .contains("strictly conforms to this JSON Schema"),
         "空 system 时结构化指令仍应注入"
     );
 }
@@ -1064,7 +964,7 @@ fn test_convert_request_with_session_metadata() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert_eq!(
         result.conversation_state.conversation_id,
         "a0662283-7fd3-4399-a7eb-52b9a717ae88"
@@ -1093,7 +993,7 @@ fn test_convert_request_without_metadata() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     // 验证生成的是有效的 UUID 格式
     assert_eq!(result.conversation_state.conversation_id.len(), 36);
     assert_eq!(
@@ -1131,7 +1031,7 @@ fn req_with_system(system: Option<&str>, user: &str) -> MessagesRequest {
 }
 
 fn conv_id(system: Option<&str>, user: &str) -> String {
-    convert_request(&req_with_system(system, user), "")
+    convert_new(&req_with_system(system, user), "")
         .unwrap()
         .conversation_state
         .conversation_id
@@ -1198,7 +1098,7 @@ fn test_derive_conv_id_blank_system_variants_equivalent() {
         SystemMessage { text: "".to_string() },
         SystemMessage { text: "".to_string() },
     ]);
-    let multi_empty = convert_request(&req_multi_empty, "")
+    let multi_empty = convert_new(&req_multi_empty, "")
         .unwrap()
         .conversation_state
         .conversation_id;
@@ -1233,8 +1133,8 @@ fn test_derive_conv_id_stable_across_turns() {
         AnthropicMessage { role: "user".to_string(), content: serde_json::json!("third question") },
     ]; // 前 2 条 user 仍 = [first, second]
 
-    let id1 = convert_request(&turn1, "").unwrap().conversation_state.conversation_id;
-    let id2 = convert_request(&turn2, "").unwrap().conversation_state.conversation_id;
+    let id1 = convert_new(&turn1, "").unwrap().conversation_state.conversation_id;
+    let id2 = convert_new(&turn2, "").unwrap().conversation_state.conversation_id;
     assert_eq!(id1, id2, "同 agent 多轮、前 2 条 user 不变时 conversationId 必须稳定");
 }
 
@@ -1791,24 +1691,6 @@ fn test_convert_assistant_message_keep_true_without_thinking_byte_identical() {
     );
 }
 
-/// build_history_with_turns 用的最小请求(无 system、无 thinking、无 tools)。
-fn bare_history_req() -> MessagesRequest {
-    MessagesRequest {
-        model: "claude-opus-4-8".to_string(),
-        max_tokens: 1024,
-        messages: vec![],
-        stream: false,
-        // 带一条 system:这组测试按「history[0..2] 是系统对」取下标(2026-12-01 起无 system 不再造系统对)。
-        system: Some(vec![crate::anthropic_types::SystemMessage { text: "sys".to_string() }]),
-        tools: None,
-        tool_choice: None,
-        thinking: None,
-        output_config: None,
-        metadata: None,
-        context_management: None,
-    }
-}
-
 fn hist_user(text: &str) -> crate::anthropic_types::Message {
     crate::anthropic_types::Message {
         role: "user".to_string(),
@@ -1819,151 +1701,6 @@ fn hist_user(text: &str) -> crate::anthropic_types::Message {
 fn hist_asst(thinking: &str, text: &str) -> crate::anthropic_types::Message {
     // 带原装签名的 thinking(2026-08-19 起无签名的一律丢,不参与窗口语义)。
     signed_asst(thinking, REAL_SIG_QUINCE, text)
-}
-
-/// 历史里所有 assistant 消息的 content(含系统对的固定应答,在 index 0)。
-fn history_assistant_contents(history: &[Message]) -> Vec<String> {
-    history
-        .iter()
-        .filter_map(|m| match m {
-            Message::Assistant(a) => Some(a.assistant_response_message.content.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// 历史里每条 assistant 消息是否挂了结构化 reasoningContent(窗口命中标记)。
-fn history_assistant_reasoning(history: &[Message]) -> Vec<bool> {
-    history
-        .iter()
-        .filter_map(|m| match m {
-            Message::Assistant(a) => {
-                Some(a.assistant_response_message.reasoning_content.is_some())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn test_build_history_thinking_window_slides_tail_only() {
-    // 本开关存在的意义:模拟同一条会话连续 3 轮(每轮历史末尾追加 assistant+user),
-    // turns=1 时断言**历史前缀跨轮只在尾部变化,更早的字节完全一致** ——
-    // 这正是抗客户端 thinking 滚动裁剪抖动、保住 Kiro prefix cache 的核心性质。
-    // (2026-08-19 起窗口的载体是结构化 reasoningContent:挂/摘,不再嵌入正文。)
-    let req = bare_history_req();
-    let mut map = HashMap::new();
-
-    // 第 2 轮:历史 = [问1, 答1];第 3 轮:[问1, 答1, 问2, 答2];第 4 轮:再追加 [问3, 答3]。
-    let turn2 = vec![hist_user("问1"), hist_asst("思1", "答1")];
-    let turn3 = vec![
-        hist_user("问1"), hist_asst("思1", "答1"),
-        hist_user("问2"), hist_asst("思2", "答2"),
-    ];
-    let turn4 = vec![
-        hist_user("问1"), hist_asst("思1", "答1"),
-        hist_user("问2"), hist_asst("思2", "答2"),
-        hist_user("问3"), hist_asst("思3", "答3"),
-    ];
-
-    let h2 = build_history_with_turns(&req, &turn2, "claude-opus-4.8", &[], true, &mut map, 1, ConvertWire::Kiro).unwrap();
-    let h3 = build_history_with_turns(&req, &turn3, "claude-opus-4.8", &[], true, &mut map, 1, ConvertWire::Kiro).unwrap();
-    let h4 = build_history_with_turns(&req, &turn4, "claude-opus-4.8", &[], true, &mut map, 1, ConvertWire::Kiro).unwrap();
-
-    // turns=1:只有倒数第 1 个 assistant 单元挂 reasoning(flags[0] 是系统对的固定应答)。
-    assert_eq!(history_assistant_reasoning(&h2), [false, true], "末段应挂 reasoning");
-    assert_eq!(history_assistant_reasoning(&h3), [false, false, true], "滑出窗口即摘");
-    assert_eq!(history_assistant_reasoning(&h4), [false, false, false, true]);
-    // 正文永远是纯文本,不含 thinking 嵌入。
-    let a4 = history_assistant_contents(&h4);
-    assert_eq!(a4[1..], ["答1", "答2", "答3"], "正文不得含 thinking 字节");
-
-    // 核心断言:h3 → h4 的变化**只发生在 h3 的尾部**(答2 从挂变摘),
-    // 其前所有历史条目跨轮逐字节一致。
-    for (i, (m3, m4)) in h3.iter().zip(h4.iter()).enumerate().take(h3.len() - 1) {
-        assert_eq!(
-            serde_json::to_value(m3).unwrap(),
-            serde_json::to_value(m4).unwrap(),
-            "历史第 {i} 条跨轮必须逐字节一致(前缀稳定性)"
-        );
-    }
-    // h2 → h3 同理:h2 的最后一条(答1 挂形态)之外,前缀逐字节一致。
-    for (i, (m2, m3)) in h2.iter().zip(h3.iter()).enumerate().take(h2.len() - 1) {
-        assert_eq!(
-            serde_json::to_value(m2).unwrap(),
-            serde_json::to_value(m3).unwrap(),
-            "历史第 {i} 条跨轮必须逐字节一致(前缀稳定性)"
-        );
-    }
-}
-
-#[test]
-fn test_build_history_thinking_window_counts_merged_units() {
-    // 窗口按**合并单元**(极大连续 assistant 段)计,不按消息条数:
-    // 连续两条 assistant 同属一个单元,同保留同丢弃;合并后只挂**最后一条**的 reasoning。
-    let req = bare_history_req();
-    let mut map = HashMap::new();
-    let msgs = vec![
-        hist_user("问1"), hist_asst("思1a", "答1a"), hist_asst("思1b", "答1b"), // 单元1(2条)
-        hist_user("问2"), hist_asst("思2", "答2"),                              // 单元2
-    ];
-
-    // turns=1:单元1 整体丢,单元2 保留。
-    let h = build_history_with_turns(&req, &msgs, "claude-opus-4.8", &[], true, &mut map, 1, ConvertWire::Kiro).unwrap();
-    assert_eq!(history_assistant_contents(&h)[1], "答1a\n\n答1b", "合并正文按 \\n\\n 拼接");
-    assert_eq!(history_assistant_reasoning(&h), [false, false, true]);
-
-    // turns=2:两个单元都在窗口内;合并单元挂的是最后一条消息(思1b)的 reasoning。
-    let h = build_history_with_turns(&req, &msgs, "claude-opus-4.8", &[], true, &mut map, 2, ConvertWire::Kiro).unwrap();
-    assert_eq!(history_assistant_reasoning(&h), [false, true, true]);
-    let unit1 = h.iter().find_map(|m| match m {
-        Message::Assistant(a)
-            if a.assistant_response_message.content == "答1a\n\n答1b" =>
-        {
-            Some(a)
-        }
-        _ => None,
-    }).expect("应有单元1合并消息");
-    match &unit1.assistant_response_message.reasoning_content {
-        Some(ReasoningContent::ReasoningText { reasoning_text }) => {
-            assert_eq!(reasoning_text.text, "思1b", "合并单元挂最后一条的 reasoning");
-        }
-        other => panic!("应挂 reasoningText,实际 {other:?}"),
-    }
-}
-
-#[test]
-fn test_build_history_turns_zero_two_and_negative() {
-    // 3 个单元;客户端给第 3 轮没给 thinking(text-only)。
-    let req = bare_history_req();
-    let mut map = HashMap::new();
-    let mut msgs = vec![
-        hist_user("问1"), hist_asst("思1", "答1"),
-        hist_user("问2"), hist_asst("思2", "答2"),
-        hist_user("问3"),
-    ];
-    msgs.push(crate::anthropic_types::Message {
-        role: "assistant".to_string(),
-        content: serde_json::json!([{"type": "text", "text": "答3无思考"}]),
-    });
-
-    // turns=0(默认):全部不挂 reasoning,正文纯文本。
-    let h = build_history_with_turns(&req, &msgs, "claude-opus-4.8", &[], true, &mut map, 0, ConvertWire::Kiro).unwrap();
-    let a = history_assistant_contents(&h);
-    assert_eq!(a[1..], ["答1", "答2", "答3无思考"], "turns=0 正文必须全纯文本");
-    assert_eq!(history_assistant_reasoning(&h), [false, false, false, false]);
-
-    // turns=2:窗口外(单元1)不挂,窗口内(单元2)挂;无 thinking 的轮次(单元3)不凭空造。
-    let h = build_history_with_turns(&req, &msgs, "claude-opus-4.8", &[], true, &mut map, 2, ConvertWire::Kiro).unwrap();
-    assert_eq!(history_assistant_reasoning(&h), [false, false, true, false]);
-    let a = history_assistant_contents(&h);
-    assert_eq!(a[1..], ["答1", "答2", "答3无思考"]);
-
-    // turns=-1:全量保留;无 thinking 的轮次仍然只是正文。
-    let h = build_history_with_turns(&req, &msgs, "claude-opus-4.8", &[], true, &mut map, -1, ConvertWire::Kiro).unwrap();
-    assert_eq!(history_assistant_reasoning(&h), [false, true, true, false]);
-    let a = history_assistant_contents(&h);
-    assert_eq!(a[1..], ["答1", "答2", "答3无思考"]);
 }
 
 #[test]
@@ -2402,7 +2139,7 @@ fn test_convert_request_strips_history_thinking_keeps_current_turn() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     let cs = result.conversation_state;
     let history_json = serde_json::to_string(&cs.history).unwrap();
     // 1) 历史 thinking 文本被剥离
@@ -2477,7 +2214,7 @@ fn test_consecutive_assistant_with_tool_use_result_pairing() {
         context_management: None,
     };
 
-    let result = convert_request(&req, "");
+    let result = convert_new(&req, "");
     assert!(result.is_ok(), "连续 assistant 消息场景不应报错: {:?}", result.err());
 
     let state = result.unwrap().conversation_state;
@@ -2520,7 +2257,7 @@ fn test_trailing_consecutive_user_messages_merge_into_current_turn() {
         metadata: None,
         context_management: None,
     };
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     // 当前轮 = 两条尾部 user 合并(\n 连接)
     assert_eq!(
         cs.current_message.user_input_message.content,
@@ -2581,7 +2318,7 @@ fn test_trailing_user_tool_result_merges_with_current_text() {
         metadata: None,
         context_management: None,
     };
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let cm = &cs.current_message.user_input_message;
     assert_eq!(cm.content, "基于结果继续", "当前轮文本应来自最后一条 user");
     assert_eq!(
@@ -2624,10 +2361,10 @@ fn test_system_role_stable_prefix_promoted_to_history() {
         },
         AM { role: "user".to_string(), content: serde_json::json!("hi") },
     ]);
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert!(
-        first_history_user_text(&result).contains("SessionStart hook additional context"),
-        "稳定 system 前缀应提升进 history[0]"
+        all_upstream_text(&result.conversation_state).contains("SessionStart hook additional context"),
+        "稳定 system 前缀应提升进第一条真实用户消息"
     );
 }
 
@@ -2644,7 +2381,7 @@ fn test_system_role_dynamic_noise_dropped() {
         },
         AM { role: "user".to_string(), content: serde_json::json!("继续") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let all_text: String = cs
         .history
         .iter()
@@ -2676,7 +2413,7 @@ fn test_system_role_interrupted_user_converted_to_user() {
         },
         AM { role: "user".to_string(), content: serde_json::json!("继续") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let current = &cs.current_message.user_input_message.content;
     assert!(current.contains("等一下先看这个"), "中断正文应转 user(并入当前轮),实际={}", current);
     assert!(!current.contains("IMPORTANT"), "IMPORTANT 之后应被截断");
@@ -2706,7 +2443,7 @@ fn test_system_role_unknown_wrapped_as_system_context() {
         AM { role: "assistant".to_string(), content: serde_json::json!("答") },
         AM { role: "user".to_string(), content: serde_json::json!("再问") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let history_text: String = cs
         .history
         .iter()
@@ -2753,11 +2490,11 @@ fn test_developer_role_leading_prompt_promoted_to_system() {
         AM { role: "assistant".to_string(), content: serde_json::json!("好") },
         AM { role: "user".to_string(), content: serde_json::json!("继续") },
     ]);
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
+    // 新入口下客户端 system 不再折叠进 history[0],而是前缀进第一条真实用户消息。
     assert!(
-        first_history_user_text(&result).contains("You are a scouting subagent running inside pi."),
-        "developer 系统提示应进 history[0],实际={}",
-        first_history_user_text(&result)
+        all_upstream_text(&result.conversation_state).contains("You are a scouting subagent running inside pi."),
+        "developer 系统提示应进第一条真实用户消息"
     );
     let all = all_upstream_text(&result.conversation_state);
     assert_eq!(all.matches("scouting subagent").count(), 1, "只出现一次,不得在正文里重复: {all}");
@@ -2775,7 +2512,7 @@ fn test_developer_role_midway_routed_like_system() {
         AM { role: "assistant".to_string(), content: serde_json::json!("再答") },
         AM { role: "user".to_string(), content: serde_json::json!("再问") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let all = all_upstream_text(&cs);
     assert!(
         all.contains("<system_context>") && all.contains("中段开发者提示"),
@@ -2821,28 +2558,31 @@ fn dsh_messages(first_task: &str) -> Vec<crate::anthropic_types::Message> {
 fn test_dsh_leading_placeholder_user_dropped() {
     // developer 被提升走以后,`...` 占位与真正的首句成了相邻两条 user,旧行为是合并成
     // "...\n首句" 发给上游 —— 占位符本身对模型没有任何信息。
-    let cs = convert_request(&req_with_messages(dsh_messages("修一下怪物不消失的 bug")), "").unwrap().conversation_state;
+    let cs = convert_new(&req_with_messages(dsh_messages("修一下怪物不消失的 bug")), "").unwrap().conversation_state;
     let first_turn = match &cs.history[2] {
-        Message::User(u) => u.user_input_message.content.clone(),
+        Message::User(u) => strip_session_context(&u.user_input_message.content).to_string(),
         other => panic!("history[2] 应为首句 user,实际: {other:?}"),
     };
-    assert_eq!(first_turn, "修一下怪物不消失的 bug", "占位符不得拼进首句");
+    assert!(first_turn.ends_with("修一下怪物不消失的 bug"), "占位符不得拼进首句,实际={first_turn}");
+    assert!(!first_turn.contains("..."), "占位符不得拼进首句");
 }
 
 #[test]
 fn test_dsh_leading_placeholder_dropped_on_first_turn() {
     // 第一轮:占位 + developer + 首句,三条全在当前轮。
     let msgs = dsh_messages("只读调研");
-    let cs = convert_request(&req_with_messages(msgs[..3].to_vec()), "").unwrap().conversation_state;
-    assert_eq!(cs.current_message.user_input_message.content.trim_end(), "只读调研");
+    let cs = convert_new(&req_with_messages(msgs[..3].to_vec()), "").unwrap().conversation_state;
+    let text = current_text(&cs);
+    assert!(text.trim_end().ends_with("只读调研"), "首句应作为当前轮正文,实际={text}");
+    assert!(!text.contains("..."), "占位符不得拼进首句");
 }
 
 #[test]
 fn test_placeholder_user_kept_when_it_is_the_only_user() {
     // 占位后面没有别的 user:去掉它请求就空了,必须原样留下。
     let msgs = dsh_messages("x");
-    let cs = convert_request(&req_with_messages(msgs[..2].to_vec()), "").unwrap().conversation_state;
-    assert_eq!(cs.current_message.user_input_message.content.trim_end(), "...");
+    let cs = convert_new(&req_with_messages(msgs[..2].to_vec()), "").unwrap().conversation_state;
+    assert_eq!(current_text(&cs).trim_end(), "...");
 }
 
 #[test]
@@ -2853,8 +2593,8 @@ fn test_placeholder_user_kept_without_developer() {
         AM { role: "user".to_string(), content: serde_json::json!("...") },
         AM { role: "user".to_string(), content: serde_json::json!("问") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
-    assert!(cs.current_message.user_input_message.content.starts_with("..."));
+    let cs = convert_new(&req, "").unwrap().conversation_state;
+    assert!(current_text(&cs).starts_with("..."));
 }
 
 #[test]
@@ -2862,7 +2602,7 @@ fn test_dsh_assistant_placeholder_text_with_tool_use_sent_as_tool_only_turn() {
     // pi 把纯工具调用回合的正文写成 `...`(10-29 线上 22060 个 assistant 回合里 80% 如此),
     // 上游模型看着自己几百次说 `...`,回复也开始以 `...` 开头(63/311)。按纯工具回合发:
     // 与其它客户端的同类回合字节一致(EMPTY_CONTENT_PLACEHOLDER)。
-    let cs = convert_request(&req_with_messages(dsh_messages("任务")), "").unwrap().conversation_state;
+    let cs = convert_new(&req_with_messages(dsh_messages("任务")), "").unwrap().conversation_state;
     let asst = cs
         .history
         .iter()
@@ -2871,7 +2611,12 @@ fn test_dsh_assistant_placeholder_text_with_tool_use_sent_as_tool_only_turn() {
             _ => None,
         })
         .expect("应有带 tool_use 的 assistant 回合");
-    assert_eq!(asst.assistant_response_message.content, super::EMPTY_CONTENT_PLACEHOLDER);
+    // 新入口下纯工具回合的占位正文被清成空串(build_history_adapted),不再留单空格占位。
+    assert!(
+        asst.assistant_response_message.content.trim().is_empty(),
+        "纯工具回合正文应为空,实际={:?}",
+        asst.assistant_response_message.content
+    );
 }
 
 #[test]
@@ -2883,7 +2628,7 @@ fn test_assistant_placeholder_text_without_tool_use_kept() {
         AM { role: "assistant".to_string(), content: serde_json::json!([{"type": "text", "text": "..."}]) },
         AM { role: "user".to_string(), content: serde_json::json!("再问") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     assert!(all_upstream_text(&cs).contains("|...|"), "实际={}", all_upstream_text(&cs));
 }
 
@@ -2891,7 +2636,7 @@ fn test_assistant_placeholder_text_without_tool_use_kept() {
 fn test_dsh_cleanup_keeps_conversation_id() {
     // 身份哈希走清理前的原始 messages:改转换不得让在途 pi 会话换 conversationId / 换号。
     let req = req_with_messages(dsh_messages("任务"));
-    let cs = convert_request(&req, "acct-a").unwrap().conversation_state;
+    let cs = convert_new(&req, "acct-a").unwrap().conversation_state;
     assert_eq!(cs.conversation_id, super::derive_conversation_id(&req, &req.messages, "acct-a"));
 }
 
@@ -2916,13 +2661,13 @@ fn test_model_identity_normalized_in_system_block() {
         metadata: None,
         context_management: None,
     };
-    let text = first_history_user_text(&convert_request(&req, "").unwrap());
-    assert!(
-        text.contains("You are powered by the model named Opus 4.8. The exact model ID is claude-opus-4-8."),
-        "model identity 应被规范化成官方名,实际={}",
-        text
-    );
+    // 新入口下身份行由 client_adapter 的公共规则整行剥离(不再改写成官方名);底线不变:代号不泄漏。
+    let text = all_upstream_text(&convert_new(&req, "").unwrap().conversation_state);
     assert!(!text.contains("claude-quince"), "不应残留 Kiro 真实代号");
+    assert!(
+        !text.contains("You are powered by the model named"),
+        "身份行应整行剥离,实际={text}"
+    );
 }
 
 #[test]
@@ -2932,8 +2677,8 @@ fn test_no_system_role_messages_is_noop() {
     let req = req_with_messages(vec![
         AM { role: "user".to_string(), content: serde_json::json!("只有普通对话") },
     ]);
-    let cs = convert_request(&req, "").unwrap().conversation_state;
-    assert_eq!(cs.current_message.user_input_message.content, "只有普通对话");
+    let cs = convert_new(&req, "").unwrap().conversation_state;
+    assert_eq!(current_text(&cs), "只有普通对话");
 }
 
 // === 块2b:thinking 前缀注入当前轮(不进 system 折叠块) ===
@@ -2961,7 +2706,7 @@ fn test_thinking_prefix_injected_into_current_turn_not_system() {
         metadata: None,
         context_management: None,
     };
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let current = &cs.current_message.user_input_message.content;
     // **对齐 Kiro 1.0.212**:正文里不再注入任何 thinking 文本标签(当前轮与 system 都不注)。
     assert!(current.contains("用户问题"), "当前轮原文应保留");
@@ -2970,9 +2715,10 @@ fn test_thinking_prefix_injected_into_current_turn_not_system() {
         "1.0.212 起当前轮不该再带 thinking 标签,实际={}",
         current
     );
-    let history_json = serde_json::to_string(&cs.history).unwrap();
-    assert!(history_json.contains("You are helpful"), "system 正文应在 history[0]");
-    assert!(!history_json.contains("<thinking_mode>"), "thinking 不应进 system 折叠块");
+    // 新入口下客户端 system 前缀进当前轮(没有真实历史 user 时),不再折叠进 history[0]。
+    let upstream_json = serde_json::to_string(&cs).unwrap();
+    assert!(upstream_json.contains("You are helpful"), "system 正文应在上行报文里");
+    assert!(!upstream_json.contains("<thinking_mode>"), "thinking 不应进 system 折叠块");
     // 能力没丢:adaptive 无显式 effort → 默认顶格档,经结构化字段下发。
     let amrf = crate::thinking_policy::additional_model_request_fields(&req).unwrap();
     assert_eq!(amrf["output_config"]["effort"], crate::anthropic_types::DEFAULT_EFFORT);
@@ -2998,7 +2744,7 @@ fn test_thinking_prefix_not_duplicated_when_already_present() {
         metadata: None,
         context_management: None,
     };
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let current = &cs.current_message.user_input_message.content;
     assert_eq!(current.matches("<thinking_mode>").count(), 1, "不应重复注入 thinking 标签,实际={}", current);
 }
@@ -3026,7 +2772,7 @@ fn req_with(system: Option<&str>, first_user: &str, session: Option<&str>) -> Me
 }
 
 fn scoped_conv_id(req: &MessagesRequest, scope: &str) -> String {
-    convert_request(req, scope).unwrap().conversation_state.conversation_id.clone()
+    convert_new(req, scope).unwrap().conversation_state.conversation_id.clone()
 }
 
 #[test]
@@ -3185,7 +2931,7 @@ fn tool_result_pdfs_reach_kiro_documents_with_unique_names() {
                 {"type": "text", "text": "PDF file read: /b.pdf"}, pdf_block("QkJC")]}
         ]}
     ]));
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let cur = &cs.current_message.user_input_message;
     let names: Vec<_> = cur.documents.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, vec!["document", "document-2"]);
@@ -3203,7 +2949,7 @@ fn tool_result_pdf_names_unique_across_history_and_current() {
         {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": [pdf_block("QkJC")]}]}
     ]));
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let hist_names: Vec<String> = cs
         .history
         .iter()
@@ -3225,7 +2971,7 @@ fn document_title_used_as_name_and_sanitized() {
             {"type": "text", "text": "summarize"}
         ]}
     ]));
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     assert_eq!(cs.current_message.user_input_message.documents[0].name, "Q3 spec-pdf");
 }
 
@@ -3245,7 +2991,7 @@ fn image_url_data_urls_become_images_remote_urls_skipped() {
             {"type": "text", "text": "compare"}
         ]}
     ]));
-    let cs = convert_request(&req, "").unwrap().conversation_state;
+    let cs = convert_new(&req, "").unwrap().conversation_state;
     let imgs = &cs.current_message.user_input_message.images;
     let got: Vec<_> = imgs.iter().map(|i| (i.format.as_str(), i.source.bytes.as_str())).collect();
     assert_eq!(got, vec![("png", "iVBORw0K"), ("jpeg", "/9j/4AAQ")], "按块顺序;远程 URL 与 bmp 跳过");
@@ -3279,7 +3025,7 @@ fn convert_request_rewrites_stage2_thinking_directive_for_5_5_models_only() {
         context_management: None,
     };
     let content = |model: &str| {
-        convert_request(&build(model), "")
+        convert_new(&build(model), "")
             .unwrap()
             .conversation_state
             .current_message
@@ -3464,7 +3210,7 @@ fn main_agent_keeps_old_conversation_id_and_is_self_rooted() {
     let (conv, root) = wire_conversation_ids(&req, &req.messages, "acct-1");
     assert_eq!(conv, root, "主对话 self-rooted");
     assert_eq!(conv, derive_conversation_id(&req, &req.messages, "acct-1"), "主对话 ID 与以前完全相同");
-    let state = convert_request(&req, "acct-1").unwrap().conversation_state;
+    let state = convert_new(&req, "acct-1").unwrap().conversation_state;
     assert_eq!(state.conversation_id, conv);
     assert_eq!(state.root_conversation_id.as_deref(), Some(conv.as_str()));
 }
@@ -3554,7 +3300,7 @@ fn openai_converted_request_reaches_kiro_without_placeholder() {
         metadata: None,
         context_management: None,
     };
-    let result = convert_request(&req, "").unwrap();
+    let result = convert_new(&req, "").unwrap();
     assert_eq!(result.origin, super::WireOrigin::OpenAiConverted);
     // 工具回合按纯工具回合发:正文是兜底占位(与其它客户端同类回合字节一致),工具调用一个不少。
     let tool_turns: Vec<_> = result
@@ -3570,7 +3316,12 @@ fn openai_converted_request_reaches_kiro_without_placeholder() {
     for a in &tool_turns {
         let content = a.assistant_response_message.content.trim();
         assert!(!matches!(content, "..." | "…"), "工具回合正文不该还是占位");
-        assert_eq!(a.assistant_response_message.content, super::EMPTY_CONTENT_PLACEHOLDER);
+        // 新入口下纯工具回合的占位正文被清成空串,不再留单空格占位。
+        assert!(
+            a.assistant_response_message.content.trim().is_empty(),
+            "工具回合正文应为空,实际={:?}",
+            a.assistant_response_message.content
+        );
     }
     let counts: Vec<usize> =
         tool_turns.iter().map(|a| a.assistant_response_message.tool_uses.as_ref().unwrap().len()).collect();
@@ -3681,7 +3432,7 @@ fn history_texts(result: &ConversionResult) -> String {
 }
 
 fn convert_with(req: &MessagesRequest, policy: ClientSystemPolicy) -> ConversionResult {
-    convert_request_for_upstream(req, "", ConvertWire::Kiro, None, policy).unwrap()
+    convert_new_with_policy(req, policy).unwrap()
 }
 
 #[test]
@@ -3691,7 +3442,12 @@ fn unknown_client_system_dropped_by_default_policy() {
     let dropped = convert_with(&req, ClientSystemPolicy::DropUnknown);
     assert!(!history_texts(&dropped).contains("CLIENT-RULES"), "认不出的客户端系统提示不能进历史");
     let kept = convert_with(&req, ClientSystemPolicy::KeepAll);
-    assert!(first_history_user_text(&kept).contains("CLIENT-RULES"), "应急开关 keep 时照旧保留");
+    assert!(
+        serde_json::to_string(&kept.conversation_state)
+            .unwrap()
+            .contains("CLIENT-RULES"),
+        "应急开关 keep 时照旧保留"
+    );
     // 身份哈希按原始 system 派生,去留不影响 conversationId(否则会话每次换上游 ID)
     assert_eq!(dropped.conversation_state.conversation_id, kept.conversation_state.conversation_id);
 }
@@ -3715,10 +3471,18 @@ fn chatbox_shaped_request_matches_unknown_legacy_baseline() {
     let actual = convert_with(&chatbox, ClientSystemPolicy::DropUnknown);
     let baseline = convert_with(&fallback, ClientSystemPolicy::DropUnknown);
     assert_eq!(actual.client, ClientKind::Fallback);
-    assert_eq!(
-        serde_json::to_value(&actual.conversation_state.history).unwrap(),
-        serde_json::to_value(&baseline.conversation_state.history).unwrap()
-    );
+    // 新入口下 history[0]/[1] 是档案块对,内含按 conversationId 派生的 Session ID(两条请求 system 不同
+    // → ID 不同),故只比真实历史的文本。
+    let real_texts = |r: &ConversionResult| -> Vec<String> {
+        real_history(&r.conversation_state)
+            .iter()
+            .map(|m| match m {
+                Message::User(u) => u.user_input_message.content.clone(),
+                Message::Assistant(a) => a.assistant_response_message.content.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(real_texts(&actual), real_texts(&baseline), "Chatbox 形状应与未知客户端兜底逐字一致");
     assert!(!history_texts(&actual).contains("Chatbox"));
     assert!(!history_texts(&actual).contains("CLIENT-RULES"));
 }
@@ -3727,7 +3491,10 @@ fn chatbox_shaped_request_matches_unknown_legacy_baseline() {
 fn unknown_client_without_tools_gets_no_system_pair() {
     let req = req_with_system(Some("You are a translator. CLIENT-RULES"), "hello");
     let r = convert_with(&req, ClientSystemPolicy::DropUnknown);
-    assert!(r.conversation_state.history.is_empty(), "没有任何 system 文本时不造 user/assistant 配对");
+    assert!(
+        real_history(&r.conversation_state).is_empty(),
+        "没有任何 system 文本时不造 user/assistant 配对(档案块对除外)"
+    );
 }
 
 #[test]
@@ -3737,7 +3504,13 @@ fn known_client_system_kept_by_default_policy() {
         text: "You are Claude Code, Anthropic's official CLI for Claude.\nCC-RULES".into(),
     }]);
     let r = convert_with(&req, ClientSystemPolicy::DropUnknown);
-    assert!(first_history_user_text(&r).contains("CC-RULES"), "Claude Code 的系统提示要保留");
+    // 新入口下客户端 system 进第一条真实用户消息(不是 history[0] 的档案块),当前轮则直接进 currentMessage。
+    assert!(
+        serde_json::to_string(&r.conversation_state)
+            .unwrap()
+            .contains("CC-RULES"),
+        "Claude Code 的系统提示要保留"
+    );
 }
 
 // ── 无会话号 conversationId v2(2026-12-17)────────────────────────────────────────

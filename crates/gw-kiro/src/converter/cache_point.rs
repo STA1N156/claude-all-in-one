@@ -13,18 +13,11 @@ use std::sync::{OnceLock, RwLock};
 struct ExperimentalFlags {
     tools_in_prefix: bool,
     cache_point: bool,
-    /// 发稳定 agentContinuationId+vibe(真实缓存命中 A/B)。
-    agent_continuation: bool,
     /// 是否在 thinking 块上附 signature(默认 **开**,保留现状)。关掉后 thinking 块照常输出但
     /// 不带签名——用于多上游反代:caio/kiro 的合成签名是 Kiro 专用、对真 Anthropic/Bedrock 验签
     /// 非法,跨通道(如同会话漂到 ccmax/Bedrock)会被拒 `THINKING_SIGNATURE_INVALID`。详见
     /// [`thinking_signature_enabled`]。
     thinking_signature: bool,
-    /// 主推理上游端点:false=`runtime.{region}.kiro.dev`(默认/现状),true=`q.{region}.amazonaws.com`
-    /// (kiro.rs 端点)。线上实测:runtime.kiro.dev 真实 prompt 缓存 0%/计费 ~2x,q.amazonaws.com 真实
-    /// 命中 82-92%(见 [`q_endpoint_enabled`] 与 `crate::endpoint::resolve`)。env `KIRO_Q_ENDPOINT=1`
-    /// 作启动默认。
-    q_endpoint: bool,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -48,9 +41,7 @@ fn experimental() -> &'static RwLock<ExperimentalFlags> {
         RwLock::new(ExperimentalFlags {
             tools_in_prefix: env_flag("KIRO_TOOLS_IN_PREFIX"),
             cache_point: env_flag("KIRO_CACHE_POINT"),
-            agent_continuation: env_flag("KIRO_AGENT_CONTINUATION"),
             thinking_signature: env_flag_default_on("KIRO_THINKING_SIGNATURE"),
-            q_endpoint: env_flag("KIRO_Q_ENDPOINT"),
         })
     })
 }
@@ -59,16 +50,12 @@ fn experimental() -> &'static RwLock<ExperimentalFlags> {
 pub(crate) fn set_experimental_flags(
     tools_in_prefix: bool,
     cache_point: bool,
-    agent_continuation: bool,
     thinking_signature: bool,
-    q_endpoint: bool,
 ) {
     if let Ok(mut g) = experimental().write() {
         g.tools_in_prefix = tools_in_prefix;
         g.cache_point = cache_point;
-        g.agent_continuation = agent_continuation;
         g.thinking_signature = thinking_signature;
-        g.q_endpoint = q_endpoint;
     }
 }
 
@@ -98,28 +85,6 @@ pub(super) fn tools_in_prefix_enabled() -> bool {
 /// 不是 cachePoint。代码保留为 dormant 实验，供 Python 迁移参考，勿在 prod 开启。
 pub(super) fn cache_point_enabled() -> bool {
     experimental().read().map(|g| g.cache_point).unwrap_or(false)
-}
-
-/// 实验开关：把**稳定的** agentContinuationId(+ agentTaskType="vibe")发进 conversationState。
-/// 默认关(env `KIRO_AGENT_CONTINUATION=1` 启用)。
-///
-/// 【为什么是开关、为什么默认关】2026-06-13 caio 误判"发此字段即破缓存"删除,线上随后实测
-/// 真实缓存命中 **0%**、credit **+49% vs kiro.rs**;而 kiro.rs 生产**一直在发**稳定值并拿到
-/// ~43% 命中(其代码实测注释:稳定 agentContinuationId → metering 降 ~36%)。本开关用于在生产做
-/// 可逆 A/B:默认关(部署零行为变化),灰度时置 1 复刻 kiro.rs proven 配置、对比 real-hit。
-/// 注:必须配 **稳定** conversationId(本 crate 已保证),否则每轮新值反而 miss(kiro.rs 实测)。
-/// 走 RwLock 实验全局(与 tools_in_prefix/cache_point 同款),可经设置面板/API **热控**——
-/// A/B 期间零重启、零丢请求即可翻开关回滚(env `KIRO_AGENT_CONTINUATION` 作启动默认)。
-pub(super) fn agent_continuation_enabled() -> bool {
-    experimental().read().map(|g| g.agent_continuation).unwrap_or(false)
-}
-
-/// 主推理上游端点是否切到旧 `q.{region}.amazonaws.com`(kiro.rs 端点,做服务端 prompt 缓存)。
-/// 默认关(false)=现状 `runtime.{region}.kiro.dev`。由 `crate::endpoint::resolve` 消费;账号写了
-/// `extra.kiro_endpoint` 时以账号为准,只有缺省/认不出的值才跟这个全局开关。
-/// 锁中毒时回退 **false**(保守:维持现状端点,不误切)。
-pub(crate) fn q_endpoint_enabled() -> bool {
-    experimental().read().map(|g| g.q_endpoint).unwrap_or(false)
 }
 
 /// 是否给响应里的 thinking 块附 `signature`。**默认开**(保留现状:带签名,过 hvoy/cctest 检测)。

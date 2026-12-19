@@ -1157,6 +1157,118 @@ fn write_request_log_streamed_gzip_reads_back_identically() {
 }
 
 #[test]
+fn write_native_request_log_extracts_and_dedups_responses_media_blobs() {
+    use gw_core::provider::{NativeRequest, NativeWire};
+    use gw_core::store::RequestLogFilter;
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let screenshot = "iVBORw0K".repeat(2048); // 16 KiB base64
+    let pdf = "JVBERi0x".repeat(512);
+    let img_uri = format!("data:image/png;base64,{screenshot}");
+    let pdf_uri = format!("data:application/pdf;base64,{pdf}");
+    let https_url = "https://example.com/keep-me.png";
+    // 模拟 Codex 多轮会话：同一张截图在多条 custom_tool_call_output 与 message 中反复重传。
+    let body = serde_json::json!({
+        "model": "gpt-6.3-astra",
+        "stream": true,
+        "input": [
+            {
+                "type": "custom_tool_call_output",
+                "output": [
+                    { "type": "input_text", "text": "screenshot turn 1" },
+                    { "type": "input_image", "image_url": img_uri, "detail": "original" },
+                    { "type": "input_image", "image_url": https_url }
+                ]
+            },
+            {
+                "type": "custom_tool_call_output",
+                "output": [
+                    { "type": "input_image", "image_url": img_uri, "detail": "original" },
+                    { "type": "input_file", "filename": "spec.pdf", "file_data": pdf_uri }
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let raw_len = body.len();
+    let req = NativeRequest::from_responses_body(body, vec![]).unwrap();
+
+    write_native_request_log_with_diag(
+        store.clone(),
+        req,
+        None,
+        "sk-native".into(),
+        "user:codex".into(),
+        true,
+        true,
+        Some(200),
+        None,
+        Some(120),
+        Some(40),
+        None,
+        Some(r#"{"type":"response.completed"}"#.into()),
+        Some(gw_core::NativeDiagnostics {
+            service_tier: Some("priority".into()),
+            ..Default::default()
+        }),
+        real_provider("kiro").as_ref(),
+    );
+
+    let rows = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].service_tier, "priority");
+    let detail = store.get_request_log(rows[0].id).unwrap().unwrap();
+    // 同图多轮重复出现，去重后只落 2 条 blob（1 png + 1 pdf），client_payload 体量骤降且保留普通文本与 https URL。
+    assert_eq!(detail.blobs.len(), 2, "重复截图必须按 hash 去重");
+    assert!(
+        detail.client_payload.len() < raw_len / 5,
+        "抽出媒体后正文应大幅缩小: after={} before={}",
+        detail.client_payload.len(),
+        raw_len
+    );
+    assert!(!detail.client_payload.contains(&screenshot), "原始 base64 不得残留");
+    assert!(detail.client_payload.contains(https_url), "普通 https 图片链接必须原样保留");
+    assert!(detail.client_payload.contains("screenshot turn 1"));
+    let png_blob = detail.blobs.iter().find(|b| b.media_type == "image/png").unwrap();
+    assert_eq!(png_blob.data, screenshot, "blob 必须存纯 base64 以对齐前端 MediaView");
+    let pdf_blob = detail.blobs.iter().find(|b| b.media_type == "application/pdf").unwrap();
+    assert_eq!(pdf_blob.data, pdf);
+
+    // 脏输入兜底：非 JSON 原生报文必须安全回落入库，不 panic 不报错。
+    let malformed = NativeRequest {
+        wire: NativeWire::Responses,
+        request_id: "req-malformed".into(),
+        body: "{not-valid-json".into(),
+        headers: vec![],
+        model: "gpt-6.3-astra".into(),
+        stream: false,
+        session_scope: None,
+    };
+    write_native_request_log_with_diag(
+        store.clone(),
+        malformed,
+        None,
+        "sk-native".into(),
+        String::new(),
+        false,
+        false,
+        Some(400),
+        Some("bad_request".into()),
+        Some(5),
+        None,
+        None,
+        None,
+        None,
+        real_provider("kiro").as_ref(),
+    );
+    let rows2 = store.list_request_logs(&RequestLogFilter::default(), 10).unwrap();
+    assert_eq!(rows2.len(), 2);
+    let bad_detail = store.get_request_log(rows2[0].id).unwrap().unwrap();
+    assert_eq!(bad_detail.client_payload, "{not-valid-json");
+    assert!(bad_detail.blobs.is_empty());
+}
+
+#[test]
 fn prepare_request_log_preserves_client_media_for_evidence_when_store_degraded() {
     let img = "QUJD".repeat(4096);
     let body = serde_json::json!({

@@ -63,7 +63,7 @@ pub fn payload_has_redacted(payload: &serde_json::Value) -> bool {
 /// 抓一条样本。**永不 panic、永不返回错误** —— 诊断不能影响主链路。
 ///
 /// - `client_model`:**客户端请求名**,不是映射后的 Kiro `modelId`(对抗评审 r2 #5 点名;
-///   此处诚实命名,不假装是上游 id。要拿上游 id 得给 `async_stream_like` 加参,
+///   此处诚实命名,不假装是上游 id。要拿上游 id 得给 `adapted_ide_stream` 加参,
 ///   不为一个诊断改热路径签名)。
 /// - `seq`:本响应内第几个 redacted 帧(区分"单响应重复帧"与"多响应各一帧")。
 /// - `thinking_block_open`:到达时是否已有 thinking 块开着 —— 这一位直接回答

@@ -14,132 +14,6 @@ use crate::kiro_types::conversation::{
 };
 use crate::kiro_types::tool::{ToolResult, ToolUseEntry};
 
-/// 生成 thinking 标签前缀 —— **已随 Kiro 1.0.212 退役,默认不再注入**。
-///
-/// 2026-07-28 拆包 1.0.212(`extensions/kiro.kiro-agent/dist/extension.js`):
-/// `thinking_mode` / `thinking_effort` / `max_thinking_length` **全 app 树零命中**,
-/// 真实客户端已改用 `additionalModelRequestFields`(见 `thinking_policy`)。继续发这些
-/// 文本标签 = 发一串真客户端不会发的东西,是明确的指纹。
-///
-/// **服务端目前仍然认旧标签**(同日实测:旧标签 xhigh 出 2651 个 reasoning 帧,比新字段的
-/// 1406 还深),但对齐客户端形态优先于那点深度差 —— 长期不同步的封号代价更大。
-///
-/// 两条恢复路径(任一即开):
-/// - `KIRO_LEGACY_THINKING_TAGS=1` —— 只恢复标签(新字段照发,实测两者同发 2052 帧,
-///   介于两者之间,不会互相顶掉)。混搭形态,仅作应急。
-/// - `KIRO_LEGACY_WIRE=1`(推荐,见 wire_profile)—— 整体回退旧线缆形态:
-///   标签恢复 + 结构化字段停发 + UA/端点/其余字段一起回到 0.12.155 时代。
-///
-/// ⚠️ **关掉它不是无代价的**:当 `KIRO_THINKING_IN_HISTORY0` 同时开着时,标签落在
-/// `history[0]` —— 那是缓存前缀的**第一块**。从"有标签"切到"无标签"会让所有在途会话
-/// 下一轮从第一个 token 起全部 miss(500k 上下文约 5-6 积分 vs 命中 2-3)。
-/// 所以这个切换必须**低峰单独做**,见 [`warn_if_prefix_breaking`]。反向切换
-/// (无标签 → 有标签,例如打开 legacy 总开关)同理,也是一次性全量 miss。
-pub(super) fn generate_thinking_prefix(
-    req: &MessagesRequest,
-    wire: super::ConvertWire,
-) -> Option<String> {
-    // 走 /v1/responses 的号是 1.6.42 形态:思考强度只走结构化 `reasoning` 字段,
-    // 真客户端正文里没有这段标签。
-    if wire == super::ConvertWire::Responses {
-        return None;
-    }
-    let legacy = crate::wire_profile::legacy_wire();
-    if !legacy && !gw_core::env_flag("KIRO_LEGACY_THINKING_TAGS") {
-        return None;
-    }
-    // 旧标签词表只有随 legacy 总开关整体回退时才启用(max→xhigh);
-    // 单独开 KIRO_LEGACY_THINKING_TAGS 的混搭形态保持 58b6f27 以来的既有行为(max 原样)。
-    build_thinking_prefix(req, legacy)
-}
-
-/// 启动/首次转换时对**会击穿缓存前缀的 env 组合**大声告警一次。
-///
-/// 危险组合:`KIRO_THINKING_IN_HISTORY0` 开着(标签写进 history[0])但
-/// 标签生成关着(两个开关都没开)—— 等于把前缀第一块改了。
-/// 这个组合在升级时**极容易被无声触发**(镜像换了、env 没跟着改),而后果是
-/// 全量会话下一轮缓存未命中,直接体现在积分账单上。宁可日志吵一次。
-fn warn_if_prefix_breaking() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if gw_core::env_flag("KIRO_THINKING_IN_HISTORY0")
-            && !gw_core::env_flag("KIRO_LEGACY_THINKING_TAGS")
-            && !crate::wire_profile::legacy_wire()
-        {
-            tracing::warn!(
-                "KIRO_THINKING_IN_HISTORY0 已开但 KIRO_LEGACY_THINKING_TAGS 未开：\
-                 history[0] 将不再含 thinking 标签，与升级前字节不同 —— \
-                 所有在途会话下一轮 prompt 缓存全部 miss。若非低峰刻意切换，\
-                 请设置 KIRO_LEGACY_THINKING_TAGS=1 保持前缀不变。"
-            );
-        }
-    });
-}
-
-/// 旧标签的**纯**构造(不读 env)。拆出来是为了让回退路径仍可被测试直接覆盖 ——
-/// 用 env 开关的测试会与并行用例互相污染。
-///
-/// `legacy_vocab`:是否启用旧词表(max→xhigh)。只随 `KIRO_LEGACY_WIRE` 总开关开;
-/// 单独开 `KIRO_LEGACY_THINKING_TAGS` 的混搭形态传 false,保持既有字节不变。
-fn build_thinking_prefix(req: &MessagesRequest, legacy_vocab: bool) -> Option<String> {
-    // 非 Anthropic 系(effort 走 `reasoning` 路径的模型,如 kimi-k3)一律不发这段文本标签:
-    // 它们只认结构化字段,标签纯属噪声;而 legacy 词表还会把 max 改写成 xhigh,
-    // 那个档位根本不在它们的 enum 里。(对抗评审 M1)
-    //
-    // 判据用 `effort_schema_for` 而**不是** `requires_structured_effort`:后者对
-    // opus-5.5 / sonnet-5.5 也是 true,按它判会改掉这两个模型的 history[0] 字节 ——
-    // 那是缓存前缀的第一块,改了会让所有在途会话下一轮全量 miss(见本文件头部说明)。
-    if matches!(
-        super::effort_schema_for(&req.model),
-        super::EffortSchema::Reasoning
-    ) {
-        return None;
-    }
-    if let Some(t) = &req.thinking {
-        if t.thinking_type == "enabled" {
-            return Some(format!(
-                "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</max_thinking_length>",
-                t.budget_tokens
-            ));
-        } else if t.thinking_type == "adaptive" {
-            // wire 注入唯一出口:把客户端原始 effort 归一到白名单档位,非法值回退 xhigh 并告警,
-            // 避免脏 effort 串打到 Kiro 触发 400(见 anthropic_types::normalize_effort)。
-            let raw = req.output_config.as_ref().and_then(|c| c.effort.as_deref());
-            let (effort, fell_back) = crate::anthropic_types::normalize_effort(raw);
-            if fell_back {
-                tracing::warn!(
-                    requested = ?raw,
-                    valid = ?crate::anthropic_types::VALID_EFFORTS,
-                    fallback = effort,
-                    "非法 thinking effort，已回退默认档位"
-                );
-            }
-            // 旧标签词表没有 `max` —— 它是 1.0.212 才出现在 enum 里的档位,旧客户端
-            // 时代(caio 07-28 前)在线缆上只发过 low/medium/high/xhigh,`max` 被当作
-            // xhigh 的同义词映射。整体回退旧形态时词表也回到那个时代(结构化字段路径
-            // 不受影响,仍发真 max)。
-            let effort = if legacy_vocab && effort == "max" {
-                tracing::debug!("legacy 文本标签词表无 max,已按旧行为写作 xhigh");
-                "xhigh"
-            } else {
-                effort
-            };
-            return Some(format!(
-                "<thinking_mode>adaptive</thinking_mode><thinking_effort>{}</thinking_effort>",
-                effort
-            ));
-        }
-    }
-    None
-}
-
-/// 检查内容是否已包含thinking标签
-pub(super) fn has_thinking_tags(content: &str) -> bool {
-    content.contains("<thinking_mode>")
-        || content.contains("<max_thinking_length>")
-        || content.contains("<thinking_effort>")
-}
-
 /// 历史 user 文本里需剥离的「临时提醒块」标签名。
 ///
 /// Claude Code 等客户端把这些块注入 user 轮,再随对话推进**逐轮增删**(把旧轮的提醒删掉)。
@@ -242,32 +116,6 @@ fn strip_one_tag(text: &str, tag: &str) -> String {
     out
 }
 
-/// 块2b:把 thinking 前缀注入**当前轮** user content 前面(不进 system/history)。
-///
-/// 🟢 借鉴 static_flow `thinking.rs:apply_thinking_prefix_to_current_turn` + 🔵 我方注入模板。
-/// 动机:thinking 的 budget/effort 是高波动参数,放进 system 折叠块(history[0])会让
-/// 缓存前缀随每轮 thinking 配置抖动 → 毒化 Kiro prefix cache。只注入当前轮则前缀恒定。
-/// 我方 conversationId 锚点本就只取 client_system(不含 thinking),与此一致(零锚点抖动)。
-///
-/// `has_thinking_tags` 守卫:content 已含标签则不重复注入。空 content 直接用前缀。
-pub(super) fn apply_thinking_prefix_to_current_turn(
-    req: &MessagesRequest,
-    content: &mut String,
-    wire: super::ConvertWire,
-) {
-    let Some(prefix) = generate_thinking_prefix(req, wire) else {
-        return;
-    };
-    if has_thinking_tags(content) {
-        return;
-    }
-    *content = if content.is_empty() {
-        prefix
-    } else {
-        format!("{prefix}\n{content}")
-    };
-}
-
 /// 生成结构化输出指令（当客户端请求 json_schema 输出时）。
 ///
 /// Kiro 上游无原生 response_format 字段，改用 system 指令约束模型只输出
@@ -359,75 +207,6 @@ pub(super) fn keep_thinking_for_unit(turns: i64, from_end: i64) -> bool {
     turns < 0 || from_end <= turns
 }
 
-/// 构建历史消息
-///
-/// # Arguments
-/// * `req` - 原始请求，用于读取 `system`、`thinking` 等配置字段
-/// * `messages` - **当前轮之前**的历史消息切片(由 convert_request 经
-///   `current_user_message_range` 切出,即 `messages[..current_range.start]`)。
-///   注意:本切片**不含**当前轮,故下方整段迭代、不再截掉末尾。
-/// * `model_id` - 已映射的 Kiro 模型 ID
-/// * `promoted_system` - 块1a 三级分流从 messages 数组提升上来的稳定 system 文本,
-///   追加到 top-level system 之后一起折叠进 history[0]。
-/// * `keep_client_system` - false = 不折进客户端系统提示(认不出的客户端,见 `ClientSystemPolicy`);
-///   网关自己的追加文字与结构化输出指令照常。
-pub(super) fn build_history(
-    req: &MessagesRequest,
-    messages: &[crate::anthropic_types::Message],
-    model_id: &str,
-    promoted_system: &[String],
-    keep_client_system: bool,
-    tool_name_map: &mut HashMap<String, String>,
-    wire: super::ConvertWire,
-) -> Result<Vec<Message>, ConversionError> {
-    // 保留轮数在此读一次进程级全局,本体拆成显式传参的 build_history_with_turns ——
-    // 与 normalize_effort/normalize_effort_with 同款拆分:测试可以直接钉死轮数,
-    // 不碰进程级全局(lib 单测同进程并行,改全局会污染其它用例)。
-    let thinking_turns = history_thinking_turns();
-    let promoted_system: &[String] = if keep_client_system {
-        promoted_system
-    } else {
-        &[]
-    };
-    build_history_with_turns(
-        req,
-        messages,
-        model_id,
-        promoted_system,
-        keep_client_system,
-        tool_name_map,
-        thinking_turns,
-        wire,
-    )
-}
-
-/// [`build_history`] 的显式传参本体。`thinking_turns`:历史 thinking 保留轮数
-/// (0=全丢;N>0=保留倒数最近 N 个 assistant 合并单元;<0=全保留)。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_history_with_turns(
-    req: &MessagesRequest,
-    messages: &[crate::anthropic_types::Message],
-    model_id: &str,
-    promoted_system: &[String],
-    keep_client_system: bool,
-    tool_name_map: &mut HashMap<String, String>,
-    thinking_turns: i64,
-    wire: super::ConvertWire,
-) -> Result<Vec<Message>, ConversionError> {
-    build_history_inner(
-        req,
-        messages,
-        model_id,
-        promoted_system,
-        keep_client_system,
-        tool_name_map,
-        thinking_turns,
-        wire,
-        None,
-    )
-    .map(|built| built.history)
-}
-
 /// 新模式的历史构建结果。
 pub(super) struct AdaptedHistory {
     pub history: Vec<Message>,
@@ -450,7 +229,6 @@ pub(super) fn build_history_adapted(
     promoted_system: &[String],
     keep_client_system: bool,
     tool_name_map: &mut HashMap<String, String>,
-    wire: super::ConvertWire,
     layout: AdaptedHistoryLayout<'_>,
 ) -> Result<AdaptedHistory, ConversionError> {
     let promoted_system: &[String] = if keep_client_system {
@@ -466,8 +244,7 @@ pub(super) fn build_history_adapted(
         keep_client_system,
         tool_name_map,
         history_thinking_turns(),
-        wire,
-        Some(layout),
+        layout,
     )?;
     for assistant in built
         .history
@@ -499,15 +276,11 @@ fn build_history_inner(
     keep_client_system: bool,
     tool_name_map: &mut HashMap<String, String>,
     thinking_turns: i64,
-    wire: super::ConvertWire,
-    adapted: Option<AdaptedHistoryLayout<'_>>,
+    layout: AdaptedHistoryLayout<'_>,
 ) -> Result<AdaptedHistory, ConversionError> {
     let mut history = Vec::new();
 
     // 结构化输出指令（客户端请求 json_schema 时；与 thinking 互斥）
-    // 注意(块2b):thinking 前缀**不再**在此注入 system 折叠块,改为注入当前轮 user content
-    // (见 convert_request 调 apply_thinking_prefix_to_current_turn),避免高波动的
-    // budget/effort 放进 history[0] 毒化 prefix cache。
     let structured_instruction = structured_output_instruction(req);
 
     // 1. 处理系统消息
@@ -515,7 +288,7 @@ fn build_history_inner(
     // 注意：deserialize_system 会把 `"system":""` 解析成 Some([""]), 故这里统一用
     // is_empty 判断，避免"空 system 但有结构化指令"时整块被跳过（漏注入）。
     // v55：抽成 normalized_client_system，与 conversationId 身份哈希同口径复用。
-    // 块1a:追加三级分流提升上来的稳定 system 文本(SessionStart/身份行),再做 model identity 规范化。
+    // 块1a:追加三级分流提升上来的稳定 system 文本(SessionStart/身份行)。
     let mut client_system = if keep_client_system {
         normalized_client_system(req)
     } else {
@@ -528,14 +301,9 @@ fn build_history_inner(
             format!("{}\n{}", client_system, promoted)
         };
     }
-    if adapted.is_none() && !client_system.is_empty() {
-        client_system = super::normalize::normalize_model_identity(client_system, &req.model);
-    }
-
-    let adapted_mode = adapted.is_some();
-    let adapted_client = adapted.as_ref().map(|layout| layout.client);
+    let adapted_client = Some(layout.client);
     let mut client_system_prefix = None;
-    if let Some(layout) = adapted {
+    {
         let mut content = crate::client_adapter::rewrite_client_system_for_client(
             &client_system,
             layout.client,
@@ -562,42 +330,6 @@ fn build_history_inner(
                 "I will follow these instructions.",
             )));
             client_system_prefix = (!content.trim().is_empty()).then_some(content);
-        }
-    } else {
-        // legacy 的系统消息块保持原有构造顺序与字节。
-        let mut system_content = client_system;
-        warn_if_prefix_breaking();
-        if gw_core::env_flag("KIRO_THINKING_IN_HISTORY0") {
-            if let Some(prefix) = generate_thinking_prefix(req, wire) {
-                if !has_thinking_tags(&system_content) {
-                    system_content = if system_content.is_empty() {
-                        prefix
-                    } else {
-                        format!("{}\n{}", prefix, system_content)
-                    };
-                }
-            }
-        }
-        if req.tools.as_ref().is_some_and(|t| !t.is_empty()) {
-            if let Some(sfx) = super::system_suffix::current().text() {
-                system_content = if system_content.is_empty() {
-                    sfx.to_string()
-                } else {
-                    format!("{system_content}\n{sfx}")
-                };
-            }
-        }
-        let final_content = match (&structured_instruction, system_content.is_empty()) {
-            (Some(instr), true) => instr.clone(),
-            (Some(instr), false) => format!("{}\n\n{}", system_content, instr),
-            (None, _) => system_content,
-        };
-        if !final_content.trim().is_empty() {
-            let user_msg = HistoryUserMessage::new(final_content, model_id);
-            history.push(Message::User(user_msg));
-
-            let assistant_msg = HistoryAssistantMessage::new("I will follow these instructions.");
-            history.push(Message::Assistant(assistant_msg));
         }
     }
 
@@ -632,8 +364,7 @@ fn build_history_inner(
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let suppress_placeholder = adapted_mode
-                    && client_system_prefix.is_some()
+                let suppress_placeholder = client_system_prefix.is_some()
                     && !history
                         .iter()
                         .skip(2)
@@ -672,8 +403,7 @@ fn build_history_inner(
 
     // 处理结尾的孤立 user 消息
     if !user_buffer.is_empty() {
-        let suppress_placeholder = adapted_mode
-            && client_system_prefix.is_some()
+        let suppress_placeholder = client_system_prefix.is_some()
             && !history
                 .iter()
                 .skip(2)
@@ -1166,161 +896,6 @@ mod strip_tests {
         assert_eq!(
             a, b,
             "带提醒/不带提醒的同一 tool_result,剥离后必须逐字节相同"
-        );
-    }
-}
-
-#[cfg(test)]
-mod thinking_prefix_tests {
-    // 测回退路径的**纯**构造:generate_thinking_prefix 需 env 开关,并行用例下会互相污染。
-    use super::build_thinking_prefix;
-    use crate::anthropic_types::{MessagesRequest, OutputConfig, Thinking};
-
-    /// 混搭形态(只开 KIRO_LEGACY_THINKING_TAGS):保持既有字节,max 原样。
-    fn generate_thinking_prefix(req: &MessagesRequest) -> Option<String> {
-        build_thinking_prefix(req, false)
-    }
-
-    /// 整体 legacy 形态(KIRO_LEGACY_WIRE):旧词表,max→xhigh。
-    fn generate_thinking_prefix_legacy(req: &MessagesRequest) -> Option<String> {
-        build_thinking_prefix(req, true)
-    }
-
-    #[test]
-    fn responses_wire_suppresses_legacy_thinking_tags() {
-        // 不碰 env:报文形态判断排在 legacy 开关之前,Responses 形态无论开关如何都不出标签。
-        let req = adaptive_req(Some("high"));
-        let wire = crate::converter::ConvertWire::Responses;
-        assert_eq!(super::generate_thinking_prefix(&req, wire), None);
-        let mut content = "hello".to_string();
-        super::apply_thinking_prefix_to_current_turn(&req, &mut content, wire);
-        assert_eq!(content, "hello");
-    }
-
-    fn adaptive_req(effort: Option<&str>) -> MessagesRequest {
-        MessagesRequest {
-            model: "claude-opus-4-8".to_string(),
-            max_tokens: 1024,
-            messages: vec![],
-            stream: false,
-            system: None,
-            tools: None,
-            tool_choice: None,
-            thinking: Some(Thinking {
-                thinking_type: "adaptive".to_string(),
-                display: None,
-                budget_tokens: 20000,
-            }),
-            output_config: Some(OutputConfig {
-                effort: effort.map(|s| s.to_string()),
-                format: None,
-            }),
-            metadata: None,
-            context_management: None,
-        }
-    }
-
-    fn req_for(model: &str) -> MessagesRequest {
-        let mut r = adaptive_req(Some("max"));
-        r.model = model.to_string();
-        r
-    }
-
-    /// **对抗评审 M1**:生产 worker0 跑的是 `KIRO_LEGACY_WIRE=1` +
-    /// `KIRO_THINKING_IN_HISTORY0=1`(已 `docker inspect` 确认),于是这段 Anthropic 文本标签
-    /// 会被写进 history[0]。kimi-k3 只认 `reasoning.effort` 结构化字段,收到
-    /// `<thinking_mode>/<thinking_effort>` 纯属噪声;更糟的是 legacy 词表把 max 改写成
-    /// **xhigh**,而 xhigh 根本不在 kimi 的 enum 里。非 Anthropic 系一律不发这段。
-    #[test]
-    fn reasoning_schema_models_get_no_anthropic_text_tags() {
-        assert_eq!(generate_thinking_prefix(&req_for("kimi-k3")), None);
-        assert_eq!(generate_thinking_prefix_legacy(&req_for("kimi-k3")), None);
-        assert_eq!(
-            generate_thinking_prefix_legacy(&req_for("kimi-k3-thinking")),
-            None
-        );
-    }
-
-    /// 与上一条配对:claude 的字节**一个都不能变**。history[0] 是缓存前缀的第一块,
-    /// 改了会让所有在途会话下一轮从第一个 token 起全部 miss。
-    #[test]
-    fn anthropic_models_keep_their_text_tags_byte_for_byte() {
-        for m in crate::converter::KIRO_MODELS {
-            if m.advertised_id == "kimi-k3" {
-                continue;
-            }
-            assert_eq!(
-                generate_thinking_prefix_legacy(&req_for(m.advertised_id)),
-                Some("<thinking_mode>adaptive</thinking_mode><thinking_effort>xhigh</thinking_effort>".to_string()),
-                "{} 的 legacy 文本标签字节变了",
-                m.advertised_id
-            );
-            assert_eq!(
-                generate_thinking_prefix(&req_for(m.advertised_id)),
-                Some(
-                    "<thinking_mode>adaptive</thinking_mode><thinking_effort>max</thinking_effort>"
-                        .to_string()
-                ),
-                "{} 的混搭形态字节变了",
-                m.advertised_id
-            );
-        }
-    }
-
-    #[test]
-    fn valid_effort_passes_through_to_wire() {
-        let p = generate_thinking_prefix(&adaptive_req(Some("low"))).unwrap();
-        assert!(
-            p.contains("<thinking_effort>low</thinking_effort>"),
-            "实际={p}"
-        );
-    }
-
-    #[test]
-    fn illegal_effort_falls_back_to_default_on_wire() {
-        // 脏 effort 串不得透传到 Kiro,统一回退策略默认档(防 400)。
-        let p = generate_thinking_prefix(&adaptive_req(Some("ultra-mega"))).unwrap();
-        let want = format!(
-            "<thinking_effort>{}</thinking_effort>",
-            crate::anthropic_types::DEFAULT_EFFORT
-        );
-        assert!(p.contains(&want), "实际={p}");
-        assert!(
-            !p.contains("ultra-mega"),
-            "非法 effort 不应出现在 wire 上:{p}"
-        );
-    }
-
-    #[test]
-    fn absent_effort_defaults_to_policy_default() {
-        let p = generate_thinking_prefix(&adaptive_req(None)).unwrap();
-        let want = format!(
-            "<thinking_effort>{}</thinking_effort>",
-            crate::anthropic_types::DEFAULT_EFFORT
-        );
-        assert!(p.contains(&want), "实际={p}");
-    }
-
-    #[test]
-    fn max_is_written_as_xhigh_in_legacy_tag_vocabulary() {
-        // 旧文本标签词表没有 max(1.0.212 才进 enum):整体 legacy 形态把 max 写回 xhigh,
-        // 与 07-28 前生产实际发出的字节一致。结构化字段路径不受影响(thinking_policy 有对应用例)。
-        let p = generate_thinking_prefix_legacy(&adaptive_req(Some("max"))).unwrap();
-        assert!(
-            p.contains("<thinking_effort>xhigh</thinking_effort>"),
-            "实际={p}"
-        );
-        assert!(!p.contains("max"), "max 不该出现在旧标签里:{p}");
-    }
-
-    #[test]
-    fn max_passes_through_in_mixed_mode() {
-        // 只开 KIRO_LEGACY_THINKING_TAGS 的混搭形态:保持 58b6f27 以来的既有行为,
-        // max 原样进标签 —— 总开关关掉时任何路径都不许有字节变化。
-        let p = generate_thinking_prefix(&adaptive_req(Some("max"))).unwrap();
-        assert!(
-            p.contains("<thinking_effort>max</thinking_effort>"),
-            "实际={p}"
         );
     }
 }

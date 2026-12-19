@@ -28,7 +28,7 @@ const integer = (key: string, name: string, description: string, min: number, ma
 export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
   kiro: [
     { key: 'kiro_extra_models', name: '追加模型', type: 'json', description: 'Kiro 模型对象数组；每条继承 like 指定的内置模型，空数组表示不追加。' },
-    { key: 'kiro_system_suffix', name: '系统提示末尾附加', type: 'text', maxChars: 2000, description: '追加到 Kiro 系统提示末尾的网关文字；空串恢复内置默认，off 表示不加。尽量短。' },
+    { key: 'kiro_system_suffix', name: '系统提示末尾附加', type: 'text', maxChars: 2000, description: '已废弃，不再生效：gw-kiro 不再读取这一项（只有已删除的旧上行形态用它）。保留只是因为库里还存着这个键。' },
   ],
   dario: [
     { key: 'dario_cc_translate', name: 'Claude Code 报文翻译', type: 'select', options: ['off', 'observe', 'on'], description: 'off 关闭，observe 只记录，on 实际翻译；空串由后端按 off 处理。' },
@@ -96,6 +96,19 @@ export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
 }
 
 export const GUARD_SETTING_FIELDS: SettingField[] = [
+  {
+    key: 'client_system_policy',
+    name: '认不出的客户端的系统提示',
+    nameKey: 'settings.clientSystemPolicy',
+    type: 'select',
+    options: ['drop_unknown', 'keep'],
+    optionLabelKeys: {
+      drop_unknown: 'settings.clientSystemPolicy.dropUnknown',
+      keep: 'settings.clientSystemPolicy.keep',
+    },
+    description: '全局一份，所有线路、所有账号同一个值。认得出的客户端（Claude Code、OpenCode 等）不受影响；DeepSeek Harness 的系统提示无论选哪个都不发上游。',
+    descriptionKey: 'settings.clientSystemPolicyHint',
+  },
   integer('batch_guard_volume_threshold', '单轮量阈值', '同一终端用户窗口内短请求达到该数量即判定。', 2, 100000),
   mode('batch_guard_volume_mode', '单轮量模式', '按终端用户的短请求批量检测模式。'),
   integer('batch_guard_session_threshold', '新会话阈值', '同一终端用户窗口内新会话请求达到该数量即判定。', 2, 100000),

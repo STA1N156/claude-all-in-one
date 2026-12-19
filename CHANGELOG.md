@@ -1,5 +1,67 @@
 # Changelog
 
+## [Kiro 删除没人用的旧上行形态:普通号恒走 Responses] - 2026-12-19
+### Features
+- **普通号(非 `ksk_`)恒走 `/v1/responses` + `kiro_ide` 画像**(`gw-kiro/src/endpoint.rs`、`client_adapter/mod.rs`):`extra.kiro_endpoint` 对普通号不再决定协议,写了旧取值(`q` / `q-rest` / `runtime`)或 `kiro_system_mode=legacy/kiro_cli` 的号每号告警一次、按 responses 处理。`ksk_` 号不变:默认 Generate,`responses` / `auto` 按原规则。
+- **后台写入口只接受 `responses` / `auto` / `generate`**(`gw-app/src/admin/accounts.rs`、`ENDPOINT_CHOICES`):旧取值写入返回 400;后台端点下拉去掉 `q` 选项。已存着旧取值的号不改端点字段时照常可编辑。
+- **删除的代码**(gw-kiro 生产代码 29229 → 约 26600 行,测试 24928 → 约 22800 行):
+  - `Wire::Rest` / `Wire::AwsJson10` 两个端点变体、旧流式头链(`apply_streaming_headers`)、普通号的 Generate 头链;
+  - `KiroSystemMode::{Legacy, KiroCli}`、CLI 系统模板与 `cli_system.txt` / `cli_tools.json` 两个数据文件、`ToolFlavor::LegacyCli`;
+  - 旧转换入口 `convert_request*`(不带适配档案的那条路)、旧工具 schema 清洗(`tools_schema*.rs`)、旧 thinking 文本标签前缀、`system_suffix.rs`、`system_injection.rs`、模型身份行规范化;
+  - `chat.rs` 的旧流 `async_stream_like*`(现役只剩 `adapted_ide_stream`);
+  - 刷新 / 额度 / 模型目录里「非 1.6.42 画像」的旧分支与旧 IdC 刷新头链。
+- **请求路径不留 panic**:`Wire` 只剩两种后,序列化与转换形态改成穷尽分支;普通号万一解析出非 Responses 端点,在构造请求头之前报错返回(`non_responses_regular_account_error`),不 `unreachable!`。
+
+### Design Rationale
+- 线上启用的 209 个普通号全部是 `kiro_endpoint=responses`、4 个 `ksk_` 号也是;旧 q 端点上游已直接回 400(12-17 实测)。旧形态没有任何号在用,留着只是让每次改上行都要同时照顾两套布局。
+- 只按调用关系删:改前只要不是 legacy 模式,适配档案就恒存在,所以「档案为空」的分支、`agent_continuation` 开关(`开关 || 档案存在` 恒真)、`system_field_injection`、多模态工具 schema 兼容降级,对现役两类号本来就走不到。删除后这两类号的上行报文逐字节不变,`client_adapter/data/` 下其余 golden 数据与 `cli_api_key/` 的测试断言一个没动。
+- `ksk_` 的 Generate 与旧形态同域名不同线缆,必须留:`Wire::KiroRuntime`、`generate_body.rs`、eventstream 解析、`cli_api_key/` 全部保留。
+- `KIRO_LEGACY_WIRE` 总开关保留:线上 compose 开着它,空 context 谓词、`ListAvailableProfiles` 的控制面域名、默认版本号还在读,行为与改前一致。
+
+### Notes & Caveats
+- **三个设置对 gw-kiro 不再有任何效果**:`q_endpoint`、`agent_continuation`(现恒发稳定 agentContinuationId + `vibe`)、`kiro_system_suffix`。字段和库里的键保留(别的进程认识它们),后台说明已标「已废弃」。
+- 被删的 8 条 `chat.rs` 旧流测试断言的是旧流独有语义(无终止帧也按限制提示处理、扣住的开头遇错先交出),现役流一直不是这样:无终止帧一律按静默掐流报错、不下发扣住的文字。补回两条现役流测试:限制提示分片到达不下发并报模型不可用(号池熔断计数靠它)、同词开头的正常回答完整下发。
+- `tests/history_thinking_turns_hot_reload.rs`、`tests/system_suffix_hot_reload.rs`、`examples/replay_convert.rs` 随旧入口删除;`history_thinking_turns` 仍生效,覆盖在纯函数单测里。
+- 未删、留给以后:`loaded_cache` 的三个只被测试用的函数、`feature_config` 的 `default_v2_mode` / `system_field_injection` 两个方法(`ksk_` 共用的 feature 表)、`headers::streaming_user_agents`、`Choice::{Runtime, QRest, Q}`(`ksk_` 旧取值 → 默认 Generate 的语义)。
+- 验证:`cargo test` gw-core 273、gw-store 109、gw-kiro 961(+1 / 4,2 doc 忽略)、gw-agy 164、gw-app(`--features codex`)1101 / 2 忽略;`cargo clippy -p gw-kiro --all-targets` 无 error;admin-ui build 通过、467 条测试。本版未部署,线上 worker0 仍是 `kiro-globalpolicy-20261219`。
+
+## [Kiro 按工具形状识别客户端 + 认不出客户端的系统提示改全局设定 + 新号默认 responses] - 2026-12-19
+### Features
+- **OpenCode 内置子代理识别**(`gw-kiro/src/client_adapter`):explore 子代理的 system 不是 OpenCode 主对话那段开头,按「精确开头 + 工具全是 OpenCode 内置工具」认作 OpenCode。
+- **按工具形状识别客户端**(`client_adapter/tool_shape.rs`):system 认不出时看工具面。签名 = 工具名 + 参数名集合,参数集合相似度 ≥ 0.8 算命中;命中 ≥ 3 个、严格多于第二名、且占非 MCP 工具的一半以上才认。无参数的工具不计命中。签名表:OpenCode 1.x / 2.x、Claude Code、DeepSeek Harness。system 开头是 Kilo / Codex / Cursor / Copilot 的不走这一层。
+- **DeepSeek Harness 的系统提示一律不发上游**:按 system 认出和按工具形状认出的都丢,全局设定为 `keep` 也不豁免;工具照常翻译。其余认得出的客户端照旧去身份后放进首条用户消息。
+- **`client_system_policy` 改成全局热设置**(`gw-core/src/clients.rs`、`config`):取值 `drop_unknown`(默认)/ `keep`,所有线路、所有账号同一个值,Kiro 与 agy 都读它。写入口只接受这两个值并落规范写法,空串清回默认;worker 启动和每轮设置同步时换进进程,切换时打一条日志,`/health` 回显实际生效值。后台「拦截」设置页加了这一项(后端不返回该字段时不显示)。
+- **新建普通 Kiro 号默认 `kiro_endpoint=responses`**(导入、通用建号):输入显式给了端点就原样保留;`ksk_` 号不写;判重命中已有号时不动它的端点。后台端点选项把 Responses 排第一,空值文案改成如实的「未指定(旧 runtime 协议)」,导入弹窗加一句说明。
+
+### Design Rationale
+- 只靠 system 开头认客户端,用户一改 system 或客户端换个子代理就认不出,每次都要补关键词。工具面是客户端自己定的、用户改不了,拿它做第二层识别;门槛定得偏严(要 3 个以上、要压过第二名),宁可认不出也不认错。
+- `client_system_policy` 原来是账号 extra 上的开关(12-11 给 Kiro 号全量写了 `keep`):一个号一个值,全局是什么行为看不出来,还会出现一部分号放行、一部分号不放行。这是「网关怎么对待认不出的客户端」的策略,不是某个号的属性,所以收成一份全局设定。不认识的取值报错,不再悄悄当成默认。
+- 进程级全局(同 `envnorm`)而不是经 provider 的设置表传:Kiro 和 agy 共用同一个值,转换函数本身仍收参数,测试显式传策略、不改全局。
+- 端点缺省在读侧的语义(旧 runtime 协议、不走白名单和 kiro_ide 布局)没动,存量停用号和大量测试依赖它;只改「新建时写什么」,免得新导入的号悄悄落到旧协议。
+
+### Notes & Caveats
+- 账号 extra 里残留的 `client_system_policy` 不再读(线上 Kiro 号 2029 个带 `keep`,其中 173 个启用),留着没有作用。
+- 线上现在走 kiro_ide / ksk 模式的号,认不出的客户端带 system 或工具本来就在白名单被拒,所以这次改全局默认 `drop_unknown` 对在役流量没有行为变化;只影响旧 runtime 协议的号(线上没有启用的)。
+- 要在后台改这个设定,router 也得是带本改动的版本(旧 router 会把它当未知字段拒掉);旧 worker 读到库里这个键只会忽略。agy 线上镜像出自另一分支,合并前仍读账号 extra(agy 号上没人写过,行为相同)。
+- 没有样本、未进签名表:TraeCode、ZCode、pi、Chatbox 的工具面;Grok Build 只有 1 个用户。
+- 测试:`cargo test -p gw-core` 272 通过;`-p gw-kiro` 1041 通过;`-p gw-agy` 164 通过;`-p gw-app --features codex` 1100 通过 / 2 忽略。admin-ui `bun run build` 通过,`bun run test` 467 通过。
+
+## [Kiro 全客户端起标题请求改写为 Kiro 原生标题请求] - 2026-12-18
+### Features
+- **起标题请求改写**(`gw-kiro/src/client_adapter/title.rs`,只在 `kiro_system_mode` 非 `legacy` 时生效):翻译器支持的客户端发来的不带工具的起标题请求,按各家精确模板识别后改写成 Kiro 自己的标题请求(单条 user = Kiro 标题提示 + 首条用户消息,去掉 system / tools / thinking / output_config,保留 metadata),上行走 `session-title`。已覆盖 8 个模板:OpenCode 新版与旧版、DeepSeek Harness、Claude Code 新版命名与旧版 3-7 词标题、Agent SDK 标签式、ZCode、Chatbox 起名。
+- **按原格式回包**:OpenCode / DeepSeek Harness / Chatbox 要纯文本,原样流式透传;Claude Code 与 ZCode 要 `{"title": …}` JSON、Agent SDK 要 `<title>…</title>`,这三家缓冲上游文本,结束时取首个非空行、去引号后按格式输出。
+- **Chatbox 辅助请求识别**:「是否走 Agent Mode」「是否需要联网搜索」两种不带工具的辅助请求按精确开头认作 Chatbox 放行(system 在顶层或 `messages[0]` 的 role=system 都认),不改写。
+
+### Design Rationale
+- 12-18 晚 worker0 上线严格白名单后,各家客户端的起标题请求(带自家 system、不带工具)被当成「认不出的客户端」拒掉,OpenCode 基本不可用。白名单口径不放宽:认不出的客户端带 system 的无工具请求就是批量脚本形态,仍然拒;只把认得出的起标题请求改写成无 system 的 Kiro 原生标题请求,再走纯对话放行。
+- 改写前精确匹配模板(开头/特征句 + 首条消息的取法),带工具的请求不改写,相似但不精确的开头仍被拒,避免改写成为绕过白名单的入口。
+
+### Notes & Caveats
+- 线上:worker0 `kiro-title3-20261218`(12-18 21:10 起),回滚点 `kiro-title2-20261218`。线上已核实 OpenCode 旧版(纯文本单行)与 Claude Code 新版命名(JSON),其余模板等样本。
+- 未覆盖:TraeCode、Grok Build、pi 没有标题样本,未适配;OpenCode 自定义 system 且带工具的请求仍被拒。
+- 本条由分支 `fix/kiro-title-plain` 的 5 个提交压成一个(含一次放宽白名单后撤回的提交,净改动只在 gw-kiro 4 个文件)。
+- 测试(合并到 main 后):`cargo test -p gw-kiro` 1020 通过;`cargo test -p gw-app --features codex` 1095 通过 / 2 忽略。
+
 ## [Kiro ksk_ API Key(CLI 3.9.0 画像)+ 四个新客户端 + 出口自动分配改随机] - 2026-12-18
 ### Features
 - **ksk_ API Key 号**:按 Kiro CLI 3.9.0 官方用法接入(只用 `is_api_key_credential` 判定)。数据面配了显式 region 用配置,否则 us-east-1;后台区域发现单探针 3s、总预算 60s、结果 6h,只作诊断。控制面 401/403 不再判凭据失效;主推理连续失败 ≥3 次且跨越 ≥10 分钟才判死,未达门槛冷却 3 分钟(`DisabledReason::ApiKeyInvalidCooldown`)。

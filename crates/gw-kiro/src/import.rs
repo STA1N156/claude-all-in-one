@@ -20,6 +20,61 @@ use serde_json::{json, Map, Value};
 /// [`crate::profiles::STANDARD_PROFILE_REGIONS`](us-east-1 / eu-central-1)。
 const SERVICE_REGION: &str = "us-east-1";
 
+/// 新建**普通** Kiro 号(非 `ksk_` API Key)的默认端点取值。
+///
+/// 背景:`extra.kiro_endpoint` 缺省(不写)在读侧是 `Inherit` —— 走旧 runtime 协议,
+/// `KiroSystemMode::for_account` 落到 `Legacy`(没有客户端白名单、不走 kiro_ide 布局 /
+/// 工具翻译 / 标题改写)。线上启用的号都已手工设成 `responses`,新导入的号若不写就会
+/// 悄悄落到旧协议。因此**新建时**默认写 `responses`;读侧 `Inherit` 的解析语义不动
+/// (大量测试与存量停用号依赖它)。
+pub const DEFAULT_NEW_ACCOUNT_ENDPOINT: &str = "responses";
+
+/// 给**新建**的普通 Kiro 号补默认端点:extra 里没有 `kiro_endpoint` 时写入
+/// [`DEFAULT_NEW_ACCOUNT_ENDPOINT`];已经显式给过(`q` / `runtime` / `auto` / `generate`
+/// 等,含空串)一律**原样保留**,绝不覆盖。
+///
+/// `ksk_` API Key 号不写:它恒走 CLI 3.9.0 画像、根本不看这个字段,写了只会误导运维。
+///
+/// **只对新建生效**:判重命中已有号的合并/更新路径不得调用它 —— 已有号的端点一律不动。
+pub fn ensure_new_account_endpoint(extra: &mut Map<String, Value>) {
+    if extra.contains_key(crate::ENDPOINT_KEY) {
+        return; // 输入显式给过 → 原样保留。
+    }
+    if extra
+        .get("kiro_api_key")
+        .and_then(|v| v.as_str())
+        .is_some_and(|k| k.starts_with(API_KEY_PREFIX) && k.len() > API_KEY_PREFIX.len())
+    {
+        return; // ksk_ API Key 号:不看这个字段。
+    }
+    extra.insert(
+        crate::ENDPOINT_KEY.into(),
+        json!(DEFAULT_NEW_ACCOUNT_ENDPOINT),
+    );
+}
+
+/// 导入条目里**显式**给出的 `kiro_endpoint`:顶层 snake/camel 都认,嵌套结构再看一眼
+/// `credentials`。只有字符串值算「显式给了」(null / 数字 / 对象按没给处理,交默认)。
+/// 返回**原值**,不做大小写归一 —— 读侧本来就大小写不敏感,写侧不替用户改。
+fn explicit_endpoint<'a>(acc: &'a Value, creds: Option<&'a Value>) -> Option<&'a str> {
+    fn pick<'a>(obj: Option<&'a Value>) -> Option<&'a str> {
+        obj.and_then(|o| {
+            o.get("kiro_endpoint")
+                .or_else(|| o.get("kiroEndpoint"))
+                .and_then(|v| v.as_str())
+        })
+    }
+    pick(Some(acc)).or_else(|| pick(creds))
+}
+
+/// 新建普通号的端点落地:输入显式给了就原样搬进 extra,没给才写默认。
+fn insert_new_account_endpoint(extra: &mut Map<String, Value>, acc: &Value, creds: Option<&Value>) {
+    if let Some(v) = explicit_endpoint(acc, creds) {
+        extra.insert(crate::ENDPOINT_KEY.into(), json!(v));
+    }
+    ensure_new_account_endpoint(extra);
+}
+
 /// 从 profileArn 提取数据面区域(`arn:aws:codewhisperer:{region}:{acct}:profile/{id}` 第 4 段)。
 /// **仅**当解析出的区域是已知商业服务区([`crate::profiles::STANDARD_PROFILE_REGIONS`])才返回
 /// (返回静态表里的规范值),避免脏 ARN/未知区污染服务区。
@@ -449,6 +504,9 @@ fn map_one(acc: &Value) -> Option<ImportedAccount> {
         .or_else(|| acc.get("id").and_then(|v| v.as_str()));
     let account_id = account_id_or_token_derived(raw_id, refresh);
 
+    // 新建普通号默认走 responses(输入显式给了 kiro_endpoint 就原样保留)。
+    insert_new_account_endpoint(&mut extra, acc, creds);
+
     Some(ImportedAccount { account_id, extra })
 }
 
@@ -601,6 +659,9 @@ fn map_flat(acc: &Value) -> Option<ImportedAccount> {
         .or_else(|| flat_str(acc, "userId"))
         .or_else(|| flat_str(acc, "id"));
     let account_id = account_id_or_token_derived(raw_id, refresh);
+
+    // 新建普通号默认走 responses(输入显式给了 kiro_endpoint 就原样保留)。
+    insert_new_account_endpoint(&mut extra, acc, None);
 
     Some(ImportedAccount { account_id, extra })
 }
@@ -1803,6 +1864,98 @@ mod tests {
             assert!(!a.extra.contains_key("region"), "空区号不该写进 extra");
             assert!(!a.extra.contains_key("api_region"));
             assert!(!a.extra.contains_key("auth_region"));
+        }
+    }
+
+    // ───────── 新建普通号默认走 responses(2026-12-19) ─────────
+
+    fn account_from(extra: &Map<String, Value>) -> gw_core::account::Account {
+        gw_core::account::Account {
+            account_id: "t@example.com".into(),
+            provider: "kiro".into(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra: extra.clone().into_iter().collect(),
+        }
+    }
+
+    /// 不带 `kiro_endpoint` 的普通号,三条映射分支(KiroManager 嵌套 / 扁平 / 单对象 rt)
+    /// 都必须落到 `responses`,且读侧 `KiroSystemMode::for_account` 是 `KiroIde`
+    /// —— 缺省会落 `Legacy`(旧 runtime 协议),那正是本次要消灭的默认值。
+    #[test]
+    fn new_account_without_endpoint_defaults_to_responses() {
+        for root in [
+            json!({"accounts": [{"email": "a@b.com", "credentials": {"refreshToken": "rt-nested"}}]}),
+            json!([{"email": "a@b.com", "refresh_token": "rt-flat"}]),
+            json!({"refreshToken": "rt-single"}),
+        ] {
+            let out = parse_accounts_export(&root).expect("应解析出账号");
+            assert_eq!(out.len(), 1);
+            let a = &out[0];
+            assert_eq!(
+                a.extra["kiro_endpoint"],
+                json!("responses"),
+                "新建普通号默认必须走 responses: {:?}",
+                a.extra
+            );
+            assert_eq!(
+                crate::client_adapter::KiroSystemMode::for_account(&account_from(&a.extra)),
+                crate::client_adapter::KiroSystemMode::KiroIde,
+                "responses 端点应落 kiro_ide 模式"
+            );
+        }
+    }
+
+    /// 输入里显式带了 `kiro_endpoint`(snake/camel、顶层/credentials)→ 原样保留,绝不覆盖。
+    #[test]
+    fn explicit_endpoint_is_preserved() {
+        let flat = json!([{"refresh_token": "rt", "kiro_endpoint": "q"}]);
+        assert_eq!(
+            parse_accounts_export(&flat).unwrap()[0].extra["kiro_endpoint"],
+            json!("q")
+        );
+        let camel = json!([{"refresh_token": "rt", "kiroEndpoint": "generate"}]);
+        assert_eq!(
+            parse_accounts_export(&camel).unwrap()[0].extra["kiro_endpoint"],
+            json!("generate")
+        );
+        let nested = json!({"accounts": [{
+            "credentials": {"refreshToken": "rt", "kiroEndpoint": "auto"}
+        }]});
+        assert_eq!(
+            parse_accounts_export(&nested).unwrap()[0].extra["kiro_endpoint"],
+            json!("auto")
+        );
+        // 显式空串也是「显式给了」:原样保留(读侧按缺失处理 = 旧协议),不替用户改成 responses。
+        let blank = json!([{"refresh_token": "rt", "kiro_endpoint": ""}]);
+        assert_eq!(
+            parse_accounts_export(&blank).unwrap()[0].extra["kiro_endpoint"],
+            json!("")
+        );
+        // 非字符串(null)不算显式给了 → 走默认。
+        let null = json!([{"refresh_token": "rt", "kiro_endpoint": null}]);
+        assert_eq!(
+            parse_accounts_export(&null).unwrap()[0].extra["kiro_endpoint"],
+            json!("responses")
+        );
+    }
+
+    /// `ksk_` API Key 号不写 `kiro_endpoint`:它恒走 CLI 3.9.0 画像,不看这个字段。
+    #[test]
+    fn api_key_import_has_no_kiro_endpoint() {
+        for root in [
+            json!(["ksk_bare12345"]),
+            json!([{"kiro_api_key": "ksk_obj12345", "email": "u@x.com"}]),
+            json!([{"apiKey": "ksk_camel1234"}]),
+        ] {
+            let out = parse_accounts_export(&root).unwrap();
+            assert_eq!(out.len(), 1);
+            assert!(
+                !out[0].extra.contains_key("kiro_endpoint"),
+                "ksk_ 号不得写 kiro_endpoint: {:?}",
+                out[0].extra
+            );
         }
     }
 }

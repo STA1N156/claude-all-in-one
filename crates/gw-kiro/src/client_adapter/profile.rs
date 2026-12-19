@@ -40,8 +40,6 @@ Home Directory: {{homeDirectory}}
 Machine ID: {{machineId}}
 "#;
 
-/// CLI 3.1.0 抓包原文；`{{...}}` 是本次明确保留的动态数据替换点。
-const CLI_SYSTEM_TEMPLATE: &str = include_str!("data/cli_system.txt");
 /// CLI 3.9.0 API Key 第 6 轮抓包，真实路径已替换为伪路径模板。
 const CLI39_SYSTEM_TEMPLATE: &str = include_str!("data/cli39_system.txt");
 
@@ -73,14 +71,12 @@ Two boundaries on this trust:
 /// R23 两种 IDE 协议各自对应的完整客户端版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdeVersion {
-    V1642,
     V1743,
 }
 
 impl IdeVersion {
     pub fn numbers(self) -> (&'static str, &'static str) {
         match self {
-            Self::V1642 => ("1.6.42", "0.66.153"),
             Self::V1743 => ("1.7.43", "0.66.172"),
         }
     }
@@ -150,9 +146,7 @@ impl ProfileOptions {
         );
         let system_block = match self.mode {
             KiroSystemMode::KiroIde => self.render_ide(&session_id),
-            KiroSystemMode::KiroCli => self.render_cli(),
             KiroSystemMode::KiroCliApiKey => self.render_cli39(),
-            KiroSystemMode::Legacy => String::new(),
         };
         let model = match self.mode {
             KiroSystemMode::KiroIde | KiroSystemMode::KiroCliApiKey
@@ -163,8 +157,7 @@ impl ProfileOptions {
             KiroSystemMode::KiroIde => crate::converter::resolve_base(requested_model)
                 .map(|model| model.display_name)
                 .unwrap_or(model_id),
-            KiroSystemMode::KiroCli | KiroSystemMode::KiroCliApiKey => model_id,
-            KiroSystemMode::Legacy => model_id,
+            KiroSystemMode::KiroCliApiKey => model_id,
         };
         ProfileRender {
             mode: self.mode,
@@ -190,10 +183,6 @@ impl ProfileOptions {
             text.push_str(&format!("\n\n## Workspace\n\nWorkspace root: {quoted}"));
         }
         text
-    }
-
-    fn render_cli(&self) -> String {
-        self.render_cli_template(CLI_SYSTEM_TEMPLATE)
     }
 
     fn render_cli39(&self) -> String {
@@ -1018,33 +1007,6 @@ mod tests {
             without.system_block,
             expected.split("\n\n## Workspace").next().unwrap()
         );
-    }
-
-    #[test]
-    fn cli模板只替换动态数据且不含抓包本机路径() {
-        let rendered = options(KiroSystemMode::KiroCli, true).render(
-            "root",
-            "claude-sonnet-4.5",
-            "claude-sonnet-4-5",
-            ConvertWire::KiroRuntime,
-        );
-        assert!(rendered
-            .system_block
-            .starts_with("You are Kiro, an agentic AI software engineer"));
-        assert!(rendered.system_block.contains("Home Directory: /home/alex"));
-        assert!(rendered
-            .system_block
-            .contains("- The workspace root is: /home/alex/project"));
-        assert!(!rendered.system_block.contains("/home/iiap"));
-        assert!(!rendered.system_block.contains("{{"));
-        assert_eq!(rendered.model, "claude-sonnet-4.5");
-        let without = options(KiroSystemMode::KiroCli, false).render(
-            "root",
-            "m",
-            "m",
-            ConvertWire::KiroRuntime,
-        );
-        assert!(!without.system_block.contains("<workspace_folder>"));
     }
 
     #[test]

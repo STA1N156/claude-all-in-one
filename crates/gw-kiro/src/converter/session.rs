@@ -279,7 +279,7 @@ fn uuid_shape(digest: &[u8]) -> String {
 /// "kiro.rs/static_flow 都不发"——**经核对 kiro.rs 生产明确在发**(且其代码实测注释:稳定的
 /// agentContinuationId 让 metering 降 ~36%,fresh/不稳定才 miss)。caio 自身 2026-05-24 A/B 命中
 /// 时该字段也**在发**(基线含它,6-13 才删)。删除后线上实测 0% 真实命中、credit +49% vs kiro.rs。
-/// 故此处恢复派生,经 [`super::agent_continuation_enabled`] 开关上 wire(默认关,A/B 灰度)。
+/// 故此处恢复派生。2026-12-19 起恒发(`agent_continuation` 开关已随旧上行形态删除)。
 pub(super) fn derive_agent_continuation_id(conversation_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"agent-continuation:");

@@ -4,9 +4,9 @@ use gw_core::account::Account;
 use gw_core::clients::ClientSystemPolicy;
 use serde_json::{json, Value};
 
-use super::{AdapterContext, IdeVersion, KiroSystemMode};
+use super::{AdapterContext, IdeVersion};
 use crate::anthropic_types::MessagesRequest;
-use crate::client_profile::{SdkService, UaGroup};
+use crate::client_profile::UaGroup;
 use crate::converter::{self, ConvertWire};
 use crate::endpoint::{Endpoint, Wire};
 use crate::kiro_types::request::KiroRequest;
@@ -128,7 +128,7 @@ fn request_body(wire: ConvertWire) -> (Value, String, KiroRequest) {
         wire,
         None,
         ClientSystemPolicy::KeepAll,
-        Some(&adapter),
+        &adapter,
     )
     .unwrap();
     let kiro = KiroRequest {
@@ -501,7 +501,7 @@ fn responses_auto取消后换opus的完整历史与r23一致() {
             wire,
             upstream,
             ClientSystemPolicy::KeepAll,
-            Some(&adapter),
+            &adapter,
         )
         .unwrap()
     };
@@ -562,44 +562,24 @@ fn header_request(wire: ConvertWire) -> reqwest::Request {
     let account = account(wire);
     let endpoint = Endpoint {
         base_url: "https://runtime.us-east-1.kiro.dev".into(),
-        wire: match wire {
-            ConvertWire::Responses => Wire::Responses,
-            _ => Wire::KiroRuntime,
-        },
+        wire: Wire::Responses,
     };
     let raw = "{}";
-    match wire {
-        ConvertWire::Responses => crate::wire_1642::apply_responses_headers_with_ide(
-            reqwest::Client::new().post(endpoint.url()),
-            &account,
-            &endpoint,
-            TOKEN,
-            MACHINE_ID,
-            Some(PROFILE),
-            raw.len(),
-            false,
-            UaGroup::Control,
-            Some(IdeVersion::V1743),
-        )
-        .body(raw)
-        .build()
-        .unwrap(),
-        _ => crate::wire_1642::apply_generate_headers_with_ide(
-            reqwest::Client::new().post(endpoint.url()),
-            &account,
-            &endpoint,
-            TOKEN,
-            MACHINE_ID,
-            raw.len(),
-            false,
-            "default-v2",
-            UaGroup::Control,
-            Some(IdeVersion::V1642),
-        )
-        .body(raw)
-        .build()
-        .unwrap(),
-    }
+    crate::wire_1642::apply_responses_headers_with_ide(
+        reqwest::Client::new().post(endpoint.url()),
+        &account,
+        &endpoint,
+        TOKEN,
+        MACHINE_ID,
+        Some(PROFILE),
+        raw.len(),
+        false,
+        UaGroup::Control,
+        Some(IdeVersion::V1743),
+    )
+    .body(raw)
+    .build()
+    .unwrap()
 }
 
 fn normalized_headers(wire: ConvertWire, actual: bool) -> Vec<(String, String)> {
@@ -656,31 +636,6 @@ fn responses_1743头序与值符合r23_名称大小写由reqwest规范化() {
             && value.as_str()
                 == format!("KiroIDE 1.7.43 {MACHINE_ID} KAS/0.66.172 acp-client/kiro-ide")
     }));
-}
-
-#[test]
-fn generate_1642头序与值符合r23_名称大小写由reqwest规范化() {
-    let actual = normalized_headers(ConvertWire::KiroRuntime, true);
-    let expected = normalized_headers(ConvertWire::KiroRuntime, false);
-    assert_eq!(actual, expected);
-    let ua = actual
-        .iter()
-        .find(|(name, _)| name == "user-agent")
-        .unwrap();
-    assert!(ua.1.contains("os/linux#7.0.0-43-generic"));
-    assert!(ua.1.contains(" m/N KiroIDE-1.6.42-"));
-    assert!(!ua.1.contains("m/N,E"));
-}
-
-#[test]
-fn r23_sdk_service名保持kiroruntime() {
-    let (_, ua) = crate::client_profile::sdk_user_agents_r23(
-        IdeVersion::V1642,
-        SdkService::KiroRuntime,
-        MACHINE_ID,
-    );
-    assert!(ua.contains("api/kiroruntime#1.0.0"));
-    assert_eq!(KiroSystemMode::KiroIde.origin(), "AI_EDITOR");
 }
 
 fn assert_new_client_tools(actual: &[Value], captured: &[Value]) {
@@ -759,7 +714,7 @@ fn new_client_upstream(case: &NewClientGolden) -> (Value, String) {
         ConvertWire::Responses,
         Some("claude-opus-5.5"),
         ClientSystemPolicy::DropUnknown,
-        Some(&adapter),
+        &adapter,
     )
     .unwrap();
     let kiro = KiroRequest {
