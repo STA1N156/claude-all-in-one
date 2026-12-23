@@ -18,7 +18,7 @@ use crate::kiro_types::tool::{
 use super::{AdapterClient, KiroSystemMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Capability {
+pub(crate) enum Capability {
     Shell,
     Read,
     Write,
@@ -445,7 +445,7 @@ impl ToolTranslator {
                     deferred: None,
                 }
             } else {
-                let mut deferred = deferred_name(tool, capability);
+                let mut deferred = deferred_name(client, tool, capability);
                 // 防止多个客户端工具（如 TodoWrite+TodoRead、list+ls）撞到同一个虚拟 ID 导致覆盖与重复 call_id。
                 if deferred_v2 {
                     if !used_ide_ids.insert(deferred.id.clone()) {
@@ -656,7 +656,7 @@ impl ToolTranslator {
             input_schema: HashMap::new(),
             max_uses: None,
         };
-        let deferred = deferred_name(&dummy_tool, capability);
+        let deferred = deferred_name(self.client, &dummy_tool, capability);
         ToolMapping {
             client_name: name.to_string(),
             native_name: if self.flavor.deferred_v2() {
@@ -722,14 +722,24 @@ fn build_deferred_resources(mappings: &[ToolMapping], ide: bool) -> Vec<Deferred
                 id: deferred.id.clone(),
                 server: deferred.server.clone(),
                 client_tool_name: mapping.client_name.clone(),
-                description: super::sanitize_tool_description_for_client(
-                    &mapping.description,
-                    mapping.client,
-                ),
+                description: deferred_description(mapping),
                 input_schema,
             })
         })
         .collect()
+}
+
+/// 延迟资源的说明:客户端给了描述就用清理后的描述;没给(空)时问翻译器要一句兜底说明,
+/// 翻译器也没有就保持为空。
+fn deferred_description(mapping: &ToolMapping) -> String {
+    let description =
+        super::sanitize_tool_description_for_client(&mapping.description, mapping.client);
+    if !description.trim().is_empty() || mcp_parts(&mapping.client_name).is_some() {
+        return description;
+    }
+    super::clients::translator_of(mapping.client)
+        .and_then(|translator| translator.fallback_tool_description(&mapping.client_name))
+        .unwrap_or(description)
 }
 
 const LOAD_NOTE: &str = "Call tool_call with the same tool_id and arguments matching its input_schema. Load it again only if the schema is no longer in context.";
@@ -957,17 +967,7 @@ fn render_load_resource_description(description: &str, ids: &BTreeSet<String>) -
 }
 
 fn dialect(client: AdapterClient, name: &str) -> Option<Capability> {
-    match client {
-        AdapterClient::ClaudeCode | AdapterClient::ClaudeAgentSdk => claude_dialect(name),
-        AdapterClient::TraeCode => trae_dialect(name),
-        AdapterClient::OpenCode => open_dialect(name),
-        AdapterClient::ZCode => zcode_dialect(name),
-        AdapterClient::GrokBuild => grok_dialect(name),
-        AdapterClient::Pi => pi_dialect(name),
-        AdapterClient::DeepSeekHarness => deepseek_dialect(name),
-        AdapterClient::Chatbox => chatbox_dialect(name),
-        AdapterClient::Unknown => None,
-    }
+    super::clients::translator_of(client).and_then(|translator| translator.dialect(name))
 }
 
 fn direct_tool_winners(
@@ -1010,91 +1010,13 @@ fn direct_tool_winners(
 }
 
 fn direct_tool_priority(client: AdapterClient, name: &str) -> usize {
-    let names: &[&str] = match client {
-        AdapterClient::ClaudeCode | AdapterClient::ClaudeAgentSdk => {
-            &["Bash", "Read", "Write", "Edit", "Agent", "Task", "WebFetch"]
-        }
-        AdapterClient::TraeCode => &[
-            "Bash",
-            "bash",
-            "run_command",
-            "execute_command",
-            "Read",
-            "read_file",
-            "Write",
-            "write_file",
-            "Edit",
-            "edit_file",
-            "Agent",
-            "Task",
-            "WebFetch",
-            "web_fetch",
-        ],
-        AdapterClient::OpenCode => &[
-            "bash",
-            "shell",
-            "read",
-            "read_file",
-            "write",
-            "write_file",
-            "edit",
-            "edit_file",
-            "task",
-            "agent",
-            "webfetch",
-            "web_fetch",
-        ],
-        AdapterClient::ZCode => &[
-            "bash",
-            "shell",
-            "Bash",
-            "read",
-            "read_file",
-            "Read",
-            "write",
-            "write_file",
-            "Write",
-            "edit",
-            "edit_file",
-            "Edit",
-            "task",
-            "agent",
-            "Agent",
-            "Task",
-            "webfetch",
-            "web_fetch",
-            "WebFetch",
-        ],
-        AdapterClient::GrokBuild => &[
-            "run_terminal_command",
-            "read_file",
-            "write",
-            "search_replace",
-        ],
-        AdapterClient::Pi => &["read", "Read", "write", "Write", "bash", "Bash"],
-        AdapterClient::DeepSeekHarness => &[
-            "read",
-            "read_image",
-            "write",
-            "edit",
-            "bash",
-            "ops_bash",
-            "web_fetch",
-            "subagent",
-        ],
-        AdapterClient::Chatbox => &[
-            "read_file",
-            "view_image",
-            "write_file",
-            "run_command",
-            "parse_link",
-        ],
-        AdapterClient::Unknown => &[],
-    };
-    names
-        .iter()
-        .position(|candidate| *candidate == name)
-        .unwrap_or(usize::MAX)
+    super::clients::translator_of(client).map_or(usize::MAX, |translator| {
+        translator
+            .direct_tool_priority()
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap_or(usize::MAX)
+    })
 }
 
 fn required_fields_are_mapped(tool: &Tool, capability: Capability) -> bool {
@@ -1179,132 +1101,30 @@ fn required_fields_are_mapped(tool: &Tool, capability: Capability) -> bool {
     })
 }
 
-fn claude_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "Bash" => Shell,
-        "Read" => Read,
-        "Write" => Write,
-        "Edit" => Edit,
-        "MultiEdit" => MultiEdit,
-        "Agent" | "Task" => Agent,
-        "WebFetch" => WebFetch,
-        "WebSearch" => WebSearch,
-        "Grep" => Grep,
-        "Glob" => Glob,
-        "LS" => List,
-        "Skill" => Skill,
-        _ => return None,
-    })
-}
-
-fn trae_dialect(name: &str) -> Option<Capability> {
-    claude_dialect(name).or(match name {
-        "run_command" | "execute_command" | "bash" => Some(Capability::Shell),
-        "read_file" => Some(Capability::Read),
-        "write_file" => Some(Capability::Write),
-        "edit_file" => Some(Capability::Edit),
-        "web_fetch" => Some(Capability::WebFetch),
-        "web_search" => Some(Capability::WebSearch),
-        _ => None,
-    })
-}
-
-fn open_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "bash" | "shell" => Shell,
-        "read" | "read_file" => Read,
-        "write" | "write_file" => Write,
-        "edit" | "edit_file" => Edit,
-        "multiedit" => MultiEdit,
-        "task" | "agent" => Agent,
-        "webfetch" | "web_fetch" => WebFetch,
-        "websearch" | "web_search" => WebSearch,
-        "grep" => Grep,
-        "glob" => Glob,
-        "list" | "ls" => List,
-        "append" => Append,
-        "skill" => Skill,
-        _ => return None,
-    })
-}
-
-fn zcode_dialect(name: &str) -> Option<Capability> {
-    open_dialect(name).or_else(|| claude_dialect(name))
-}
-
-fn grok_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "run_terminal_command" => Shell,
-        "read_file" => Read,
-        "search_replace" => Edit,
-        "write" => Write,
-        "list_dir" => List,
-        "grep" => Grep,
-        "web_search" => WebSearch,
-        _ => return None,
-    })
-}
-
-fn pi_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "read" | "Read" => Read,
-        "write" | "Write" => Write,
-        "bash" | "Bash" => Shell,
-        "grep" => Grep,
-        "find" => Glob,
-        "ls" => List,
-        // edit/Edit 的 edits[] 与 PowerShell 不能无损塞进原生单点替换 / Bash，走延迟资源。
-        _ => return None,
-    })
-}
-
-fn deepseek_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "read" | "read_image" => Read,
-        "write" => Write,
-        "edit" => Edit,
-        "bash" | "ops_bash" => Shell,
-        "web_fetch" => WebFetch,
-        "web_search" => WebSearch,
-        "glob" => Glob,
-        "grep" => Grep,
-        "subagent" => Agent,
-        // pwsh 是 PowerShell，subagent_fork 还要求继承历史，均保留客户端语义走延迟资源。
-        _ => return None,
-    })
-}
-
-fn chatbox_dialect(name: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match name {
-        "read_file" | "view_image" => Read,
-        "write_file" => Write,
-        "run_command" => Shell,
-        "parse_link" => WebFetch,
-        "web_search" => WebSearch,
-        "list_files" => List,
-        "search_files" => Grep,
-        // edit_file 的 edits[] 是原子多次替换；browser/code_execution 等也不伪造原生映射。
-        _ => return None,
-    })
-}
-
 fn mcp_parts(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("mcp__")?;
     let (server, tool) = rest.split_once("__")?;
     (!server.is_empty() && !tool.is_empty()).then(|| (server.to_string(), tool.to_string()))
 }
 
-fn deferred_name(tool: &Tool, capability: Option<Capability>) -> DeferredName {
+fn deferred_name(
+    client: AdapterClient,
+    tool: &Tool,
+    capability: Option<Capability>,
+) -> DeferredName {
     if let Some((server, name)) = mcp_parts(&tool.name) {
         return DeferredName {
             id: format!("tool::{server}::{name}"),
             server,
+        };
+    }
+    // 翻译器自己定名字的客户端(系统提示里按客户端工具名讲用法)优先;其余走公共规则。
+    if let Some(name) = super::clients::translator_of(client)
+        .and_then(|translator| translator.deferred_tool_name(&tool.name))
+    {
+        return DeferredName {
+            id: format!("tool::local::{name}"),
+            server: "local".into(),
         };
     }
     let virtual_name =
@@ -1446,11 +1266,7 @@ fn timeout_factor(mapping: &ToolMapping, key: &str) -> i64 {
     if description.contains("second") {
         return 1000;
     }
-    match mapping.client {
-        AdapterClient::Pi => 1000,
-        AdapterClient::DeepSeekHarness | AdapterClient::Chatbox => 1,
-        _ => 1,
-    }
+    super::clients::translator_of(mapping.client).map_or(1, |translator| translator.timeout_factor())
 }
 
 fn scale_number(value: Value, factor: i64) -> Value {
@@ -1587,11 +1403,8 @@ fn map_read(mapping: &ToolMapping, object: Map<String, Value>, direction: Direct
 }
 
 fn read_offset_delta(mapping: &ToolMapping) -> i64 {
-    let default = match mapping.client {
-        AdapterClient::OpenCode | AdapterClient::ZCode => 0,
-        AdapterClient::Pi | AdapterClient::DeepSeekHarness | AdapterClient::Chatbox => 1,
-        _ => 1,
-    };
+    let default =
+        super::clients::translator_of(mapping.client).map_or(1, |translator| translator.read_offset_delta());
     let description = mapping
         .input_schema
         .get("properties")
@@ -1754,6 +1567,301 @@ fn has_any_schema_key(mapping: &ToolMapping, candidates: &[&str]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 第 0 步钉行为:各家工具方言对照表(每家 × 代表性输入)。
+    /// 搬家(第 4 步)之后这张表必须一个字不改就过。
+    #[test]
+    fn 各家工具方言对照表() {
+        fn cap(capability: Option<Capability>) -> Option<&'static str> {
+            capability.map(|capability| match capability {
+                Capability::Shell => "shell",
+                Capability::Read => "read",
+                Capability::Write => "write",
+                Capability::Edit => "edit",
+                Capability::MultiEdit => "multiedit",
+                Capability::Agent => "agent",
+                Capability::WebFetch => "web_fetch",
+                Capability::WebSearch => "web_search",
+                Capability::Grep => "grep",
+                Capability::Glob => "glob",
+                Capability::List => "list",
+                Capability::Append => "append",
+                Capability::Skill => "skill",
+            })
+        }
+        // (客户端, [(工具名, 期望能力)])
+        type DialectCase = (AdapterClient, &'static [(&'static str, Option<&'static str>)]);
+        let cases: &[DialectCase] = &[
+            (
+                AdapterClient::ClaudeCode,
+                &[
+                    ("Bash", Some("shell")),
+                    ("Read", Some("read")),
+                    ("MultiEdit", Some("multiedit")),
+                    ("WebSearch", Some("web_search")),
+                    ("Skill", Some("skill")),
+                    ("read", None),
+                    ("unknown_tool", None),
+                ],
+            ),
+            (
+                AdapterClient::ClaudeAgentSdk,
+                &[("Bash", Some("shell")), ("Edit", Some("edit")), ("read", None)],
+            ),
+            (
+                AdapterClient::TraeCode,
+                &[
+                    ("Bash", Some("shell")),
+                    ("run_command", Some("shell")),
+                    ("execute_command", Some("shell")),
+                    ("bash", Some("shell")),
+                    ("read_file", Some("read")),
+                    ("web_search", Some("web_search")),
+                    ("shell", None),
+                ],
+            ),
+            (
+                AdapterClient::OpenCode,
+                &[
+                    ("bash", Some("shell")),
+                    ("shell", Some("shell")),
+                    ("read", Some("read")),
+                    ("append", Some("append")),
+                    ("skill", Some("skill")),
+                    ("Bash", None),
+                ],
+            ),
+            (
+                AdapterClient::ZCode,
+                &[
+                    ("bash", Some("shell")),
+                    ("Bash", Some("shell")),
+                    ("Read", Some("read")),
+                    ("MultiEdit", Some("multiedit")),
+                    ("ls", Some("list")),
+                    ("unknown_tool", None),
+                ],
+            ),
+            (
+                AdapterClient::GrokBuild,
+                &[
+                    ("run_terminal_command", Some("shell")),
+                    ("read_file", Some("read")),
+                    ("search_replace", Some("edit")),
+                    ("list_dir", Some("list")),
+                    ("Bash", None),
+                ],
+            ),
+            (
+                AdapterClient::Pi,
+                &[
+                    ("read", Some("read")),
+                    ("Read", Some("read")),
+                    ("find", Some("glob")),
+                    ("ls", Some("list")),
+                    ("edit", None),
+                    ("Edit", None),
+                ],
+            ),
+            (
+                AdapterClient::DeepSeekHarness,
+                &[
+                    ("read", Some("read")),
+                    ("read_image", Some("read")),
+                    ("ops_bash", Some("shell")),
+                    ("subagent", Some("agent")),
+                    ("pwsh", None),
+                ],
+            ),
+            (
+                AdapterClient::Chatbox,
+                &[
+                    ("read_file", Some("read")),
+                    ("view_image", Some("read")),
+                    ("run_command", Some("shell")),
+                    ("parse_link", Some("web_fetch")),
+                    ("list_files", Some("list")),
+                    ("edit_file", None),
+                ],
+            ),
+            (
+                AdapterClient::Unknown,
+                &[("Bash", None), ("read", None)],
+            ),
+        ];
+        for (client, entries) in cases {
+            for (name, expected) in entries.iter() {
+                assert_eq!(cap(dialect(*client, name)), *expected, "{client:?} {name}");
+            }
+        }
+    }
+
+    /// 第 0 步钉行为:多个客户端工具抢同一个原生工具时谁优先。
+    #[test]
+    fn 各家原生工具优先顺序对照表() {
+        let cases: &[(AdapterClient, &[(&str, usize)])] = &[
+            (
+                AdapterClient::ClaudeCode,
+                &[
+                    ("Bash", 0),
+                    ("Read", 1),
+                    ("Edit", 3),
+                    ("WebFetch", 6),
+                    ("Grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::ClaudeAgentSdk,
+                &[("Bash", 0), ("Task", 5), ("Grep", usize::MAX)],
+            ),
+            (
+                AdapterClient::TraeCode,
+                &[
+                    ("Bash", 0),
+                    ("bash", 1),
+                    ("run_command", 2),
+                    ("Read", 4),
+                    ("web_fetch", 13),
+                    ("Grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::OpenCode,
+                &[
+                    ("bash", 0),
+                    ("shell", 1),
+                    ("read", 2),
+                    ("task", 8),
+                    ("web_fetch", 11),
+                    ("Grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::ZCode,
+                &[
+                    ("bash", 0),
+                    ("shell", 1),
+                    ("Bash", 2),
+                    ("Read", 5),
+                    ("WebFetch", 18),
+                    ("Grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::GrokBuild,
+                &[
+                    ("run_terminal_command", 0),
+                    ("read_file", 1),
+                    ("search_replace", 3),
+                    ("grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::Pi,
+                &[
+                    ("read", 0),
+                    ("Read", 1),
+                    ("write", 2),
+                    ("Bash", 5),
+                    ("grep", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::DeepSeekHarness,
+                &[
+                    ("read", 0),
+                    ("read_image", 1),
+                    ("write", 2),
+                    ("subagent", 7),
+                    ("glob", usize::MAX),
+                ],
+            ),
+            (
+                AdapterClient::Chatbox,
+                &[
+                    ("read_file", 0),
+                    ("view_image", 1),
+                    ("write_file", 2),
+                    ("run_command", 3),
+                    ("parse_link", 4),
+                    ("web_search", usize::MAX),
+                ],
+            ),
+            (AdapterClient::Unknown, &[("read", usize::MAX)]),
+        ];
+        for (client, entries) in cases {
+            for (name, expected) in entries.iter() {
+                assert_eq!(
+                    direct_tool_priority(*client, name),
+                    *expected,
+                    "{client:?} {name}"
+                );
+            }
+        }
+    }
+
+    /// 第 0 步钉行为:read 工具 offset 的默认基准差(描述写明基准时以描述为准)。
+    #[test]
+    fn 各家read偏移默认基准对照表() {
+        fn mapping_for(client: AdapterClient, description: Option<&str>) -> ToolMapping {
+            let mut properties = serde_json::Map::new();
+            properties.insert(
+                "offset".to_string(),
+                match description {
+                    Some(description) => json!({"type": "number", "description": description}),
+                    None => json!({"type": "number"}),
+                },
+            );
+            ToolMapping {
+                client_name: "read".into(),
+                native_name: "read_file".into(),
+                capability: Some(Capability::Read),
+                input_schema: json!({"type": "object", "properties": properties})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+                    .into_iter()
+                    .collect(),
+                description: String::new(),
+                client,
+                deferred: None,
+            }
+        }
+        for (client, expected) in [
+            (AdapterClient::OpenCode, 0),
+            (AdapterClient::ZCode, 0),
+            (AdapterClient::Pi, 1),
+            (AdapterClient::DeepSeekHarness, 1),
+            (AdapterClient::Chatbox, 1),
+            (AdapterClient::ClaudeCode, 1),
+            (AdapterClient::ClaudeAgentSdk, 1),
+            (AdapterClient::TraeCode, 1),
+            (AdapterClient::GrokBuild, 1),
+            (AdapterClient::Unknown, 1),
+        ] {
+            assert_eq!(
+                read_offset_delta(&mapping_for(client, None)),
+                expected,
+                "{client:?}"
+            );
+        }
+        for (client, description, expected) in [
+            (AdapterClient::OpenCode, "0-indexed", 0),
+            (AdapterClient::OpenCode, "0-based", 0),
+            (AdapterClient::OpenCode, "zero-based", 0),
+            (AdapterClient::OpenCode, "1-indexed", 1),
+            (AdapterClient::ClaudeCode, "0-indexed", 0),
+            (AdapterClient::ClaudeCode, "1-indexed", 1),
+            (AdapterClient::Pi, "1-based", 1),
+            (AdapterClient::Pi, "0-indexed", 0),
+        ] {
+            assert_eq!(
+                read_offset_delta(&mapping_for(client, Some(description))),
+                expected,
+                "{client:?} {description}"
+            );
+        }
+    }
 
     fn tool(name: &str, properties: Value) -> Tool {
         Tool {

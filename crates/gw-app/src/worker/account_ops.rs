@@ -75,6 +75,9 @@ pub(super) async fn reset_credit_account(
     }
     let Ok(_permit) = st.quota_sem.clone().acquire_owned().await else { return busy(&id) };
     let Some(account) = st.scheduler.account(&id) else { return not_found(&id) };
+    if let Some(resp) = super::control::reject_disabled_codex_manual_op(&st, &account) {
+        return resp;
+    }
     let account = match st.ensure_credentialed(account).await {
         Ok(a) => a,
         Err(e) => return admin_error_response(&e),
@@ -92,7 +95,7 @@ pub(super) async fn reset_credit_account(
     let epoch = quota_epoch(&id);
     let quota = match st.try_fetch_quota(&id).await {
         Ok(q) => {
-            if st.provider.family() != "google-plan" && q.as_ref().is_some_and(quota_has_headroom) {
+            if !matches!(st.provider.family(), "google-plan" | "kilo") && q.as_ref().is_some_and(quota_has_headroom) {
                 st.scheduler.lift_quota_window(&id, started);
             }
             store_worker_quota_if_current(&st, &id, epoch, q.clone());
@@ -338,6 +341,23 @@ async fn run_test_chat(
     if super::control::is_agy_disabled_fresh(st, &account) {
         return TestChatOutcome::AgyDisabled;
     }
+    if matches!(st.provider.family(), "codex" | "kilo")
+        && (account.disabled || st.scheduler.is_codex_invalid_refresh_token_latched(&account.account_id))
+    {
+        let label = if st.provider.family() == "kilo" {
+            "Kilo"
+        } else {
+            "Codex"
+        };
+        result.stage = Some("disabled");
+        result.error_kind = Some("AccountDisabled".into());
+        result.error = Some(if account.disabled {
+            format!("{label} 账号当前已禁用或因代理冲突隔离，禁止发起真实上游测试")
+        } else {
+            format!("{label} 账号 refresh_token 已永久失效且尚未更换凭据，禁止发起真实上游测试")
+        });
+        return TestChatOutcome::Done(result);
+    }
     if let Some(breaker) = &st.breaker {
         if let Some(msg) = breaker.blocking_message() {
             result.stage = Some("pool_breaker");
@@ -345,6 +365,12 @@ async fn run_test_chat(
             result.error = Some(msg);
             return TestChatOutcome::Done(result);
         }
+    }
+    if !st.provider.account_routable(&account) {
+        result.stage = Some("guard_blocked");
+        result.error_kind = Some("GuardBlocked".into());
+        result.error = Some("该账号当前处于协议守卫隔离或不可路由状态，禁止发起真实上游测试".into());
+        return TestChatOutcome::Done(result);
     }
     if !st.provider.account_supports_model(&account, model) {
         result.stage = Some("unsupported_model");
@@ -432,7 +458,16 @@ async fn run_native(
     let mut req = NativeRequest::from_responses_body(test_responses_body(model, prompt), Vec::new())
         .map_err(|e| gw_core::error::UpstreamError::bad_request(format!("测试请求构造失败: {e}")))?;
     req.request_id = format!("test-{tag}");
-    let mut stream = st.provider.chat_native(req, ctx).await?;
+    let req_for_drain = req.clone();
+    let mut stream = match st.provider.chat_native(req, ctx).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = st.provider.render_native_upstream_payload(&req_for_drain, &ctx.account);
+            let _ = st.provider.take_native_diagnostics(&req_for_drain, &ctx.account);
+            super::flush_provider_guard_block_notifications(st);
+            return Err(e);
+        }
+    };
     let mut out = Collected::default();
     // 读到 EOF 为止(总时限由外层兜):completed 帧之后 provider 还要收尾并产出 Usage,
     // 在终态帧处提前停读会丢用量、跳过会话正常收尾(Kimi 审查 M3)。
@@ -452,6 +487,11 @@ async fn run_native(
             }
         }
     }
+    drop(stream);
+    // 回收测试请求留在 provider 内存中的 rendered_payload / diagnostics，并转发任何静默守卫告警
+    let _ = st.provider.render_native_upstream_payload(&req_for_drain, &ctx.account);
+    let _ = st.provider.take_native_diagnostics(&req_for_drain, &ctx.account);
+    super::flush_provider_guard_block_notifications(st);
     Ok(out)
 }
 

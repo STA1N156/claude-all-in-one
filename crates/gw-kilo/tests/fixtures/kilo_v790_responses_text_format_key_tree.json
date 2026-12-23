@@ -1,0 +1,75 @@
+{
+  "model": "openai/gpt-6.3-astra",
+  "input": [
+    {
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "You are Kilo.",
+          "prompt_cache_breakpoint": {
+            "mode": "explicit"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Return JSON",
+          "prompt_cache_breakpoint": {
+            "mode": "explicit"
+          }
+        }
+      ]
+    }
+  ],
+  "max_output_tokens": 32000,
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "strict": true,
+      "name": "result",
+      "description": "Structured result",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "final answer"
+          }
+        },
+        "required": ["answer"],
+        "additionalProperties": false
+      }
+    },
+    "verbosity": "low"
+  },
+  "store": false,
+  "include": ["reasoning.encrypted_content"],
+  "reasoning": {
+    "effort": "high"
+  },
+  "tools": [
+    {
+      "type": "function",
+      "name": "read",
+      "description": "Read",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "file path"
+          }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "stream": true
+}

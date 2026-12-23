@@ -107,6 +107,33 @@ describe('手机额度窗口分池与槽位', () => {
     expect(shouldShowMobilePoolHeader('google-plan', [gp])).toBe(true)
     expect(isAuthLifetimeWindow('google-plan', authWin)).toBe(true)
     expect(isAuthLifetimeWindow('agy', win('Gemini 周'))).toBe(false)
+
+    const kiloWin: QuotaWindow = { label: '30d_auth', percent_used: 15, reset_at: 1_802_000_000 }
+    expect(splitWindowLabel('30d_auth')).toEqual({ poolName: '30d Auth', slot: 'weekly' })
+    expect(groupMobileQuotaPools([kiloWin], 'Kilo')).toEqual([{ name: '30d Auth', weekly: kiloWin }])
+    expect(isAuthLifetimeWindow('kilo', kiloWin)).toBe(true)
+    expect(shouldShowMobilePoolHeader('kilo', [row('kilo')])).toBe(true)
+
+    // P1-6 回归：Kilo worker 离线时 collectMobilePoolNames 仍能基于 kilo_auth_issued_at 推导 30d Auth
+    const offlineKilo: AccountRow = {
+      ...row('kilo'),
+      kilo_auth_issued_at: '2026-12-21T00:00:00Z',
+    }
+    expect(collectMobilePoolNames([offlineKilo], new Map())).toEqual(['30d Auth'])
+    const onlineCodex = row('codex')
+    const mixedRuntime = new Map([
+      [
+        onlineCodex.account_id,
+        {
+          online: true,
+          status: { quota: { windows: [win('5h', 10), win('7d', 20)] } },
+        } as never,
+      ],
+    ])
+    expect(collectMobilePoolNames([onlineCodex, offlineKilo], mixedRuntime)).toEqual([
+      'Codex',
+      '30d Auth',
+    ])
   })
 })
 

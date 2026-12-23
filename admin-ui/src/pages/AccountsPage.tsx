@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Upload,
   Users,
+  Zap,
 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
@@ -35,17 +36,20 @@ import {
 import { CursorAccountDialog } from '@/features/accounts/components/CursorAccountDialog'
 import { EditAccountDialog } from '@/features/accounts/components/EditAccountDialog'
 import { ImportAccountsDialog } from '@/features/accounts/components/ImportAccountsDialog'
+import { KiloDeviceAuthDialog } from '@/features/accounts/components/KiloDeviceAuthDialog'
 import { OAuthAccountDialog } from '@/features/accounts/components/OAuthAccountDialog'
+import { resolveKiloGptLinks } from '@/features/accounts/kilo-link'
 import {
   useAccounts,
   useAccountsRuntime,
   useDeleteAccount,
+  useFetchAccountQuota,
   useRefreshAccount,
   useResetAccount,
   useResetAccountGooglePlan,
   useUpdateAccount,
 } from '@/features/accounts/hooks'
-import type { RefreshAccountResult } from '@/features/accounts/api'
+import type { RefreshAccountResult, VerifyQuotaResult } from '@/features/accounts/api'
 import {
   ACCOUNT_SORT_KEYS,
   buildProviderTabs,
@@ -96,12 +100,15 @@ export default function AccountsPage() {
   const resetMutation = useResetAccount()
   const resetGooglePlanMutation = useResetAccountGooglePlan()
   const refreshMutation = useRefreshAccount()
+  const quotaMutation = useFetchAccountQuota()
 
   const [importOpen, setImportOpen] = useState(false)
   const [oauthOpen, setOauthOpen] = useState(false)
   const [reauthRow, setReauthRow] = useState<AccountRow | null>(null)
-  const [reauthProvider, setReauthProvider] = useState<'claude-dario' | 'google-plan' | undefined>(undefined)
+  const [reauthProvider, setReauthProvider] = useState<'claude-dario' | 'google-plan' | 'codex' | undefined>(undefined)
   const [cursorOpen, setCursorOpen] = useState(false)
+  const [kiloOpen, setKiloOpen] = useState(false)
+  const [kiloReauthRow, setKiloReauthRow] = useState<AccountRow | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   // 「查看模型」弹窗目标（仅 kiro 行有入口；纯本地查询,无需 mutation/反馈条）。
   const [modelsAccountId, setModelsAccountId] = useState<string | null>(null)
@@ -114,6 +121,7 @@ export default function AccountsPage() {
   // refreshMutation.isSuccess——后者会在其它 mutation 成功后残留旧账号（审查 3 名 reviewer）。
   // 任一操作（含再次刷新）开始即清空，做到注释承诺的"下次操作自动消失"。
   const [refreshOk, setRefreshOk] = useState<RefreshAccountResult | null>(null)
+  const [quotaOk, setQuotaOk] = useState<VerifyQuotaResult | null>(null)
 
   // 筛选状态
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
@@ -156,6 +164,15 @@ export default function AccountsPage() {
   const runtimeByAccount = useMemo(
     () => mergeRuntimeByAccount(runtimeQuery.data),
     [runtimeQuery.data],
+  )
+  // Kilo ↔ GPT/Codex 本地聚合视图（含关联 Codex 实时 5h/周窗口与多 Kilo 共绑 GPT 告警，零额外请求）
+  const kiloGptLinks = useMemo(
+    () => resolveKiloGptLinks(accountsQuery.data ?? [], runtimeByAccount),
+    [accountsQuery.data, runtimeByAccount],
+  )
+  const codexAccounts = useMemo(
+    () => (accountsQuery.data ?? []).filter((row) => row.provider === 'codex'),
+    [accountsQuery.data],
   )
   // 轮询失败但还有旧数据时继续按旧数据展示（配合下方警示条）；完全没数据才降级
   const runtimeState: RuntimeQueryState = runtimeQuery.isPending
@@ -400,31 +417,44 @@ export default function AccountsPage() {
           ? (resetGooglePlanMutation.variables ?? null)
           : refreshMutation.isPending
             ? (refreshMutation.variables ?? null)
-            : null
+            : quotaMutation.isPending
+              ? (quotaMutation.variables ?? null)
+              : null
 
   // 每个操作发起即清掉上一次的刷新成功提示（"下次操作自动消失"）。
   const handleToggleDisabled = (row: AccountRow) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     updateMutation.mutate({ id: row.account_id, patch: { disabled: !row.disabled } })
   }
   const handleDelete = (id: string) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     deleteMutation.mutate(id)
   }
   const handleReset = (id: string) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     resetMutation.mutate(id)
   }
   const handleRefresh = (id: string) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     refreshMutation.mutate(id, { onSuccess: (data) => setRefreshOk(data) })
   }
+  const handleFetchQuota = (id: string) => {
+    setRefreshOk(null)
+    setQuotaOk(null)
+    setEgressSyncOk(null)
+    quotaMutation.mutate(id, { onSuccess: (data) => setQuotaOk(data) })
+  }
   const handleSyncExistingEgress = () => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     syncEgressMutation.mutate(undefined, {
       onSuccess: (data) => setEgressSyncOk(data),
@@ -432,6 +462,7 @@ export default function AccountsPage() {
   }
   const handleUpdateGooglePlan = (id: string, patch: UpdateAccountPayload) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     if (typeof updateMutation.mutateAsync === 'function') {
       return updateMutation.mutateAsync({ id, patch })
@@ -440,11 +471,13 @@ export default function AccountsPage() {
   }
   const handleResetGooglePlan = (id: string) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     resetGooglePlanMutation.mutate(id)
   }
   const handleBindGooglePlan = (row: AccountRow) => {
     setRefreshOk(null)
+    setQuotaOk(null)
     setEgressSyncOk(null)
     setReauthRow(row)
     setReauthProvider('google-plan')
@@ -461,9 +494,11 @@ export default function AccountsPage() {
           ? resetGooglePlanMutation.error
           : refreshMutation.isError
             ? refreshMutation.error
-            : syncEgressMutation.isError
-              ? syncEgressMutation.error
-              : null
+            : quotaMutation.isError
+              ? quotaMutation.error
+              : syncEgressMutation.isError
+                ? syncEgressMutation.error
+                : null
 
   const queueInstances = (runtimeQuery.data ?? []).filter((instance) => instance.online && instance.queue)
   const queueWaiting = queueInstances.reduce((sum, item) => sum + (item.queue?.waiting ?? 0), 0)
@@ -484,6 +519,7 @@ export default function AccountsPage() {
           <div className="absolute right-0 top-11 z-40 w-44 rounded-xl border bg-popover p-1.5 shadow-xl" onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}>
             <Button variant="ghost" className="w-full justify-start" onClick={() => setImportOpen(true)}><Upload className="h-4 w-4" />{t('accounts.import')}</Button>
             <Button variant="ghost" className="w-full justify-start" onClick={() => { setReauthRow(null); setReauthProvider(undefined); setOauthOpen(true) }}><KeyRound className="h-4 w-4" />{t('accounts.oauth')}</Button>
+            <Button variant="ghost" className="w-full justify-start" onClick={() => { setKiloReauthRow(null); setKiloOpen(true) }}><Zap className="h-4 w-4" />{t('accounts.kilo')}</Button>
             <Button variant="ghost" className="w-full justify-start" onClick={() => setCursorOpen(true)}><MousePointer2 className="h-4 w-4" />{t('accounts.cursor')}</Button>
           </div>
         </details>
@@ -495,6 +531,10 @@ export default function AccountsPage() {
           <Button variant="outline" onClick={() => { setReauthRow(null); setReauthProvider(undefined); setOauthOpen(true) }}>
             <KeyRound className="h-4 w-4" />
             {t('accounts.oauth')}
+          </Button>
+          <Button variant="outline" onClick={() => { setKiloReauthRow(null); setKiloOpen(true) }}>
+            <Zap className="h-4 w-4" />
+            {t('accounts.kilo')}
           </Button>
           <Button variant="outline" onClick={() => setCursorOpen(true)}>
             <MousePointer2 className="h-4 w-4" />
@@ -668,6 +708,26 @@ export default function AccountsPage() {
         </div>
       )}
 
+      {/* 按需查额度成功的轻量反馈（下次操作自动消失） */}
+      {quotaOk !== null && actionError === null && (
+        <div className="flex flex-wrap items-center gap-1.5 px-1 text-xs text-success">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            {quotaOk.verified && quotaOk.quota
+              ? t('accounts.quota.fetched')
+              : t('accounts.quota.fetchedEmpty')}
+          </span>
+          <code className="rounded bg-muted px-1 font-mono">{quotaOk.account_id}</code>
+          {quotaOk.quota?.windows && quotaOk.quota.windows.length > 0 && (
+            <span className="tabular-nums text-muted-foreground">
+              {quotaOk.quota.windows
+                .map((w) => `${w.label} ${Math.round(w.percent_used)}%`)
+                .join(' · ')}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* 排队实况：waiting/capacity。容量只算**开了排队且当前可服务**的号的并发之和，
           所以这个比值是真实拥挤度 —— 不会因为库里躺着一堆额度跑干的号而虚高。
           waiting 触到 capacity 时新请求立刻 503（不再排进来陪跑到超时）。
@@ -745,15 +805,28 @@ export default function AccountsPage() {
         onDelete={handleDelete}
         onReset={handleReset}
         onRefresh={handleRefresh}
+        onFetchQuota={handleFetchQuota}
         onViewModels={(row) => setModelsAccountId(row.account_id)}
         onEditOnDemand={(row) => setOnDemandId(row.account_id)}
         onUseResetCard={(row, anchor) => setResetCardTarget({ id: row.account_id, anchor })}
         onTestChat={(row) => setTestChatId(row.account_id)}
         onResetCredit={(row) => setResetCreditId(row.account_id)}
-        onReauth={(row) => { setRefreshOk(null); setReauthRow(row); setReauthProvider(undefined); setOauthOpen(true) }}
+        onReauth={(row) => {
+          setRefreshOk(null)
+          setQuotaOk(null)
+          if (row.provider === 'kilo') {
+            setKiloReauthRow(row)
+            setKiloOpen(true)
+            return
+          }
+          setReauthRow(row)
+          setReauthProvider(undefined)
+          setOauthOpen(true)
+        }}
         onUpdateGooglePlan={handleUpdateGooglePlan}
         onResetGooglePlan={handleResetGooglePlan}
         onBindGooglePlan={handleBindGooglePlan}
+        kiloGptLinks={kiloGptLinks}
       />
 
       {/* 分页控件 */}
@@ -776,9 +849,18 @@ export default function AccountsPage() {
         onClose={() => { setOauthOpen(false); setReauthRow(null); setReauthProvider(undefined) }}
       />
       <CursorAccountDialog open={cursorOpen} onClose={() => setCursorOpen(false)} />
+      <KiloDeviceAuthDialog
+        open={kiloOpen}
+        reauthRow={kiloReauthRow}
+        onClose={() => {
+          setKiloOpen(false)
+          setKiloReauthRow(null)
+        }}
+      />
       <EditAccountDialog
         open={editingRow !== null}
         row={editingRow}
+        codexAccounts={codexAccounts}
         onClose={() => setEditingId(null)}
       />
       <AccountModelsDialog

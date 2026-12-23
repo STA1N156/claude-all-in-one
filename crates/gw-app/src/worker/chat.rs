@@ -28,6 +28,62 @@ pub(super) fn switch_cap(kind: UpstreamErrorKind, total: usize, general_cap: usi
     }
 }
 
+/// 本请求里网络失败过的号:换号重试时不再选它。
+///
+/// 网络失败(出口代理断了、连不上上游)换个号就能好,同号重试只会再等一遍超时;而亲和键仍指着
+/// 坏号,不排除就会两次机会都落在它身上(2026-12-22:每条请求等 10~30 秒后 502)。
+/// 只管 `Network`:其它错误(5xx 等)保持在 `switch_cap` 内可同号重试的口径(审查 M3)。
+struct NetTried {
+    enabled: bool,
+    /// 最近一次网络失败的时刻。
+    last_failed: Option<std::time::Instant>,
+    ids: std::collections::HashSet<String>,
+}
+
+impl NetTried {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, last_failed: None, ids: std::collections::HashSet::new() }
+    }
+
+    fn excludes(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    fn note(&mut self, kind: UpstreamErrorKind, id: &str) {
+        if self.enabled && kind == UpstreamErrorKind::Network {
+            self.ids.insert(id.to_owned());
+            self.last_failed = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 等号的截止时刻:原预算从请求开始算,坏号上的一次超时就能把它耗光;换号后从失败时刻
+    /// 重新给一份,否则好号只是忙也会立刻报忙。总时限仍由 `RETRY_DEADLINE` 收口。
+    fn wait_deadline(
+        &self,
+        original: Option<std::time::Instant>,
+        budget: std::time::Duration,
+    ) -> Option<std::time::Instant> {
+        self.last_failed.filter(|_| !self.ids.is_empty()).map(|t| t + budget).or(original)
+    }
+
+    /// 选号失败是不是因为排除得一个不剩:是就清空名单并**关掉**排除(每个请求至多退一次,
+    /// 之后靠换号上限收口,不会来回打转),返回 true 让调用方重新选号。
+    /// 号都在忙(并发 / RPM 满)不算:那是有别的号可用,只是要等。
+    fn fall_back(&mut self, e: &scheduler::AcquireError) -> bool {
+        use scheduler::AcquireError as A;
+        if self.ids.is_empty() || !matches!(e, A::NoModelSupport | A::AllDisabled | A::GroupEmpty) {
+            return false;
+        }
+        self.ids.clear();
+        self.enabled = false;
+        true
+    }
+}
+
 /// 解析 router 透传的**分组名**头。
 ///
 /// - 头缺席 → `Ok(None)`:worker 用全量账号池(未分组请求 / 旧 router 滚动升级期间),
@@ -235,6 +291,23 @@ pub(super) async fn unsupported_openai_endpoint() -> axum::response::Response {
         [(crate::ENDPOINT_UNAVAILABLE_HEADER, "1")],
         Json(serde_json::json!({"error":{"message":"当前入口不可用","type":"invalid_request_error"}})),
     ).into_response()
+}
+
+/// 未挂 Anthropic `/v1/messages` 入口的 worker（如纯原生 `/v1/responses` 的 `kilo`）的明确拒绝：
+/// 零账号租约与零上游刷新，并返回 `x-gw-endpoint-unavailable: 1` 供 router 安全执行 capability_failover。
+pub(super) async fn unsupported_anthropic_endpoint() -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(crate::ENDPOINT_UNAVAILABLE_HEADER, "1")],
+        Json(serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "当前入口不可用",
+            }
+        })),
+    )
+        .into_response()
 }
 
 /// `POST /v1/messages` —— 原生 Anthropic 入口(全部非 cursor 流量走这条)。
@@ -1007,6 +1080,8 @@ async fn handle_single_lane_chat(
     // P2-M8(仅 google-plan 通道):记录本请求已失败切换过的账号，避免换号退避结束后因亲和键仍健康又切回同一个失败账号。
     let mut tried_accounts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last_switch_err: Option<(Option<CallCtx>, UpstreamError)> = None;
+    // 本请求里网络失败过的号(见 NetTried)。3P 有自己的 tried_accounts;dario 锚定单号;钉号重试不许换号。
+    let mut net_tried = NetTried::new(!dario && !gp_lane && refusal_pin.is_none());
 
     loop {
         if !dario {
@@ -1016,6 +1091,12 @@ async fn handle_single_lane_chat(
         //    (FREE 订阅不支持 opus,过滤掉避免 403 误杀,对齐 kiro.rs supports_opus);
         //    并剔除已知对本模型返 INVALID_MODEL_ID 的号(区域/档位未上线),路由到有该
         //    模型的号——否则亲和会反复选中同一不支持的号(ModelNotAvailable 不禁号)死循环。
+        // 排除网络失败的号之后「没号可用」不等于全池停用:不许据此把别的已停用号自愈放出来。
+        let round_hints = scheduler::PickHints {
+            disable_whole_pool_heal: pick_hints.disable_whole_pool_heal || !net_tried.is_empty(),
+            ci_wait_deadline: net_tried.wait_deadline(pick_hints.ci_wait_deadline, st.scheduler.cost_index_max_wait()),
+            ..pick_hints
+        };
         let can_serve = |a: &Account| {
             if dario
                 && touched_accounts.len() >= general_cap
@@ -1024,6 +1105,9 @@ async fn handle_single_lane_chat(
                 return false;
             }
             if gp_lane && refusal_pin.is_none() && tried_accounts.contains(&a.account_id) {
+                return false;
+            }
+            if net_tried.excludes(&a.account_id) {
                 return false;
             }
             if refusal_pin
@@ -1065,7 +1149,7 @@ async fn handle_single_lane_chat(
             st.scheduler
                 .acquire_with_hints(
                     affinity_key.as_deref(),
-                    &pick_hints,
+                    &round_hints,
                     |a| can_serve(a) && routable(a),
                     view.as_ref(),
                     // 「降层前先等高优先层的节流窗口」只在**请求开头的一小段时间窗**内允许。
@@ -1093,6 +1177,11 @@ async fn handle_single_lane_chat(
         let mut lease = match picked {
             Ok(l) => l,
             Err(e) => {
+                // 排除网络失败的号之后没有别的号可用(单号组 / 其余号都停用):放回来同号重试一次,
+                // 不能把「一次网络抖动」变成 400 / 503。
+                if net_tried.fall_back(&e) {
+                    continue;
+                }
                 // 拒答记忆钉的号用不了(被封 / 禁用 / 不在本组 / 等到时限):本地回拒答,不换号。
                 // 必须排在 haiku 回退之前 —— 那条分支会 `continue` 重新选号。
                 if let Some(p) = &refusal_pin {
@@ -1206,6 +1295,7 @@ async fn handle_single_lane_chat(
                 if st.provider.family() == "google-plan" && should_gp_replay_backoff(e.kind) {
                     sleep_google_plan_replay_backoff(&st, retry_deadline).await;
                 }
+                net_tried.note(e.kind, &account_id);
                 if gp_lane {
                     tried_accounts.insert(account_id);
                     last_switch_err = Some((None, e));
@@ -1341,6 +1431,7 @@ async fn handle_single_lane_chat(
                                                 {
                                                     return upstream_error_response_wire(wire, &e2);
                                                 }
+                                                net_tried.note(e2.kind, &account_id);
                                                 if gp_lane {
                                                     tried_accounts.insert(account_id);
                                                     last_switch_err = Some((Some(heal_ctx), e2));
@@ -1413,6 +1504,7 @@ async fn handle_single_lane_chat(
                                 {
                                     sleep_google_plan_replay_backoff(&st, retry_deadline).await;
                                 }
+                                net_tried.note(e2.kind, &account_id);
                                 if gp_lane {
                                     tried_accounts.insert(account_id);
                                     last_switch_err = Some((Some(final_ctx), e2));
@@ -1459,6 +1551,7 @@ async fn handle_single_lane_chat(
                         {
                             sleep_google_plan_replay_backoff(&st, retry_deadline).await;
                         }
+                        net_tried.note(re.kind, &account_id);
                         if gp_lane {
                             tried_accounts.insert(account_id);
                             last_switch_err = Some((Some(ctx), re));
@@ -1528,6 +1621,7 @@ async fn handle_single_lane_chat(
                 if st.provider.family() == "google-plan" && should_gp_replay_backoff(kind) {
                     sleep_google_plan_replay_backoff(&st, retry_deadline).await;
                 }
+                net_tried.note(e.kind, &account_id);
                 if gp_lane {
                     tried_accounts.insert(account_id);
                     last_switch_err = Some((Some(ctx), e));

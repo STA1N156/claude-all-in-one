@@ -220,8 +220,10 @@ async fn connection_limit_reconnects_and_sends_full() {
     run_turn(provider, ctx).await.unwrap();
     let forms = forms.lock().unwrap().clone();
     assert_eq!(forms.len(), 3);
-    assert_eq!(forms[2].2["previous_response_id"], "prewarm-2");
-    assert_eq!(forms[2].2["input"].as_array().unwrap().len(), 1);
+    // B14：对齐官方 0.178.0（client_websockets.rs:2154-2173），轮内重连不再补发 prewarm，
+    // 直接在新连接上发全量正式帧（previous_response_id 为 null，完整 2 条 input）。
+    assert!(forms[2].2["previous_response_id"].is_null());
+    assert_eq!(forms[2].2["input"].as_array().unwrap().len(), 2);
     server.await.unwrap();
 }
 
@@ -283,6 +285,79 @@ async fn ws_401_and_429_do_not_fallback_to_http_replay() {
         http_task.abort();
         ws_task.await.unwrap();
     }
+}
+
+/// B11：WS 正式帧写出后，上游未产生任何生成事件即返回 401 `token_revoked`，
+/// 必须保留 `NotSubmitted`（不得被 `RequestWritten` 吞掉导致无法触发刷新/切号）且绝不回退 HTTP。
+#[tokio::test]
+async fn slice2_b11_ws_formal_frame_401_token_revoked_preserves_not_submitted_and_no_http_fallback()
+{
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_clone = Arc::clone(&http_hits);
+    let http_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = http_listener.accept().await {
+            http_hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut stream).await;
+            write_http(&mut stream, 401, r#"{"error":{"code":"token_revoked"}}"#, "").await;
+        }
+    });
+    let ws_task = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.unwrap();
+        let mut socket =
+            tokio_tungstenite::accept_async_with_config(stream, Some(websocket_config()))
+                .await
+                .unwrap();
+        let prewarm = read_json_frame(&mut socket).await;
+        assert_eq!(prewarm["generate"], false);
+        send_json(
+            &mut socket,
+            &json!({
+                "type": "response.completed",
+                "response": {"id": "prewarm-revoked", "output": [], "usage": usage()}
+            }),
+        )
+        .await;
+        let formal = read_json_frame(&mut socket).await;
+        assert_eq!(formal["type"], "response.create");
+        // 生成前立即返回 401 token_revoked（无 response.created）
+        send_json(
+            &mut socket,
+            &json!({
+                "type": "error",
+                "status": 401,
+                "error": {
+                    "type": "authentication_error",
+                    "code": "token_revoked",
+                    "message": "Your authentication token has been revoked."
+                }
+            }),
+        )
+        .await;
+    });
+
+    let mut config = test_config(ws_addr);
+    config.chatgpt_base_url = format!("http://{http_addr}/backend-api/");
+    let provider = Arc::new(CodexProvider::new(config));
+    let err = run_turn(provider, test_context("ws-formal-401-revoked"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, gw_core::error::UpstreamErrorKind::TokenInvalid);
+    assert_eq!(
+        err.delivery,
+        gw_core::error::RequestDelivery::NotSubmitted,
+        "WS 首帧 401 token_revoked 必须保留 NotSubmitted 以便 worker 刷新/切号: {err:?}"
+    );
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        0,
+        "WS 首帧 401 token_revoked 严禁回退 HTTP 重放"
+    );
+    http_task.abort();
+    ws_task.await.unwrap();
 }
 
 #[tokio::test]
@@ -621,18 +696,25 @@ async fn serve_ws_with_forms(
     let mut socket = tokio_tungstenite::accept_async_with_config(stream, Some(websocket_config()))
         .await
         .unwrap();
-    let prewarm: Value = read_json_frame(&mut socket).await;
-    assert_eq!(prewarm["generate"], false);
-    send_json(
-        &mut socket,
-        &json!({
-            "type": "response.completed",
-            "response": {"id": format!("prewarm-{}", index + 1), "output": [], "usage": usage()}
-        }),
-    )
-    .await;
+    let first: Value = read_json_frame(&mut socket).await;
+    let mut buffered_first = if first["generate"] == false {
+        send_json(
+            &mut socket,
+            &json!({
+                "type": "response.completed",
+                "response": {"id": format!("prewarm-{}", index + 1), "output": [], "usage": usage()}
+            }),
+        )
+        .await;
+        None
+    } else {
+        Some(first)
+    };
     for (action_index, action) in actions.into_iter().enumerate() {
-        let formal = read_json_frame(&mut socket).await;
+        let formal = match buffered_first.take() {
+            Some(frame) => frame,
+            None => read_json_frame(&mut socket).await,
+        };
         forms
             .lock()
             .unwrap()

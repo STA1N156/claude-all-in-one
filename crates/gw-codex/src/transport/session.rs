@@ -21,13 +21,42 @@ use super::{TransportConfig, TransportError};
 
 mod frame;
 mod streaming;
-use frame::{build_prewarm, build_ws_request, refresh_ws_stream_start_ms, render_http_body};
+use frame::{
+    build_prewarm_with_guardian, build_ws_request_with_guardian, refresh_ws_stream_start_ms,
+    render_http_body_with_guardian,
+};
 pub use streaming::SessionStream;
 
-/// 上游明确返回 `426 Upgrade Required` 时回退 HTTP 的有界 TTL（不永久钉死）。
-pub(super) const UPGRADE_426_HTTP_FALLBACK_TTL: Duration = Duration::from_secs(600);
-/// 瞬态 WS 网络 / 5xx 错误触发 HTTP 回退的有界 TTL（到期自动恢复 WS 优先）。
-pub(super) const TRANSIENT_HTTP_FALLBACK_TTL: Duration = Duration::from_secs(120);
+/// 上游明确返回 `426 Upgrade Required` 时按官方 `0.178.0` `HttpFallback::Session` 在会话存活期内保持 HTTP。
+pub(super) const UPGRADE_426_HTTP_FALLBACK_TTL: Duration = Duration::from_secs(24 * 3600);
+/// 瞬态 WS 网络 / 5xx / `WebsocketMessageTooLarge` 错误触发 HTTP 回退的有界冷却（对齐官方 `WEBSOCKET_FALLBACK_COOLDOWN = 5m`）。
+pub(super) const TRANSIENT_HTTP_FALLBACK_TTL: Duration = Duration::from_secs(300);
+
+/// 解析 `TransportError::UpstreamStatus` 中的 `Retry-After` 秒数并与基础冷却取最大值（对齐官方 `core/src/client.rs:3111-3122`）。
+pub(super) fn http_fallback_ttl_for_error(error: &TransportError, base: Duration) -> Duration {
+    let TransportError::UpstreamStatus { headers, .. } = error else {
+        return base;
+    };
+    let retry_secs = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(|s| s.min(3600));
+    match retry_secs {
+        Some(secs) => base.max(Duration::from_secs(secs)),
+        None => base,
+    }
+}
+
+/// 对齐官方 `0.178.0` `codex-client/src/retry.rs:43-52`：指数退避 `200ms * 2^(attempt-1)` + `0.9..=1.1` 抖动，
+/// 并受 `idle_timeout` 约束以防短超时场景倒挂。
+pub(super) fn ws_retry_backoff(attempt: usize, idle_timeout: Duration) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4) as u32;
+    let cap_ms = (idle_timeout.as_millis() as u64).clamp(20, 2_000);
+    let base_ms = 200u64.saturating_mul(1u64 << shift).min(cap_ms);
+    let jitter_pct = 90u64 + ((uuid::Uuid::new_v4().as_u128() as u64) % 21); // [90, 110]
+    Duration::from_millis((base_ms.saturating_mul(jitter_pct) / 100).max(10))
+}
 
 #[derive(Clone, Debug)]
 pub struct SessionEndpoints {
@@ -68,30 +97,49 @@ pub fn preflight_validate_session_request_with_options(
     allow_fast_tier: bool,
 ) -> Result<(), TransportError> {
     let logical_body: Value = serde_json::from_str(&request.body)?;
-    let is_lite = request_is_lite(&logical_body);
+    let is_lite = request_is_lite_with_headers(&logical_body, &request.client_headers);
+    let is_guardian = crate::translator::is_guardian_headers(&request.client_headers)
+        || crate::translator::is_guardian_json(&logical_body);
+    let has_deferred_tools = request_has_deferred_tools(&logical_body);
     let empty_state = SessionState::default();
     let headers = with_turn_state(request, &empty_state);
-    let rewrite_opts = RewriteOptions { analytics_enabled };
-
-    let prewarm = build_prewarm(&request.body, &logical_body)?;
-    let prewarm_frame = rewrite_with_options(
-        &prewarm,
-        &headers,
-        TargetTransport::WsFrame,
-        &request.identity,
-        &request.account_id,
-        &request.access_token,
-        &rewrite_opts,
-    )?;
-    guard_outbound_frame(
-        &prewarm_frame.body,
-        true,
-        is_lite,
+    let rewrite_opts = RewriteOptions {
         analytics_enabled,
-        allow_fast_tier,
-    )?;
+        ..RewriteOptions::default()
+    };
 
-    let formal_value = build_ws_request(&request.body, &logical_body, None, None, true, None)?;
+    if !has_deferred_tools {
+        let prewarm =
+            build_prewarm_with_guardian(&request.body, &logical_body, is_lite, is_guardian)?;
+        let prewarm_frame = rewrite_with_options(
+            &prewarm,
+            &headers,
+            TargetTransport::WsFrame,
+            &request.identity,
+            &request.account_id,
+            &request.access_token,
+            &rewrite_opts,
+        )?;
+        guard_outbound_frame(
+            &prewarm_frame.body,
+            true,
+            is_lite,
+            analytics_enabled,
+            allow_fast_tier,
+            is_guardian,
+        )?;
+    }
+
+    let formal_value = build_ws_request_with_guardian(
+        &request.body,
+        &logical_body,
+        None,
+        None,
+        !has_deferred_tools,
+        None,
+        is_lite,
+        is_guardian,
+    )?;
     let formal_frame = rewrite_with_options(
         &formal_value,
         &headers,
@@ -107,6 +155,7 @@ pub fn preflight_validate_session_request_with_options(
         is_lite,
         analytics_enabled,
         allow_fast_tier,
+        is_guardian,
     )?;
     Ok(())
 }
@@ -142,6 +191,9 @@ struct SessionState {
     http_fallback_until: Option<Instant>,
     failures: usize,
     turn_state: Option<String>,
+    /// 当前 `turn_state` 归属的 `turn_id`（严格单轮作用域，对齐官方 `core/src/client.rs:399-422`：
+    /// 同一轮内重试/工具续跑复用粘性路由票据，进入新 `turn_id` 必须清零，严禁跨轮重放）。
+    turn_state_turn_id: Option<String>,
     response_headers: Vec<(String, String)>,
     handshake_observed_at: Option<SystemTime>,
     /// 当前 WS 握手使用的 `x-codex-routing-hint`（`model=<m>` 或 `model=<m>;tier=<t>`）；
@@ -161,6 +213,16 @@ impl SessionState {
 
     fn clear_http_fallback(&mut self) {
         self.http_fallback_until = None;
+    }
+
+    /// 绑定当前轮次作用域：若 `turn_id` 切换到新轮次，立即清空上一轮的粘性 `turn_state`。
+    pub(super) fn sync_turn_scope(&mut self, turn_id: &str) {
+        let same_turn = !turn_id.is_empty()
+            && self.turn_state_turn_id.as_deref() == Some(turn_id);
+        if !same_turn {
+            self.turn_state = None;
+            self.turn_state_turn_id = (!turn_id.is_empty()).then(|| turn_id.to_owned());
+        }
     }
 }
 
@@ -217,6 +279,7 @@ impl CodexSessionManager {
     pub(super) fn rewrite_options(&self) -> RewriteOptions {
         RewriteOptions {
             analytics_enabled: self.analytics_enabled,
+            ..RewriteOptions::default()
         }
     }
 
@@ -287,6 +350,27 @@ impl CodexSessionManager {
                     if matches!(error, TransportError::LocalSchema(_)) {
                         return Err(error);
                     }
+                    // B19 / Round1：对齐官方 `core/src/client.rs:2965-2967, 3111-3122`：
+                    // 帧超限或首帧前 Close 1009 本轮立即回退 HTTP，并启动 5 分钟冷却避免超大上下文每轮重复 WS 建连+预热震荡。
+                    if matches!(error, TransportError::WebsocketMessageTooLarge) {
+                        if let Some(connection) = state.connection.as_mut() {
+                            connection.close().await;
+                        }
+                        state.connection = None;
+                        state.handshake_routing_hint = None;
+                        state.last_request = None;
+                        state.last_response = None;
+                        state.set_http_fallback(TRANSIENT_HTTP_FALLBACK_TTL);
+                        return run_http(
+                            &config,
+                            &endpoints,
+                            state,
+                            &request,
+                            &rewrite_opts,
+                            allow_fast_tier,
+                        )
+                        .await;
+                    }
                     // R1 #7：一旦正式 WS 帧已写出（RequestWritten），绝不回退 HTTP 重放（防重复推理）。
                     let request_written = matches!(error, TransportError::RequestWritten(_));
                     let skip_fallback = request_written || should_skip_http_fallback(&error);
@@ -324,11 +408,13 @@ impl CodexSessionManager {
                             failures = state.failures,
                             "codex WebSocket 建立瞬态失败，准备重试 WS: {error}"
                         );
-                        tokio::time::sleep(Duration::from_millis((attempt as u64 * 100).min(300)))
-                            .await;
+                        tokio::time::sleep(ws_retry_backoff(attempt, config.idle_timeout)).await;
                         continue;
                     }
-                    state.set_http_fallback(TRANSIENT_HTTP_FALLBACK_TTL);
+                    state.set_http_fallback(http_fallback_ttl_for_error(
+                        &error,
+                        TRANSIENT_HTTP_FALLBACK_TTL,
+                    ));
                     return run_http(
                         &config,
                         &endpoints,
@@ -399,61 +485,93 @@ async fn run_websocket(
     rewrite_opts: &RewriteOptions,
     allow_fast_tier: bool,
 ) -> Result<SessionOutcome, TransportError> {
-    let desired_routing_hint = body_routing_hint(&logical_body);
-    let routing_hint_changed = state.connection.is_some()
-        && state.handshake_routing_hint != desired_routing_hint;
-    if routing_hint_changed {
-        if let Some(mut old) = state.connection.take() {
-            old.close().await;
-        }
-        state.handshake_routing_hint = None;
-        state.last_request = None;
-        state.last_response = None;
-    }
+    // B14：对齐官方 0.178.0（`core/src/client.rs:2120-2133`），模型或 service_tier 切换时不拆已有 WS 连接，
+    // 复用长连接并由 `incremental_input` 自动退化为全量帧携带新的 `model` / `service_tier`。
+    // 单轮粘性作用域：跨轮次自动清空上一轮 `turn_state`。
+    state.sync_turn_scope(&request.turn_id);
+    let is_guardian = crate::translator::is_guardian_headers(&request.client_headers)
+        || crate::translator::is_guardian_json(&logical_body);
+    let desired_routing_hint = body_routing_hint_for_request(&logical_body, is_guardian);
     let needs_connection = state
         .connection
         .as_ref()
         .is_none_or(|connection| connection.is_closed());
     let mut rate_limits = Vec::new();
     let stream_idle_timeout = effective_stream_idle_timeout(config.idle_timeout, &logical_body);
-    let is_lite = request_is_lite(&logical_body);
+    let is_lite = request_is_lite_with_headers(&logical_body, &request.client_headers);
+    let has_deferred_tools = request_has_deferred_tools(&logical_body);
     if needs_connection {
-        let prewarm = build_prewarm(&request.body, &logical_body)?;
+        // 对齐官方 0.178.0 实包（含 `04_cli_01780_exec.json`）：新建 WS 统一执行 `generate: false` 预热帧；
+        // 但携带 deferred 顶层工具（Guardian replay）时对齐 `core/src/client.rs:2655-2659` 跳过预热直发全量帧。
+        let handshake_headers = inbound_headers_without_turn_state(request);
         let headers = with_turn_state(request, state);
-        // P1 #7：在发起 WsConnection::connect 之前先构建并校验预热帧与正式帧，
-        // 确保本地出站 schema 违规零建连、零握手发送，并独立归类为 LocalSchema。
-        let handshake = rewrite_with_options(
-            &prewarm,
-            &headers,
-            TargetTransport::WsHandshake,
-            &request.identity,
-            &request.account_id,
-            &request.access_token,
-            rewrite_opts,
-        )?;
-        let prewarm_frame = rewrite_with_options(
-            &prewarm,
-            &headers,
-            TargetTransport::WsFrame,
-            &request.identity,
-            &request.account_id,
-            &request.access_token,
-            rewrite_opts,
-        )?;
-        guard_outbound_frame(
-            &prewarm_frame.body,
-            true,
-            is_lite,
-            rewrite_opts.analytics_enabled,
-            allow_fast_tier,
-        )?;
-        let formal_preflight_value = build_ws_request(
+        let (handshake, prewarm_frame) = if has_deferred_tools {
+            let formal_for_handshake = build_ws_request_with_guardian(
+                &request.body,
+                &logical_body,
+                None,
+                None,
+                false,
+                state.turn_state.as_deref(),
+                is_lite,
+                is_guardian,
+            )?;
+            let mut turn_handshake_opts = *rewrite_opts;
+            turn_handshake_opts.ws_handshake_turn_metadata = true;
+            let handshake = rewrite_with_options(
+                &formal_for_handshake,
+                &handshake_headers,
+                TargetTransport::WsHandshake,
+                &request.identity,
+                &request.account_id,
+                &request.access_token,
+                &turn_handshake_opts,
+            )?;
+            (handshake, None)
+        } else {
+            let prewarm =
+                build_prewarm_with_guardian(&request.body, &logical_body, is_lite, is_guardian)?;
+            // 官方 0.178.0（core/src/client.rs:1739, 1800-1808）：WS Upgrade 握手头显式传 turn_state=None，
+            // 仅在帧内 client_metadata 中携带 x-codex-turn-state。
+            // P1 #7：在发起 WsConnection::connect 之前先构建并校验预热帧与正式帧，
+            // 确保本地出站 schema 违规零建连、零握手发送，并独立归类为 LocalSchema。
+            let handshake = rewrite_with_options(
+                &prewarm,
+                &handshake_headers,
+                TargetTransport::WsHandshake,
+                &request.identity,
+                &request.account_id,
+                &request.access_token,
+                rewrite_opts,
+            )?;
+            let frame = rewrite_with_options(
+                &prewarm,
+                &headers,
+                TargetTransport::WsFrame,
+                &request.identity,
+                &request.account_id,
+                &request.access_token,
+                rewrite_opts,
+            )?;
+            guard_outbound_frame(
+                &frame.body,
+                true,
+                is_lite,
+                rewrite_opts.analytics_enabled,
+                allow_fast_tier,
+                is_guardian,
+            )?;
+            (handshake, Some(frame))
+        };
+        let formal_preflight_value = build_ws_request_with_guardian(
             &request.body,
             &logical_body,
             None,
             None,
-            true,
+            prewarm_frame.is_some(),
             state.turn_state.as_deref(),
+            is_lite,
+            is_guardian,
         )?;
         let formal_preflight = rewrite_with_options(
             &formal_preflight_value,
@@ -470,43 +588,46 @@ async fn run_websocket(
             is_lite,
             rewrite_opts.analytics_enabled,
             allow_fast_tier,
+            is_guardian,
         )?;
         let mut connection =
             WsConnection::connect(&endpoints.websocket_url, handshake.headers, config).await?;
         let handshake_observed_at = SystemTime::now();
-        // 对齐官方 `0.178.0` 实包时序：101 握手完成后再刷新预热帧的 `x-codex-ws-stream-request-start-ms`。
-        let prewarm_body = refresh_ws_stream_start_ms(&prewarm_frame.body)?;
-        state.turn_state = connection
-            .turn_state
-            .clone()
-            .or_else(|| state.turn_state.clone());
+        // 前部已由 sync_turn_scope(&request.turn_id) 隔离跨轮票据；同轮 WS 重建若 101 省略 turn_state，保留本轮既有粘性票据。
+        state.turn_state = connection.turn_state.clone().or_else(|| state.turn_state.clone());
         rate_limits.extend(rate_limits_from_headers(&connection.response_headers));
-        // P2 #8：预热的发送与接收共享同一绝对截止时间（直通 WS actor 写入截止）。
-        let prewarm_deadline =
-            tokio::time::Instant::now() + prewarm_total_timeout(config.idle_timeout);
-        connection
-            .send_text_with_deadline(prewarm_body, prewarm_deadline)
-            .await?;
-        let prewarm_response = tokio::time::timeout_at(
-            prewarm_deadline,
-            read_ws_response(
-                &mut connection,
-                config.idle_timeout,
-                Some(prewarm_deadline),
-                true,
-                &[],
-            ),
-        )
-        .await
-        .map_err(|_| TransportError::Timeout)??;
-        state.turn_state = prewarm_response
-            .turn_state
-            .or_else(|| state.turn_state.clone());
-        rate_limits.extend(prewarm_response.rate_limits);
-        state.last_response = Some(LastResponse {
-            response_id: prewarm_response.response_id,
-            output_items: prewarm_response.output_items,
-        });
+        if let Some(prewarm_frame) = prewarm_frame {
+            // 对齐官方 `0.178.0` 实包时序：101 握手完成后再刷新预热帧的 `x-codex-ws-stream-request-start-ms`。
+            let prewarm_body = refresh_ws_stream_start_ms(&prewarm_frame.body)?;
+            // P2 #8：预热的发送与接收共享同一绝对截止时间（直通 WS actor 写入截止）。
+            let prewarm_deadline =
+                tokio::time::Instant::now() + prewarm_total_timeout(config.idle_timeout);
+            connection
+                .send_text_with_deadline(prewarm_body, prewarm_deadline)
+                .await?;
+            let prewarm_response = tokio::time::timeout_at(
+                prewarm_deadline,
+                read_ws_response(
+                    &mut connection,
+                    config.idle_timeout,
+                    Some(prewarm_deadline),
+                    true,
+                    &[],
+                ),
+            )
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+            state.turn_state = prewarm_response
+                .turn_state
+                .or_else(|| state.turn_state.clone());
+            rate_limits.extend(prewarm_response.rate_limits);
+            state.last_response = Some(LastResponse {
+                response_id: prewarm_response.response_id,
+                output_items: prewarm_response.output_items,
+            });
+        } else {
+            state.last_response = None;
+        }
         state.response_headers = connection.response_headers.clone();
         state.handshake_observed_at = Some(handshake_observed_at);
         state.handshake_routing_hint = desired_routing_hint;
@@ -515,8 +636,9 @@ async fn run_websocket(
     }
 
     let previous = state.last_response.as_ref();
-    let after_prewarm = state.last_request.is_none() && previous.is_some();
-    let incremental = if after_prewarm {
+    // 对齐官方 `core/src/client.rs:2655-2659`：携带 deferred 顶层工具时即使刚完成 prewarm 也强制走 full 帧（不带 previous_response_id）。
+    let after_prewarm = !has_deferred_tools && state.last_request.is_none() && previous.is_some();
+    let incremental = if after_prewarm || has_deferred_tools {
         None
     } else {
         match (state.last_request.as_ref(), previous) {
@@ -529,18 +651,20 @@ async fn run_websocket(
             _ => None,
         }
     };
-    let previous_response_id = if after_prewarm || incremental.is_some() {
+    let previous_response_id = if !has_deferred_tools && (after_prewarm || incremental.is_some()) {
         previous.map(|response| response.response_id.clone())
     } else {
         None
     };
-    let frame_value = build_ws_request(
+    let frame_value = build_ws_request_with_guardian(
         &request.body,
         &logical_body,
         previous_response_id,
         incremental,
         after_prewarm,
         state.turn_state.as_deref(),
+        is_lite,
+        is_guardian,
     )?;
     let headers = with_turn_state(request, state);
     let frame = rewrite_with_options(
@@ -558,6 +682,7 @@ async fn run_websocket(
         is_lite,
         rewrite_opts.analytics_enabled,
         allow_fast_tier,
+        is_guardian,
     )?;
     let connection = state
         .connection
@@ -566,7 +691,10 @@ async fn run_websocket(
     connection
         .send_text(frame.body, config.idle_timeout)
         .await
-        .map_err(|e| TransportError::RequestWritten(Box::new(e)))?;
+        .map_err(|e| match e {
+            TransportError::WebsocketMessageTooLarge => TransportError::WebsocketMessageTooLarge,
+            other => TransportError::RequestWritten(Box::new(other)),
+        })?;
     let response = match read_ws_response(
         connection,
         stream_idle_timeout,
@@ -577,13 +705,15 @@ async fn run_websocket(
     .await
     {
         Err(TransportError::PreviousResponseNotFound) => {
-            let full_request = build_ws_request(
+            let full_request = build_ws_request_with_guardian(
                 &request.body,
                 &logical_body,
                 None,
                 None,
                 false,
                 state.turn_state.as_deref(),
+                is_lite,
+                is_guardian,
             )?;
             let full_request = rewrite_with_options(
                 &full_request,
@@ -600,11 +730,17 @@ async fn run_websocket(
                 is_lite,
                 rewrite_opts.analytics_enabled,
                 allow_fast_tier,
+                is_guardian,
             )?;
             connection
                 .send_text(full_request.body, config.idle_timeout)
                 .await
-                .map_err(|e| TransportError::RequestWritten(Box::new(e)))?;
+                .map_err(|e| match e {
+                    TransportError::WebsocketMessageTooLarge => {
+                        TransportError::WebsocketMessageTooLarge
+                    }
+                    other => TransportError::RequestWritten(Box::new(other)),
+                })?;
             read_ws_response(
                 connection,
                 stream_idle_timeout,
@@ -673,9 +809,12 @@ async fn read_ws_response(
 ) -> Result<ReadResponse, TransportError> {
     let mut events = Vec::new();
     let mut rate_limits = Vec::new();
-    let mut turn_state = connection.turn_state.clone();
+    // 仅采集本轮事件中的 turn_state；首次握手 101 的 turn_state 已在建连当轮写入 state.turn_state，
+    // 绝不从 connection.turn_state 回读，防止复用长连接跨轮时复活上一轮粘性票据。
+    let mut turn_state = None;
     let mut frames_seen = 0usize;
     let mut bytes_seen = 0usize;
+    let mut received_text = false;
     loop {
         let step_timeout = match deadline {
             Some(dl) => {
@@ -687,14 +826,27 @@ async fn read_ws_response(
             }
             None => idle_timeout,
         };
-        let Some(text) = connection.next_text(step_timeout).await? else {
-            return Err(TransportError::Protocol(
-                "WebSocket 在 response.completed 前关闭".to_owned(),
-            ));
+        let text = match connection.next_text(step_timeout).await {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                return Err(TransportError::Protocol(
+                    "WebSocket 在 response.completed 前关闭".to_owned(),
+                ));
+            }
+            Err(TransportError::WebsocketMessageTooLarge) => {
+                if !received_text {
+                    return Err(TransportError::WebsocketMessageTooLarge);
+                }
+                return Err(TransportError::Protocol(
+                    "WebSocket 在 response.completed 前关闭".to_owned(),
+                ));
+            }
+            Err(error) => return Err(error),
         };
         if text.is_empty() {
             continue;
         }
+        received_text = true;
         if is_prewarm {
             frames_seen += 1;
             bytes_seen = bytes_seen.saturating_add(text.len());
@@ -781,9 +933,10 @@ async fn run_http(
     rewrite_opts: &RewriteOptions,
     allow_fast_tier: bool,
 ) -> Result<SessionOutcome, TransportError> {
+    state.sync_turn_scope(&request.turn_id);
     let mut headers = with_turn_state(request, state);
     let logical_body: Value = serde_json::from_str(&request.body)?;
-    let is_lite = request_is_lite(&logical_body);
+    let is_lite = request_is_lite_with_headers(&logical_body, &request.client_headers);
     if is_lite
         && !headers
             .iter()
@@ -794,7 +947,9 @@ async fn run_http(
             "true".to_owned(),
         ));
     }
-    let http_body = render_http_body(&request.body)?;
+    let is_guardian = crate::translator::is_guardian_headers(&request.client_headers)
+        || crate::translator::is_guardian_json(&logical_body);
+    let http_body = render_http_body_with_guardian(&request.body, is_lite, is_guardian)?;
     let rewritten = rewrite_with_options(
         &http_body,
         &headers,
@@ -804,12 +959,12 @@ async fn run_http(
         &request.access_token,
         rewrite_opts,
     )?;
-    guard_outbound_frame(
+    guard_outbound_http_frame(
         &rewritten.body,
-        false,
         is_lite,
         rewrite_opts.analytics_enabled,
         allow_fast_tier,
+        is_guardian,
     )?;
     let compressed = encode_http_body(rewritten.body.as_bytes());
     let response = http::post(&endpoints.http_url, rewritten.headers, compressed, config).await?;
@@ -821,7 +976,11 @@ async fn run_http(
         let cf_mitigated = response.cf_mitigated().map(ToOwned::to_owned);
         let message = read_bounded_http_error(response, config.body_read_timeout, cf_mitigated.as_deref()).await;
         release_http_pin_on_request_error(state, status);
-        return Err(TransportError::UpstreamStatus { status, message });
+        return Err(TransportError::UpstreamStatus {
+            status,
+            headers: response_headers,
+            message,
+        });
     }
     let mut body = response.body;
     let mut decoder = SseDecoder::default();
@@ -886,15 +1045,20 @@ fn collect_http_event(
     Ok(())
 }
 
-/// 按精确入站白名单重建发往改写层的请求头（绝不透传客户端带入的 `x-codex-turn-state` 或未知头），
-/// 仅在当前 `(account_id, thread_id)` 持有上游签发的 `turn_state` 时显式回填。
-fn with_turn_state(request: &SessionRequest, state: &SessionState) -> Vec<(String, String)> {
-    let mut headers: Vec<(String, String)> = request
+/// 按精确入站白名单重建发往改写层的请求头（不含 `x-codex-turn-state`，专用于 WS Upgrade 握手）。
+pub(super) fn inbound_headers_without_turn_state(request: &SessionRequest) -> Vec<(String, String)> {
+    request
         .client_headers
         .iter()
         .filter(|(name, _)| crate::vendor::headers::is_allowed_inbound_responses_header(name))
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// 按精确入站白名单重建发往改写层的请求头（绝不透传客户端带入的 `x-codex-turn-state` 或未知头），
+/// 仅在当前 `(account_id, thread_id)` 持有上游签发的 `turn_state` 时显式回填。
+fn with_turn_state(request: &SessionRequest, state: &SessionState) -> Vec<(String, String)> {
+    let mut headers = inbound_headers_without_turn_state(request);
     if let Some(turn_state) = &state.turn_state {
         headers.push(("x-codex-turn-state".to_owned(), turn_state.clone()));
     }
@@ -984,7 +1148,10 @@ fn strip_function_call_namespace(item: &mut Value, wrapped_names: &[String]) -> 
     let Some(obj) = item.as_object_mut() else {
         return false;
     };
-    if obj.get("type").and_then(Value::as_str) != Some("function_call") {
+    if !matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) {
         return false;
     }
     let has_functions_ns = match obj.get("namespace").and_then(Value::as_str) {
@@ -1122,19 +1289,56 @@ pub(super) fn effective_stream_idle_timeout(base: Duration, logical_body: &Value
     }
 }
 
+#[cfg(test)]
 fn request_is_lite(body: &Value) -> bool {
-    let has_additional_tools = body["input"]
+    request_is_lite_with_headers(body, &[])
+}
+
+pub(super) fn request_is_lite_with_headers(
+    body: &Value,
+    client_headers: &[(String, String)],
+) -> bool {
+    let model = body.get("model").and_then(Value::as_str);
+    if model.is_some_and(crate::translator::model_uses_responses_lite) {
+        return true;
+    }
+    if model.is_some_and(crate::translator::model_is_known_non_lite) {
+        return false;
+    }
+    if client_headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite")
+            && value.trim().eq_ignore_ascii_case("true")
+    }) {
+        return true;
+    }
+    if body
+        .get("client_metadata")
+        .and_then(|m| m.get("ws_request_header_x_openai_internal_codex_responses_lite"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if crate::translator::guardian_kind_from_headers(client_headers)
+        == Some(crate::translator::GuardianKind::Classifier)
+        || crate::translator::guardian_kind_from_json(body)
+            == Some(crate::translator::GuardianKind::Classifier)
+    {
+        return true;
+    }
+    body["input"]
         .as_array()
-        .is_some_and(|items| items.iter().any(|item| item["type"] == "additional_tools"));
-    has_additional_tools
-        || body
-            .get("model")
-            .and_then(Value::as_str)
-            .is_some_and(crate::translator::model_uses_responses_lite)
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "additional_tools"))
 }
 
 /// 计算逻辑请求体对应的 `x-codex-routing-hint`（供 WS 连接复用比对，变化时重连握手）。
-pub(super) fn body_routing_hint(body: &Value) -> Option<String> {
+pub(super) fn body_routing_hint_for_request(
+    body: &Value,
+    is_guardian_header: bool,
+) -> Option<String> {
+    if is_guardian_header || crate::translator::is_guardian_json(body) {
+        return None;
+    }
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -1148,22 +1352,42 @@ pub(super) fn body_routing_hint(body: &Value) -> Option<String> {
     Some(crate::translator::format_routing_hint(model, tier))
 }
 
-/// 外发报文 fail-closed 白名单守卫：发送任何 WS prewarm / WS formal / HTTP 请求体前强制执行。
+/// 外发报文 fail-closed 白名单守卫：发送任何 WS prewarm / WS formal 请求体前强制执行。
 pub(super) fn guard_outbound_frame(
     body: &str,
     is_prewarm: bool,
     is_lite: bool,
     analytics_enabled: bool,
     allow_fast_tier: bool,
+    is_guardian_reviewer_hint: bool,
 ) -> Result<(), TransportError> {
-    crate::translator::validate_outbound_frame_with_options(
+    crate::translator::validate_outbound_frame_with_options_and_guardian(
         body,
         is_prewarm,
         is_lite,
         analytics_enabled,
         allow_fast_tier,
+        is_guardian_reviewer_hint,
     )
     .map_err(|reason| TransportError::LocalSchema(format!("外发报文白名单守卫拦截: {reason}")))
+}
+
+/// 最终 HTTP 出站请求体 fail-closed 白名单守卫：额外禁止 `previous_response_id`、`type`、`x-codex-turn-state` 与 `ws_request_header_*`。
+pub(super) fn guard_outbound_http_frame(
+    body: &str,
+    is_lite: bool,
+    analytics_enabled: bool,
+    allow_fast_tier: bool,
+    is_guardian_reviewer_hint: bool,
+) -> Result<(), TransportError> {
+    crate::translator::validate_outbound_http_frame_with_options_and_guardian(
+        body,
+        is_lite,
+        analytics_enabled,
+        allow_fast_tier,
+        is_guardian_reviewer_hint,
+    )
+    .map_err(|reason| TransportError::LocalSchema(format!("HTTP 外发报文白名单守卫拦截: {reason}")))
 }
 
 /// HTTP 回退本身回了请求级 4xx:问题不在 WebSocket,不该再把线程钉在 HTTP 上。
@@ -1184,7 +1408,7 @@ pub(super) fn should_skip_http_fallback(error: &TransportError) -> bool {
     match error {
         TransportError::LocalSchema(_) => true,
         TransportError::RequestWritten(inner) => should_skip_http_fallback(inner),
-        TransportError::UpstreamStatus { status, message } => {
+        TransportError::UpstreamStatus { status, message, .. } => {
             matches!(*status, 401 | 402 | 403 | 429)
                 || message.to_ascii_lowercase().contains("cf-mitigated")
                 || crate::auth::is_definitive_upstream_rejection_event(Some(*status), message)
@@ -1229,11 +1453,34 @@ fn is_request_rejected(error: &TransportError) -> bool {
         && !code.is_some_and(|code| TRANSPORT_CODES.contains(&code))
 }
 
+pub(super) fn request_has_deferred_tools(request: &Value) -> bool {
+    request
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
+                    || tool
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .is_some_and(|inner| {
+                            inner.iter().any(|t| {
+                                t.get("defer_loading").and_then(Value::as_bool) == Some(true)
+                            })
+                        })
+            })
+        })
+}
+
 fn incremental_input(
     previous_request: &Value,
     output_items: &[Value],
     current_request: &Value,
 ) -> Result<Vec<Value>, ()> {
+    // 对齐官方 `core/src/client.rs:2655-2659`：携带 Guardian replay 延迟顶层工具时强制走 full 帧。
+    if request_has_deferred_tools(current_request) {
+        return Err(());
+    }
     if !request_properties_equal(previous_request, current_request) {
         return Err(());
     }
@@ -1272,6 +1519,9 @@ const INCREMENTAL_PROPERTY_KEYS: &[&str] = &[
 
 /// 「历史不连续」的结构化原因(只含字段名、条目序号和类型,**不含任何内容**),写进日志排查用。
 pub(crate) fn explain_discontinuity(previous_request: &Value, output_items: &[Value], current_request: &Value) -> String {
+    if request_has_deferred_tools(current_request) {
+        return "携带 deferred 顶层工具强制全量".to_owned();
+    }
     let changed: Vec<&str> = INCREMENTAL_PROPERTY_KEYS
         .iter()
         .copied()
@@ -1334,28 +1584,88 @@ fn items_equal_ignoring_internal(previous: &Value, current: &Value) -> bool {
     ) {
         return false;
     }
-    // 推理条目由 id + encrypted_content 唯一确定。客户端回传的形态随来源变化:内存里的不带
+    // 推理条目由 id + encrypted_content + summary 唯一确定。客户端回传的形态随来源变化:内存里的不带
     // `content`,resume 从本地记录恢复的又带上;上游输出还多 `metadata`(2026-11-19 真号联调)。
-    // 两边都有的标识必须一致,且至少有一个标识两边都有,才算同一条。
+    // 要求 encrypted_content 与 summary 存在性及值完全一致，且 id 不冲突，防止单侧缺失密文或 summary 变更被放过。
     if previous["type"] == "reasoning" && current["type"] == "reasoning" {
-        let mut compared = false;
-        for key in ["id", "encrypted_content"] {
-            match (previous.get(key).filter(|v| !v.is_null()), current.get(key).filter(|v| !v.is_null())) {
-                (Some(p), Some(c)) if p == c => compared = true,
-                (Some(_), Some(_)) => return false,
-                _ => {}
+        let prev_enc = previous.get("encrypted_content").filter(|v| !v.is_null());
+        let cur_enc = current.get("encrypted_content").filter(|v| !v.is_null());
+        if prev_enc != cur_enc {
+            return false;
+        }
+        let prev_summary = previous.get("summary").filter(|v| !v.is_null());
+        let cur_summary = current.get("summary").filter(|v| !v.is_null());
+        if prev_summary != cur_summary {
+            return false;
+        }
+        let prev_id = previous.get("id").filter(|v| !v.is_null());
+        let cur_id = current.get("id").filter(|v| !v.is_null());
+        if let (Some(p), Some(c)) = (prev_id, cur_id) {
+            if p != c {
+                return false;
             }
         }
-        if compared {
+        if prev_enc.is_some() || (prev_id.is_some() && cur_id.is_some()) {
             return true;
         }
     }
     // 仅用于内存前缀增量比对（绝不参与出站构造）：按正向白名单投影出用于比对的 canonical 对象，
     // 客户端未回传的可选上游输出元信息（`metadata` / `status` / `annotations` / `logprobs`）仅在
-    // `current` 显式携带时纳入比对；`internal_chat_message_metadata_passthrough` 不参与前缀等价比对。
+    // `current` 显式携带时纳入比对；并对标官方 `core/src/client.rs:610-613` 与
+    // `executed_tool_calls.rs:868-890` 逐条比对 `executed_tool_calls[*].tool_result_metadata`。
+    if extract_tool_result_metadata(previous) != extract_tool_result_metadata(current) {
+        return false;
+    }
     let prev_projected = project_item_for_prefix_compare(previous, current);
     let cur_projected = project_item_for_prefix_compare(current, current);
     prev_projected == cur_projected
+}
+
+fn extract_tool_result_metadata(
+    item: &Value,
+) -> Vec<(usize, String, Value, Option<Value>, Option<Value>, Option<Value>)> {
+    let Some(calls) = item
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|v| v.get("executed_tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, call)| {
+            // 对齐官方 `0.178.0` `protocol/src/models/executed_tool_calls.rs:505-508,868-890` 与
+            // `codex-api/src/common.rs:87-103`：
+            // - `tool_result_metadata: {}`（`Plain(Some({}))`）属于有效观测，不可当空忽略；
+            // - 仅绑定 body 的观测（无 `tool_result_metadata`，但携带 `tool_result` / `tool_result_call_id`）
+            //   同样参与前缀一致性比对。
+            let trm = call.get("tool_result_metadata").filter(|v| !v.is_null());
+            let tr = call.get("tool_result").filter(|v| !v.is_null());
+            let tr_call_id = call.get("tool_result_call_id").filter(|v| !v.is_null());
+            if trm.is_none() && tr.is_none() && tr_call_id.is_none() {
+                return None;
+            }
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let args = call
+                .get("arguments")
+                .or_else(|| call.get("raw_arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some((
+                idx,
+                name,
+                args,
+                trm.cloned(),
+                tr.cloned(),
+                tr_call_id.cloned(),
+            ))
+        })
+        .collect()
 }
 
 /// 仅用于内存增量前缀比对的条目顶层正向投影白名单（不参与出站报文构造）。
@@ -1378,6 +1688,12 @@ const PREFIX_COMPARE_BASE_ITEM_KEYS: &[&str] = &[
     "phase",
     "queries",
     "encrypted_content_version",
+    "reasoning",
+    "author",
+    "recipient",
+    "revised_prompt",
+    "result",
+    "encrypted_function_args",
 ];
 
 /// 上游输出条目里、客户端回传时可能省略的可选元信息键：仅当 `current` 显式携带时纳入前缀比对。
@@ -1393,6 +1709,8 @@ const PREFIX_COMPARE_BASE_CONTENT_KEYS: &[&str] = &[
     "file_data",
     "filename",
     "refusal",
+    "audio_url",
+    "encrypted_content",
 ];
 
 /// 内容块里客户端回传时可能省略的可选元信息键：仅当 `current` 显式携带时纳入前缀比对。
@@ -1544,6 +1862,7 @@ mod tests {
         for status in [401, 402, 403, 429] {
             let err = TransportError::UpstreamStatus {
                 status,
+                headers: Vec::new(),
                 message: "rejected".to_owned(),
             };
             assert!(should_skip_http_fallback(&err), "status {status} 不得回退 HTTP");
@@ -1551,12 +1870,14 @@ mod tests {
         }
         let cf = TransportError::UpstreamStatus {
             status: 503,
+            headers: Vec::new(),
             message: "cf-mitigated: challenge".to_owned(),
         };
         assert!(should_skip_http_fallback(&cf));
 
         let upgrade = TransportError::UpstreamStatus {
             status: 426,
+            headers: Vec::new(),
             message: "Upgrade Required".to_owned(),
         };
         assert!(!should_skip_http_fallback(&upgrade));
@@ -1564,6 +1885,7 @@ mod tests {
 
         let transient = TransportError::UpstreamStatus {
             status: 502,
+            headers: Vec::new(),
             message: "bad gateway".to_owned(),
         };
         assert!(!should_skip_http_fallback(&transient));
@@ -2599,5 +2921,588 @@ mod tests {
             http_task.abort();
             ws_task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn slice1_ws_handshake_omits_turn_state_and_custom_tool_call_unwraps_functions_ns() {
+        let identity = CodexIdentity::generate("slice1-b6-test");
+        let req = SessionRequest {
+            account_id: "acct-b6".to_owned(),
+            access_token: "tok".to_owned(),
+            identity: identity.clone(),
+            thread_id: "019c8888-aaaa-7bbb-8ccc-111111111111".to_owned(),
+            turn_id: "019c8888-aaaa-7bbb-8ccc-222222222222".to_owned(),
+            client_headers: vec![
+                ("x-codex-turn-state".to_owned(), "spoofed-client-ts".to_owned()),
+                ("x-codex-beta-features".to_owned(), "network_proxy".to_owned()),
+            ],
+            body: json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "store": false,
+                "input": []
+            })
+            .to_string(),
+            wrapped_lite_function_names: vec!["apply_patch".to_owned()],
+            rendered_payload: None,
+        };
+        let state = SessionState {
+            turn_state: Some("sticky-upstream-turn-state".to_owned()),
+            ..SessionState::default()
+        };
+
+        // B6: WS 握手头严禁包含 x-codex-turn-state（即便 state.turn_state 有值）；
+        // HTTP 路径则仍通过 with_turn_state 注入 HTTP 请求头。
+        let ws_hdrs = inbound_headers_without_turn_state(&req);
+        assert!(ws_hdrs
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("x-codex-turn-state")));
+        let http_hdrs = with_turn_state(&req, &state);
+        assert!(http_hdrs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-codex-turn-state")
+                && v == "sticky-upstream-turn-state"));
+        let handshake = rewrite_with_options(
+            &req.body,
+            &http_hdrs,
+            TargetTransport::WsHandshake,
+            &identity,
+            &req.account_id,
+            &req.access_token,
+            &RewriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            handshake
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("x-codex-turn-state")),
+            "WS Upgrade 握手头绝对禁止发送 x-codex-turn-state"
+        );
+        // B7: WS 握手头 beta-features 必须保底含 remote_compaction_v2
+        assert!(handshake.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-codex-beta-features")
+                && v == "remote_compaction_v2,network_proxy"
+        }));
+
+        // B1: custom_tool_call 的 functions namespace 同样必须剥离，而 MCP namespace 原样保留
+        let mut ev = SseEvent {
+            event_type: "response.output_item.done".to_owned(),
+            json: json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "custom_tool_call",
+                    "call_id": "call_1",
+                    "name": "functions.apply_patch",
+                    "namespace": "functions",
+                    "input": "patch"
+                }
+            })
+            .to_string(),
+        };
+        sanitize_functions_namespace_event(&mut ev, &req.wrapped_lite_function_names);
+        let parsed: Value = serde_json::from_str(&ev.json).unwrap();
+        assert_eq!(parsed["item"]["name"], "apply_patch");
+        assert!(parsed["item"].get("namespace").is_none());
+
+        let mut mcp_ev = SseEvent {
+            event_type: "response.output_item.done".to_owned(),
+            json: json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "custom_tool_call",
+                    "call_id": "call_2",
+                    "name": "apply_patch",
+                    "namespace": "mcp__custom__",
+                    "input": "patch"
+                }
+            })
+            .to_string(),
+        };
+        sanitize_functions_namespace_event(&mut mcp_ev, &req.wrapped_lite_function_names);
+        let parsed_mcp: Value = serde_json::from_str(&mcp_ev.json).unwrap();
+        assert_eq!(parsed_mcp["item"]["namespace"], "mcp__custom__");
+    }
+
+    #[tokio::test]
+    async fn slice2_b14_buffered_codex_exec_sends_prewarm_matching_01780_capture() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen_frames);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut count = 0usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                seen_srv.lock().unwrap().push(frame);
+                count += 1;
+                let resp = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": format!("resp_exec_{count}"),
+                        "output": [],
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }
+                });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                if count >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let mut exec_id = CodexIdentity::generate("b14-exec");
+        exec_id.originator = "codex_exec".to_owned();
+        let mut mgr = CodexSessionManager::new(
+            TransportConfig::default(),
+            SessionEndpoints {
+                http_url: format!("http://{addr}/backend-api/codex/responses"),
+                websocket_url: format!("ws://{addr}/backend-api/codex/responses"),
+            },
+        );
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+            "client_metadata": {
+                "x-codex-installation-id": exec_id.installation_id,
+                "x-codex-turn-metadata": json!({
+                    "turn_id": "019a0000-0000-7000-8000-00000000e101",
+                    "request_kind": "turn"
+                }).to_string()
+            }
+        });
+        let req = SessionRequest {
+            account_id: "acct-exec".to_owned(),
+            thread_id: "019a0000-0000-7000-8000-00000000e100".to_owned(),
+            turn_id: "019a0000-0000-7000-8000-00000000e101".to_owned(),
+            identity: exec_id,
+            access_token: "tok-exec".to_owned(),
+            client_headers: vec![
+                ("session-id".to_owned(), "019a0000-0000-7000-8000-00000000e100".to_owned()),
+                ("x-codex-beta-features".to_owned(), "remote_compaction_v2".to_owned()),
+            ],
+            body: body.to_string(),
+            wrapped_lite_function_names: Vec::new(),
+            rendered_payload: None,
+        };
+        let outcome = mgr.run(req).await.unwrap();
+        assert_eq!(outcome.transport, SessionTransport::WebSocket);
+        srv.await.unwrap();
+
+        let frames = seen_frames.lock().unwrap();
+        assert_eq!(
+            frames.len(),
+            2,
+            "对齐官方 0.178.0 实包 04_cli_01780_exec.json：codex_exec 建连先发 generate=false 预热帧，再发正式帧"
+        );
+        assert_eq!(frames[0]["generate"], false);
+        assert!(frames[1].get("generate").is_none());
+    }
+
+    #[tokio::test]
+    async fn round3_slice1_prefix_compare_deferred_tools_and_buffered_turn_state() {
+        // 1) P1-1: executed_tool_calls[*].tool_result_metadata 延迟追加必须触发前缀不相等
+        let item_before = json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+            "internal_chat_message_metadata_passthrough": {
+                "executed_tool_calls": [
+                    {"name": "shell", "arguments": "{\"cmd\":\"ls\"}"}
+                ]
+            }
+        });
+        let item_after = json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+            "internal_chat_message_metadata_passthrough": {
+                "executed_tool_calls": [
+                    {
+                        "name": "shell",
+                        "arguments": "{\"cmd\":\"ls\"}",
+                        "tool_result_metadata": {"body": {"exit_code": 0}}
+                    }
+                ]
+            }
+        });
+        assert!(
+            !items_equal_ignoring_internal(&item_before, &item_after),
+            "P1-1: executed_tool_calls[*].tool_result_metadata 变化必须阻止 WS 增量复用"
+        );
+
+        // 2) P1-3: agent_message content[].encrypted_content 变化必须触发前缀不相等
+        let agent_a = json!({
+            "type": "agent_message",
+            "author": "a",
+            "recipient": "b",
+            "content": [{"type": "encrypted_content", "encrypted_content": "CIPHER_A"}]
+        });
+        let agent_b = json!({
+            "type": "agent_message",
+            "author": "a",
+            "recipient": "b",
+            "content": [{"type": "encrypted_content", "encrypted_content": "CIPHER_B"}]
+        });
+        assert!(
+            !items_equal_ignoring_internal(&agent_a, &agent_b),
+            "P1-3: agent_message encrypted_content 不同不得判等"
+        );
+
+        // 3) P2-4: reasoning 单侧缺失 encrypted_content 或 summary 变化不得判等
+        let rs_full = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "ENC_1",
+            "summary": [{"type": "summary_text", "text": "s1"}]
+        });
+        let rs_no_enc = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "s1"}]
+        });
+        let rs_diff_summary = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "ENC_1",
+            "summary": [{"type": "summary_text", "text": "s2"}]
+        });
+        assert!(!items_equal_ignoring_internal(&rs_full, &rs_no_enc));
+        assert!(!items_equal_ignoring_internal(&rs_full, &rs_diff_summary));
+
+        // 4) P2-5: 携带 Guardian replay 延迟顶层 tools（defer_loading: true）强制走 full 帧
+        let base_req = json!({
+            "model": "gpt-6.3-astra",
+            "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "f", "defer_loading": true}]}],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+        let next_req = json!({
+            "model": "gpt-6.3-astra",
+            "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "f", "defer_loading": true}]}],
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}
+            ]
+        });
+        assert!(
+            incremental_input(&base_req, &[], &next_req).is_err(),
+            "P2-5: 携带 defer_loading: true 工具时必须强制退化为全量帧"
+        );
+
+        // 5) P2-6: 缓冲路径复用长连接跨轮时绝不复活 Turn 1 握手头里的 connection.turn_state
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen_frames);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &Request, mut resp: Response| {
+                    resp.headers_mut().insert(
+                        "x-codex-turn-state",
+                        "turn1-handshake-state".parse().unwrap(),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let mut count = 0usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                seen_srv.lock().unwrap().push(frame);
+                count += 1;
+                let resp = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": format!("resp_ts_{count}"),
+                        "output": [],
+                        "usage": {"input_tokens": 10, "output_tokens": 2}
+                    }
+                });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+                if count >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let id = CodexIdentity::generate("r3-buffered-ts");
+        let mut mgr = CodexSessionManager::new(
+            TransportConfig::default(),
+            SessionEndpoints {
+                http_url: format!("http://{addr}/backend-api/codex/responses"),
+                websocket_url: format!("ws://{addr}/backend-api/codex/responses"),
+            },
+        );
+        let mk_req = |turn_id: &str| {
+            let body = json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "store": false,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+                "client_metadata": {
+                    "x-codex-installation-id": id.installation_id,
+                    "x-codex-turn-metadata": json!({"turn_id": turn_id, "request_kind": "turn"}).to_string()
+                }
+            });
+            SessionRequest {
+                account_id: "acct-ts".to_owned(),
+                thread_id: "019a0000-0000-7000-8000-00000000a100".to_owned(),
+                turn_id: turn_id.to_owned(),
+                identity: id.clone(),
+                access_token: "tok".to_owned(),
+                client_headers: vec![
+                    ("session-id".to_owned(), "019a0000-0000-7000-8000-00000000a100".to_owned()),
+                    ("x-codex-beta-features".to_owned(), "remote_compaction_v2".to_owned()),
+                ],
+                body: body.to_string(),
+                wrapped_lite_function_names: Vec::new(),
+                rendered_payload: None,
+            }
+        };
+        // Turn 1: prewarm + formal (receives turn1-handshake-state)
+        let o1 = mgr
+            .run(mk_req("019a0000-0000-7000-8000-00000000a101"))
+            .await
+            .unwrap();
+        assert_eq!(o1.turn_state.as_deref(), Some("turn1-handshake-state"));
+        // Turn 2 (new turn_id on reused WS): sync_turn_scope clears turn_state, and read_ws_response MUST NOT resurrect turn1-handshake-state
+        let o2 = mgr
+            .run(mk_req("019a0000-0000-7000-8000-00000000a102"))
+            .await
+            .unwrap();
+        assert_eq!(
+            o2.turn_state, None,
+            "P2-6: 缓冲路径跨轮复用连接不得复活上一轮握手 turn_state"
+        );
+        srv.await.unwrap();
+        let frames = seen_frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(
+            frames[2]["client_metadata"]
+                .get("x-codex-turn-state")
+                .is_none(),
+            "Turn 2 发送帧不得携带 Turn 1 的 turn_state"
+        );
+    }
+
+    #[tokio::test]
+    async fn round4_slice1_tool_result_observations_deferred_prewarm_and_http_lite_header() {
+        // 1) P1-3: 仅绑定 body 的 tool_result/tool_result_call_id 与空对象 tool_result_metadata: {} 均须参与前缀比对
+        let plain_item = json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+            "internal_chat_message_metadata_passthrough": {
+                "executed_tool_calls": [
+                    {"name": "mcp_tool", "arguments": {"a": 1}}
+                ]
+            }
+        });
+        let body_only_obs_item = json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+            "internal_chat_message_metadata_passthrough": {
+                "executed_tool_calls": [
+                    {
+                        "name": "mcp_tool",
+                        "arguments": {"a": 1},
+                        "tool_result": {"content": [{"type": "text", "text": "body-v1"}]},
+                        "tool_result_call_id": "nested_1"
+                    }
+                ]
+            }
+        });
+        let empty_trm_item = json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+            "internal_chat_message_metadata_passthrough": {
+                "executed_tool_calls": [
+                    {"name": "mcp_tool", "arguments": {"a": 1}, "tool_result_metadata": {}}
+                ]
+            }
+        });
+        assert!(
+            !items_equal_ignoring_internal(&plain_item, &body_only_obs_item),
+            "P1-3: body-only tool_result 观测变化不得误判前缀相等"
+        );
+        assert!(
+            !items_equal_ignoring_internal(&plain_item, &empty_trm_item),
+            "P1-3: tool_result_metadata: {{}} 为有效观测，不得与缺失视为相等"
+        );
+        assert!(items_equal_ignoring_internal(&body_only_obs_item, &body_only_obs_item));
+        assert!(items_equal_ignoring_internal(&empty_trm_item, &empty_trm_item));
+
+        // 2) P2-4: request_is_lite_with_headers 识别 HTTP lite 头（未知未来模型）
+        let unknown_body = json!({
+            "model": "gpt-99-unknown",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+        assert!(!request_is_lite_with_headers(&unknown_body, &[]));
+        assert!(request_is_lite_with_headers(
+            &unknown_body,
+            &[(
+                "x-openai-internal-codex-responses-lite".to_owned(),
+                "true".to_owned()
+            )]
+        ));
+
+        // 3) P1-4 & P2-5: deferred 顶层工具跳过预热、不携带 previous_response_id，且 explain_discontinuity 明确归因
+        let deferred_req = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "store": false,
+            "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "f", "defer_loading": true}]}],
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "sys"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ],
+            "client_metadata": {
+                "session_id": "019a0000-0000-7000-8000-00000000d100",
+                "thread_id": "019a0000-0000-7000-8000-00000000d100",
+                "turn_id": "019a0000-0000-7000-8000-00000000d101",
+                "x-codex-window-id": "019a0000-0000-7000-8000-00000000d100:0",
+                "x-codex-turn-metadata": "{\"turn_id\":\"019a0000-0000-7000-8000-00000000d101\",\"request_kind\":\"turn\"}"
+            }
+        });
+        assert!(explain_discontinuity(&deferred_req, &[], &deferred_req).contains("deferred"));
+        let prewarm_raw =
+            build_prewarm_with_guardian(&deferred_req.to_string(), &deferred_req, false, false)
+                .unwrap();
+        let prewarm_val: Value = serde_json::from_str(&prewarm_raw).unwrap();
+        assert!(
+            prewarm_val.get("tools").is_none(),
+            "P1-4: 非 Lite 预热帧不得在空 input 下发送 deferred tools"
+        );
+
+        // 端到端 WS 缓冲路径验证：新建连接遇 deferred tools 跳过 prewarm 直发 1 帧全量且无 previous_response_id
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&text).unwrap());
+                let resp = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_def_1",
+                        "output": [],
+                        "usage": {"input_tokens": 5, "output_tokens": 1}
+                    }
+                });
+                ws.send(Message::Text(resp.to_string().into())).await.unwrap();
+            }
+        });
+        let id = CodexIdentity::generate("r4-deferred");
+        let endpoints = SessionEndpoints {
+            http_url: format!("http://{addr}/responses"),
+            websocket_url: format!("ws://{addr}/responses"),
+        };
+        let mut mgr = CodexSessionManager::new(TransportConfig::default(), endpoints);
+        mgr.run(SessionRequest {
+            account_id: "acct-def".to_owned(),
+            thread_id: "019a0000-0000-7000-8000-00000000d100".to_owned(),
+            turn_id: "019a0000-0000-7000-8000-00000000d101".to_owned(),
+            identity: id,
+            access_token: "tok".to_owned(),
+            client_headers: vec![(
+                "session-id".to_owned(),
+                "019a0000-0000-7000-8000-00000000d100".to_owned(),
+            )],
+            body: deferred_req.to_string(),
+            wrapped_lite_function_names: Vec::new(),
+            rendered_payload: None,
+        })
+        .await
+        .unwrap();
+        srv.await.unwrap();
+        let frames = seen.lock().unwrap();
+        assert_eq!(frames.len(), 1, "P1-4: deferred 工具新建 WS 必须跳过 prewarm 直发 1 帧全量");
+        assert!(frames[0].get("generate").is_none());
+        assert!(frames[0].get("previous_response_id").is_none());
+        assert_eq!(frames[0]["input"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn round5_preflight_detects_body_only_guardian_even_after_prewarm_strips_parent_response_id() {
+        let id = CodexIdentity::generate("r5-body-guardian");
+        let thread = "019a0000-0000-7000-8000-000000009401";
+        let turn = "019a0000-0000-7000-8000-000000009402";
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "prompt_cache_key": thread,
+            "input": [{
+                "type": "message",
+                "id": "msg_r5_g1",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "review"}],
+                "internal_chat_message_metadata_passthrough": {"create_time": 1797074044.5}
+            }],
+            "client_metadata": {
+                "x-codex-installation-id": id.installation_id,
+                "session_id": thread,
+                "thread_id": thread,
+                "turn_id": turn,
+                "root_turn_id": turn,
+                "x-codex-window-id": format!("{thread}:0"),
+                "parent_response_id": "resp_parent_only_in_body",
+                "x-codex-turn-metadata": json!({
+                    "installation_id": id.installation_id,
+                    "session_id": thread,
+                    "thread_id": thread,
+                    "turn_id": turn,
+                    "window_id": format!("{thread}:0"),
+                    "window_number": 0,
+                    "context_window_id": thread,
+                    "request_kind": "turn",
+                    "analytics_enabled": false,
+                    "model": "gpt-6.3-astra"
+                }).to_string()
+            }
+        });
+        let req = SessionRequest {
+            account_id: "acct-r5-g".to_owned(),
+            thread_id: thread.to_owned(),
+            turn_id: turn.to_owned(),
+            identity: id,
+            access_token: "tok".to_owned(),
+            // 故意省略全部 Guardian 请求头，仅在 body.client_metadata.parent_response_id 携带信号
+            client_headers: vec![("session-id".to_owned(), thread.to_owned())],
+            body: body.to_string(),
+            wrapped_lite_function_names: Vec::new(),
+            rendered_payload: None,
+        };
+        preflight_validate_session_request(&req, false).unwrap();
     }
 }

@@ -60,6 +60,12 @@ const DEFAULT_RULES: &[(&str, &str, &str)] = &[
     ),
     ("zcode", r"You are ZCode, an interactive", "You are an interactive"),
     ("codebuddy", r"You are CodeBuddy Code\.", "You are a coding agent."),
+    // omp(oh-my-pi)主模板的开头;正文里的 `.omp/` 路径、`omp` 命令是功能性引用,不动。
+    (
+        "omp",
+        r"You are omp['’]s trusted coding assistant\.",
+        "You are a trusted coding assistant.",
+    ),
 ];
 
 /// 编译好的规则表(不可变;热更新时整体换一个新的 `Arc`)。引擎在 gw-core,本类型只绑定 agy 的规则来源。
@@ -133,6 +139,7 @@ mod tests {
         ("You are ZCode, an interactive coding agent", "You are an interactive coding agent"),
         ("You are ZCode, an interactive agent", "You are an interactive agent"),
         ("You are CodeBuddy Code.", "You are a coding agent."),
+        ("You are omp's trusted coding assistant.\n\n# Engineering", "You are a trusted coding assistant.\n\n# Engineering"),
     ];
 
     #[test]

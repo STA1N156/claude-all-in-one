@@ -1,5 +1,245 @@
 # Changelog
 
+## [断线的号自动换开 + 工作区写真实目录 + 热接 gpt-5.6-sol] - 2026-12-22
+### Features
+- **网络失败换号**(`gw-app/src/worker/chat.rs` 的 `NetTried`、`scheduler.rs` 的 `net_cool_*`):
+  - 同一请求内,网络失败过的号不再选第二次;排除后没有别的号可用时放回来同号重试一次(原行为),并禁止据此触发全灭自愈。
+  - 跨请求,连续 2 次网络失败避开该号 60 秒,到期再失败翻倍、封顶 10 分钟;成功一次、人工重置或重新启用即清。
+- **工作区写客户端自报的真实目录**(`client_adapter/profile.rs`):不再写「人设 home + 项目名」。
+- **gpt-5.6-sol 走热设置接入**(`kiro_extra_models`,`like: kimi-k3`、`allowlist_only: true`),无代码改动。
+### Design Rationale
+- 网络失败:2026-12-22 10:47 两个 Gemini 号的出口断了,会话亲和把请求反复送回坏号,约 10 分钟 50 条各等 10~30 秒后 502,连败 50 次才自动停用。原来只有 google-plan 通道会排除本请求失败过的号。
+- 是避让不是封禁:本组没有别的号能接时照常放行 —— 本机断网 / 上游整体故障会让所有号一起网络失败,不能锁死整池。别的号只是忙则排队等,不回头撞坏号。
+- 没有复用 draining 软冷却:它让已有亲和的会话留在原号,而断线的号正是要把会话搬走。
+- 只管 `Network`;5xx 等仍在换号上限内可同号重试(审查 M3 的口径与测试不变)。
+- 工作区:原先写编造的 `/home/<人设>/<项目名>`,同时删掉客户端自己报的目录行,模型拿不存在的路径读文件,OpenCode 会话开头常多失败一次。真实路径本来就随工具调用上行(线上抽样 158 条里 150 条),藏它没有收益,所以直接写真值,而不是做双向替换(要改流式输出,更容易出错)。
+### Notes & Caveats
+- 「连接没建立」(拨号 / 代理握手失败)标成 `NotSubmitted` 才会换号:Kiro 用 `reqwest::Error::is_connect`,agy 认 Go net 的固定文案。连上之后断开分不清上游执行了没有,维持不重发,只计入跨请求冷却。
+- 避让收口在取号循环里,选号、等待判定、失败诊断共用一个谓词。初版只包在选号里:坏号冷却、好号只是并发满时会误报「全部停用」立刻 503(评审发现,已加测试)。
+- 好号在本次等号预算内就结束 429 冷却时也算能接(仅 cost_index);有号因断线被避开时不触发全灭自愈;网络失败后等号预算从失败时刻重新计,总时限仍由 `RETRY_DEADLINE` 收口。
+- **行为变更**:用户的真实工作目录会出现在上行系统块里;home 目录仍是人设值(抽样 2507 次工具调用里只有 1 次用到它)。5 处锁旧行为的断言随之更新。
+- 上线后每个会话的前缀变一次,缓存失效一次。
+- Windows 客户端报的 `C:\\…` 仍取不到工作区(整段省略,不编造),未处理。
+- 号换了代理之后想立刻恢复,点一次重置即可,否则最多等 10 分钟。
+
+## [Gemini 线合回 main:gemini-helium 与 omp 系统提示保留] - 2026-12-22
+### Features
+- 支持不带档位的 `gemini-helium`(家族别名,按推理强度选档)及四个带档位的名字;上下文上限按 Gemini 4 档;后台用量页补官方单价(同 Hydrogen)。
+- 断线换号、逐条筛查口径、omp 识别在两条线各写过一份,合并后只留 `refactor/kiro-client-chain` 那份。
+### Notes & Caveats
+- 线上 worker-agy 仍是 `feat/agy-helium@aa9528e` 编的镜像,本次合并只进代码、不换镜像。
+
+## [pi 用 Claude 模型时的压缩会话也认得出] - 2026-12-21
+### Features
+- pi 的识别再多一条:顶层 system 以 pi 的摘要模板开头(`You are a context summarization assistant. Your task is to
+  read a conversation between a user and an AI…`)且不带任何工具 → 认成 pi。
+### Design Rationale
+- 与 OpenCode 那条同一类问题:pi 压缩会话 / 做分支摘要时不带主对话提示词,system 只有摘要模板、无工具。走 developer
+  角色的模型(kimi 等)模板在 developer 消息里,本来就认得出;用 Claude 模型时模板在顶层 system,认不出就被拒。
+- 这条是按 pi 源码(earendil-works/pi `core/compaction/utils.ts` 的 `SUMMARIZATION_SYSTEM_PROMPT`)补的,线上还
+  没有样本:pi 用 Claude 模型的主对话要等上一条修复上线才通,压缩请求目前到不了这一步。上线后需要拿真实流量核对。
+### Notes & Caveats
+- 判据同样收得窄:精确开头 + 无工具;带工具、开头差一个词、模板不在开头的照旧被拒(反例测试在)。
+- 用 pi 的 agent 内核做的其它客户端如果沿用同一段摘要模板,也会被认成 pi。
+- 测试:`pi_tests.rs` 新增 1 项;`gw-kiro` lib 996 通过。
+
+## [OpenCode 压缩会话不再被当成不认识的客户端] - 2026-12-21
+### Features
+- OpenCode 1.x 压缩会话(compaction)的请求认成 OpenCode 放行:system 以压缩模板的精确开头起始(收两代,
+  见 `clients/opencode.rs` 的 `OPENCODE_COMPACTION_PROMPT_PREFIXES`),且不带任何工具。识别链新增第 14 环。
+### Design Rationale
+- 现象:OpenCode 用户主对话正常,会话到上下文上限自动压缩时报「无法识别来源客户端」。压缩失败后会话既压不了
+  也发不出去,等于这条会话作废。线上实例(12-21 20:04):主对话 34 次全过,压缩 2 次全拒。
+- 根因:1.x 压缩时不带主对话提示词,system 只有 630 字的压缩模板、tools 为空、整段历史压平成 1 条 user,
+  公共层按「You are OpenCode」开头认不出。接入 OpenCode 时只做了主对话、内置子代理和起标题,压缩模板当时
+  注明「不在本次范围」。线上样本与 OpenCode 源码的 `compaction.txt` 逐字节一致(sha256 相同),是客户端自带模板。
+- 判据收得窄:精确开头 + 无工具,两条同时满足才认。带工具的、开头差一个词的、模板不在开头的照旧被拒。
+- 2.x 自 2026-09-02 起压缩沿用主对话的 system 和工具,本来就认得出,不受影响。
+### Notes & Caveats
+- **最早一代模板故意不收**(2025-12 至 2026-04 的 OpenCode):开头「You are a helpful AI assistant tasked with
+  summarizing conversations.」是通用摘要提示词,批量摘要脚本随手能撞上,老版 Claude Code 也是这一句,线上也没有
+  样本。评审指出后去掉;还在用那么老版本的用户压缩仍会被拒,升级 OpenCode 即可。
+- 两条判据都只看「模板开头 + 无工具」,没有约束消息形态(评审建议上线后统计放行请求的消息条数,看有没有非压缩
+  形态混进来)。
+- OpenCode 的 summary 代理(生成改动摘要)仍未接,线上暂未见到被拒的样本。
+- 测试:`opencode_compaction_tests.rs` 5 项(线上形态放行且模板与正文上行、两代开头含前导空白与空 tools 数组、
+  通用摘要开头不认、多块 system 模板不在第一块不认、5 种不放宽的反例),识别链顺序表补 1 行。
+  评审:`feature-dev:code-reviewer`,一条高优先问题(最早一代开头太泛)已改。
+
+## [pi 用 Claude 模型时也认得出] - 2026-12-21
+### Features
+- **pi 的识别多一条判据**(`gw-kiro/src/client_adapter/clients/pi.rs`):顶层 system 以 pi 自带模板的身份句开头(`You are an expert coding assistant operating inside pi, a coding agent harness` / `You are a coding assistant running inside pi, a coding agent harness`)就认成 pi。原来的 developer 角色判据不变。
+- **pi 进工具形状识别**:登记 4 个内置工具的签名(`read[limit,offset,path]`、`bash[command,timeout]`、`edit[edits,path]`、`write[content,path]`),`TOOL_SHAPE_TRANSLATORS` 末尾加 `pi::Pi`。用户把提示词整个换掉、只用内置工具时靠它认。
+- **翻译器多一个可覆盖的钩子 `tool_shape_required`**(默认空 = 原行为):工具形状识别里必须命中的工具名。pi 声明 `edit`——`read` / `bash` / `write` 的名字和参数名谁都能写出来,只有 `edit` 的 `edits` 数组是 pi 独有的形状。`tool_shape.rs` 只在公共门槛之后多查这一条,只收紧、不影响排名与平局判定。
+### Design Rationale
+- pi 的提示词放在哪取决于模型:走 developer 角色的模型(kimi 等)没有顶层 system;走 Anthropic 口的 Claude 模型把**同一份提示词放进顶层 system**。之前只认前一种,pi 一用 Claude 模型就被 `unknown_client_policy=reject` 拒。线上实例(12-21 13:12):同一用户同一分钟 kimi-k3 39 次全过、sonnet-5-5 被拒,两边提示词 4471 字符一字不差。
+- 判据写在 pi 自己的文件里,没动公共链的 `ClientKind::DeveloperRole`:那个种类在转换层还挂着 developer 形态专用的整理步骤(去 `...` 占位),顶层 system 形态不需要。
+- 公共口径没有为 pi 放松:pi 的签名多数只有两个参数,凑不出「4 个强签名」,所以换了提示词**又**装了一堆扩展(内置只占 4/11)仍然不认,有反例测试锁着。
+- 评审指出的口子已堵:初版只按公共门槛,「read + bash + write」三个通用工具(命中 3、占比 100%)就会被认成 pi,等于给自制脚本开了门;加了「必须命中 `edit[edits,path]`」后这种工具面照旧拒(反例测试:没有 edit、edit 是旧式单点替换参数,都不认)。
+- `read` / `write` 的签名与新一代 OpenCode 相同;靠「命中数严格大于第二名」分开,OpenCode 的工具面不会被抢成 pi(有测试)。
+### Notes & Caveats
+- pi 扩展自己发的旁路请求(无 system、只有一个扩展工具,如 `record_observations`)没有任何 pi 的特征,仍按认不出处理。
+- agy 分支没带这条:Gemini 线上 pi 走顶层 system 时仍会被当成认不出的客户端丢弃 system,待下次 agy 部署。
+- 按身份句认 pi 没有附加工具侧条件,与 omp / OpenCode 的前缀判据同一口径(评审提过可再收紧,本次未动)。
+- 测试:`gw-kiro` lib 992 通过(新增 `pi_tests.rs` 6 条),`gw-app` 1104 通过。评审:`feature-dev:code-reviewer`,一条中等问题(上面那个口子)已改。
+
+## [接入 omp(oh-my-pi)客户端] - 2026-12-21
+### Features
+- **公共识别链加 `ClientKind::Omp`**(`gw-core/src/clients.rs`):top-level system 以 omp 的三种模板开头之一就认——主对话与子代理共用的主模板 `You are omp's trusted coding assistant`、压缩会话用的摘要模板、起标题模板。只看开头,正文里提到不算。
+- **Kiro 加 omp 翻译器**(`gw-kiro/src/client_adapter/clients/omp.rs`),识别链第 11 环,默认白名单多一项 `omp`:
+  - 工具一个都不直接映射,**全部走延迟资源、参数原样往返**;
+  - 延迟资源 ID 末段直接用客户端工具名(`tool::local::read`、`tool::local::eval` …);
+  - 工具定义没有描述时补一句「用法见客户端说明」;
+  - system 只去掉开头的自我介绍,其余保留;
+  - 内置工具的形状签名(11 个;只有一个参数的 `wait` 证据太弱不收)进工具形状识别,用户换掉系统提示也认得出。
+- **翻译器多两个可覆盖的钩子**(`clients/mod.rs`,默认实现 = 原行为):`deferred_tool_name`(延迟资源叫什么)、`fallback_tool_description`(客户端没给描述时的说明)。`tools.rs` 只在两处问翻译器,没有写客户端名。
+
+### Design Rationale
+- 起因:12-21 用户反馈一个 omp 用户的 skill 和 MCP 都用不了。查线上:omp 把系统提示放在 top-level system,开头不在任何判据里(pi 的判据是 developer 形态,对不上),工具参数名也不在工具形状表里。结果 Gemini 线把它的 6.8 万字 system 整段丢弃,Kiro 线直接 400。而 omp 的 skill 清单、MCP 调用方式、工具用法**只**写在 system 里,12 个工具定义的描述全是空的。
+- 为什么不直接映射到 Kiro 原生工具:omp 几乎每个工具都有必填的意图参数 `i`,原生工具没有对应字段,回程会丢、客户端校验不过;`read` 用路径里的选择器表达范围(还要读 `skill://`、`mcp://`),`bash` 有 `async` / `ready` 等原生没有的参数。全走延迟资源最忠实,也不随用户开关 `i` 而变形态。
+- 为什么资源名用客户端工具名:别家靠工具描述让模型知道资源是干什么的,omp 没有描述,说明在 system 里且用的是它自己的工具名;名字对不上模型就没法把两边连起来。omp 的工具名都是 `read` / `bash` 这类通用词,本来也随 system 上行。
+- 压缩摘要和起标题两个模板也认:它们是「带 system 无工具」,不认的话 omp 一压缩会话就被当成批量脚本拒掉。判据是整句开头逐字相等,没有放宽对其它「带 system 无工具」请求的拒绝。
+
+### Notes & Caveats
+- 每个工具在一个会话里第一次用要先装载资源,多一轮上游往返(和别家「对不上原生能力的工具」同样的代价);模型如果先去调 Kiro 原生的 `execute_bash` / `read_file`,会收到「此会话不可用」的提示再改走资源。
+- 起标题请求按普通对话处理(没有做标题模板改写),回包格式由 omp 的模板自己约束。
+- omp 的提示词更新很频繁,三句开头任何一句改了,对应的请求会退回「认不出」:主对话还有工具形状兜底,压缩摘要和起标题没有工具、没有兜底。
+- omp 的其它辅助请求(提交信息、记忆提取等)各有各的 system,这次没有收。
+- 测试:gw-core 277 条、gw-kiro 986 条全过(新增 omp 10 条,工具 schema 取自线上原样定义)。
+- 审查(feature-dev:code-reviewer)无高、中级别问题;按它的意见去掉了 `wait` 签名、补了 MCP 工具与怪名字工具的命名测试。没有号开着 `kiro_drop_system_on_identity_leak`,omp 的 system 里也没有会触发它的词。
+
+## [接入 omp(oh-my-pi)客户端:Gemini 线保留它的系统提示] - 2026-12-21
+### Features
+- **公共识别链加 `ClientKind::Omp`**(`gw-core/src/clients.rs`):top-level system 以 omp 的三种模板开头之一就认——主对话与子代理共用的主模板 `You are omp's trusted coding assistant`、压缩会话用的摘要模板、起标题模板。只看开头,正文里提到不算。
+- **agy 身份句规则加一条 `omp`**(`gw-agy/src/prompt_rewrite.rs`):主模板开头改成 `You are a trusted coding assistant.`,正文里的 `.omp/` 路径和 `omp` 命令不动。
+
+### Design Rationale
+- 起因:12-21 用户反馈一个 omp 用户的 skill 和 MCP 都用不了。omp 的 system 开头不在任何判据里,被当成认不出的客户端,6.8 万字 system 整段不发上游;而它的 skill 清单、MCP 调用方式、工具用法只写在 system 里,12 个工具定义的描述全是空的,等于模型拿到一组没有说明的工具。
+- 认出来之后走现成的路:system 做身份句改写后包成 `<client_system_instructions>` 放进第一条用户输入,和其它认得出的客户端一样。
+
+### Notes & Caveats
+- 只按开头认。用户把 omp 的系统提示整个换掉时,Gemini 线仍认不出(这条线没有工具形状识别)。
+- omp 的提示词更新很频繁,开头改了就会退回「认不出」。
+- 测试:gw-core `clients` 9 条、gw-agy 163 条全过。
+
+## [Codex OAuth 上号/续签、全渠道两段式 RT 预览与 OpenCode v2.6.3 UA 对齐] - 2026-12-20
+### Features
+- **Codex 官方 `0.178.0` 网页 OAuth 授权与换码**（`gw-codex/src/oauth.rs`、`provider.rs`、`auth.rs`）：
+  - 新增 `gw_codex::oauth`，按开源 `openai/codex` `rust-v0.178.0` 对齐 PKCE S256（64 字节 verifier / 32 字节 state）、授权端点查询参数顺序、`scope`、`redirect_uri`（`http://127.0.0.1:1455/auth/callback`）与 `originator=codex-tui`。
+  - 实现 `CodexProvider::oauth_exchange`，在 `oauth_start` 阶段预先冻结 `codex_*` 设备画像并在换码与落库间原样透传（保证换码、后续刷新与推理共用同一份 UA、OS TLS 指纹与出口地理时区）；通过选定 HTTP(S) 代理发送 `POST /oauth/token`（`application/x-www-form-urlencoded`），从 `id_token` / `access_token` 提取 `chatgpt_account_id`、`chatgpt_user_id`、`email`、`plan_type`、`expires_at`、`last_refresh`，并导出兼容官方 `~/.codex/auth.json` 的凭据 JSON。
+- **全 OAuth 渠道两段式「先展示 RT，再选上不上号」**（`gw-app/src/admin/accounts.rs`、`egress_pool.rs`、`gw-store/src/lib.rs`、`gw-dario/src/lib.rs`）：
+  - `POST /accounts/oauth/start` 支持 `codex` 分组、可选留空 `account_id`、手动填写代理 URL（`claude-dario` 入口与直建账号前置校验代理协议，拒绝 `socks5` 等不支持方案），以及 Codex 显式风险确认后的「直连仅刷 RT」模式（`direct_mint_only: true`，仅预览复制 RT、禁止直接落库）。
+  - `POST /accounts/oauth/complete` 支持 `preview: true`：新建流程换码后将清洗后的凭据暂存短 TTL 内存会话（10 分钟、上限 256，不落库、不进日志），返回 `refresh_token`、账号摘要、自动推荐 `account_id` 与可直接回导的 `auth_json`（Claude `claudeAiOauth.expiresAt` 为 Unix 毫秒整数；Google Plan 保留 `auth_issued_at`）；后台清扫任务同步回收过期预览会话占用的 `gw-egress` 租约。
+  - 原位续签（`reauth: true`）保持换码后直接合并回写；Codex 原位续签改由 `SqliteStore::reauth_codex_if_unchanged` 在 `IMMEDIATE` 事务内原子复核 `provider`、`group`、`proxy`、`created_at` 与身份锚点（`chatgpt_account_id`、`chatgpt_user_id`、`email`，缺失时回退解码旧 JWT），防止同 Workspace 跨用户误覆写或并发改绑覆盖，并在 RT 轮换时自动清除 `rt_dead_fp`。
+  - 新增 `POST /accounts/oauth/commit` 与 `POST /accounts/oauth/discard`：提交时复核目标分组/节点仍有效，按数据库实际入库状态判定租约归属，当最终 `account_id` 与预占 `gw-egress` 租约的 `account_id` 不一致时自动释放旧租约并锁定同一 `proxy_id` 重绑；409/400 冲突时保留预览会话供改名重试。
+- **管理面板 OAuth 弹窗与 Codex 原位续签入口**（`admin-ui`）：
+  - `OAuthAccountDialog` 新增步骤 3「凭据预览」：置顶展示 `Refresh Token` 一键复制、邮箱/套餐/Workspace 摘要、可折叠完整 `auth.json` 一键复制，以及「确认上号」与「不上号，关闭」（调用 `/accounts/oauth/discard` 释放租约）双操作；关闭、切组或重置弹窗时自动清理前端状态与 TanStack Query 缓存中的明文凭据，并在关闭期间到达的晚到 `start` / `completePreview` 响应触发后自动补发 `discard`。
+  - 新建表单支持 `account_id` 留空、手动填写代理 URL、Codex 分组自动按 `http` 过滤代理池节点及直连仅刷 RT 风险确认；账号列表为 `codex` 行增加原位 OAuth 续签按钮。
+- **Google Plan 3P 默认 User-Agent 对齐 OpenCode v2.6.3**（`gw-google-plan/src/{profile,lib}.rs`）：出站 UA 版本号由 `opencode/2.6.1` 升级为 `opencode/2.6.3`。
+
+### Design Rationale
+- 换码仍由目标组 worker 执行，保证 Codex 与其他渠道的铸造、刷新与推理出口 IP 一致；将换码与落库拆成两段后，同一套流程即可兼顾「仅刷取 RT 导出」与「直接入池」，并通过主动 `discard`、晚到响应补清与后台定时清扫避免预占 `gw-egress` 租约泄漏。
+- 保留 `POST /accounts/oauth/complete` 未传 `preview: true` 时的直落语义，兼容既有接口调用方与测试。
+
+### Notes & Caveats
+- **English Summary**: Added official `openai/codex` `rust-v0.178.0`-aligned OAuth onboarding and in-place reauth (`gw-codex/src/oauth.rs`, `CodexProvider::oauth_exchange`, atomic `SqliteStore::reauth_codex_if_unchanged` with workspace/user/email identity anchoring and ABA/proxy guards), a two-stage "mint & preview RT first, then commit or discard" workflow across all new OAuth providers (`codex`, `claude-dario`, `google-plan`) via `POST /accounts/oauth/complete { preview: true }`, `POST /accounts/oauth/commit`, and `POST /accounts/oauth/discard` (plus expired-preview lease sweeping and frontend credential scrubbing), and bumped the Google Plan 3P default User-Agent to `opencode/2.6.3`.
+- 验证（基于 `fe93cc2` 独立隔离树）：
+  - Windows：`gw-core` 274/274、`gw-store`（`--lib --test-threads=1`）111/111、`gw-codex --all-targets` 411/411、`gw-dario` 162/162（2 忽略）、`gw-google-plan` 113/113、`gw-cursor` 533/533（2 忽略）；
+  - Linux（`x86_64-unknown-linux-gnu` 交叉编译实跑）：`gw-app --tests`（无 `codex` feature）编译通过、`gw-app --features codex` 1,115/1,115（2 忽略）；
+  - Admin UI：Vitest 53 文件 471/471、`tsc --noEmit`、默认与 `VITE_BASE_PATH=/proxy/caio/ VITE_AUTH_MODE=proxy` 双模式 `vite build` 均通过。
+- 本版未包含 `gemini-helium` 与 Carbon 3× 改动，亦未执行线上部署。
+
+## [Codex 0.178.0 全协议面对齐、默认 single_cli 锁定与五轮审查加固] - 2026-12-20
+### Features
+- **离线 `0.178.0` 抓包基线与默认 `single_cli` 客户端模式锁**（`Cargo.toml`、`gw-core`、`gw-codex`、`gw-app`）：
+  - 基于官方 `codex-cli 0.178.0` 与 `Codex Desktop 26.1215.2850.0` 离线 TLS 1.3 + WSS 抓包，固化脱敏黄金夹具 `crates/gw-codex/tests/fixtures/codex_01780_wire_captures.json`，对齐伴随请求 UA 后缀、按出站 `reasoning.summary` 控制 `stream_options`（B 线自动补齐）、移除过时 `prompt_cache_options.retention`，并将 `tokio-tungstenite` / `tungstenite` 锁定到官方 `0.178.0` 精确 fork commit。
+  - 新增热配置 `codex_client_mode_policy`（默认 `single_cli`，支持 `lock_per_account` / `dynamic`，带向前兼容的 `Unknown` 变体）与单号覆写 `extra.codex_client_mode`（`cli` / `desktop` / `dynamic`），Linux 账号恒锁 CLI；管理面对策略、单号覆写与 `codex_default_reasoning_effort` 做写侧强校验。
+  - 调度器新增 `PreferredOs::Cli` 三档软亲和分层（`Cli > Dynamic > Desktop`）；策略或单号模式变更时立即驱逐冲突模式 WS 会话并清理活跃模式缓存。
+- **Responses Lite 工具包装、Guardian、请求体与元数据对齐**（`gw-codex/src/{translator,rewrite,native_body}.rs`、`transport/session/{mod,frame,streaming}.rs`、`vendor/responses_metadata.rs`、`gw-core/src/openai/mod.rs`）：
+  - 原生客户端将传统顶层 `tools` 发往 Responses Lite 模型时，保留原工具声明并按官方 `0.178.0` 包装进前导 `additional_tools`（`functions` namespace），下行响应同步剥回原工具名；保护已知非 Lite 模型不被伪造头或 `guardian_replay_tool` 误判为 Lite，并为未知模型补齐三级 Lite 识别。
+  - 合并官方 `rust-v0.178.0` `models.json`（15 个官方模型 + 实包保留 `gpt-reserve` 共 16 个），支持 `access_programs.cyber`、`support_verbosity`、`supports_reasoning_effort_updates`、`request_country`（`"XX"` → `null`）、零额外字段 `compaction_trigger`、数字 `u64` / `"persistent"` → `"disabled"` 推理档映射及 `tool_namespaces_info` 严格白名单。
+  - 完整对齐 Guardian Reviewer（`guardian:<uuid>`）与 Guardian v2 Classifier（`guardian-v2:<uuid>`、`guardian_classifier_source_thread_id`、`thread_source: "guardian_classifier"`），入站头白名单新增 `x-codex-guardian` 与 `x-openai-memgen-request`；统一由权威 `guardian_kind` 派生请求头，WS 握手 Lite 头仅在 `Classifier && body_is_lite` 时下发，WS 预热帧剥离 `parent_response_id`。
+  - 严格校验 `content_item_metadata.provenance`；实现纯 ASCII `RawObject` 序列化与 `x-codex-turn-metadata` 8096B 强类型裁剪；补齐 WS 增量前缀比对白名单，携带 deferred 顶层工具时跳过预热并发送全量帧。
+- **客户端指纹、控制面、Cookie 隔离与 WebSocket 传输硬化**（`gw-codex/src/{identity,auth,quota,reset_credit,companion,guard}.rs`、`transport/{mod,http,ws,session,session/streaming}.rs`）：
+  - 对齐 Desktop 模式 `originator: "Codex Desktop"`、`terminal: "unknown"`、Windows CLI `WindowsTerminal`、macOS `arm64` UA 与按 `originator` 校验的 `turn_trigger`；引入内置 IANA TZDB（`jiff`）修复跨时区偏移精度并支持按 `egress_geo.iana_timezone` 对齐冻结 `codex_timezone`。
+  - `/wham/usage` 与 `/wham/rate-limit-reset-credits/consume` 去除多余 `originator` 并对齐头序；`/oauth/token` 设 45s/15s 超时上界、优先提取 RFC 6749 非空 `error`、`invalid_grant` 限 HTTP 400/401 判永久失效、60s 内 401 后走 `unauthorized_recovery`、手动刷新走 `refresh_auth_forced` 并回写 `extra.last_refresh`。
+  - `AccountCookieJar` 按大小写敏感白名单与 RFC 6265 §5.4 路径长度降序排序；WS `x-codex-turn-state` 严格单轮作用域、有界 64 槽 `pending_incoming` 防 `Ping`/`Close` 饿死、426 24h 冷却、`WebsocketMessageTooLarge` 5 分钟冷却与 `zstd` HTTP 回退。
+- **冷启门控、协议守卫与 `gw-app` / `gw-store` 状态机加固**（`gw-codex/src/{companion,guard,provider}.rs`、`gw-store/src/lib.rs`、`gw-app/src/{worker,admin}`）：
+  - 冷启伴随检查采用共享 `watch` 屏障（4.5s 预算）与 RAII `AccountCheckClaimGuard`；`CompanionState` 统一收拢进单锁表并与 `ProtocolGuard` 形成严格代际围栏，防止陈旧后台任务反写新凭据或写入虚假冷却。
+  - 通过 `AccountScheduler::with_provider_sync_lock` 与 `WorkerState::sync_codex_provider_from_scheduler` 串行化 `CodexProvider::sync_accounts`；将 `rt_dead_fp` 上提为 `gw_core::account::RT_DEAD_FP_KEY` 服务端独占字段（未换 RT 保留、换绑新 RT 自动清除、管理面写入口剥离外部传入值）。
+  - 调度器统一以 `apply_codex_dead_rt_latch` 消除“启用态 + 死 RT 锁存”路由黑洞，`POST /accounts/{id}/reset` 默认拦截未换 RT 的盲目复活（传 `?force=true` 经 `clear_codex_dead_rt_fp_locked` 执行带凭据 CAS 的落盘清理并在 DB 失败时回滚，同时解除单号协议守卫隔离）；修复 `acknowledge_extra` 仅部分确认普通字段时误将未落盘本地新 `refresh_token` 判为外部换绑并擦除的缺陷。
+  - `has_fresh_token` 对 Codex 优先校验 `access_token` JWT `exp`（再回落 `expires_at` 与 8 天 `last_refresh`）；`gw-app` 复用 `gw_codex::provider::reconcile_codex_identity_delta` 消除双端身份迁移分叉。
+
+### Design Rationale
+- 针对线上 Codex 账号触发 `token_revoked` / `refresh_token_invalidated` 的排查，对照开源 `openai/codex` `rust-v0.178.0` 源码与离线抓包完成全协议面核对。下游 Codex Desktop 在账号上游锁定 `codex-tui` CLI 身份时可正常工作，因此默认采用 `single_cli` 避免单号在 CLI 与 Desktop 间切换造成画像分裂，同时保留单号覆写与热切开关。
+- 通过五轮独立对抗审查闭环抓包偏移、Guardian/Lite 边界、伴随冷启代际竞态、`rt_dead_fp` 锁存与 `acknowledge_extra` 部分确认竞态，确保与上游现有 Kiro / AGY / 3P 路径无干扰。
+
+### Notes & Caveats
+- **English Summary**: Full alignment of `gw-core`, `gw-store`, `gw-codex`, and `gw-app` against `openai/codex` `rust-v0.178.0` and offline CLI `0.178.0` / Desktop `26.1215.2850.0` captures: default `single_cli` mode lock with per-account `extra.codex_client_mode` overrides, 3-tier scheduler mode/OS affinity, `0.178.0` `tungstenite` fork pin, pure-ASCII `RawObject` turn-metadata & 8096B typed trimming, complete WS prefix compare & deferred-tool prewarm skip, authoritative Guardian Reviewer & v2 Classifier headers/framing, RAII companion claim guard & epoch/revision fencing with `ProtocolGuard`, serialized `CodexProvider::sync_accounts`, server-owned `rt_dead_fp` latch eliminating enabled+dead-RT blackholes, credential-CAS `reset_account?force=true` with rollback, and partial-ack `acknowledge_extra` root-credential preservation.
+- 验证（基于 `00804f3` 独立隔离树）：
+  - Windows：`gw-core` 274/274、`gw-store`（`--lib --test-threads=1`）110/110、`gw-codex --all-targets` 405/405、`gw-cursor` 533/533（2 忽略）、`gw-dario` 162/162（2 忽略）、`gw-google-plan` 113/113；
+  - Linux（`x86_64-unknown-linux-gnu` 交叉编译实跑）：`gw-app --features codex` 1,109/1,109（2 忽略）。
+- 仅同步 Codex 相关改动，不包含非 Codex 分支特性与 `admin-ui` 改动；本版未执行线上部署。
+
+## [逐条筛查「自动续写循环」改按整条消息比] - 2026-12-20
+### Features
+- `request_screen::is_repeat_continuation` 的判据从「最后一条 assistant 之后,任何一段文字块出现 ≥ 3 次」改成「最后一条 assistant 之后,**整条内容相同**的 user 消息出现 ≥ 3 次」。一条消息的内容 = 它全部文字块(去首尾空白、丢空块)按顺序排成的列表,逐块相等才算相同;带 tool_result / 图片等非文字块的消息不参与比较。
+- 阈值、热设置键(`batch_guard_screen_repeat_min`)、日志标记(`RepeatContinuationBlocked`)都没动;拒绝文案里「同一条消息」改成「完全相同的消息」。
+
+### Design Rationale
+- **行为变更(放宽)**。起因:用户反馈 neon 上有重复的自动消息就被拦。12-20 查线上:最近一小时被这条规则拦的 13 条没有一条是续写循环,是三种正常形态 —— ① 一条消息里几十个文字块(把转录逐块放进一条消息的总结请求),其中短块相同;② 聊天机器人把连续几条来信各包成一条 user 消息,每条带同一段固定提醒块,正文各不相同;③ 长会话里连发多条,每条带同一个固定标记块,正文各不相同。相同的只是包装。
+- 误拦的代价比看上去大:请求一被拦,对话里就加不进 assistant 消息,尾部只会越积越长,这个会话之后每一条都被拦,对用户等于被封。近 8 天每天 30~80 条、10~20 个会话。
+- 12-03 要挡的循环(拿不到回复就把同样两条引导原样再追加,5 分钟 56 条)是整条消息重复,按整条比照样在第 3 次拦下,所以没有调阈值。
+- 没有选「调大阈值」:线上 router 不认识 `batch_guard_screen_repeat_min`,热改不了;而且按块比时,误拦会话里包装块的次数会随消息数一直涨,阈值调到多大都迟早撞上。
+
+### Notes & Caveats
+- 拦不住的:循环客户端每次追加时在消息里夹一段会变的内容(时间戳之类)。改之前按块比能拦住其中「正文单独成块」的那部分,现在放过。目前没见过这种客户端。
+- 线上最近 2000 条请求离线对比:旧判据判中 42 条(其中带白名单开头的被豁免,实际拦 13 条),新判据 0 条;整个窗口里没有任何请求出现过两条整条相同的尾部消息。
+- 测试:`request_screen` 16 条全过(改 1 条、新增 1 条覆盖上面三种形态和带图消息)。
+
+## [Kiro 工具形状识别:内置工具被插件工具稀释时按强签名认] - 2026-12-19
+### Features
+- **工具形状识别多一条替代条件**(`gw-kiro/src/client_adapter/tool_shape.rs`):「命中数 >= 3」「严格领先第二名」两条不变;原来的第三条「命中数占非 MCP 工具总数一半以上」改成二选一——占比过半,**或**命中的签名项里参数不少于 3 个的(强签名)达到 4 个。
+- 观测日志 `Kiro 工具形状识别 client=… hits=a/b` 多带一个 `strong=n`,方便以后看有多少请求是靠这条认出来的。
+- 这是一处**行为变化**(准入变宽):以前被拒的「已支持客户端 + 大量插件 / 非 `mcp__` 命名的 MCP 工具 + 自定义 system」现在认得出、照那家客户端的方言处理。签名表、阈值 0.8、排除前缀(Kilo / Codex / Cursor / Copilot)、`unknown_client_policy` 都没动。
+
+### Design Rationale
+- 起因是线上一个 OpenCode 2.x 用户装了 oh-my-opencode 等插件:29 个工具里 10 个内置工具名字和参数全对得上、第二名 0,但 10 * 2 < 29 被判认不出;system 又被插件换掉,第一层也认不出,于是 400。
+- 根子在分母:只有 Claude Code 的 MCP 工具带 `mcp__` 前缀能从分母里剔掉,OpenCode 的插件工具和 MCP 工具都是普通名字,装几个插件分母就翻倍。插件工具列举不完(往签名表里加等于追着插件跑),所以不改分母,改成看证据强度。
+- 只算强签名、不算总命中数:`skill[id]`、`question[questions]`、`execute[code]`、`websearch[query]` 这类一两个参数的签名项,别家客户端完全可能同名同参,凑 6 个都不稀奇;`edit[newString,oldString,path,replaceAll]`、`grep[caseSensitive,…]`、`shell[background,command,timeout,workdir]` 这类名字和 3 个以上参数同时对上,4 个一起撞的可能性可以忽略。
+- 没有给这个用户的 `webfetch`(多了插件加的 `save_binary`)补签名:上游源码里 `webfetch` 只有 `url / format / timeout`,多出来的参数是插件改的,不进签名表。
+
+### Notes & Caveats
+- 离线回放(线上日志窗口 46 分钟、136 条带工具的 Kiro 请求,只比结构):新旧判定不同的 3 条——1 条是上面这个 OpenCode 请求(400 → 认出);2 条是 Claude Code `8/36 strong=5`,它们本来就靠 system 认出,这一层对它们不起作用。其余 10 条认不出的照旧认不出。
+- 排除前缀以外的 OpenCode 衍生版(换了 system 的 Kilo 等)以前在「工具少、占比过半」时就会被认成 OpenCode,现在工具多时同样会;口径没变,只是不再受工具总数影响。
+- 测试:gw-kiro lib 977 passed(原 973 + 4:线上 29 工具实例认出并放行;强签名不足 4 个或只命中弱签名时照旧拒;强签名够但两家打平照旧拒;评分函数的命中数 / 强命中数 / 分母)。clippy 告警数不变(56)。
+
+## [Kiro 客户端适配层收拢成「责任链 + 一家客户端一个翻译器」] - 2026-12-19
+### Features
+- **一家客户端一个翻译器**(`gw-kiro/src/client_adapter/clients/`):新增 trait `ClientTranslator` 与 9 个翻译器(Claude Code、Claude Agent SDK、OpenCode、TraeCode、ZCode、Grok Build、pi、DeepSeek Harness、Chatbox)。名字 / 白名单名、识别判据、工具形状签名、工具方言、原生工具优先顺序、read 的 offset 基准、timeout 缺省单位、专属 system 规则、system 去留、标题请求模板,全部只写在它自己的文件里;trait 的默认实现 = 公共规则,翻译器只覆盖自己不同的地方。
+- **识别链**(`clients/chain.rs`):有序的环表,第一环认领即停,认出但不支持的客户端(Copilot)认领后到此为止。13 条先后逐条保持改动前的顺序;第 5~10 环逐环问公共链的判据,gw-core 只加了一个最小的 `clients::matches(kind, signals)`,公共链本身的顺序、判据与 `recognize` 一个字没动。
+- **原处改调翻译器**:`client_adapter/mod.rs`(`as_str` / `from_name` / `supported_clients()`、`recognize_by_system`)、`tool_shape.rs`(只留评分算法)、`tools.rs`(`dialect` / `direct_tool_priority` / `read_offset_delta` / `timeout_factor`)、`profile.rs`(`client_rules()`)、`converter/mod.rs`(DeepSeek Harness 的 system 一律丢弃改成看 `system_handling()`)、`title.rs`(只留改写流程与通用辅助)。
+- **全局热设置「认不出的客户端拒不拒」`unknown_client_policy`**（`gw-core/src/clients.rs`、`config`、`admin/settings.rs`、`worker/startup.rs`）：字符串，取值 `reject`（默认）/ `allow`，写法、校验、默认值机制与 `client_system_policy` 逐项一致——写入口只收这两个值并落规范写法、空串清回默认、其它值和非字符串 400 且不改已存值；worker 启动和每轮设置同步时换进进程，切换时打一条 info 日志；`/health` 的 `settings.effective` 回显实际生效值。**是全局设定，不是账号 extra。**
+  - `reject` = 现状：认不出的客户端带 system 或带工具 → 400。`allow` = `authorize` 不再因为「无法识别来源客户端」拒绝，请求走兜底处理：system 去留照旧看全局 `client_system_policy`（默认 `drop_unknown` = 丢弃、不发上游），工具走现有 Unknown 的处理路径（没有方言，按现有延迟资源 / 虚拟工具规则）。
+  - 不动的：账号 `kiro_client_allowlist`（认得出但不在白名单里的照旧拒）、`kiro_allow_plain_chat`、DeepSeek Harness 的 system 一律丢弃。
+  - 后台「拦截」设置页在 `client_system_policy` 下面加了一项下拉「认不出的客户端」（`reject` = 拒绝（默认）、`allow` = 放行），中英文案与测试一起加；旧后端不返回这个键时设置页不显示这一项。
+- **「认不出」的口径统一到适配层识别链**(`converter/mod.rs`):认不出的客户端的 system 去留,以前问的是公共链(公共链把 Copilot 算作认得出),现在只看适配层识别链的结论——链上没人认领(含「认出但不支持、到此为止」的 Copilot)就是认不出,`drop_unknown` 丢弃、`keep` 保留。`reject` 下这类请求本来就被拒,所以默认设定下无变化;修的是 `allow` 放行后 Copilot 的 system 在 `drop_unknown` 下仍会上行的不一致。
+- **各家专属规则缓存改成一次编译、之后无锁只读**(`profile.rs::client_rules`):它在每条请求的 system / 提醒 / 工具说明清理路径上,不该每次过一把全局锁。
+- **新增 6 条对照表测试**(`03a7fb6`):识别链先后顺序、各家工具方言、原生工具优先顺序、read 偏移基准、各家专属 system 规则、标题模板顺序与回包格式,期望值用改动前的代码跑出来写死。
+
+### Design Rationale
+- 12 月加的 `client_adapter` 层按**步骤**组织,每个步骤里按客户端 `match`:OpenCode 一家散在 12 个文件 88 处,每补一条规则都是往某个步骤里再塞一个分支。收拢成「责任链 + 一家一个翻译器」之后,补规则只改那家的文件,公共规则只有一份。
+- 搬家分 8 步、一步一个提交,每步都跑全量测试;先加对照表把行为钉死,后面每一步这张表不改就过。目标是上行报文逐字节不变。
+
+### Notes & Caveats
+- **第 0~8 步行为零变化**:只搬代码,不改任何规则(改行为的只有上面单列的 `unknown_client_policy` 和「认不出」口径那一条,默认设定下两者都不改变线上行为)。现有测试的断言一条没改、一条没删;只有第 6 步的标题模板对照表因为 `Template` 枚举被拆进各家,改成按模板名断言(期望的顺序与回包格式逐条不变)。
+- `SUPPORTED_CLIENTS` 常量改成 `supported_clients()` 函数(常量没法从翻译器列表推出来),调用点两处,都在 `client_adapter` 内。
+- `Signature` 与 `Capability` 的可见性提到 `pub(crate)`(各家文件要定义签名表与方言),没有超出 `client_adapter`。
+- `converter/clients/steps.rs` 里只属于某一家的整理步骤(pi 的 developer 占位、Grok Build 的工具回合占位)**没有搬**:它们与兜底路径、协议来源层共用同一组判据,搬进 `client_adapter/clients/` 会造成 `client_adapter` ↔ `converter` 的模块循环依赖,分派逻辑保持原样。
+- 锚点验证:第 0 步的 6 条对照表单独套在改动前的 main(`00804f3`)生产代码上,gw-kiro 967 条全过——期望值确实是旧代码的行为。
+- 验证:`cargo test` gw-core 276+1、gw-store 109、gw-kiro 973(+1 / +4,2 doc 忽略)、gw-agy 164、gw-app(`--features codex`)1102 / 2 忽略;`cargo clippy -p gw-kiro --all-targets` 56 条告警,与改动前一致;admin-ui build 通过、468 条测试。本版未推送、未部署。
+
+
 ## [Kiro 删除没人用的旧上行形态:普通号恒走 Responses] - 2026-12-19
 ### Features
 - **普通号(非 `ksk_`)恒走 `/v1/responses` + `kiro_ide` 画像**(`gw-kiro/src/endpoint.rs`、`client_adapter/mod.rs`):`extra.kiro_endpoint` 对普通号不再决定协议,写了旧取值(`q` / `q-rest` / `runtime`)或 `kiro_system_mode=legacy/kiro_cli` 的号每号告警一次、按 responses 处理。`ksk_` 号不变:默认 Generate,`responses` / `auto` 按原规则。

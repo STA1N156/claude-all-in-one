@@ -838,10 +838,9 @@ async fn forward_to(
         .await
         {
             // 仅信任 worker 对未处理入口的明确标记；旧 worker 的普通 404 原样返回。
-            // 按已尝试实例排除，保持混合家族组内有界查找，不能退回已试过的实例。
+            // 按已尝试实例排除，保持混合家族组内有界查找（含纯原生 `/v1/responses` 通道拒接 `/v1/messages` 场景），不能退回已试过的实例。
             Ok(resp)
                 if resp.status() == reqwest::StatusCode::NOT_FOUND
-                    && path != PATH_MESSAGES
                     && resp.headers().get(crate::ENDPOINT_UNAVAILABLE_HEADER)
                         .is_some_and(|v| v == "1") =>
             {
@@ -869,12 +868,9 @@ async fn forward_to(
                 if !e.is_connect() {
                     return wire_unavailable(path, StatusCode::BAD_GATEWAY);
                 }
-                // OpenAI 路径:连接失败与「无此协议入口」共用**同一个** `tried` 排除集。
-                // 分开算的后果:A 不支持协议(进 tried)、B 连接失败(走 failover_target,
-                // 它只排除 B、不看 tried)→ 可能又选回 A → 最终 502,而真正可用的 C
-                // 从头到尾没被试过(对抗评审 Skeptic#5 后半)。
-                // Anthropic 路径保持原来那套(单次 failed_over + failover_target),逐字节不变。
-                if path != PATH_MESSAGES {
+                // OpenAI 路径或已发生过 capability_failover 时：连接失败与「无此协议入口」共用**同一个** `tried` 排除集，
+                // 防止选回已排除的不支持该协议的 worker；纯 Anthropic 路径无能力排除时保持原有单次 failover_target 不变。
+                if path != PATH_MESSAGES || !tried.is_empty() {
                     tried.push(target.instance);
                     match capability_failover(&st, session_id.as_deref(), group, &tried) {
                         Some(t) => {
@@ -1759,11 +1755,12 @@ mod tests {
 
     #[tokio::test]
     async fn replay_explicit_missing_endpoint_can_try_same_group() {
+        // 含 Kilo 等纯原生 `/v1/responses` 通道在内：worker 仅在本地明确拒接未开放入口时返回
+        // `404 + x-gw-endpoint-unavailable: 1`（绝未触达上游），三端均可安全在同组内能力转移。
         let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nx-gw-endpoint-unavailable: 1\r\nConnection: close\r\n\r\n";
-        for path in [PATH_OPENAI_CHAT, PATH_OPENAI_RESPONSES] {
+        for path in [PATH_MESSAGES, PATH_OPENAI_CHAT, PATH_OPENAI_RESPONSES] {
             replay_probe(path, response, true, false).await;
         }
-        replay_probe(PATH_MESSAGES, response, false, false).await;
     }
 
     fn hdr(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -2455,15 +2452,20 @@ mod tests {
         store
             .create_account("kiro-1", "KIRO", "kiro", 2, r#"{"refresh_token":"1//k-rt"}"#)
             .unwrap();
+        // 组 KILO：非 GooglePlan 组，使用独立 ProtocolGuard，绝不连坐
+        store
+            .create_account("kilo-1", "KILO", "kilo", 2, r#"{"refresh_token":"kilo_rt_router_test_123456"}"#)
+            .unwrap();
 
-        // 1) 未熔断时全部放行（含未知组）
+        // 1) 未熔断时全部放行（含未知组与 KILO 组）
         assert!(cache.allows_forward(&store, "GPLAN").await);
         assert!(cache.allows_forward(&store, "AGY-3P").await);
         assert!(cache.allows_forward(&store, "AGY-ONLY").await);
         assert!(cache.allows_forward(&store, "KIRO").await);
+        assert!(cache.allows_forward(&store, "KILO").await);
         assert!(cache.allows_forward(&store, "UNKNOWN_GROUP").await);
 
-        // 2) Scope::Default（Kiro）熔断不得在 router 层误拦 AGY、KIRO 或独立 Google Plan 组
+        // 2) Scope::Default（Kiro）熔断不得在 router 层误拦 AGY、KIRO、KILO 或独立 Google Plan 组
         let default_trip = StoredState {
             tripped_at: Some(1_000),
             events: vec![Event {
@@ -2484,8 +2486,9 @@ mod tests {
         assert!(cache.allows_forward(&store, "AGY-3P").await);
         assert!(cache.allows_forward(&store, "AGY-ONLY").await);
         assert!(cache.allows_forward(&store, "KIRO").await);
+        assert!(cache.allows_forward(&store, "KILO").await);
 
-        // 3) Scope::GooglePlan 熔断：独立 GPLAN 组在失效刷新后立即拦截；AGY/KIRO 组继续放行
+        // 3) Scope::GooglePlan 熔断：独立 GPLAN 组在失效刷新后立即拦截；AGY/KIRO/KILO 组继续放行
         let gp_trip = StoredState {
             tripped_at: Some(2_000),
             events: vec![Event {
@@ -2506,6 +2509,7 @@ mod tests {
         assert!(cache.allows_forward(&store, "AGY-3P").await);
         assert!(cache.allows_forward(&store, "AGY-ONLY").await);
         assert!(cache.allows_forward(&store, "KIRO").await);
+        assert!(cache.allows_forward(&store, "KILO").await);
 
         // 4) 缓存命中期间非 GooglePlan 组完全不触库；即使 GooglePlan 熔断 KV 损坏，
         //    也仅 fail-closed 拦截独立 GooglePlan 组，非 GooglePlan 组（AGY/KIRO/未知组）必须继续放行。
@@ -2517,6 +2521,7 @@ mod tests {
         assert!(cache.allows_forward(&store, "AGY-3P").await);
         assert!(cache.allows_forward(&store, "AGY-ONLY").await);
         assert!(cache.allows_forward(&store, "KIRO").await);
+        assert!(cache.allows_forward(&store, "KILO").await);
 
         let empty_cache = RouterScopeCache::new();
         assert!(empty_cache.allows_forward(&store, "NON_EXISTENT").await);

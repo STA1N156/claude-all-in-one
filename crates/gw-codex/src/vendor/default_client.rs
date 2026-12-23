@@ -17,8 +17,19 @@ pub fn codex_user_agent(
     let prefix =
         format!("{originator}/{client_version} ({os_type} {os_version}; {arch}) {terminal}");
     let suffix = client_suffix
-        .map(|(name, version)| format!("{}; {}", name.trim(), version.trim()))
-        .filter(|value| !value.is_empty())
+        .and_then(|(name, version)| {
+            let name = name.trim();
+            let version = version.trim();
+            if name.is_empty() && version.is_empty() {
+                None
+            } else if version.is_empty() {
+                Some(name.to_owned())
+            } else if name.is_empty() {
+                Some(version.to_owned())
+            } else {
+                Some(format!("{name}; {version}"))
+            }
+        })
         .map_or_else(String::new, |value| format!(" ({value})"));
     sanitize_user_agent(format!("{prefix}{suffix}"))
 }

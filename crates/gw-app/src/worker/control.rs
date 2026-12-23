@@ -64,6 +64,13 @@ pub(super) async fn settings_sync(State(st): State<Arc<WorkerState>>) -> impl In
                     .feature_config_health()
                     .unwrap_or(serde_json::Value::Null),
             );
+        } else if st.provider.family() == "kilo" {
+            obj.insert(
+                "kilo_guard".into(),
+                st.provider
+                    .feature_config_health()
+                    .unwrap_or(serde_json::Value::Null),
+            );
         } else if st.provider.family() == "agy" {
             obj.insert(
                 "google_plan_control".into(),
@@ -174,8 +181,11 @@ pub(super) async fn health(State(st): State<Arc<WorkerState>>) -> impl IntoRespo
         // 缓存未命中时就地读一次本地额度只给 google-plan(它的 account_quota 是纯内存快照)。
         // 其余号池保持 main:只读缓存、陈旧时后台刷新 —— dario 的 account_quota 会逐号调
         // supervisor(provision + usage,各 15s 超时),放在 /health 里同步跑会把面板拖到超时(审查 S1)。
-        if quota.is_none() && st.provider.family() == "google-plan" && st.provider.quota_is_local() {
-            if let Some(acc) = &parent_acc {
+        if quota.is_none()
+            && matches!(st.provider.family(), "google-plan" | "kilo")
+            && st.provider.quota_is_local()
+        {
+            if let Some(acc) = parent_acc.as_deref() {
                 quota = st.provider.account_quota(acc).await.ok().flatten();
             }
         }
@@ -336,6 +346,13 @@ pub(super) async fn health(State(st): State<Arc<WorkerState>>) -> impl IntoRespo
                     .feature_config_health()
                     .unwrap_or(serde_json::Value::Null),
             );
+        } else if st.provider.family() == "kilo" {
+            obj.insert(
+                "kilo_guard".into(),
+                st.provider
+                    .feature_config_health()
+                    .unwrap_or(serde_json::Value::Null),
+            );
         } else if st.provider.family() == "agy" {
             obj.insert(
                 "google_plan_control".into(),
@@ -458,25 +475,119 @@ pub(super) async fn reset_codex_guard(
     }
     Json(serde_json::json!({"reset": true})).into_response()
 }
+
+/// `POST /guard/kilo/reset` —— 解除 `kilo` worker 的运行时协议守卫锁存（含 lane/model/account 隔离与滑窗）。
+/// 支持可选 JSON `{"expected_seq": N}` 执行条件 CAS 重置；世代已推进时返回 409 Conflict 拒绝抹除新锁存。
+pub(super) async fn reset_kilo_guard(
+    State(st): State<Arc<WorkerState>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let expected_seq = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<ResetGuardBody>(&body) {
+            Ok(b) => b.expected_seq,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "reset": false,
+                        "error": format!("协议守卫重置请求体格式无效: {e}"),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if st.provider.family() == "kilo" {
+        match st.provider.reset_protocol_guard_if_seq(expected_seq) {
+            Ok(seq) => {
+                st.scheduler.clear_guard_blocked_for("kilo");
+                return Json(serde_json::json!({"reset": true, "seq": seq})).into_response();
+            }
+            Err(actual_seq) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "reset": false,
+                        "conflict": true,
+                        "expected_seq": expected_seq,
+                        "actual_seq": actual_seq,
+                        "error": format!(
+                            "协议守卫世代已推进（预期 {:?}，当前 {}），已拒绝抹除新锁存",
+                            expected_seq, actual_seq
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    Json(serde_json::json!({"reset": true})).into_response()
+}
+#[derive(serde::Deserialize, Default)]
+pub(super) struct ResetAccountQuery {
+    #[serde(default)]
+    force: bool,
+}
+
 /// `POST /accounts/{id}/reset` —— 内网管理:人工救号。清运行时禁用/冷却/失败计数
 /// (含 429 节流窗口、RPM 滑动窗口、(账号,模型) 不可用标记;配置层 disabled 不动,
-/// 那走 PATCH)。由 admin(router 进程)扇出调用;
-/// worker 只绑 loopback,信任内网调用方。404 = 账号不在本 worker 组。
+/// 那走 PATCH)。对 Codex `invalid_refresh_token` 在未换凭据时拒绝盲目复活（传 `?force=true` 可显式覆盖）。
 pub(super) async fn reset_account(
     State(st): State<Arc<WorkerState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ResetAccountQuery>,
 ) -> axum::response::Response {
-    if st.scheduler.reset_account(&id) {
-        // 人工救号 / 原位续签后立即清掉配额缓存与被拒刷新冷却，确保 /health 立刻重算新 7d 授权窗口且不节流后续刷新。
-        st.quota_cache.lock().remove(&id);
-        st.rejection_refresh_at.lock().remove(&id);
-        Json(serde_json::json!({"reset": true, "account_id": id})).into_response()
+    // Round3 P1-2：Codex 强置救号（force=true）须先获取 per-account refresh_lock 排空在途刷新/死 RT 落盘，
+    // 在锁内先清 `rt_dead_fp` 再解锁调度器并推进 `root_cred_gen`，杜绝“已启用却仍挂死 RT 锁存”的窗口与反写竞态。
+    let outcome = if query.force
+        && matches!(st.provider.family(), "codex" | "kilo")
+        && st.scheduler.account(&id).is_some()
+    {
+        let lock = st.refresh_lock(&id);
+        let _guard = lock.lock().await;
+        match st.clear_codex_dead_rt_fp_locked(&id) {
+            super::ClearDeadRtOutcome::Cleared => st.scheduler.reset_account_with_force(&id, true),
+            super::ClearDeadRtOutcome::CredentialConflict => {
+                Err("强制重置清理 rt_dead_fp 时检测到并发凭据冲突，请确认最新凭据后重试".to_owned())
+            }
+            super::ClearDeadRtOutcome::NotFound => Ok(false),
+            super::ClearDeadRtOutcome::PersistFailed(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "reset": false,
+                        "account_id": id,
+                        "error": format!("强制重置清理 rt_dead_fp 落库失败：{err}"),
+                    })),
+                )
+                    .into_response();
+            }
+        }
     } else {
-        (
+        st.scheduler.reset_account_with_force(&id, query.force)
+    };
+    match outcome {
+        Ok(true) => {
+            // Round3 P1-2 (auth/guard)：解除该账号在 provider 协议守卫中的单号隔离与伴随冷却态，
+            // 使 `wham/accounts/check` 导致的单号隔离可按账号粒度人工恢复而不影响全池。
+            st.provider.clear_account_protocol_guard(&id);
+            // 人工救号 / 原位续签后立即清掉配额缓存与被拒刷新冷却，确保 /health 立刻重算新 7d 授权窗口且不节流后续刷新。
+            st.quota_cache.lock().remove(&id);
+            st.rejection_refresh_at.lock().remove(&id);
+            Json(serde_json::json!({"reset": true, "account_id": id})).into_response()
+        }
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"reset": false, "account_id": id})),
         )
-            .into_response()
+            .into_response(),
+        Err(reason) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"reset": false, "account_id": id, "error": reason})),
+        )
+            .into_response(),
     }
 }
 
@@ -666,11 +777,19 @@ fn agy_channel_disabled_response(
 /// Codex 禁用/冲突隔离账号保护：迁移隔离（`disabled=1, codex_proxy_key=NULL`）或手工禁用的
 /// Codex 账号可能仍保留与其他启用账号撞车的 `extra.proxy`；在其重新分配独立代理并重新启用前，
 /// 严禁通过手工 `/refresh`、`/quota`、`/probe` 发起真实上游请求。
-fn reject_disabled_codex_manual_op(
+pub(super) fn reject_disabled_codex_manual_op(
     st: &WorkerState,
     account: &gw_core::account::Account,
 ) -> Option<axum::response::Response> {
-    if st.provider.family() == "codex" && account.disabled {
+    if !matches!(st.provider.family(), "codex" | "kilo") {
+        return None;
+    }
+    let label = if st.provider.family() == "kilo" {
+        "Kilo"
+    } else {
+        "Codex"
+    };
+    if account.disabled {
         return Some(
             (
                 StatusCode::BAD_REQUEST,
@@ -678,7 +797,27 @@ fn reject_disabled_codex_manual_op(
                     "error": {
                         "type": "invalid_request_error",
                         "message": format!(
-                            "Codex 账号 `{}` 当前已禁用或因代理冲突隔离，请先分配独立出口代理并重新启用后再执行上游操作",
+                            "{label} 账号 `{}` 当前已禁用或因代理冲突隔离，请先分配独立出口代理并重新启用后再执行上游操作",
+                            account.account_id
+                        ),
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    }
+    if st
+        .scheduler
+        .is_codex_invalid_refresh_token_latched(&account.account_id)
+    {
+        return Some(
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": format!(
+                            "{label} 账号 `{}` 的 refresh_token 已永久失效且尚未更换凭据，拒绝再次请求上游；请先更新 refresh_token",
                             account.account_id
                         ),
                     }
@@ -743,6 +882,10 @@ pub(super) async fn refresh_account(
             // rt 永久失效(TokenInvalid)→ 立即标 invalid_refresh_token 禁用,仪表盘即时
             // 见死号、不再被路由到;transient(网络/5xx)→ 仅计失败数(救号一键清)。
             // 不在此换号/重试(人工动作就是要看这一次结果)。
+            if e.kind == UpstreamErrorKind::GuardBlocked {
+                record_guard_blocked(&st, &id, &e);
+            }
+            super::flush_provider_guard_block_notifications(&st);
             // 本地等待超时(刷新还在后台跑)等连带失败不是账号故障,不计入账号健康。
             if !e.collateral_failure {
                 st.scheduler.report_failure_with_gens(
@@ -790,6 +933,8 @@ pub(super) async fn probe_account(
             .first()
             .map(|f| f.upstream_id)
             .unwrap_or("gemini-4-hydrogen")
+    } else if st.provider.family() == "kilo" {
+        "gpt-6.3-astra"
     } else {
         "claude-haiku-4.5"
     };
@@ -857,6 +1002,7 @@ pub(super) async fn probe_account(
     let account = match st.ensure_credentialed(account).await {
         Ok(a) => a,
         Err(e) => {
+            super::flush_provider_guard_block_notifications(&st);
             return Json(serde_json::json!({
                 "replied": false, "account_id": id, "model": model,
                 "stage": "credential", "error_kind": format!("{:?}", e.kind),
@@ -866,6 +1012,75 @@ pub(super) async fn probe_account(
         }
     };
     let account = st.ensure_profile_arn(account).await;
+
+    // Kilo 防风控铁律：禁止对实号发 `"hi"` 短探针 + 首字断流！
+    // 改为只读控制面 BYOK 验活（刷新 gateway AT + `GET /api/v1/models` 核验目标模型 `hasUserByokAvailable == true`）。
+    if st.provider.family() == "kilo" {
+        let started = std::time::Instant::now();
+        match st.provider.model_catalog(&account).await {
+            Ok(Some(summary)) => {
+                super::flush_provider_guard_block_notifications(&st);
+                let count = summary
+                    .get("byok_openai_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let supported = st.provider.account_supports_model(&account, &model);
+                let replied = count > 0 && supported;
+                let (error_kind, error) = if count == 0 {
+                    (
+                        Some("GuardBlocked".to_owned()),
+                        Some("该 Kilo 账号 BYOK 模型目录为空（未绑定或已解绑 ChatGPT 订阅）".to_owned()),
+                    )
+                } else if !supported {
+                    (
+                        Some("ModelNotAvailable".to_owned()),
+                        Some(format!("该 Kilo 账号 BYOK 目录不包含模型 {model}")),
+                    )
+                } else {
+                    (None, None)
+                };
+                return Json(serde_json::json!({
+                    "replied": replied,
+                    "account_id": id,
+                    "model": model,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "text": if replied { format!("BYOK verified ({count} models)") } else { String::new() },
+                    "error_kind": error_kind,
+                    "error": error,
+                }))
+                .into_response();
+            }
+            Ok(None) => {
+                super::flush_provider_guard_block_notifications(&st);
+                return Json(serde_json::json!({
+                    "replied": false,
+                    "account_id": id,
+                    "model": model,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "stage": "catalog",
+                    "error_kind": "Other",
+                    "error": "未能获取 Kilo BYOK 模型目录",
+                }))
+                .into_response();
+            }
+            Err(e) => {
+                if e.kind == UpstreamErrorKind::GuardBlocked {
+                    record_guard_blocked(&st, &id, &e);
+                }
+                super::flush_provider_guard_block_notifications(&st);
+                return Json(serde_json::json!({
+                    "replied": false,
+                    "account_id": id,
+                    "model": model,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "stage": "catalog",
+                    "error_kind": format!("{:?}", e.kind),
+                    "error": e.message.clone(),
+                }))
+                .into_response();
+            }
+        }
+    }
 
     let req = gw_core::provider::ChatRequest::from_anthropic_body(serde_json::json!({
         "model": model,
@@ -892,51 +1107,89 @@ pub(super) async fn probe_account(
         }))
         .into_response();
     }
-    let stream = match st.provider.chat(req, &ctx).await {
-        Ok(s) => s,
-        Err(e) => {
-            return Json(serde_json::json!({
-                "replied": false, "account_id": id, "model": model,
-                "stage": "connect", "error_kind": format!("{:?}", e.kind),
-                "error": e.message.clone(),
-            }))
-            .into_response();
-        }
-    };
 
-    // 收到首个文本 delta 即判定"能出词"并断流 —— 不把 16 个 token 读完,少烧一点是一点。
-    let mut stream = stream;
     let mut text = String::new();
     let mut err: Option<(String, String)> = None;
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(90));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => {
-                err = Some(("Timeout".into(), "探针 90s 未收到任何内容".into()));
-                break;
+    if st.provider.native_responses() {
+        let probe_body = serde_json::json!({
+            "model": model,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}],
+            }],
+            "stream": true,
+            "store": false,
+        })
+        .to_string();
+        let mut native_req = match gw_core::provider::NativeRequest::from_responses_body(
+            probe_body,
+            Vec::new(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return Json(serde_json::json!({
+                    "replied": false, "account_id": id, "model": model,
+                    "stage": "connect", "error_kind": "BadRequest",
+                    "error": format!("原生探针请求构造失败: {e}"),
+                }))
+                .into_response();
             }
-            item = stream.next() => {
-                match item {
-                    None => break,
-                    Some(Err(e)) => {
-                        err = Some((format!("{:?}", e.kind), e.message.clone()));
-                        break;
-                    }
-                    Some(Ok(gw_core::provider::StreamItem::Usage(_))) => {}
-                    // 探针只认首个文本即断流,掐流信号与探针判定无关,忽略。
-                    Some(Ok(
-                        gw_core::provider::StreamItem::UpstreamCut
-                        | gw_core::provider::StreamItem::UpstreamKeepAlive,
-                    )) => {}
-                    Some(Ok(gw_core::provider::StreamItem::Sse(ev))) => {
-                        if let Some(t) = ev
-                            .data
-                            .get("delta")
-                            .and_then(|d| d.get("text"))
-                            .and_then(|t| t.as_str())
-                        {
-                            text.push_str(t);
+        };
+        native_req.request_id = format!("probe-{id}");
+        let native_res = match &st.breaker {
+            Some(breaker) => match breaker.run(st.provider.chat_native(native_req, &ctx)).await {
+                Ok(r) => r,
+                Err(_) => Err(gw_core::error::UpstreamError::new(
+                    gw_core::error::UpstreamErrorKind::Other,
+                    super::pool_breaker::CLIENT_BREAKER_MESSAGE,
+                )),
+            },
+            None => st.provider.chat_native(native_req, &ctx).await,
+        };
+        let mut stream = match native_res {
+            Ok(s) => s,
+            Err(e) => {
+                return Json(serde_json::json!({
+                    "replied": false, "account_id": id, "model": model,
+                    "stage": "connect", "error_kind": format!("{:?}", e.kind),
+                    "error": e.message.clone(),
+                }))
+                .into_response();
+            }
+        };
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(90));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    err = Some(("Timeout".into(), "探针 90s 未收到任何内容".into()));
+                    break;
+                }
+                item = stream.next() => {
+                    match item {
+                        None => break,
+                        Some(Err(e)) => {
+                            err = Some((format!("{:?}", e.kind), e.message.clone()));
+                            break;
+                        }
+                        Some(Ok(gw_core::provider::NativeItem::ResponseHeaders(_) | gw_core::provider::NativeItem::Usage(_))) => {}
+                        Some(Ok(gw_core::provider::NativeItem::Frame(frame))) => {
+                            if let Ok(raw) = std::str::from_utf8(&frame) {
+                                for line in raw.lines() {
+                                    let Some(data) = line.strip_prefix("data:") else {
+                                        continue;
+                                    };
+                                    let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+                                        continue;
+                                    };
+                                    if v.get("type").and_then(|t| t.as_str()) == Some("response.output_text.delta") {
+                                        if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
+                                            text.push_str(d);
+                                        }
+                                    }
+                                }
+                            }
                             if !text.trim().is_empty() {
                                 break;
                             }
@@ -945,8 +1198,62 @@ pub(super) async fn probe_account(
                 }
             }
         }
+        drop(stream);
+    } else {
+        let stream = match st.guarded_chat(&req, &ctx).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Json(serde_json::json!({
+                    "replied": false, "account_id": id, "model": model,
+                    "stage": "connect", "error_kind": format!("{:?}", e.kind),
+                    "error": e.message.clone(),
+                }))
+                .into_response();
+            }
+        };
+
+        // 收到首个文本 delta 即判定"能出词"并断流 —— 不把 16 个 token 读完,少烧一点是一点。
+        let mut stream = stream;
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(90));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    err = Some(("Timeout".into(), "探针 90s 未收到任何内容".into()));
+                    break;
+                }
+                item = stream.next() => {
+                    match item {
+                        None => break,
+                        Some(Err(e)) => {
+                            err = Some((format!("{:?}", e.kind), e.message.clone()));
+                            break;
+                        }
+                        Some(Ok(gw_core::provider::StreamItem::Usage(_))) => {}
+                        // 探针只认首个文本即断流,掐流信号与探针判定无关,忽略。
+                        Some(Ok(
+                            gw_core::provider::StreamItem::UpstreamCut
+                            | gw_core::provider::StreamItem::UpstreamKeepAlive,
+                        )) => {}
+                        Some(Ok(gw_core::provider::StreamItem::Sse(ev))) => {
+                            if let Some(t) = ev
+                                .data
+                                .get("delta")
+                                .and_then(|d| d.get("text"))
+                                .and_then(|t| t.as_str())
+                            {
+                                text.push_str(t);
+                                if !text.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(stream);
     }
-    drop(stream);
 
     let replied = !text.trim().is_empty();
     Json(serde_json::json!({
@@ -1016,7 +1323,9 @@ pub(super) async fn quota_account(
                 .into_response();
         }
     };
-    let Some(account) = st.scheduler.account(&id) else {
+    let Some((account, initial_root_gen, initial_at_gen)) =
+        st.scheduler.account_with_cred_gens(&id)
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"verified": false, "account_id": id})),
@@ -1032,12 +1341,14 @@ pub(super) async fn quota_account(
     let started = std::time::Instant::now();
     let epoch = super::account_ops::quota_epoch(&id);
     let gen = st.scheduler.current_suspend_gen(&id);
-    let mut cred_gen = st.scheduler.credential_gen(&id);
-    let mut at_gen = st.scheduler.at_gen(&id);
+    let mut cred_gen = Some(initial_root_gen);
+    let mut at_gen = Some(initial_at_gen);
     match st.try_fetch_quota_with_gens(&id, &mut cred_gen, &mut at_gen).await {
         Ok(q) => {
-            // 手动刷新与后台轮询同一口径:额度已恢复就提前解除额度窗口冷却(google-plan 7d 授权寿命非配额余量)。
-            if st.provider.family() != "google-plan" && q.as_ref().is_some_and(super::quota_has_headroom) {
+            // 手动刷新与后台轮询同一口径:额度已恢复就提前解除额度窗口冷却(google-plan 7d / kilo 30d 授权寿命非配额余量)。
+            if !matches!(st.provider.family(), "google-plan" | "kilo")
+                && q.as_ref().is_some_and(super::quota_has_headroom)
+            {
                 st.scheduler.lift_quota_window(&id, started);
             }
             // 预检与取数之间账号可能被并发 /sync 移除(审查 Skeptic#3):try_fetch_quota
@@ -1066,8 +1377,11 @@ pub(super) async fn quota_account(
             // 只读探测失败**只对真死号/明确受限惩罚**:TokenInvalid / account_issue / AGY TemporarilyBlocked
             // → report_failure 进入冷却/禁用;瞬时错误(网络/5xx/429)只透传给前端展示,不计入与 chat 共用的失败池/冷却。
             // 失败也写"尝试时刻"(None),与后台轮询同一节流口径;期间用过重置卡则不写(代际),也不施加过时惩罚。
-            let stored = super::account_ops::store_worker_quota_if_current(&st, &id, epoch, None);
-            if stored && quota_probe_penalizes(st.provider.family(), &account, &e) {
+            let current_acct = st.scheduler.account(&id);
+            let stored = !e.collateral_failure
+                && super::account_ops::store_worker_quota_if_current(&st, &id, epoch, None);
+            let effective_acct = current_acct.as_deref().unwrap_or(&account);
+            if stored && quota_probe_penalizes(st.provider.family(), effective_acct, &e) {
                 st.scheduler.report_failure_with_gens(
                     &id,
                     e.kind,
@@ -1075,6 +1389,14 @@ pub(super) async fn quota_account(
                     cred_gen,
                     at_gen,
                     &e.to_string().chars().take(300).collect::<String>(),
+                );
+                // Round 4 P1-1：传入最新快照（若 try_fetch_quota_manual 途经 RT 轮换 rt1->rt2，确保匹配新 rt2）。
+                super::WorkerState::spawn_persist_codex_dead_rt_fp(
+                    &st,
+                    effective_acct,
+                    &e,
+                    cred_gen,
+                    at_gen,
                 );
             }
             // 运维端点:导入对话框要按这段原文区分"死号"与"上游抖动"。
@@ -1250,7 +1572,10 @@ pub(super) async fn on_demand_account(
     };
     let account = match st.ensure_credentialed(account).await {
         Ok(a) => a,
-        Err(e) => return admin_error_response(&e),
+        Err(e) => {
+            super::flush_provider_guard_block_notifications(&st);
+            return admin_error_response(&e);
+        }
     };
     if let Err(e) = st.provider.set_on_demand_limit(&account, limit_usd).await {
         // 上游拒绝(如未绑支付方式的 failed_precondition)按原文透出:运维要能区分
@@ -1305,6 +1630,9 @@ pub(super) async fn models_account(
     if let Some(resp) = agy_channel_disabled_response(&st, &account) {
         return resp;
     }
+    if let Some(resp) = reject_disabled_codex_manual_op(&st, &account) {
+        return resp;
+    }
     let _permit = match st.quota_sem.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
@@ -1327,14 +1655,21 @@ pub(super) async fn models_account(
     if let Some(resp) = agy_channel_disabled_response(&st, &account) {
         return resp;
     }
+    if let Some(resp) = reject_disabled_codex_manual_op(&st, &account) {
+        return resp;
+    }
     let account = match st.ensure_credentialed(account).await {
         Ok(a) => a,
-        Err(e) => return admin_error_response(&e),
+        Err(e) => {
+            super::flush_provider_guard_block_notifications(&st);
+            return admin_error_response(&e);
+        }
     };
     // 企业/IdC 号的控制面调用同样要求 profileArn,缺则先发现+持久化(与配额路径同款)。
     let account = st.ensure_profile_arn(account).await;
     match st.provider.model_catalog(&account).await {
         Ok(Some(catalog)) => {
+            super::flush_provider_guard_block_notifications(&st);
             // 空目录**绝不落库**:上游/代理以 200 返回 `{}`、或字段名变更导致解析出空数组时,
             // 若照写会把上一份好快照(19 个模型 + 倍率)冲掉,而调用方还看到 persisted:true。
             // 宁可保留旧快照并如实说明没写。
@@ -1343,24 +1678,29 @@ pub(super) async fn models_account(
                 .and_then(|m| m.as_array())
                 .map(|a| a.len())
                 .unwrap_or(0);
-            let persisted = match (&st.store, serde_json::to_string(&catalog)) {
-                _ if model_count == 0 => {
-                    tracing::warn!("模型目录为空，拒绝落库以保护既有快照");
-                    false
-                }
-                (Some(store), Ok(json)) => {
-                    match store.upsert_kv(gw_store::SqliteStore::KEY_MODEL_CATALOG, &json) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            // 落库失败不算整个请求失败:目录本身已经拿到,先透出给调用方,
-                            // 免得一次 DB 抖动就白打一次上游。
-                            tracing::warn!("模型目录落库失败: {e}");
-                            false
+            // `KEY_MODEL_CATALOG` 是 Kiro 全局目录（含 effort_drift 校验）；非 Kiro 渠道（如 Kilo）只透出不覆写该键。
+            let persisted = if st.provider.family() != "kiro" {
+                false
+            } else {
+                match (&st.store, serde_json::to_string(&catalog)) {
+                    _ if model_count == 0 => {
+                        tracing::warn!("模型目录为空，拒绝落库以保护既有快照");
+                        false
+                    }
+                    (Some(store), Ok(json)) => {
+                        match store.upsert_kv(gw_store::SqliteStore::KEY_MODEL_CATALOG, &json) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                // 落库失败不算整个请求失败:目录本身已经拿到,先透出给调用方,
+                                // 免得一次 DB 抖动就白打一次上游。
+                                tracing::warn!("模型目录落库失败: {e}");
+                                false
+                            }
                         }
                     }
+                    // 无库 = 降级模式(账号只来自 yaml 快照),此时只透出不落库。
+                    _ => false,
                 }
-                // 无库 = 降级模式(账号只来自 yaml 快照),此时只透出不落库。
-                _ => false,
             };
             Json(serde_json::json!({
                 "fetched": true,
@@ -1380,6 +1720,10 @@ pub(super) async fn models_account(
         }))
         .into_response(),
         Err(e) => {
+            if e.kind == UpstreamErrorKind::GuardBlocked {
+                super::record_guard_blocked(&st, &id, &e);
+            }
+            super::flush_provider_guard_block_notifications(&st);
             // ⚠️ **绝不 report_failure。** 配额路径那样做是因为它兼职"导入验活",要让死号
             // 立刻现形;而本端点只是拉一份**全局**目录,与"这个号好不好"无关。
             //
@@ -1609,7 +1953,12 @@ pub(super) async fn models(State(st): State<Arc<WorkerState>>) -> axum::response
                         if let Some(o) = item.as_object_mut() {
                             o.insert("object".into(), serde_json::json!("model"));
                             o.insert("created".into(), serde_json::json!(MODEL_CREATED_UNIX));
-                            o.insert("owned_by".into(), serde_json::json!(st.provider.family()));
+                            let owner = if st.provider.family() == "kilo" {
+                                "openai"
+                            } else {
+                                st.provider.family()
+                            };
+                            o.insert("owned_by".into(), serde_json::json!(owner));
                         }
                     }
                     item

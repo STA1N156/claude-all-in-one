@@ -411,6 +411,17 @@ fn continuation_input_tokens(request: &KiroRequest, modern: bool) -> SimResult {
     }
 }
 
+/// 发请求失败。连接没建立(拨号 / 代理握手失败)时请求确定没发出去,可以换号重试;
+/// 其余(写到一半断开、等响应头时断开)分不清上游执行了没有,维持 `Unknown`、不重发。
+fn send_error(op: &str, e: &reqwest::Error) -> UpstreamError {
+    let delivery = if e.is_connect() {
+        gw_core::error::RequestDelivery::NotSubmitted
+    } else {
+        gw_core::error::RequestDelivery::Unknown
+    };
+    UpstreamError::network(format!("{op} 请求失败: {e}")).with_delivery(delivery)
+}
+
 pub(crate) async fn chat_stream(
     client: reqwest::Client,
     account: Arc<Account>,
@@ -687,10 +698,7 @@ pub(crate) async fn chat_stream(
             classify_chat_error(status, body)
         }
     };
-    let resp = build().body(body).send().await.map_err(|e| {
-        UpstreamError::network(format!("{op} 请求失败: {e}"))
-            .with_delivery(gw_core::error::RequestDelivery::Unknown)
-    })?;
+    let resp = build().body(body).send().await.map_err(|e| send_error(op, &e))?;
 
     let status = resp.status();
     let resp = resp;
@@ -5231,5 +5239,34 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             assert_ne!(id("dog:1"), id("yapi:2"));
             assert_eq!(id("dog:1"), id("dog:1"), "同一终端用户稳定");
         }
+    }
+
+    /// 2026-12-22 评审:代理断了必须标成「没发出去」,否则请求循环当成可能已执行、直接 502 不换号。
+    /// 用真实的 reqwest 错误,不手工构造。
+    #[tokio::test]
+    async fn dead_proxy_is_not_submitted_but_mid_request_drop_is_unknown() {
+        use gw_core::error::RequestDelivery;
+        // 绑一个端口再放掉:连它必被拒绝。
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let via_dead = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{dead}")).unwrap())
+            .build()
+            .unwrap();
+        for url in ["http://example.invalid/x", "https://example.invalid/x"] {
+            let e = via_dead.post(url).body("x").send().await.unwrap_err();
+            let e = send_error("op", &e);
+            assert_eq!((e.kind, e.delivery), (UpstreamErrorKind::Network, RequestDelivery::NotSubmitted), "{url}");
+        }
+        // 连上了、收下请求、不回响应就断开:可能已执行。
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut c, _) = l.accept().await.unwrap();
+            let _ = c.read(&mut [0u8; 1024]).await;
+        });
+        let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+        let e = direct.post(format!("http://{addr}/x")).body("x").send().await.unwrap_err();
+        assert_eq!(send_error("op", &e).delivery, RequestDelivery::Unknown);
     }
 }

@@ -40,9 +40,12 @@ export function AccountModelsDialog({ open, row, onClose }: AccountModelsDialogP
   const query = useAccountModelsLocal(open && row ? row.account_id : null)
   const mutation = useUpdateAccount()
 
-  // cursor / agy / google-plan 接线了逐项勾选白名单调度；其他 provider 保持只读展示。
+  // cursor / agy / google-plan / kilo 接线了逐项勾选白名单调度；其他 provider 保持只读展示。
   const editable =
-    row?.provider === 'cursor' || row?.provider === 'agy' || row?.provider === 'google-plan'
+    row?.provider === 'cursor' ||
+    row?.provider === 'agy' ||
+    row?.provider === 'google-plan' ||
+    row?.provider === 'kilo'
 
   const [checked, setChecked] = useState<Record<string, boolean>>({})
   /** 打开时刻的勾选基线；null = 还没 seed（数据未到）。用于脏检查。 */

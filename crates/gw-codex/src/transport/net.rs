@@ -56,6 +56,12 @@ impl HttpTlsProfile {
         }
     }
 
+    /// 生成各平台默认 TLS 栈（Linux OpenSSL 3.5 / Windows SChannel / macOS SecureTransport）的精确 `ClientHello` 画像。
+    ///
+    /// 安全说明（B19 审计记录）：为了与 Cloudflare/OpenAI 实测 JA3 字节级对齐，画像中通告了宿主原生 TLS 栈的完整套件/组/签名表，
+    /// 其中部分旧式套件（如 DHE/CBC/RSA-KEX）并未由底层 `aws-lc-rs` 实现；
+    /// `vendor/rustls/src/client/hs.rs:815-826` 会在 ServerHello 命中未实现套件时严格 `HandshakeFailure` fail-closed，
+    /// 绝不静默降级或绕过校验。对 OpenAI/Cloudflare 现代边缘（优先协商 TLS 1.3 / ECDHE-GCM）恒定命中已实现套件。
     pub(crate) fn client_hello_profile(self) -> ClientHelloProfile {
         match self {
             Self::LinuxOpenSsl35 => ClientHelloProfile {

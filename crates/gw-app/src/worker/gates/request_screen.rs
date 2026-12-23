@@ -59,14 +59,15 @@ pub const LOG_KIND_REPEAT: &str = "RepeatContinuationBlocked";
 /// (`Permission denied` / `Operation not allowed` / `Your account is not authorized` …)。
 pub const PROBE_MESSAGE: &str = "检测到测试探针请求(单轮、无系统提示词、max_tokens 过小),本渠道不支持,请改用其它渠道";
 pub const OVERSIZE_MESSAGE: &str = "请求输入过大(超出上下文上限),本渠道不支持,请压缩上下文后重试";
-pub const REPEAT_MESSAGE: &str = "检测到客户端在没有收到回复的情况下反复自动追加同一条消息(自动续写循环),本渠道不支持;请停止自动重试并开新会话";
+pub const REPEAT_MESSAGE: &str = "检测到客户端在没有收到回复的情况下反复自动追加完全相同的消息(自动续写循环),本渠道不支持;请停止自动重试并开新会话";
 
-/// 自动续写循环判据:最后一条 assistant 之后连续的 user 消息里,同一段文字出现至少这么多次。
+/// 自动续写循环判据:最后一条 assistant 之后连续的 user 消息里,**整条内容相同**的消息出现至少这么多次。
 ///
 /// 2026-12-03:DOG 一位用户的 agent 外壳(Goal mode)在拿不到回复时每 ~10 秒往对话尾部追加
-/// 同样两段「继续」引导再重发,5 分钟内追加了 56 条(两段各 28 次)。号已经出问题时这种客户端
-/// 不会停,只会一直撞号。正常客户端把多段内容合进一条 user 消息、或者偶尔连发两条,不会把
-/// **同一段文字**在一次请求里重复 3 次。
+/// 同样两条「继续」引导再重发,5 分钟内追加了 56 条(两条各 28 次)。号已经出问题时这种客户端
+/// 不会停,只会一直撞号。
+///
+/// 2026-12-20 改成按整条消息比(原来按单个文字块比),原因见 [`is_repeat_continuation`]。
 ///
 /// 默认值;热设置 `batch_guard_screen_repeat_min`。
 pub const REPEAT_MIN: usize = bg_cfg::DEFAULT_SCREEN_REPEAT_MIN as usize;
@@ -244,8 +245,25 @@ fn is_probe(body: &serde_json::Value, probe_max_tokens: u64) -> bool {
     single_turn && !has_tools && small && !has_system(body)
 }
 
-/// 自动续写循环:最后一条 assistant 之后的连续 user 消息里,同一段(去首尾空白后非空的)
-/// 文字出现 ≥ `repeat_min` 次(默认 [`REPEAT_MIN`])。tool_result 不算(并行工具结果本来就可能相同)。
+/// 自动续写循环:最后一条 assistant 之后的连续 user 消息里,**整条内容相同**的消息出现
+/// ≥ `repeat_min` 次(默认 [`REPEAT_MIN`])。
+///
+/// 一条消息的「内容」= 它全部文字块(各自去首尾空白、丢掉空块)按顺序排成的列表;两条消息的
+/// 列表逐块相等才算相同。带 tool_result / 图片等非文字块的消息不参与(那是工具结果或带附件的
+/// 新输入,不是「原样再发一遍」)。
+///
+/// # 为什么按整条比,不按单个文字块比
+///
+/// 12-03 上线时按块比:任何一段文字在尾部出现 3 次就拦。12-20 查线上被拦的请求,没有一条是
+/// 续写循环,全是下面三种正常形态 —— 而且一旦拦下,对话里再也加不进 assistant 消息,这个会话
+/// 之后每一条都会被拦,对用户来说等于被封:
+///
+/// - 一条消息里几十个文字块(压缩 / 总结请求把转录逐块放进来),其中短块相同;
+/// - 聊天机器人把连续几条来信各包成一条 user 消息,每条都带同一段固定的提醒块,正文各不相同;
+/// - 长会话里用户连发多条,每条带同一个固定标记块,正文各不相同。
+///
+/// 这三种里相同的只是包装,正文不同。真正的循环是把**整条消息**原样再追加一遍,按整条比
+/// 照样拦得住,正常形态不再受牵连。
 fn is_repeat_continuation(body: &serde_json::Value, repeat_min: usize) -> bool {
     let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
         return false;
@@ -254,30 +272,39 @@ fn is_repeat_continuation(body: &serde_json::Value, repeat_min: usize) -> bool {
         .iter()
         .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
         .map_or(0, |i| i + 1);
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<Vec<&str>, usize> = std::collections::HashMap::new();
     for m in &messages[start..] {
-        let texts: Vec<&str> = match m.get("content") {
-            Some(serde_json::Value::String(t)) => vec![t.as_str()],
-            Some(serde_json::Value::Array(blocks)) => blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect(),
-            _ => Vec::new(),
+        let Some(key) = whole_message_texts(m) else {
+            continue;
         };
-        for t in texts {
-            let t = t.trim();
-            if t.is_empty() {
-                continue;
-            }
-            let n = counts.entry(t).or_insert(0);
-            *n += 1;
-            if *n >= repeat_min {
-                return true;
-            }
+        let n = counts.entry(key).or_insert(0);
+        *n += 1;
+        if *n >= repeat_min {
+            return true;
         }
     }
     false
+}
+
+/// 一条消息的全部文字块(去首尾空白、丢掉空块)。带非文字块、或一个非空文字块都没有时返回
+/// `None`(不参与重复比较)。
+fn whole_message_texts(message: &serde_json::Value) -> Option<Vec<&str>> {
+    let texts: Vec<&str> = match message.get("content")? {
+        serde_json::Value::String(t) => vec![t.trim()],
+        serde_json::Value::Array(blocks) => {
+            let mut texts = Vec::with_capacity(blocks.len());
+            for b in blocks {
+                if b.get("type").and_then(|t| t.as_str()) != Some("text") {
+                    return None;
+                }
+                texts.push(b.get("text").and_then(|t| t.as_str())?.trim());
+            }
+            texts
+        }
+        _ => return None,
+    };
+    let texts: Vec<&str> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+    if texts.is_empty() { None } else { Some(texts) }
 }
 
 /// system 里剥掉计费头行后还有没有非空文本。
@@ -399,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn 自动续写循环_同一段文字连续追加三次就拦() {
+    fn 自动续写循环_整条消息原样追加三次就拦() {
         let steer = |s: &str| serde_json::json!({"role":"user","content":[{"type":"text","text":s}]});
         let body = repeat_body(vec![steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
             steer("<goal_context> Goal mode active."), steer("<!-- Hidden continuation steer -->"),
@@ -407,6 +434,11 @@ mod tests {
         assert!(is_repeat_continuation(&body, REPEAT_MIN));
         let v = check_with(BatchGuardMode::Enforce, &[], &body, &|t| t.len() as u64);
         assert!(matches!(v, Verdict::Hit { rule: Rule::RepeatContinuation, block: true, .. }), "{v:?}");
+        // 字符串形态与单块数组形态算同一条;多块消息整条相同也拦。
+        let u = |s: &str| serde_json::json!({"role":"user","content":s});
+        assert!(is_repeat_continuation(&repeat_body(vec![u("继续"), steer(" 继续 "), u("继续")]), REPEAT_MIN));
+        let two = || serde_json::json!({"role":"user","content":[{"type":"text","text":"<reminder>"},{"type":"text","text":"继续"}]});
+        assert!(is_repeat_continuation(&repeat_body(vec![two(), two(), two()]), REPEAT_MIN));
     }
 
     #[test]
@@ -422,6 +454,35 @@ mod tests {
             {"type":"tool_result","tool_use_id":"2","content":"ok"},
             {"type":"tool_result","tool_use_id":"3","content":"ok"}]});
         assert!(!is_repeat_continuation(&repeat_body(vec![tr]), REPEAT_MIN));
+    }
+
+    /// 12-20 线上三种误拦形态:相同的只是包装块,正文各不相同,都不该拦。
+    #[test]
+    fn 自动续写循环_只有包装块相同不拦() {
+        let msg = |blocks: &[&str]| {
+            let content: Vec<serde_json::Value> = blocks.iter().map(|t| serde_json::json!({"type":"text","text":t})).collect();
+            serde_json::json!({"role":"user","content":content})
+        };
+        // 一条消息里几十个文字块,其中短块相同(转录逐块放进一条消息)。
+        let transcript = msg(&["{\"a\":1}", "<transcript>", "{\"a\":1}", "x", "{\"a\":1}", "{\"a\":1}"]);
+        let single = serde_json::json!({"model":"m","max_tokens":4096,"system":"sys","messages":[transcript]});
+        assert!(!is_repeat_continuation(&single, REPEAT_MIN));
+        // 连续几条来信各带同一段提醒块,正文不同。
+        let chat = repeat_body(vec![
+            msg(&["在吗", "<system_reminder>固定提醒</system_reminder>", "<system_reminder>甲</system_reminder>"]),
+            msg(&["帮我看下这个", "<system_reminder>固定提醒</system_reminder>"]),
+            msg(&["好了没", "<system_reminder>固定提醒</system_reminder>", "<system_reminder>乙</system_reminder>"]),
+        ]);
+        assert!(!is_repeat_continuation(&chat, REPEAT_MIN));
+        // 连发多条,每条带同一个固定标记块。
+        let marked: Vec<serde_json::Value> =
+            (0..6).map(|i| msg(&[&format!("[来信 {i}]"), "固定标记", &format!("正文 {i}")])).collect();
+        assert!(!is_repeat_continuation(&repeat_body(marked), REPEAT_MIN));
+        // 带图片的消息不参与比较:同一句话配三张不同的图不是循环。
+        let with_img = || serde_json::json!({"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}},
+            {"type":"text","text":"看这张"}]});
+        assert!(!is_repeat_continuation(&repeat_body(vec![with_img(), with_img(), with_img()]), REPEAT_MIN));
     }
 
     use super::*;

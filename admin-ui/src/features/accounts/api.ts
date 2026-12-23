@@ -62,25 +62,30 @@ export async function importAccounts(
   return response.data
 }
 
+export type OAuthProvider = 'claude-dario' | 'google-plan' | 'codex'
+
 /** `POST /accounts/oauth/start` 入参：生成 authorize URL 并登记待完成会话。 */
 export interface OAuthStartPayload {
-  account_id: string
+  /** 新建预览模式可留空（刷出凭据后按邮箱自动推荐）；原位续签必填。 */
+  account_id?: string
   group?: string
-  /** 出口网关选择：""/"direct"=直连；"auto"=自动随机分配；数字=egress_pool 索引。 */
+  /** 出口网关选择：""/"direct"=直连；"auto"=自动随机分配；数字=egress_pool 索引；"pool:<id|auto>"=外部代理池。 */
   egress?: string
+  /** 可选显式手动代理 URL（与 node / 非 direct egress 互斥；Codex 仅支持 http:// 或 https://）。 */
+  proxy?: string
   max_concurrency?: number
   /**
    * 放到哪台子机(空=本机)。给了就不选出口:换码由那台子机用它自己的 IP 发出,
    * 该号之后的刷新与对话也都在那台机器上。上号后不可改。
    */
   node?: string
-  /** 对已有账号原位续签（如 google-plan 7 天到期重授，沿用原组与原 proxy）。 */
+  /** 对已有账号原位续签（沿用原组与原 proxy）。 */
   reauth?: boolean
   /** 目标 OAuth 提供方（如在已有 AGY 账号上绑定/续签 3P 时传 `'google-plan'`）。 */
-  provider?: 'claude-dario' | 'google-plan'
+  provider?: OAuthProvider
   /** google-plan 客户端身份 profile（默认 opencode）。 */
   client_profile?: string
-  /** 显式确认允许无专属代理直连（用于 3P fail-closed 二次确认）。 */
+  /** 显式确认允许无专属代理直连（用于 3P fail-closed 或 Codex 仅刷 RT 二次确认）。 */
   allow_direct?: boolean
 }
 
@@ -91,9 +96,55 @@ export interface OAuthStartResult {
   state: string
   expires_in_sec: number
   reauth?: boolean
+  direct_mint_only?: boolean
+  max_concurrency?: number
   /** 后端解析并脱敏后的本次实际出口代理（若返回则优先展示）。 */
   proxy?: string | null
   resolved_proxy?: string | null
+}
+
+/** `POST /accounts/oauth/complete { preview: true }` 返回的凭据预览负载（暂存内存，尚未落库）。 */
+export interface OAuthPreviewCredentials {
+  refresh_token: string
+  access_token?: string | null
+  id_token?: string | null
+  expires_at?: string | number | null
+  last_refresh?: string | null
+  chatgpt_account_id?: string | null
+  email?: string | null
+  plan_type?: string | null
+  subscription_title?: string | null
+  sub?: string | null
+  auth_json?: Record<string, unknown> | null
+}
+
+export interface OAuthPreviewResult {
+  preview: true
+  commit_token: string
+  expires_in_sec: number
+  provider: string
+  group: string
+  account_id: string
+  suggested_account_id?: string | null
+  max_concurrency: number
+  can_commit: boolean
+  commit_block_reason?: string | null
+  direct_mint_only?: boolean
+  proxy?: string | null
+  node?: string | null
+  egress_from_pool?: boolean
+  credentials: OAuthPreviewCredentials
+}
+
+export interface OAuthCommitPayload {
+  commit_token: string
+  account_id?: string
+  max_concurrency?: number
+}
+
+export interface OAuthDiscardPayload {
+  commit_token?: string
+  state?: string
 }
 
 /** 生成 PKCE + authorize URL（不发任何网络），登记待完成上号会话。 */
@@ -102,13 +153,38 @@ export async function oauthStart(payload: OAuthStartPayload): Promise<OAuthStart
   return response.data
 }
 
-/** 用 code 换 token（扇给目标组 worker，走该组 egress）并落库，返回新账号（脱敏）。 */
+/** 用 code 换 token（扇给目标组 worker，走该组 egress）并直接落库/原位续签，返回账号（脱敏）。 */
 export async function oauthComplete(state: string, code: string): Promise<AccountRow> {
   const response = await api.post<AccountRow>(
     '/accounts/oauth/complete',
     { state, code },
     { timeout: 90_000 },
   )
+  return response.data
+}
+
+/** 两段式换码预览：换出 RT 与凭据后先展示给操作员，暂不落库，由其选择上号或放弃关闭。 */
+export async function oauthCompletePreview(
+  state: string,
+  code: string,
+): Promise<OAuthPreviewResult> {
+  const response = await api.post<OAuthPreviewResult>(
+    '/accounts/oauth/complete',
+    { state, code, preview: true },
+    { timeout: 90_000 },
+  )
+  return response.data
+}
+
+/** 确认将预览中的 OAuth 凭据正式上号落库，返回新账号（脱敏）。 */
+export async function oauthCommit(payload: OAuthCommitPayload): Promise<AccountRow> {
+  const response = await api.post<AccountRow>('/accounts/oauth/commit', payload)
+  return response.data
+}
+
+/** 放弃待授权或待确认预览会话，立即清空内存凭据并释放暂持代理池租约。 */
+export async function oauthDiscard(payload: OAuthDiscardPayload): Promise<{ discarded: boolean }> {
+  const response = await api.post<{ discarded: boolean }>('/accounts/oauth/discard', payload)
   return response.data
 }
 
@@ -159,6 +235,154 @@ export async function cursorLoginPoll(flowId: string): Promise<CursorLoginPollRe
   })
   if (response.status === 201) return { done: true, account: response.data }
   return { done: false }
+}
+
+/** `POST /kilo/device-auth/start` 入参：经绑定出口发起 Kilo Device Code 授权或原位 30 天续签。 */
+export interface KiloDeviceAuthStartPayload {
+  account_id?: string
+  group?: string
+  max_concurrency?: number
+  priority?: number
+  /** 显式手动代理 URL（与 egress 互斥）。 */
+  proxy?: string
+  /** 出口网关选择：""/"direct" / "auto" / 数字索引 / "pool:<id|auto>"。 */
+  egress?: string
+  /** H1 fail-closed 保护：未配置代理时必须显式确认 `allow_direct: true`。 */
+  allow_direct?: boolean
+  /** true = 对已有 kilo 账号执行原位续签（保留 machine_id 与既有出口，除非显式更换）。 */
+  reauth?: boolean
+  /** 可选关联池内 codex 账号 ID；空串表示显式清除。 */
+  linked_codex_account_id?: string
+  /** 可选池外登记的关联 GPT 邮箱。 */
+  linked_gpt_email?: string
+  /** 可选池外登记的关联 GPT 套餐（pro / plus / go / team）。 */
+  linked_gpt_plan?: string
+  /** 可选关联 GPT 备注。 */
+  linked_gpt_note?: string
+}
+
+export interface KiloDeviceAuthStartResult {
+  session_id: string
+  user_code: string
+  verification_uri: string
+  verification_uri_complete?: string | null
+  expires_in: number
+  interval: number
+  egress: string
+  reauth: boolean
+}
+
+export interface KiloDeviceAuthPollPayload {
+  session_id: string
+  account_id?: string
+  /** true = 两段式刷 RT 预览模式：先返还明文 RT + DPoP 私钥供复制，暂不写入号池。 */
+  preview?: boolean
+}
+
+export interface KiloPreviewCredentials {
+  refresh_token: string
+  dpop_key: string
+  machine_id: string
+  access_token?: string | null
+  expires_at?: string | null
+  auth_issued_at?: string | null
+  email?: string | null
+  organization_id?: string | null
+  kilo_sub?: string | null
+  auth_json?: Record<string, unknown> | null
+}
+
+export interface KiloDeviceAuthPreviewResult {
+  status: 'preview'
+  preview: true
+  commit_token: string
+  expires_in_sec: number
+  provider: string
+  group: string
+  account_id: string
+  suggested_account_id?: string | null
+  max_concurrency: number
+  can_commit: boolean
+  commit_block_reason?: string | null
+  proxy?: string | null
+  egress?: string | null
+  egress_from_pool?: boolean
+  byok_model_count: number
+  has_gpt_6_3_astra: boolean
+  byok_models: string[]
+  credentials: KiloPreviewCredentials
+}
+
+export interface KiloDeviceAuthApprovedResult {
+  status: 'approved'
+  reauth: boolean
+  account: AccountRow
+  byok_model_count: number
+  has_gpt_6_3_astra: boolean
+  byok_models: string[]
+}
+
+export type KiloDeviceAuthPollResult =
+  | {
+      status: 'pending'
+      interval: number
+      expires_in_remaining: number
+    }
+  | {
+      status: 'slow_down'
+      interval: number
+      expires_in_remaining: number
+    }
+  | KiloDeviceAuthPreviewResult
+  | KiloDeviceAuthApprovedResult
+
+export interface KiloDeviceAuthCommitPayload {
+  commit_token: string
+  account_id?: string
+  group?: string
+  max_concurrency?: number
+  priority?: number
+}
+
+export interface KiloDeviceAuthDiscardPayload {
+  session_id?: string
+  commit_token?: string
+}
+
+/** 发起 Kilo UTS Device Authorization（走账号专属出口 + Bun 1.4.4 TLS 栈）。 */
+export async function kiloDeviceAuthStart(
+  payload: KiloDeviceAuthStartPayload,
+): Promise<KiloDeviceAuthStartResult> {
+  const response = await api.post<KiloDeviceAuthStartResult>('/kilo/device-auth/start', payload, {
+    timeout: 45_000,
+  })
+  return response.data
+}
+
+/** 轮询 Kilo Device Code 授权；`preview: true` 时返回明文 RT+DPoP 预览，否则直接原子落库。 */
+export async function kiloDeviceAuthPoll(
+  payload: KiloDeviceAuthPollPayload,
+): Promise<KiloDeviceAuthPollResult> {
+  const response = await api.post<KiloDeviceAuthPollResult>('/kilo/device-auth/poll', payload, {
+    timeout: 60_000,
+  })
+  return response.data
+}
+
+/** 确认将预览中的 Kilo RT + DPoP 凭据正式上号落库。 */
+export async function kiloDeviceAuthCommit(
+  payload: KiloDeviceAuthCommitPayload,
+): Promise<KiloDeviceAuthApprovedResult> {
+  const response = await api.post<KiloDeviceAuthApprovedResult>('/kilo/device-auth/commit', payload)
+  return response.data
+}
+
+/** 放弃待授权或待确认的 Kilo Device Code 预览会话，立即清空内存凭据并释放代理池租约。 */
+export async function kiloDeviceAuthDiscard(
+  payload: KiloDeviceAuthDiscardPayload,
+): Promise<{ discarded: boolean }> {
+  const response = await api.post<{ discarded: boolean }>('/kilo/device-auth/discard', payload)
+  return response.data
 }
 
 export async function importApiKeys(

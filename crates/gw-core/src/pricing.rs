@@ -73,10 +73,18 @@ const GEMINI_4_ARGON_CARBON: &[PriceStep] = &[
 const GEMINI_4_NEON: &[PriceStep] = &[PriceStep { from_unix: ALWAYS, price: gp(3.0, 15.0, 0.15) }];
 const GEMINI_4_HYDROGEN: &[PriceStep] =
     &[PriceStep { from_unix: ALWAYS, price: gp(1.5, 7.5, 0.075) }];
+/// Gemini Helium(2026-12-18 发布,官方模型 ID `gemini-helium`;定价页与 Hydrogen 同价、无分档)。
+const GEMINI_HELIUM: &[PriceStep] = &[PriceStep { from_unix: ALWAYS, price: gp(1.5, 7.5, 0.075) }];
 const GEMINI_38_FLASH: &[PriceStep] = &[
     PriceStep { from_unix: ALWAYS, price: gp(0.75, 3.75, 0.075) },
     PriceStep { from_unix: GEMINI_38_FLASH_PROMO_END, price: gp(1.5, 7.5, 0.15) },
 ];
+
+// OpenAI GPT-6 Astra 家族标准价(2026-12 口径,USD/1M,与 Kilo /api/v1/models 实测基线一致)。
+const GPT_6_3_ASTRA: &[PriceStep] =
+    &[PriceStep { from_unix: ALWAYS, price: p(8.0, 40.0, 0.40, 10.0) }];
+const GPT_6_ASTRA: &[PriceStep] =
+    &[PriceStep { from_unix: ALWAYS, price: p(10.0, 50.0, 1.00, 12.50) }];
 
 /// 按模型名(不分大小写、子串)找价格分段表;未识别 → `None`。
 fn schedule_for(model: &str) -> Option<&'static [PriceStep]> {
@@ -93,11 +101,23 @@ fn schedule_for(model: &str) -> Option<&'static [PriceStep]> {
         Some(GEMINI_4_NEON)
     } else if m.contains("gemini-4-hydrogen") {
         Some(GEMINI_4_HYDROGEN)
+    } else if m.contains("gemini-helium") {
+        Some(GEMINI_HELIUM)
     } else if m.contains("gemini-3.8-flash-lite") {
         // 官方价表没有 3.8 Flash-Lite,不拿 3.8 Flash 的价凑。
         None
     } else if m.contains("gemini-3.8-flash") {
         Some(GEMINI_38_FLASH)
+    } else if m.contains("astra-fast") || m.contains("astra-pro") {
+        // fast / pro 档位单价不同且非默认 BYOK 档，不按标准 Astra 单价估算。
+        None
+    } else if m.contains("gpt-6.3-astra")
+        || m.contains("gpt-6.2-astra")
+        || m.contains("gpt-astra-latest")
+    {
+        Some(GPT_6_3_ASTRA)
+    } else if m.contains("gpt-6-astra") {
+        Some(GPT_6_ASTRA)
     } else {
         None
     }
@@ -149,7 +169,17 @@ pub fn price_for(model: &str) -> Option<ModelPrice> {
 /// 所有模型在 `(since, until)` 开区间内的调价时刻(升序去重)。
 /// 跨调价日统计时,调用方在这些点切段、每段用 [`price_at`] 取当段价格。
 pub fn price_change_points(since: i64, until: i64) -> Vec<i64> {
-    let mut pts: Vec<i64> = [OPUS, SONNET, HAIKU, GEMINI_4_ARGON_CARBON, GEMINI_4_NEON, GEMINI_4_HYDROGEN, GEMINI_38_FLASH]
+    let mut pts: Vec<i64> = [
+        OPUS,
+        SONNET,
+        HAIKU,
+        GEMINI_4_ARGON_CARBON,
+        GEMINI_4_NEON,
+        GEMINI_4_HYDROGEN,
+        GEMINI_38_FLASH,
+        GPT_6_3_ASTRA,
+        GPT_6_ASTRA,
+    ]
         .iter()
         .flat_map(|steps| steps.iter().map(|s| s.from_unix))
         .filter(|&t| t > since && t < until)
@@ -243,6 +273,8 @@ mod tests {
         assert_eq!(price_at("gemini-4-carbon-high", before), Some(gp(2.0, 10.0, 0.10)));
         assert_eq!(price_at("gemini-4-argon", before), Some(gp(2.0, 10.0, 0.10)));
         assert_eq!(price_at("gemini-3.8-flash-low", before), Some(gp(0.75, 3.75, 0.075)));
+        assert_eq!(price_at("gemini-helium", before), Some(gp(1.5, 7.5, 0.075)));
+        assert_eq!(price_at("gemini-helium-xhigh", GEMINI_38_FLASH_PROMO_END), Some(gp(1.5, 7.5, 0.075)));
         assert_eq!(price_at("gemini-3.8-flash-lite", before), None, "官方价表没有 3.8 Flash-Lite");
         assert_eq!(price_at("gemini-2.5-pro", before), None);
     }
@@ -325,5 +357,22 @@ mod tests {
         assert!((f_custom.input - 6.0).abs() < 1e-12);
         assert!((f_custom.output - 30.0).abs() < 1e-12);
         assert!((f_custom.cache_read - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gpt_6_astra_pricing_matches_catalog_and_excludes_fast_pro() {
+        for model in [
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
+            "GPT-6.2-ASTRA",
+            "~openai/gpt-astra-latest",
+        ] {
+            let pr = price_for(model).unwrap();
+            assert_eq!(pr, p(8.0, 40.0, 0.40, 10.0), "model={model}");
+        }
+        assert_eq!(price_for("openai/gpt-6-astra").unwrap(), p(10.0, 50.0, 1.00, 12.50));
+        assert!(price_for("openai/gpt-6.3-astra-fast").is_none());
+        assert!(price_for("openai/gpt-6.2-astra-pro").is_none());
+        assert!(price_for("openai/gpt-6-astra-fast").is_none());
     }
 }

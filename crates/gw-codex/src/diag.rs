@@ -18,6 +18,7 @@
 //! 其余:白名单响应头(值只收模型名 / 开关的字符集)、`x-codex-turn-state` 只记长度、
 //! 实际推理档、首字与出字速度、上游用量。只记数字、模型名与开关,不记报文与令牌。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -52,11 +53,14 @@ pub struct CodexDiagSnapshot {
     pub incomplete_details: Option<String>,
     pub safety_buffering: Option<bool>,
     pub sb_engaged: u32,
+    pub sb_released: u32,
     pub sb_malformed: u32,
     pub sb_use_cases: Option<String>,
     pub sb_reasons: Option<String>,
     pub sb_retry_model: Option<String>,
     pub verification: Option<String>,
+    pub moderation_metadata: Option<String>,
+    pub reasoning_removals: Option<String>,
     pub reasoning_output_tokens: Option<u64>,
     pub output_tokens: u64,
     pub tps: Option<f64>,
@@ -122,12 +126,18 @@ pub struct CodexDiag {
     meta_turn_state_len: usize,
     /// 合法缓冲对象(正在被额外检查扣着)的事件数,口径同官方 `SafetyBuffering` 反序列化。
     sb_engaged: u32,
+    /// B20：`response.metadata` 中 `type == "safety_buffering_released"` 释放事件计数。
+    sb_released: u32,
     /// 是对象但不合官方结构(缺 use_cases / reasons)的事件数,单独记,不混进 engaged。
     sb_malformed: u32,
     sb_use_cases: Option<String>,
     sb_reasons: Option<String>,
     sb_retry_model: Option<String>,
     verification: Option<String>,
+    /// B20：`response.metadata.metadata.openai_chatgpt_moderation_metadata` 脱敏标记（仅 presentation 或 "present"）。
+    moderation_metadata: Option<String>,
+    /// B20：`response.completed`/`incomplete` 中 `input_transformations` 剥离 reasoning 统计（reason=count,...）。
+    reasoning_removals: Option<String>,
     refusal_reason: Option<String>,
     /// 本轮是否产出需客户端执行并续轮的工具调用（`function_call` / `custom_tool_call` /
     /// `local_shell_call` / `tool_search_call` / `computer_call`）。
@@ -182,11 +192,14 @@ impl CodexDiag {
             event_rerouted: false,
             meta_turn_state_len: 0,
             sb_engaged: 0,
+            sb_released: 0,
             sb_malformed: 0,
             sb_use_cases: None,
             sb_reasons: None,
             sb_retry_model: None,
             verification: None,
+            moderation_metadata: None,
+            reasoning_removals: None,
             refusal_reason: None,
             has_client_tool_call: false,
             has_final_answer: false,
@@ -284,6 +297,9 @@ impl CodexDiag {
             self.refusal_reason
                 .get_or_insert_with(|| "refusal_content".to_owned());
         }
+        if let Some(removals) = parse_reasoning_removals(response) {
+            self.reasoning_removals = Some(removals);
+        }
         if let Some(usage) = response.get("usage") {
             if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
                 self.output_tokens = out;
@@ -363,6 +379,30 @@ impl CodexDiag {
             .and_then(short_list)
         {
             self.verification = Some(list);
+        }
+        // B20：对齐官方 `codex-api/src/sse/responses.rs:270-280` 解析 `openai_chatgpt_moderation_metadata`
+        // （仅记录白名单脱敏后的 presentation 枚举或 "present"，严禁记原始文本）。
+        if let Some(mod_meta) = metadata
+            .and_then(|m| m.get("openai_chatgpt_moderation_metadata"))
+            .filter(|v| !v.is_null())
+        {
+            let tag = mod_meta
+                .get("presentation")
+                .and_then(Value::as_str)
+                .map(sanitize_short)
+                .filter(|s| s != INVALID)
+                .unwrap_or_else(|| "present".to_owned());
+            self.moderation_metadata = Some(tag);
+        }
+        // B20：对齐官方 `codex-api/src/sse/responses.rs:292-299` 解析 `safety_buffering_released`。
+        if value.get("safety_buffering").is_none()
+            && metadata
+                .and_then(|m| m.get("type"))
+                .and_then(Value::as_str)
+                == Some("safety_buffering_released")
+        {
+            self.sb_released = self.sb_released.saturating_add(1);
+            return;
         }
         // 缓冲:顶层字段**存在**(哪怕是 false / null)就只看它,缺失才看元数据(同官方)。
         let buffering = match value.get("safety_buffering") {
@@ -609,11 +649,14 @@ impl CodexDiag {
             incomplete_details: self.incomplete_details.clone(),
             safety_buffering: self.safety_buffering,
             sb_engaged: self.sb_engaged,
+            sb_released: self.sb_released,
             sb_malformed: self.sb_malformed,
             sb_use_cases: self.sb_use_cases.clone(),
             sb_reasons: self.sb_reasons.clone(),
             sb_retry_model: self.sb_retry_model.clone(),
             verification: self.verification.clone(),
+            moderation_metadata: self.moderation_metadata.clone(),
+            reasoning_removals: self.reasoning_removals.clone(),
             reasoning_output_tokens: reasoning,
             output_tokens: output,
             tps: self.tokens_per_sec(output, now),
@@ -674,11 +717,14 @@ impl CodexDiag {
                 incomplete_details = snap.incomplete_details.as_deref().unwrap_or(""),
                 safety_buffering = ?snap.safety_buffering,
                 sb_engaged = snap.sb_engaged,
+                sb_released = snap.sb_released,
                 sb_malformed = snap.sb_malformed,
                 sb_use_cases = snap.sb_use_cases.as_deref().unwrap_or(""),
                 sb_reasons = snap.sb_reasons.as_deref().unwrap_or(""),
                 sb_retry_model = snap.sb_retry_model.as_deref().unwrap_or(""),
                 verification = snap.verification.as_deref().unwrap_or(""),
+                moderation_metadata = snap.moderation_metadata.as_deref().unwrap_or(""),
+                reasoning_removals = snap.reasoning_removals.as_deref().unwrap_or(""),
                 user_risk = snap.user_risk,
                 tool_turn = self.is_tool_turn(),
                 zero_reasoning_collapse = snap.zero_reasoning_collapse,
@@ -712,11 +758,14 @@ impl CodexDiag {
                 incomplete_details = snap.incomplete_details.as_deref().unwrap_or(""),
                 safety_buffering = ?snap.safety_buffering,
                 sb_engaged = snap.sb_engaged,
+                sb_released = snap.sb_released,
                 sb_malformed = snap.sb_malformed,
                 sb_use_cases = snap.sb_use_cases.as_deref().unwrap_or(""),
                 sb_reasons = snap.sb_reasons.as_deref().unwrap_or(""),
                 sb_retry_model = snap.sb_retry_model.as_deref().unwrap_or(""),
                 verification = snap.verification.as_deref().unwrap_or(""),
+                moderation_metadata = snap.moderation_metadata.as_deref().unwrap_or(""),
+                reasoning_removals = snap.reasoning_removals.as_deref().unwrap_or(""),
                 user_risk = snap.user_risk,
                 tool_turn = self.is_tool_turn(),
                 zero_reasoning_collapse = snap.zero_reasoning_collapse,
@@ -748,8 +797,11 @@ impl Drop for CodexDiag {
         let has_signal = self.account_id.is_some()
             || self.first_output.is_some()
             || self.sb_engaged > 0
+            || self.sb_released > 0
             || self.event_rerouted
             || self.verification.is_some()
+            || self.moderation_metadata.is_some()
+            || self.reasoning_removals.is_some()
             || self.safety_buffering.is_some();
         if !has_signal {
             return;
@@ -791,7 +843,43 @@ fn needs_parse(event_type: &str, json: &str) -> bool {
         || json.contains("\"response.refusal.")
         || json.contains("\"refusal\"")
         || json.contains("\"headers\"")
+        || json.contains("\"input_transformations\"")
+        || json.contains("\"safety_buffering_released\"")
+        || json.contains("\"openai_chatgpt_moderation_metadata\"")
         || has_buffering_object(json)
+}
+
+/// B20：对齐官方 `codex-api/src/sse/responses.rs:392-412` 解析 `response.input_transformations` 中
+/// `type == "reasoning" && action == "removed"` 的统计，按固定原因枚举有序拼接 `reason=count,...`。
+fn parse_reasoning_removals(response: &Value) -> Option<String> {
+    let transformations = response.get("input_transformations")?.as_array()?;
+    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for transformation in transformations {
+        if transformation.get("type").and_then(Value::as_str) != Some("reasoning")
+            || transformation.get("action").and_then(Value::as_str) != Some("removed")
+        {
+            continue;
+        }
+        let reason = match transformation.get("reason").and_then(Value::as_str) {
+            Some("organization_mismatch") => "organization_mismatch",
+            Some("end_user_mismatch") => "end_user_mismatch",
+            Some("model_mismatch") => "model_mismatch",
+            Some("prefix_mismatch") => "prefix_mismatch",
+            Some("turn_boundary") => "turn_boundary",
+            _ => "other",
+        };
+        *counts.entry(reason).or_default() += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    Some(
+        counts
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
 }
 
 fn item_has_refusal_content(item: Option<&Value>) -> bool {

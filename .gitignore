@@ -43,3 +43,7 @@
 
 # 本地构建产物(部署用二进制)
 /claude-all-in-one.bin
+
+# Python 字节码缓存
+__pycache__/
+*.pyc

@@ -20,6 +20,8 @@ pub const X_CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 pub const X_CODEX_PARENT_THREAD_ID_HEADER: &str = "x-codex-parent-thread-id";
 pub const X_CODEX_WINDOW_ID_HEADER: &str = "x-codex-window-id";
 pub const X_OPENAI_SUBAGENT_HEADER: &str = "x-openai-subagent";
+pub const X_OPENAI_MEMGEN_REQUEST_HEADER: &str = "x-openai-memgen-request";
+pub const X_CODEX_GUARDIAN_HEADER: &str = "x-codex-guardian";
 pub const X_CODEX_BETA_FEATURES_HEADER: &str = "x-codex-beta-features";
 pub const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
     "x-openai-internal-codex-responses-lite";
@@ -32,28 +34,16 @@ pub const DEFAULT_EXCLUDE: &str = "tools,usage.attribution";
 pub const DEFAULT_HTTP_ACCEPT_ENCODING: &str = "zstd,gzip";
 pub const DEFAULT_BETA_FEATURES: &str = "remote_compaction_v2";
 
-/// 已知安全的 `x-codex-beta-features` 白名单（对齐 `0.178.0` 二进制枚举）；过滤未知或高危实验特性名。
+/// 官方 `openai/codex` `rust-v0.178.0` `x-codex-beta-features` 精确 6 键白名单：
+/// `remote_compaction_v2`（无条件恒发）+ 全部 5 个 `Stage::Experimental` 特性键
+/// （来源：`core/src/session/mod.rs:1607-1620`、`features/src/lib.rs:1254,1385,1833,1855,2717`）。
 pub const ALLOWED_BETA_FEATURES: &[&str] = &[
     "remote_compaction_v2",
-    "responses_websockets",
-    "responses_websockets_v2",
-    "async_compaction",
-    "async_compaction_root_only",
-    "compaction_image_budget",
-    "idle_sleep",
-    "retain_client_developer_messages",
-    "retain_client_tool_outputs",
-    "use_agent_identity",
-    "runtime_agent_instances",
-    "workspace_dependencies",
-    "shell_snapshot",
-    "unified_exec",
-    "apply_patch_freeform",
-    "guardian_credits",
-    "fast_mode",
-    "personality",
-    "memories",
-    "multi_agent",
+    "analytics_plan_history",
+    "login_shell_package_path",
+    "network_proxy",
+    "respect_system_proxy",
+    "prevent_idle_sleep",
 ];
 
 /// A 线（Codex CLI）入站请求头严格白名单（与 `gw_core::openai::ALLOWED_INBOUND_RESPONSES_HEADERS` 单源共享）。
@@ -76,4 +66,24 @@ pub fn filter_beta_features(raw: &str) -> Option<String> {
         }
     }
     (!kept.is_empty()).then(|| kept.join(","))
+}
+
+/// 对齐官方 `0.178.0` `build_model_client_beta_features_header`：
+/// 无条件保底包含 `remote_compaction_v2`，并按精确 6 键白名单保留其余实验特性。
+pub fn normalize_beta_features(raw: Option<&str>) -> String {
+    let mut kept = vec![DEFAULT_BETA_FEATURES.to_owned()];
+    if let Some(raw) = raw {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if ALLOWED_BETA_FEATURES.contains(&token)
+                && !kept.iter().any(|existing| existing == token)
+            {
+                kept.push(token.to_owned());
+            }
+        }
+    }
+    kept.join(",")
 }

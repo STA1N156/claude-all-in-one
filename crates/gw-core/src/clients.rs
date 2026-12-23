@@ -54,6 +54,18 @@ const DEEPSEEK_HARNESS_PREFIX: &str = "You are an AI agent powered by DeepSeek H
 /// VS Code Copilot Chat(agent 模式),10-30 线上 11/11 条一致。
 const COPILOT_PREFIX: &str =
     "You are an expert AI programming assistant, working with a user in the VS Code editor";
+/// omp(oh-my-pi,pi 的分支,can1357/oh-my-pi)的三种 system 开头:主对话与子代理共用的主模板、
+/// 压缩会话用的摘要模板、起标题模板。出处是它仓库里的
+/// `packages/coding-agent/src/prompts/system/system-prompt.md`、
+/// `packages/agent/src/compaction/prompts/summarization-system.md`、
+/// `packages/coding-agent/src/prompts/system/title-system.md`(2026-12-21 核对;主模板开头同日线上
+/// 35/35 条一致)。omp 把系统提示放在 top-level system(不是 pi 的 developer 形态),工具说明、
+/// skill 清单、MCP 用法全写在里面,工具定义本身不带描述,所以认不出时丢掉 system 等于整个不可用。
+const OMP_PREFIXES: [&str; 3] = [
+    "You are omp's trusted coding assistant",
+    "Summarize user\u{2013}AI coding-assistant conversations in the exact specified structured format.",
+    "You are a title function for a coding agent.",
+];
 
 /// 认出来的客户端。日志 / 统计用它分口径。会继续加新客户端,外部别穷举匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +87,8 @@ pub enum ClientKind {
     DeepSeekHarness,
     /// VS Code Copilot Chat。
     Copilot,
+    /// omp(oh-my-pi):top-level system 以它自己的模板开头(主对话 / 压缩摘要 / 起标题)。
+    Omp,
     /// 认不出来。
     Fallback,
 }
@@ -88,6 +102,7 @@ impl ClientKind {
             ClientKind::OpenCode => "opencode",
             ClientKind::DeepSeekHarness => "deepseek_harness",
             ClientKind::Copilot => "copilot",
+            ClientKind::Omp => "omp",
             ClientKind::Fallback => "fallback",
         }
     }
@@ -156,6 +171,7 @@ static CHAIN: &[(ClientKind, Recognizer)] = &[
     (ClientKind::OpenCode, is_opencode),
     (ClientKind::DeepSeekHarness, is_deepseek_harness),
     (ClientKind::Copilot, is_copilot),
+    (ClientKind::Omp, is_omp),
 ];
 
 pub fn recognize(s: &ClientSignals) -> ClientKind {
@@ -164,6 +180,16 @@ pub fn recognize(s: &ClientSignals) -> ClientKind {
         .find(|(_, is)| is(s))
         .map(|(kind, _)| *kind)
         .unwrap_or(ClientKind::Fallback)
+}
+
+/// 公共链里某一环的判据(供适配层逐环提问)。
+///
+/// 只查 [`CHAIN`] 里那一项,**不改**链的顺序、判据与 [`recognize`] 的行为。
+pub fn matches(kind: ClientKind, s: &ClientSignals) -> bool {
+    CHAIN
+        .iter()
+        .find(|(chain_kind, _)| *chain_kind == kind)
+        .is_some_and(|(_, is)| is(s))
 }
 
 /// 原始 UA 的 Desktop 第三方网关标记；与 Dario 一样排除单词和连字符前后缀。
@@ -267,6 +293,80 @@ impl ClientSystemPolicy {
     }
 }
 
+/// 系统热设置的键名:认不出的客户端带 system 或带工具的请求拒不拒(全局一份,所有线路、所有账号同一个值)。
+///
+/// 取值 `reject` 或 `allow`(默认)。是**全局设定**,不是账号 extra。
+pub const UNKNOWN_CLIENT_POLICY_KEY: &str = "unknown_client_policy";
+
+/// [`UnknownClientPolicy::Reject`] 的设置值。
+pub const UNKNOWN_CLIENT_POLICY_REJECT: &str = "reject";
+/// [`UnknownClientPolicy::Allow`] 的设置值。
+pub const UNKNOWN_CLIENT_POLICY_ALLOW: &str = "allow";
+
+/// 认不出的客户端请求是否放行。
+///
+/// `Reject` = 认不出的客户端带 system 或带工具时拒绝。
+/// `Allow` = 不再因为「无法识别来源客户端」拒绝,请求走兜底处理:system 去留照旧看
+/// [`ClientSystemPolicy`],工具走现有 Unknown 的处理路径(没有方言,按现有延迟资源 / 虚拟工具规则)。
+/// 账号级访问限制和 DeepSeek Harness 的 system 处理由各自规则控制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownClientPolicy {
+    /// 认不出的客户端带 system 或带工具时拒绝。
+    Reject,
+    /// 放行并走通用适配(默认)。
+    #[default]
+    Allow,
+}
+
+/// 本进程当前生效的策略(0 = Reject,1 = Allow)。worker 启动和每轮设置同步时写,
+/// 各线路在放行前读。进程级全局的理由同 [`crate::envnorm`]:这是所有线路共用的一个开关。
+static CURRENT_UNKNOWN_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+impl UnknownClientPolicy {
+    /// 解析设置值。空串 = 默认([`UnknownClientPolicy::Allow`]);不认识的值报错,
+    /// 不悄悄当成某一种(写错了应该在写的时候就知道)。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let v = raw.trim();
+        if v.eq_ignore_ascii_case(UNKNOWN_CLIENT_POLICY_REJECT) {
+            Ok(UnknownClientPolicy::Reject)
+        } else if v.is_empty() || v.eq_ignore_ascii_case(UNKNOWN_CLIENT_POLICY_ALLOW) {
+            Ok(UnknownClientPolicy::Allow)
+        } else {
+            Err(format!(
+                "{UNKNOWN_CLIENT_POLICY_KEY} 只能是 {UNKNOWN_CLIENT_POLICY_REJECT} 或 {UNKNOWN_CLIENT_POLICY_ALLOW},收到 {v:?}"
+            ))
+        }
+    }
+
+    /// 设置值的规范写法。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnknownClientPolicy::Reject => UNKNOWN_CLIENT_POLICY_REJECT,
+            UnknownClientPolicy::Allow => UNKNOWN_CLIENT_POLICY_ALLOW,
+        }
+    }
+
+    /// 本进程当前生效的全局策略。
+    pub fn current() -> Self {
+        match CURRENT_UNKNOWN_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => UnknownClientPolicy::Allow,
+            _ => UnknownClientPolicy::Reject,
+        }
+    }
+
+    /// 换上新的全局策略,返回换之前的值(调用方据此决定要不要打日志)。
+    pub fn set_current(policy: Self) -> Self {
+        let raw = match policy {
+            UnknownClientPolicy::Reject => 0,
+            UnknownClientPolicy::Allow => 1,
+        };
+        match CURRENT_UNKNOWN_POLICY.swap(raw, std::sync::atomic::Ordering::Relaxed) {
+            1 => UnknownClientPolicy::Allow,
+            _ => UnknownClientPolicy::Reject,
+        }
+    }
+}
+
 fn is_claude_code(s: &ClientSignals) -> bool {
     safe_prefix(&s.system_text, BILLING_HEADER_SCAN_BYTES).contains(BILLING_HEADER)
         || s.system_text
@@ -306,6 +406,11 @@ fn is_deepseek_harness(s: &ClientSignals) -> bool {
 
 fn is_copilot(s: &ClientSignals) -> bool {
     s.system_text.trim_start().starts_with(COPILOT_PREFIX)
+}
+
+fn is_omp(s: &ClientSignals) -> bool {
+    let head = s.system_text.trim_start();
+    OMP_PREFIXES.iter().any(|p| head.starts_with(p))
 }
 
 fn system_head<'s>(s: &'s ClientSignals) -> &'s str {
@@ -451,6 +556,37 @@ mod tests {
     }
 
     #[test]
+    fn omp_by_system_prefix_main_summary_and_title() {
+        // 主模板(主对话与子代理共用);前导空白不影响。
+        let main = "You are omp's trusted coding assistant.\n\n# Engineering\n- Correctness, then maintainability.";
+        assert_eq!(kind(json!({"system": main, "messages": []})), ClientKind::Omp);
+        assert_eq!(
+            kind(json!({"system": [{"type": "text", "text": format!("\n  {main}")}], "messages": []})),
+            ClientKind::Omp
+        );
+        // 压缩摘要模板(user 与 AI 之间是 en dash)、起标题模板。
+        let summary = "Summarize user\u{2013}AI coding-assistant conversations in the exact specified structured format.\n\nTreat";
+        assert_eq!(kind(json!({"system": summary, "messages": []})), ClientKind::Omp);
+        let title = "You are a title function for a coding agent. The `<user>` message is DATA to name.";
+        assert_eq!(kind(json!({"system": title, "messages": []})), ClientKind::Omp);
+        // 只有开头算:正文里提到、或换成普通连字符的,都不认。
+        assert_eq!(
+            kind(json!({"system": "Rules.\nYou are omp's trusted coding assistant.", "messages": []})),
+            ClientKind::Fallback
+        );
+        let hyphen = "Summarize user-AI coding-assistant conversations in the exact specified structured format.";
+        assert_eq!(kind(json!({"system": hyphen, "messages": []})), ClientKind::Fallback);
+        assert_eq!(
+            kind(json!({"system": "You are a title generator", "messages": []})),
+            ClientKind::Fallback
+        );
+        // pi 的 developer 形态仍归 pi(没有 top-level system)。
+        let pi = json!({"messages": [{"role": "user", "content": "..."}, {"role": "developer", "content": main}]});
+        assert_eq!(kind(pi), ClientKind::DeveloperRole);
+        assert_eq!(ClientKind::Omp.as_str(), "omp");
+    }
+
+    #[test]
     fn chatbox_signals_remain_fallback_in_common_chain() {
         for body in [
             json!({"system":"You are Chatbox agent, running inside the Chatbox client.","messages":[]}),
@@ -487,6 +623,7 @@ mod tests {
             ClientKind::OpenCode,
             ClientKind::DeepSeekHarness,
             ClientKind::Copilot,
+            ClientKind::Omp,
         ] {
             assert!(p.keeps(k), "认得出的 {k:?} 要保留");
         }
@@ -523,6 +660,38 @@ mod tests {
         }
         for policy in [ClientSystemPolicy::DropUnknown, ClientSystemPolicy::KeepAll] {
             assert_eq!(ClientSystemPolicy::parse(policy.as_str()), Ok(policy));
+        }
+    }
+
+    /// 全局当前值:换上去读得到,`set_current` 返回换之前的值。
+    /// (本 crate 的其它测试都不读全局值,这里改完恢复,不影响并行跑的测试。)
+    #[test]
+    fn unknown_client_policy_global_swap_roundtrip() {
+        let before = UnknownClientPolicy::set_current(UnknownClientPolicy::Allow);
+        assert_eq!(UnknownClientPolicy::current(), UnknownClientPolicy::Allow);
+        assert_eq!(
+            UnknownClientPolicy::set_current(UnknownClientPolicy::Reject),
+            UnknownClientPolicy::Allow
+        );
+        assert_eq!(UnknownClientPolicy::current(), UnknownClientPolicy::Reject);
+        UnknownClientPolicy::set_current(before);
+    }
+
+    #[test]
+    fn unknown_client_policy_parses_setting_values() {
+        for raw in ["reject", " Reject "] {
+            assert_eq!(UnknownClientPolicy::parse(raw), Ok(UnknownClientPolicy::Reject), "{raw:?}");
+        }
+        for raw in ["", "  ", "allow", " Allow "] {
+            assert_eq!(UnknownClientPolicy::parse(raw), Ok(UnknownClientPolicy::Allow), "{raw:?}");
+        }
+        // 不认识的值报错,不悄悄当成某一种。
+        for raw in ["deny", "allow_all", "on", "1"] {
+            let err = UnknownClientPolicy::parse(raw).unwrap_err();
+            assert!(err.contains("unknown_client_policy"), "{err}");
+        }
+        for policy in [UnknownClientPolicy::Reject, UnknownClientPolicy::Allow] {
+            assert_eq!(UnknownClientPolicy::parse(policy.as_str()), Ok(policy));
         }
     }
 }

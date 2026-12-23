@@ -119,7 +119,31 @@ export interface AccountRow {
   agy_disabled?: boolean
   /** 该 AGY 账号是否拥有可用的原生 AGY 凭证（false = 仅绑定 3P，无法开启 AGY 通道；旧后端缺失视为 true）。 */
   agy_has_credentials?: boolean
+  /** Kilo 账号邮箱（Profile 快照，仅 provider='kilo' 非空）。 */
+  kilo_email?: string | null
+  /** Kilo 30 天 Refresh Token 签发时间（RFC3339）。 */
+  kilo_auth_issued_at?: string | null
+  /** Kilo 锁定的组织 ID（存在时作为 x-kilocode-organizationid）。 */
+  kilo_organization_id?: string | null
+  /** 最近一次实测 `/api/v1/models` BYOK 核验时间（RFC3339）。 */
+  kilo_byok_verified_at?: string | null
+  /** 最近一次核验确认的 ChatGPT BYOK 模型数量。 */
+  kilo_byok_model_count?: number | null
+  /** 最近一次核验是否确认支持 `gpt-6.3-astra`。 */
+  kilo_has_gpt_6_3_astra?: boolean | null
+  /** 最近一次核验确认的 BYOK 模型预览清单（最多 12 个）。 */
+  kilo_byok_models_preview?: string[] | null
+  /** 关联的池内 Codex (ChatGPT) 账号 ID（用于在面板实时展示 GPT 套餐与 5h/周额度）。 */
+  kilo_linked_codex_account_id?: string | null
+  /** 池外登记的关联 ChatGPT 邮箱。 */
+  kilo_linked_gpt_email?: string | null
+  /** 池外登记的关联 ChatGPT 套餐档位（pro / plus / go / team）。 */
+  kilo_linked_gpt_plan?: KiloGptPlan | null
+  /** 关联 ChatGPT 账号备注。 */
+  kilo_linked_gpt_note?: string | null
 }
+
+export type KiloGptPlan = 'pro' | 'plus' | 'go' | 'team'
 
 export type GooglePlanPriority = 'inherit' | 'third_party_first' | 'agy_first'
 
@@ -166,6 +190,8 @@ export interface CreateAccountPayload {
    * 只能建号时指定,之后不可改;子机号不设出口代理(用子机本机 IP 直连)。
    */
   node?: string
+  /** kilo 专用：显式确认允许服务器直连（无独立出口代理）上号；缺省 false（fail-closed）。 */
+  allow_direct?: boolean
 }
 
 /**

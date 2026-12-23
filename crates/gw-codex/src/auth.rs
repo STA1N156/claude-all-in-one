@@ -48,9 +48,20 @@ pub async fn refresh_account_with_guard(
     reason: RefreshReason,
     guard: Option<&crate::guard::ProtocolGuard>,
 ) -> Result<Account, UpstreamError> {
+    refresh_account_with_identity_and_guard(account, config, reason, None, guard).await
+}
+
+pub async fn refresh_account_with_identity_and_guard(
+    account: &Account,
+    config: &CodexConfig,
+    reason: RefreshReason,
+    identity_override: Option<&CodexIdentity>,
+    guard: Option<&crate::guard::ProtocolGuard>,
+) -> Result<Account, UpstreamError> {
     let started_at = std::time::Instant::now();
     tracing::info!(account = %account.account_id, reason = reason.as_str(), "codex 开始刷新令牌");
-    let result = refresh_account_inner(account, config, reason, guard).await;
+    let result =
+        refresh_account_inner(account, config, reason, identity_override, guard).await;
     match &result {
         Ok(_) => tracing::info!(
             account = %account.account_id,
@@ -73,10 +84,11 @@ async fn refresh_account_inner(
     account: &Account,
     config: &CodexConfig,
     reason: RefreshReason,
+    identity_override: Option<&CodexIdentity>,
     guard: Option<&crate::guard::ProtocolGuard>,
 ) -> Result<Account, UpstreamError> {
     if let Some(g) = guard {
-        g.check_lane_before_send()?;
+        g.check_account_before_send(&account.account_id)?;
     }
     let refresh_token = account
         .extra_str("refresh_token")
@@ -85,8 +97,15 @@ async fn refresh_account_inner(
         .ok_or_else(|| {
             UpstreamError::new(UpstreamErrorKind::TokenInvalid, "codex 缺少 refresh_token")
         })?;
-    let transport = config.transport_for_account(account)?;
-    let identity = identity_for(account);
+    let mut transport = config.transport_for_account(account)?;
+    // 对齐官方 `login/src/auth/manager.rs:1946`：`45s` OAuth 刷新超时上界，避免慢代理长占刷新锁。
+    transport.ttfb_timeout = transport.ttfb_timeout.min(std::time::Duration::from_secs(45));
+    transport.body_read_timeout = transport
+        .body_read_timeout
+        .min(std::time::Duration::from_secs(15));
+    let identity = identity_override
+        .cloned()
+        .unwrap_or_else(|| identity_for(account));
     let body = serde_json::json!({
         "grant_type": "refresh_token",
         "client_id": CODEX_CLIENT_ID,
@@ -94,12 +113,12 @@ async fn refresh_account_inner(
         "refresh_reason": reason.as_str(),
     })
     .to_string();
-    // 头序对齐官方 Codex reqwest 客户端（content-type -> originator -> user-agent -> accept -> accept-encoding）。
+    // 头序对齐官方 Codex 0.178.0 reqwest 客户端（content-type -> originator -> user-agent -> accept: */* -> accept-encoding）。
     let headers = vec![
         ("content-type".to_owned(), "application/json".to_owned()),
         ("originator".to_owned(), identity.originator.clone()),
         ("user-agent".to_owned(), identity.user_agent()),
-        ("accept".to_owned(), "application/json".to_owned()),
+        ("accept".to_owned(), "*/*".to_owned()),
         ("accept-encoding".to_owned(), "zstd,gzip".to_owned()),
     ];
     let response = http::post(
@@ -198,14 +217,25 @@ pub fn apply_refresh_response(
             "新 access_token 的 JWT 缺少有效 exp",
         ));
     }
+    // B18：对齐官方 `login/src/auth/manager.rs`，OAuth 刷新成功后同步记录 RFC 3339 UTC `last_refresh`。
+    updated.extra.insert(
+        "last_refresh".to_owned(),
+        Value::String(jiff::Timestamp::now().to_string()),
+    );
     Ok(updated)
 }
 
-/// 从刷新后的 `Account` 仅提取 4 个令牌字段（并裁剪首尾空白），避免整块回写覆盖
+/// 从刷新后的 `Account` 仅提取 5 个令牌/刷新时间字段（并裁剪首尾空白），避免整块回写覆盖
 /// `codex_client_version` 或设备画像，且防止带空白填充的凭据绕过唯一性校验。
 pub fn token_extra_fields(updated: &Account) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    for key in ["access_token", "refresh_token", "id_token", "expires_at"] {
+    for key in [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "expires_at",
+        "last_refresh",
+    ] {
         if let Some(value) = updated.extra.get(key) {
             let normalized = match value {
                 Value::String(s) => Value::String(s.trim().to_owned()),
@@ -221,13 +251,18 @@ fn error_payload(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
 }
 
+/// 对齐官方 `0.178.0` `login/src/oauth/error.rs:138-147`：优先提取顶层 RFC 6749 非空字符串 `error`，
+/// 其次 `/error/code`、`/response/error/code`、顶层 `code`（严格跳过空串与纯空白，匹配官方 `nonempty_text`）。
 fn error_code(value: &Value) -> &str {
-    value
-        .pointer("/error/code")
-        .or_else(|| value.pointer("/response/error/code"))
-        .or_else(|| value.get("code"))
-        .or_else(|| value.get("error").filter(|v| v.is_string()))
-        .and_then(Value::as_str)
+    fn nonempty_str(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    nonempty_str(value.get("error"))
+        .or_else(|| nonempty_str(value.pointer("/error/code")))
+        .or_else(|| nonempty_str(value.pointer("/response/error/code")))
+        .or_else(|| nonempty_str(value.get("code")))
         .unwrap_or("")
 }
 
@@ -238,7 +273,7 @@ fn has_cf_mitigated_challenge(headers: &[(String, String)]) -> bool {
     })
 }
 
-fn is_cloudflare_challenge(body: &[u8]) -> bool {
+pub(crate) fn is_cloudflare_challenge(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     text.contains("cf-mitigated")
         || text.contains("cf-ray")
@@ -265,14 +300,18 @@ pub fn classify_refresh_error_with_headers(
         .with_status(status);
     }
     let payload = error_payload(body);
-    let code = error_code(&payload);
-    if matches!(
-        code,
+    let code = error_code(&payload).trim().to_ascii_lowercase();
+    // 对齐官方 `login/src/auth/manager.rs:1967-1998`：错误码大小写不敏感；
+    // `invalid_grant` 仅在 HTTP 400（或 401）时判为永久失效，其余显式吊销码与永久账号拒绝码跨状态生效。
+    let is_permanent_code = matches!(
+        code.as_str(),
         "refresh_token_expired"
             | "refresh_token_reused"
             | "refresh_token_invalidated"
-            | "invalid_grant"
-    ) {
+            | "token_revoked"
+    ) || (matches!(status, 400 | 401) && code == "invalid_grant")
+        || is_permanent_account_rejection_code(&code);
+    if is_permanent_code {
         return UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
             format!("Codex refresh token 永久失效（{code}）：{text}"),
@@ -280,13 +319,21 @@ pub fn classify_refresh_error_with_headers(
         .with_status(status)
         .as_non_refreshable();
     }
+    // B18：对齐官方 `login/src/auth/manager.rs:1970-1979`：
+    // 只有 HTTP 401、显式永久错误码或 `400 invalid_grant` 判为永久失效 (`TokenInvalid`)；
+    // 不含永久错误码的非 CF HTTP 403 判为瞬态 (`TemporarilyBlocked`)，避免网关/WAF 瞬时 403 误杀账号。
     match status {
-        401 | 403 => UpstreamError::new(
+        401 => UpstreamError::new(
             UpstreamErrorKind::TokenInvalid,
             format!("OAuth 刷新鉴权失败：{text}"),
         )
         .with_status(status)
         .as_non_refreshable(),
+        403 => UpstreamError::new(
+            UpstreamErrorKind::TemporarilyBlocked,
+            format!("OAuth 刷新临时受阻（HTTP 403）：{text}"),
+        )
+        .with_status(status),
         429 => UpstreamError::new(UpstreamErrorKind::RateLimited, text).with_status(status),
         status if status >= 500 => {
             UpstreamError::new(UpstreamErrorKind::ServerError, text).with_status(status)
@@ -333,10 +380,14 @@ fn is_permanent_account_rejection_code(code: &str) -> bool {
 }
 
 fn error_type_str(payload: &Value) -> &str {
-    payload
-        .pointer("/error/type")
-        .or_else(|| value_type(payload))
-        .and_then(Value::as_str)
+    fn nonempty_str(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    nonempty_str(payload.pointer("/error/type"))
+        .or_else(|| nonempty_str(payload.pointer("/response/error/type")))
+        .or_else(|| nonempty_str(payload.get("type")))
         .unwrap_or("")
 }
 
@@ -384,14 +435,18 @@ fn is_content_policy_refusal(code: &str, error_type: &str, payload: &Value) -> b
 }
 
 fn is_explicit_pre_generation_rejection_tag(tag: &str) -> bool {
-    is_permanent_account_rejection_code(tag)
-        || is_content_policy_refusal_tag(tag)
+    let lower = tag.trim().to_ascii_lowercase();
+    is_permanent_account_rejection_code(&lower)
+        || is_content_policy_refusal_tag(&lower)
         || matches!(
-            tag,
+            lower.as_str(),
             "usage_limit_reached"
                 | "rate_limit_exceeded"
                 | "insufficient_quota"
                 | "token_expired"
+                | "token_revoked"
+                | "refresh_token_invalidated"
+                | "invalid_token"
                 | "invalid_api_key"
                 | "authentication_error"
                 | "billing_not_active"
@@ -431,8 +486,10 @@ pub fn is_definitive_upstream_rejection_event(status: Option<u16>, event_json: &
     if is_incomplete_content_filter(&payload) {
         return true;
     }
-    let code = error_code(&payload);
-    let error_type = error_type_str(&payload);
+    let code_lower = error_code(&payload).to_ascii_lowercase();
+    let error_type_lower = error_type_str(&payload).to_ascii_lowercase();
+    let code = code_lower.as_str();
+    let error_type = error_type_lower.as_str();
     if TRANSPORT_RECOVERY_CODES.contains(&code) || TRANSPORT_RECOVERY_CODES.contains(&error_type) {
         return false;
     }
@@ -471,8 +528,10 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
     let text = String::from_utf8_lossy(body).into_owned();
     let status = status.or_else(|| crate::transport::stream::structured_error_status(&text));
     let payload = error_payload(body);
-    let code = error_code(&payload);
-    let error_type = error_type_str(&payload);
+    let code_lower = error_code(&payload).to_ascii_lowercase();
+    let error_type_lower = error_type_str(&payload).to_ascii_lowercase();
+    let code = code_lower.as_str();
+    let error_type = error_type_lower.as_str();
     if code == "usage_limit_reached" || error_type == "usage_limit_reached" {
         let reset_at = usage_limit_reset_at(&payload, now_unix());
         let error = UpstreamError::new(
@@ -525,11 +584,18 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
         // 白失败 140 多次。按错误码判,402/403 都算永久不可用；且标记 `non_refreshable`,
         // 避免 worker 对永久停用/欠费工作区无意义触发 `/oauth/token` 刷新。
         Some(status @ (402 | 403))
-            if !is_cloudflare_challenge(body) && is_permanent_account_rejection_code(code) =>
+            if !is_cloudflare_challenge(body)
+                && (is_permanent_account_rejection_code(code)
+                    || is_permanent_account_rejection_code(error_type)) =>
         {
+            let tag = if is_permanent_account_rejection_code(code) {
+                code
+            } else {
+                error_type
+            };
             UpstreamError::new(
                 UpstreamErrorKind::TokenInvalid,
-                format!("Codex 账号或工作区永久不可用（{code}）：{text}"),
+                format!("Codex 账号或工作区永久不可用（{tag}）：{text}"),
             )
             .with_status(status)
             .as_non_refreshable()
@@ -566,8 +632,22 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
             )
             .as_non_refreshable()
         }
-        None if matches!(code, "token_expired" | "invalid_api_key")
-            || error_type == "authentication_error" =>
+        None if matches!(
+            code,
+            "token_expired"
+                | "token_revoked"
+                | "refresh_token_invalidated"
+                | "invalid_token"
+                | "invalid_api_key"
+        ) || matches!(
+            error_type,
+            "token_expired"
+                | "token_revoked"
+                | "refresh_token_invalidated"
+                | "invalid_token"
+                | "invalid_api_key"
+                | "authentication_error"
+        ) =>
         {
             UpstreamError::new(UpstreamErrorKind::TokenInvalid, text)
         }
@@ -594,10 +674,6 @@ pub fn classify_inference_error(status: Option<u16>, body: &[u8]) -> UpstreamErr
         Some(status) => UpstreamError::new(UpstreamErrorKind::Network, text).with_status(status),
         None => UpstreamError::new(UpstreamErrorKind::Other, text),
     }
-}
-
-fn value_type(value: &Value) -> Option<&Value> {
-    value.pointer("/response/error/type")
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -659,9 +735,9 @@ pub fn map_transport_error(error: crate::transport::TransportError) -> UpstreamE
     use crate::transport::TransportError;
     match error {
         TransportError::RequestWritten(error) => map_transport_error(*error),
-        TransportError::UpstreamStatus { status, message } => {
-            classify_inference_error(Some(status), message.as_bytes())
-        }
+        TransportError::UpstreamStatus {
+            status, message, ..
+        } => classify_inference_error(Some(status), message.as_bytes()),
         TransportError::UpstreamEvent { status, body } => {
             classify_inference_error(status, body.as_bytes())
         }
@@ -700,7 +776,18 @@ pub fn classify_inference_error_with_guard(
     request_key: &str,
 ) -> UpstreamError {
     let text = String::from_utf8_lossy(body);
-    let effective_status = status.or_else(|| crate::transport::stream::structured_error_status(&text));
+    let payload = error_payload(body);
+    let err_code = error_code(&payload);
+    let err_type = error_type_str(&payload);
+    let effective_status = status
+        .or_else(|| crate::transport::stream::structured_error_status(&text))
+        .or_else(|| {
+            let is_revocation_tag = |tag: &str| {
+                tag.eq_ignore_ascii_case("token_revoked")
+                    || tag.eq_ignore_ascii_case("refresh_token_invalidated")
+            };
+            (is_revocation_tag(err_code) || is_revocation_tag(err_type)).then_some(401)
+        });
     if let (Some(g), Some(st)) = (guard, effective_status) {
         match g.inspect_http_error_for_request(st, body, delivery, account_id, request_key) {
             crate::guard::DriftInspection::Tripped(err) => return err,
@@ -730,14 +817,26 @@ pub fn map_transport_error_with_guard(
         TransportError::RequestWritten(inner) => {
             map_transport_error_with_guard(*inner, delivery, guard, account_id, request_key)
         }
-        TransportError::UpstreamStatus { status, message } => classify_inference_error_with_guard(
-            Some(status),
-            message.as_bytes(),
-            delivery,
-            guard,
-            account_id,
-            request_key,
-        ),
+        TransportError::UpstreamStatus {
+            status,
+            headers,
+            message,
+        } => {
+            // B12：错误响应同样必须检查 WWW-Authenticate: DPoP 等协议切换头，杜绝 401 DPoP 逃逸。
+            if let Some(g) = guard {
+                if let Err(tripped) = g.inspect_headers(status, &headers, delivery) {
+                    return tripped;
+                }
+            }
+            classify_inference_error_with_guard(
+                Some(status),
+                message.as_bytes(),
+                delivery,
+                guard,
+                account_id,
+                request_key,
+            )
+        }
         TransportError::UpstreamEvent { status, body } => classify_inference_error_with_guard(
             status,
             body.as_bytes(),
@@ -758,9 +857,47 @@ pub fn jwt_expires_at(token: &str) -> Option<String> {
 }
 
 pub fn jwt_email(token: &str) -> Option<String> {
-    jwt_claims(token)?
+    let claims = jwt_claims(token)?;
+    claims
         .get("email")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            claims
+                .get("https://api.openai.com/profile")
+                .and_then(Value::as_object)
+                .and_then(|profile| profile.get("email"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .map(ToOwned::to_owned)
+}
+
+/// 从 OpenAI `id_token` / `access_token` JWT 的 `https://api.openai.com/auth.chatgpt_account_id` 提取工作区/账号 ID。
+pub fn jwt_chatgpt_account_id(token: &str) -> Option<String> {
+    jwt_claims(token)?
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)?
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// 从 OpenAI `id_token` JWT 提取 `chatgpt_user_id`（回退 `user_id`），对齐官方 `token_data.rs:218`。
+pub fn jwt_chatgpt_user_id(token: &str) -> Option<String> {
+    let auth = jwt_claims(token)?
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)?
+        .clone();
+    auth.get("chatgpt_user_id")
+        .or_else(|| auth.get("user_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
 }
 
@@ -1009,8 +1146,18 @@ mod tests {
             classify_refresh_error(403, b"<html>Just a moment cf-ray</html>").kind,
             UpstreamErrorKind::TemporarilyBlocked
         );
+        // 对齐官方 0.178.0 `login/src/auth/manager.rs:1970-1979`：无明确永久错误码的 403 判瞬时拦截，
+        // 401 或带永久错误码的 403 才判永久失效。
         assert_eq!(
             classify_refresh_error(403, br#"{"error":"access_denied"}"#).kind,
+            UpstreamErrorKind::TemporarilyBlocked
+        );
+        assert_eq!(
+            classify_refresh_error(401, br#"{"error":"access_denied"}"#).kind,
+            UpstreamErrorKind::TokenInvalid
+        );
+        assert_eq!(
+            classify_refresh_error(403, br#"{"error":{"code":"token_revoked"}}"#).kind,
             UpstreamErrorKind::TokenInvalid
         );
     }
@@ -1241,5 +1388,108 @@ mod tests {
             Some(400),
             r#"{"type":"error","error":{"type":"invalid_request_error","code":"previous_response_not_found"}}"#
         ));
+    }
+
+    #[test]
+    fn slice2_b11_b12_statusless_revocation_and_dpop_inference_header_guard() {
+        // B11：无 status 字段的 token_revoked / refresh_token_invalidated / invalid_token 均须归类为 TokenInvalid 且标记生成前拒绝
+        for code in ["token_revoked", "refresh_token_invalidated", "invalid_token"] {
+            let body = format!(
+                r#"{{"type":"error","error":{{"type":"authentication_error","code":"{code}","message":"revoked"}}}}"#
+            );
+            let err = classify_inference_error(None, body.as_bytes());
+            assert_eq!(
+                err.kind,
+                UpstreamErrorKind::TokenInvalid,
+                "statusless {code} 必须归类为 TokenInvalid"
+            );
+            assert!(
+                is_explicit_pre_generation_rejection_json(&body),
+                "statusless {code} 必须识别为显式生成前拒绝"
+            );
+        }
+
+        // B12：推理/WS 返回 401 + WWW-Authenticate: DPoP 时必须经 map_transport_error_with_guard 立即锁存 Codex 守卫
+        let guard = crate::guard::ProtocolGuard::new("0.178.0", false);
+        let dpop_err = map_transport_error_with_guard(
+            crate::transport::TransportError::UpstreamStatus {
+                status: 401,
+                message: r#"{"error":{"code":"invalid_token","message":"dpop required"}}"#.to_owned(),
+                headers: vec![(
+                    "www-authenticate".to_owned(),
+                    "DPoP error=\"use_dpop_nonce\"".to_owned(),
+                )],
+            },
+            gw_core::error::RequestDelivery::NotSubmitted,
+            Some(&guard),
+            "acct-dpop",
+            "req-dpop",
+        );
+        assert_eq!(dpop_err.kind, UpstreamErrorKind::GuardBlocked);
+        assert!(guard.is_tripped(), "推理侧 401 + DPoP 头必须立即锁存 Codex 协议守卫");
+    }
+
+    #[test]
+    fn round1_oauth_error_precedence_case_insensitivity_and_400_invalid_grant_gating() {
+        // 1) RFC 6749 顶层 error 优先于附属 code，且大小写不敏感
+        let body = br#"{"error":"INVALID_GRANT","code":"transient_wrapper"}"#;
+        let err_400 = classify_refresh_error(400, body);
+        assert_eq!(err_400.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(err_400.non_refreshable);
+
+        // 2) 非 400/401 的 invalid_grant（如代理误吐 403/500）不得误杀账号
+        let err_403 = classify_refresh_error(403, body);
+        assert_eq!(err_403.kind, UpstreamErrorKind::TemporarilyBlocked);
+        let err_500 = classify_refresh_error(500, body);
+        assert_eq!(err_500.kind, UpstreamErrorKind::ServerError);
+
+        // 3) 大写 Refresh_Token_Reused 跨状态永久失效
+        let reused = br#"{"error":{"code":"Refresh_Token_Reused"}}"#;
+        let err_reused = classify_refresh_error(403, reused);
+        assert_eq!(err_reused.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(err_reused.non_refreshable);
+
+        // 4) Round 2 P2-2: 空白 top-level error 不得短路后续 /error/code 或顶层 code
+        let blank_err = br#"{"error":"   ","code":"refresh_token_reused"}"#;
+        let err_blank = classify_refresh_error(401, blank_err);
+        assert_eq!(err_blank.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(err_blank.non_refreshable);
+
+        // 5) Round 4 P2-2 + Round 5 P2-1: 顶层 type 回退 + 无状态码/402/403 大小写不敏感匹配 TOKEN_REVOKED / DEACTIVATED_WORKSPACE
+        let payload_top_type: Value = serde_json::json!({"error": {"type": "  "}, "type": "TOKEN_REVOKED"});
+        assert_eq!(error_type_str(&payload_top_type), "TOKEN_REVOKED");
+        assert!(is_explicit_pre_generation_rejection_json(
+            r#"{"type":"TOKEN_REVOKED","message":"revoked"}"#
+        ));
+        let guard = crate::guard::ProtocolGuard::new("0.178.0", false);
+        let upper_body = br#"{"type":"TOKEN_REVOKED","message":"revoked"}"#;
+        let first = classify_inference_error_with_guard(
+            None,
+            upper_body,
+            gw_core::error::RequestDelivery::NotSubmitted,
+            Some(&guard),
+            "acct-up-1",
+            "req-up-1",
+        );
+        assert_eq!(
+            first.kind,
+            UpstreamErrorKind::TokenInvalid,
+            "Round 5 P2-1: 首个账号遇到无状态码大写 TOKEN_REVOKED 必须立即判为 TokenInvalid"
+        );
+        let tripped = classify_inference_error_with_guard(
+            None,
+            upper_body,
+            gw_core::error::RequestDelivery::NotSubmitted,
+            Some(&guard),
+            "acct-up-2",
+            "req-up-2",
+        );
+        assert_eq!(tripped.kind, UpstreamErrorKind::GuardBlocked);
+        assert!(guard.is_tripped());
+
+        let upper_403 = br#"{"error":{"type":"DEACTIVATED_WORKSPACE"}}"#;
+        let err_403 = classify_inference_error(Some(403), upper_403);
+        assert_eq!(err_403.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(err_403.non_refreshable);
     }
 }

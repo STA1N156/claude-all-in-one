@@ -599,6 +599,10 @@ pub trait Provider: Send + Sync {
         Ok(expected_seq.unwrap_or(0))
     }
 
+    /// 清除本 provider 内置协议守卫对单个账号的隔离状态与伴随冷却态（默认 no-op）。
+    /// 供 `POST /accounts/{id}/reset` 人工救号时解除单号协议隔离，不影响全池其他账号。
+    fn clear_account_protocol_guard(&self, _account_id: &str) {}
+
     /// featureConfiguration 的聚合健康快照；只有实际实现该客户端的 provider 返回。
     /// 不得包含单号配置、账号标识或任何令牌。
     fn feature_config_health(&self) -> Option<serde_json::Value> {
@@ -652,6 +656,11 @@ pub trait Provider: Send + Sync {
     /// 用与 chat 相同的按账号出口解析(账号专属代理 → 默认代理 → 进程源 IP,见 [`CallCtx`])。
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError>;
 
+    /// 管理员/运维手动强制刷新凭据（默认透传 `refresh_auth`；Codex 覆盖为发送 `refresh_reason: "forced"`）。
+    async fn refresh_auth_forced(&self, account: &Account) -> Result<Account, UpstreamError> {
+        self.refresh_auth(account).await
+    }
+
     /// access_token 到期前主动刷新的提前量；Codex 与官方客户端一致使用 300 秒。
     fn refresh_lead_secs(&self) -> u64 {
         60
@@ -662,6 +671,19 @@ pub trait Provider: Send + Sync {
     /// 可按 `(account_id, expires_at)` 派生确定性随机提前量（如 120..=900s），消除整池节拍器刷新。
     fn refresh_lead_secs_for(&self, _account: &Account) -> u64 {
         self.refresh_lead_secs()
+    }
+
+    /// 遇到上游 401/被拒后的强制刷新冷却时长（默认 600s）。
+    /// 对于短期 AT 通道（如 Kilo 的 600s AT），600s 冷却等于整个 AT 生命周期，会阻止正常续期并误判死号，
+    /// 可覆盖为更短冷却（如 30s）。
+    fn rejection_refresh_cooldown(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(600)
+    }
+
+    /// 取走 provider 内部在异步流或控制面静默触发的账号级协议守卫拦截记录（清空语义），
+    /// 供 worker 转发到统一的 `record_guard_blocked` 通知管线（邮件 / Qmsg / Webhook）。默认空实现。
+    fn drain_guard_block_notifications(&self) -> Vec<(String, UpstreamError)> {
+        Vec::new()
     }
 
     /// 轮询 provider 侧捕获的「外部 token 轮换」,取走上报表(清空语义)。
@@ -718,6 +740,13 @@ pub trait Provider: Send + Sync {
     // ───────── 各上游自己的处理特征(2026-10-28 从 worker 的 `family == …` 分支收回) ─────────
     //
     // 默认值 = 此前「其它上游」走的那条分支。通用 worker 只问这些方法,不再按上游名分支。
+
+    /// 是否挂载 Anthropic `/v1/messages` 入口（默认 `true`）。
+    /// 仅原生支持 `/v1/responses` 的通道（如 `kilo`）返回 `false`，worker 立即回 `404` +
+    /// `x-gw-endpoint-unavailable: 1`，零账号租约与零上游刷新，并允许 router 在混合分组中安全切流。
+    fn messages_wire(&self) -> bool {
+        true
+    }
 
     /// 是否挂载 OpenAI 线缆入口(`/v1/chat/completions` + `/v1/responses`)。默认不挂:
     /// 主链路全程 Anthropic、零转换,是刻意保住的资产;只有客户端说 OpenAI 的上游才挂。

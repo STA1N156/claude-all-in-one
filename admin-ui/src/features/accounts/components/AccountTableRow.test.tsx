@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
 
 import { formatQuotaTime } from '../quota'
+import type { KiloGptLinkView } from '../kilo-link'
 import type { AccountRow, AccountRuntimeEntry } from '../types'
 import { AccountTableRow } from './AccountTableRow'
 
@@ -22,7 +23,12 @@ afterEach(() => {
 function renderRow(
   row: AccountRow,
   runtime: AccountRuntimeEntry,
-  handlers: { onTestChat?: () => void; onResetCredit?: () => void } = {},
+  handlers: {
+    onTestChat?: () => void
+    onResetCredit?: () => void
+    onFetchQuota?: (id: string) => void
+    kiloGptLink?: KiloGptLinkView
+  } = {},
 ) {
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -45,10 +51,12 @@ function renderRow(
           onDelete={vi.fn()}
           onReset={vi.fn()}
           onRefresh={vi.fn()}
+          onFetchQuota={handlers.onFetchQuota}
           onViewModels={vi.fn()}
           onEditOnDemand={vi.fn()}
           onTestChat={handlers.onTestChat ?? vi.fn()}
           onResetCredit={handlers.onResetCredit ?? vi.fn()}
+          kiloGptLink={handlers.kiloGptLink}
         />
       </tbody></table>
     </I18nProvider>,
@@ -261,5 +269,82 @@ describe('重置卡与对话测试入口', () => {
     expect(container!.textContent).toContain('3P 额度耗尽')
     expect(container!.textContent).toContain('3P 已耗尽 · 双通道停用')
     expect(container!.textContent).not.toContain('窗口额度用完')
+  })
+
+  it('单行查额度按钮：启用 Codex 可查自身，禁用 Codex 隐藏，Kilo 关联启用 Codex 时代理查关联号额度', () => {
+    const baseRt = (id: string): AccountRuntimeEntry => ({
+      online: true,
+      status: {
+        account_id: id, priority: 100, disabled: false, reason: '',
+        cooldown_remaining_secs: 0, failure_count: 0, available_permits: 2, max_concurrency: 2,
+      },
+    })
+    const onFetchQuota = vi.fn()
+
+    // 1) 启用中的 Codex 号：显示查额度并传自身 ID
+    const codexRow: AccountRow = {
+      account_id: 'codex-obs-1', group_name: 'CODEX', provider: 'codex', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [{ name: 'codex-quota', priority: 100 }],
+    }
+    renderRow(codexRow, baseRt(codexRow.account_id), { onFetchQuota })
+    const btn = container!.querySelector<HTMLButtonElement>('button[data-account-action="fetch-quota"]')
+    expect(btn).not.toBeNull()
+    expect(btn!.dataset.quotaTarget).toBe('codex-obs-1')
+    act(() => { btn!.click() })
+    expect(onFetchQuota).toHaveBeenCalledWith('codex-obs-1')
+
+    // 2) 停用中的 Codex 号：隐藏按钮（避免触发后端 reject_disabled_codex_manual_op）
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    onFetchQuota.mockReset()
+    renderRow({ ...codexRow, disabled: true }, baseRt(codexRow.account_id), { onFetchQuota })
+    expect(container!.querySelector('button[data-account-action="fetch-quota"]')).toBeNull()
+
+    // 3) Kilo 关联启用中 Codex 号：按钮代理查关联 Codex 额度
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    const kiloRow: AccountRow = {
+      account_id: 'kilo-1', group_name: 'KILO', provider: 'kilo', max_concurrency: 2,
+      priority: 100, disabled: false, extra: {}, created_at: 1, groups: [{ name: 'KILO', priority: 100 }],
+      kilo_linked_codex_account_id: codexRow.account_id,
+    }
+    const linkedView: KiloGptLinkView = {
+      mode: 'codex',
+      codexAccountId: codexRow.account_id,
+      codexRow,
+      codexRuntime: baseRt(codexRow.account_id),
+      codexStatus: { kind: 'ok' },
+      codexTier: 'PRO LITE',
+      gptEmail: 'u@example.com',
+      gptPlan: 'PRO LITE',
+      codexWindows: [],
+      note: null,
+      duplicatePeerIds: [],
+      differsProxyFromCodex: false,
+      kiloEmail: 'k@example.com',
+      byokModelCount: 33,
+      hasGpt63Astra: true,
+      byokModelsPreview: ['gpt-6.3-astra'],
+      byokVerifiedAt: null,
+      authExpiresAtSec: null,
+    }
+    renderRow(kiloRow, baseRt(kiloRow.account_id), { onFetchQuota, kiloGptLink: linkedView })
+    const kiloBtn = container!.querySelector<HTMLButtonElement>('button[data-account-action="fetch-quota"]')
+    expect(kiloBtn).not.toBeNull()
+    expect(kiloBtn!.dataset.quotaTarget).toBe('codex-obs-1')
+    act(() => { kiloBtn!.click() })
+    expect(onFetchQuota).toHaveBeenCalledWith('codex-obs-1')
+
+    // 4) Kilo 关联停用 Codex 号：隐藏按钮
+    act(() => root!.unmount())
+    root = null
+    container?.remove()
+    renderRow(kiloRow, baseRt(kiloRow.account_id), {
+      onFetchQuota,
+      kiloGptLink: { ...linkedView, codexRow: { ...codexRow, disabled: true } },
+    })
+    expect(container!.querySelector('button[data-account-action="fetch-quota"]')).toBeNull()
   })
 })

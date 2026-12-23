@@ -42,6 +42,8 @@ export const queryKeys = {
     /** 号池熔断域根 key;恢复后整域 invalidate。 */
     root: ['pool-breaker'] as const,
     status: (scope = 'default') => ['pool-breaker', 'status', scope] as const,
+    /** Kilo 独立协议守卫（GET /guard/kilo）。 */
+    kiloGuard: () => ['pool-breaker', 'kilo-guard'] as const,
   },
   nodes: {
     /** 子机域根 key;吊销/排空后整域 invalidate。 */

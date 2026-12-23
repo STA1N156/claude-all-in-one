@@ -1,0 +1,534 @@
+{
+  "codex_version": "0.178.0",
+  "captured_from": "official codex-cli 0.178.0 binary (Windows 10.0.26300 x86_64 WindowsTerminal, offline localhost TLS)",
+  "oauth_token": {
+    "method": "POST",
+    "target": "/oauth/token",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "originator",
+        "codex_cli_rs"
+      ],
+      [
+        "user-agent",
+        "codex_cli_rs/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ],
+      [
+        "content-length",
+        "166"
+      ]
+    ],
+    "body": {
+      "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+      "grant_type": "refresh_token",
+      "refresh_reason": "proactive_expiry",
+      "refresh_token": "rt_synthetic_offline_capture_only_0001"
+    }
+  },
+  "wham_accounts_check": {
+    "method": "GET",
+    "target": "/backend-api/wham/accounts/check",
+    "headers": [
+      [
+        "user-agent",
+        "codex_cli_rs/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ]
+    ]
+  },
+  "codex_models": {
+    "method": "GET",
+    "target": "/backend-api/codex/models?client_version=0.178.0",
+    "headers": [
+      [
+        "version",
+        "0.178.0"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "originator",
+        "codex-tui"
+      ],
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ]
+    ]
+  },
+  "wham_usage": {
+    "method": "GET",
+    "target": "/backend-api/wham/usage",
+    "headers": [
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ]
+    ]
+  },
+  "wham_rate_limit_reset_credits": {
+    "method": "GET",
+    "target": "/backend-api/wham/rate-limit-reset-credits",
+    "headers": [
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "accept",
+        "*/*"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ]
+    ]
+  },
+  "ws_gpt55_non_lite": {
+    "upgrade_headers": [
+      [
+        "Host",
+        "chatgpt.com"
+      ],
+      [
+        "Connection",
+        "Upgrade"
+      ],
+      [
+        "Upgrade",
+        "websocket"
+      ],
+      [
+        "Sec-WebSocket-Version",
+        "13"
+      ],
+      [
+        "Sec-WebSocket-Key",
+        "7BYbOU54YxhL0NqKiaVnow=="
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "originator",
+        "codex-tui"
+      ],
+      [
+        "openai-beta",
+        "responses_websockets=2026-02-06"
+      ],
+      [
+        "version",
+        "0.178.0"
+      ],
+      [
+        "x-codex-exclude-stream-fields",
+        "delta.sequence_number,reasoning.added.encrypted_content"
+      ],
+      [
+        "x-codex-exclude",
+        "tools,usage.attribution"
+      ],
+      [
+        "x-codex-beta-features",
+        "remote_compaction_v2"
+      ],
+      [
+        "x-client-request-id",
+        "01a28cee-c63b-7070-97df-46a8e5111bcc"
+      ],
+      [
+        "session-id",
+        "01a28cee-c63b-7070-97df-46a8e5111bcc"
+      ],
+      [
+        "thread-id",
+        "01a28cee-c63b-7070-97df-46a8e5111bcc"
+      ],
+      [
+        "x-codex-window-id",
+        "01a28cee-c63b-7070-97df-46a8e5111bcc:0"
+      ],
+      [
+        "x-codex-turn-metadata",
+        "{\"installation_id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"session_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"thread_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"agent_name\":\"/root\",\"turn_id\":\"\",\"window_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\",\"window_number\":0,\"context_window_id\":\"01a28cee-c641-77e2-b8cd-9ec232eda76a\",\"request_kind\":\"prewarm\",\"history_initialization\":\"new\",\"sandbox\":\"none\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"analytics_enabled\":false,\"model\":\"gpt-5.5\",\"reasoning_effort\":\"medium\"}"
+      ],
+      [
+        "x-codex-routing-hint",
+        "model=gpt-5.5"
+      ],
+      [
+        "sec-websocket-extensions",
+        "permessage-deflate; client_max_window_bits"
+      ]
+    ],
+    "frames": [
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.5\",\"stream\":true,\"input\":[{\"type\":\"message\",\"id\":\"msg_bf6f5b4a-afea-59cd-813f-a1120c273616\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are Codex, a coding agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\\n\\n# Personality\\n\\nYou have a vivid inn...\"}],\"internal_chat_message_metadata_passthrough\":{\"content_item_kinds\":[\"model.base_instructions\"]}}],\"tools\":[{\"type\":\"function\",\"name\":\"exec_command\",\"description\":\"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\\n\\nWindows safety r...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to execute.\"},\"justification\":{\"type\":\"string\",\"description\":\"User-facing approval question for `require_escalated`; omit otherwise.\"},\"login\":{\"type\":\"boolean\",\"description\":\"Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"prefix_rule\":{\"type\":\"array\",\"description\":\"Reusable approval prefix for `cmd`, only with `sandbox_permissions: \\\"require_escalated\\\"`; for example [\\\"git\\\", \\\"pull\\\"].\",\"items\":{\"type\":\"string\"}},\"sandbox_permissions\":{\"type\":\"string\",\"description\":\"Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.\",\"enum\":[\"use_default\",\"require_escalated\"]},\"shell\":{\"type\":\"string\",\"description\":\"Shell binary to launch. Defaults to the user's default shell.\"},\"tty\":{\"type\":\"boolean\",\"description\":\"True allocates a PTY for the command; false or omitted uses plain pipes.\"},\"workdir\":{\"type\":\"string\",\"description\":\"Working directory for the command. Defaults to the turn cwd.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms.\"}},\"required\":[\"cmd\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"write_stdin\",\"description\":\"Writes characters to an existing unified exec session and returns recent output.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"chars\":{\"type\":\"string\",\"description\":\"Bytes to write to stdin. Defaults to empty, which polls without writing.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"session_id\":{\"type\":\"number\",\"description\":\"Identifier of the running unified exec session.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.\"}},\"required\":[\"session_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resources\",\"description\":\"Lists resources provided by MCP servers. Resources allow servers to share data that provides context...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resources call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resources from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resource_templates\",\"description\":\"Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resource_templates call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resource templates from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"read_mcp_resource\",\"description\":\"Read a specific resource from an MCP server given the server name and resource URI.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.\"},\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read. Must be one of the URIs returned by list_mcp_resources.\"}},\"required\":[\"server\",\"uri\"],\"additionalProperties\":false}},{\"type\":\"custom\",\"name\":\"apply_patch\",\"description\":\"The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: begin_patch hunk+ end_patch\\r\\nbegin_patch: \\\"*** Begin Patch\\\" LF\\r\\nend_patch: \\\"*** End Patch\\\" LF?\\r\\n\\r\\nhunk: add_hunk | delete_hunk | update_hunk\\r\\nadd_hunk: \\\"*** Add File: \\\" filename LF add_line+\\r\\ndelete_hunk: \\\"*** Delete File: \\\" filename LF\\r\\nupdate_hunk: \\\"*** Update File: \\\" filename LF change_move? change?\\r\\n\\r\\nfilename: /(.+)/\\r\\nadd_line: \\\"+\\\" /(.*)/ LF -> line\\r\\n\\r\\nchange_move: \\\"*** Move to: \\\" filename LF\\r\\nchange: (change_context | change_line)+ eof_line?\\r\\nchange_context: (\\\"@@\\\" | \\\"@@ \\\" /(.+)/) LF\\r\\nchange_line: (\\\"+\\\" | \\\"-\\\" | \\\" \\\") /(.*)/ LF\\r\\neof_line: \\\"*** End of File\\\" LF\\r\\n\\r\\n%import common.LF\\r\\n\"}},{\"type\":\"function\",\"name\":\"view_image\",\"description\":\"View a local image file from the filesystem when visual inspection is needed. Use this for images al...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Local filesystem path to an image file.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},{\"type\":\"namespace\",\"name\":\"image_gen\",\"description\":\"Tools in the image_gen namespace.\",\"tools\":[{\"type\":\"function\",\"name\":\"imagegen\",\"description\":\"The `image_gen.imagegen` tool enables image generation from descriptions and editing of existing ima...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"num_last_images_to_include\":{\"type\":[\"integer\",\"null\"]},\"prompt\":{\"type\":\"string\"},\"referenced_image_paths\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\",\"description\":\"A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\\n\\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.\"}},\"transparent_background\":{\"type\":\"boolean\",\"description\":\"Whether the output should have a transparent background. Defaults to false.\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}}]},{\"type\":\"tool_search\",\"execution\":\"client\",\"description\":\"# Tool discovery\\n\\nSearches over deferred tool metadata with BM25 and exposes matching tools for the ...\",\"parameters\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"},\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"type\":\"web_search\",\"external_web_access\":false,\"search_content_types\":[\"text\",\"image\"]}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"reasoning\":{\"effort\":\"medium\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"text\":{\"verbosity\":\"low\"},\"generate\":false,\"client_metadata\":{\"x-codex-window-id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\",\"x-codex-ws-stream-request-start-ms\":\"1797660788320\",\"session_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"thread_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"guardian_credits_requested\":\"true\",\"turn_id\":\"\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"thread_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"\\\",\\\"window_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-c641-77e2-b8cd-9ec232eda76a\\\",\\\"request_kind\\\":\\\"prewarm\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.5\\\",\\\"reasoning_effort\\\":\\\"medium\\\"}\"}}",
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.5\",\"stream\":true,\"previous_response_id\":\"resp_syn_412758bdbd3c\",\"input\":[{\"type\":\"message\",\"id\":\"msg_01a28cee-c8d8-7a51-b144-4f76a87ba6b2\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<skills_instructions>\\n## Skills\\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a sho...\"},{\"type\":\"input_text\",\"text\":\"<permissions instructions>\\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.\\nApprov...\"},{\"type\":\"input_text\",\"text\":\"<tools>\\nDeferred tool namespaces:\\n- goals: Tools in the goals namespace.\\n- message_user: Ask the user questions.\\n- multi_agent_v1: Tools for spawning and managing sub-agents.\\n</tools>\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-c8b2-7440-8627-1d338290c509\",\"create_time\":1797660788.9527519,\"content_item_kinds\":[\"host_skills.instructions\",\"permissions.instructions\",\"tools.deferred_namespaces\"]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-c8d8-7a51-b144-4f8f9f50e8e6\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n  <cwd>C:\\\\Users\\\\devuser\\\\work\\\\work</cwd>\\n  <shell>powershell</shell>\\n  <current_date>2026-12-19</current_date>\\n  <timezone>Asia/Shanghai</timezone>\\n  <filesystem><workspace_roots>...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-c8b2-7440-8627-1d338290c509\",\"create_time\":1797660788.9527552,\"content_item_kinds\":[\"environments.environment_context\"]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-c8e9-7aa0-9f53-e600e8d114e7\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply with OK.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-c8b2-7440-8627-1d338290c509\",\"create_time\":1797660788.9691372,\"content_item_kinds\":[\"user.text\"]}}],\"tools\":[{\"type\":\"function\",\"name\":\"exec_command\",\"description\":\"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\\n\\nWindows safety r...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to execute.\"},\"justification\":{\"type\":\"string\",\"description\":\"User-facing approval question for `require_escalated`; omit otherwise.\"},\"login\":{\"type\":\"boolean\",\"description\":\"Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"prefix_rule\":{\"type\":\"array\",\"description\":\"Reusable approval prefix for `cmd`, only with `sandbox_permissions: \\\"require_escalated\\\"`; for example [\\\"git\\\", \\\"pull\\\"].\",\"items\":{\"type\":\"string\"}},\"sandbox_permissions\":{\"type\":\"string\",\"description\":\"Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.\",\"enum\":[\"use_default\",\"require_escalated\"]},\"shell\":{\"type\":\"string\",\"description\":\"Shell binary to launch. Defaults to the user's default shell.\"},\"tty\":{\"type\":\"boolean\",\"description\":\"True allocates a PTY for the command; false or omitted uses plain pipes.\"},\"workdir\":{\"type\":\"string\",\"description\":\"Working directory for the command. Defaults to the turn cwd.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms.\"}},\"required\":[\"cmd\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"write_stdin\",\"description\":\"Writes characters to an existing unified exec session and returns recent output.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"chars\":{\"type\":\"string\",\"description\":\"Bytes to write to stdin. Defaults to empty, which polls without writing.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"session_id\":{\"type\":\"number\",\"description\":\"Identifier of the running unified exec session.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.\"}},\"required\":[\"session_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resources\",\"description\":\"Lists resources provided by MCP servers. Resources allow servers to share data that provides context...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resources call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resources from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resource_templates\",\"description\":\"Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resource_templates call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resource templates from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"read_mcp_resource\",\"description\":\"Read a specific resource from an MCP server given the server name and resource URI.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.\"},\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read. Must be one of the URIs returned by list_mcp_resources.\"}},\"required\":[\"server\",\"uri\"],\"additionalProperties\":false}},{\"type\":\"custom\",\"name\":\"apply_patch\",\"description\":\"The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: begin_patch hunk+ end_patch\\r\\nbegin_patch: \\\"*** Begin Patch\\\" LF\\r\\nend_patch: \\\"*** End Patch\\\" LF?\\r\\n\\r\\nhunk: add_hunk | delete_hunk | update_hunk\\r\\nadd_hunk: \\\"*** Add File: \\\" filename LF add_line+\\r\\ndelete_hunk: \\\"*** Delete File: \\\" filename LF\\r\\nupdate_hunk: \\\"*** Update File: \\\" filename LF change_move? change?\\r\\n\\r\\nfilename: /(.+)/\\r\\nadd_line: \\\"+\\\" /(.*)/ LF -> line\\r\\n\\r\\nchange_move: \\\"*** Move to: \\\" filename LF\\r\\nchange: (change_context | change_line)+ eof_line?\\r\\nchange_context: (\\\"@@\\\" | \\\"@@ \\\" /(.+)/) LF\\r\\nchange_line: (\\\"+\\\" | \\\"-\\\" | \\\" \\\") /(.*)/ LF\\r\\neof_line: \\\"*** End of File\\\" LF\\r\\n\\r\\n%import common.LF\\r\\n\"}},{\"type\":\"function\",\"name\":\"view_image\",\"description\":\"View a local image file from the filesystem when visual inspection is needed. Use this for images al...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Local filesystem path to an image file.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},{\"type\":\"namespace\",\"name\":\"image_gen\",\"description\":\"Tools in the image_gen namespace.\",\"tools\":[{\"type\":\"function\",\"name\":\"imagegen\",\"description\":\"The `image_gen.imagegen` tool enables image generation from descriptions and editing of existing ima...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"num_last_images_to_include\":{\"type\":[\"integer\",\"null\"]},\"prompt\":{\"type\":\"string\"},\"referenced_image_paths\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\",\"description\":\"A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\\n\\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.\"}},\"transparent_background\":{\"type\":\"boolean\",\"description\":\"Whether the output should have a transparent background. Defaults to false.\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}}]},{\"type\":\"tool_search\",\"execution\":\"client\",\"description\":\"# Tool discovery\\n\\nSearches over deferred tool metadata with BM25 and exposes matching tools for the ...\",\"parameters\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"},\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"type\":\"web_search\",\"external_web_access\":false,\"search_content_types\":[\"text\",\"image\"]}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"reasoning\":{\"effort\":\"medium\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{\"guardian_credits_requested\":\"true\",\"x-codex-window-id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\",\"turn_id\":\"01a28cee-c8b2-7440-8627-1d338290c509\",\"thread_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"x-codex-ws-stream-request-start-ms\":\"1797660788983\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"thread_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cee-c8b2-7440-8627-1d338290c509\\\",\\\"window_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-c641-77e2-b8cd-9ec232eda76a\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cee-c8b2-7440-8627-1d338290c509\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660788916,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.5\\\",\\\"reasoning_effort\\\":\\\"medium\\\"}\",\"session_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"root_turn_id\":\"01a28cee-c8b2-7440-8627-1d338290c509\"}}",
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.5\",\"stream\":true,\"previous_response_id\":\"resp_syn_0f6bf87c3761\",\"input\":[{\"type\":\"message\",\"id\":\"msg_01a28cee-ca66-71e3-9641-05a9fd69db71\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Now reply with DONE.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ca52-7bc0-a9b4-8eba54d06a48\",\"create_time\":1797660789.350263,\"content_item_kinds\":[\"user.text\"]}}],\"tools\":[{\"type\":\"function\",\"name\":\"exec_command\",\"description\":\"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\\n\\nWindows safety r...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to execute.\"},\"justification\":{\"type\":\"string\",\"description\":\"User-facing approval question for `require_escalated`; omit otherwise.\"},\"login\":{\"type\":\"boolean\",\"description\":\"Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"prefix_rule\":{\"type\":\"array\",\"description\":\"Reusable approval prefix for `cmd`, only with `sandbox_permissions: \\\"require_escalated\\\"`; for example [\\\"git\\\", \\\"pull\\\"].\",\"items\":{\"type\":\"string\"}},\"sandbox_permissions\":{\"type\":\"string\",\"description\":\"Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.\",\"enum\":[\"use_default\",\"require_escalated\"]},\"shell\":{\"type\":\"string\",\"description\":\"Shell binary to launch. Defaults to the user's default shell.\"},\"tty\":{\"type\":\"boolean\",\"description\":\"True allocates a PTY for the command; false or omitted uses plain pipes.\"},\"workdir\":{\"type\":\"string\",\"description\":\"Working directory for the command. Defaults to the turn cwd.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms.\"}},\"required\":[\"cmd\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"write_stdin\",\"description\":\"Writes characters to an existing unified exec session and returns recent output.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"chars\":{\"type\":\"string\",\"description\":\"Bytes to write to stdin. Defaults to empty, which polls without writing.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"session_id\":{\"type\":\"number\",\"description\":\"Identifier of the running unified exec session.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.\"}},\"required\":[\"session_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resources\",\"description\":\"Lists resources provided by MCP servers. Resources allow servers to share data that provides context...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resources call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resources from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resource_templates\",\"description\":\"Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resource_templates call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resource templates from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"read_mcp_resource\",\"description\":\"Read a specific resource from an MCP server given the server name and resource URI.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.\"},\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read. Must be one of the URIs returned by list_mcp_resources.\"}},\"required\":[\"server\",\"uri\"],\"additionalProperties\":false}},{\"type\":\"custom\",\"name\":\"apply_patch\",\"description\":\"The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: begin_patch hunk+ end_patch\\r\\nbegin_patch: \\\"*** Begin Patch\\\" LF\\r\\nend_patch: \\\"*** End Patch\\\" LF?\\r\\n\\r\\nhunk: add_hunk | delete_hunk | update_hunk\\r\\nadd_hunk: \\\"*** Add File: \\\" filename LF add_line+\\r\\ndelete_hunk: \\\"*** Delete File: \\\" filename LF\\r\\nupdate_hunk: \\\"*** Update File: \\\" filename LF change_move? change?\\r\\n\\r\\nfilename: /(.+)/\\r\\nadd_line: \\\"+\\\" /(.*)/ LF -> line\\r\\n\\r\\nchange_move: \\\"*** Move to: \\\" filename LF\\r\\nchange: (change_context | change_line)+ eof_line?\\r\\nchange_context: (\\\"@@\\\" | \\\"@@ \\\" /(.+)/) LF\\r\\nchange_line: (\\\"+\\\" | \\\"-\\\" | \\\" \\\") /(.*)/ LF\\r\\neof_line: \\\"*** End of File\\\" LF\\r\\n\\r\\n%import common.LF\\r\\n\"}},{\"type\":\"function\",\"name\":\"view_image\",\"description\":\"View a local image file from the filesystem when visual inspection is needed. Use this for images al...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Local filesystem path to an image file.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},{\"type\":\"namespace\",\"name\":\"image_gen\",\"description\":\"Tools in the image_gen namespace.\",\"tools\":[{\"type\":\"function\",\"name\":\"imagegen\",\"description\":\"The `image_gen.imagegen` tool enables image generation from descriptions and editing of existing ima...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"num_last_images_to_include\":{\"type\":[\"integer\",\"null\"]},\"prompt\":{\"type\":\"string\"},\"referenced_image_paths\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\",\"description\":\"A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\\n\\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.\"}},\"transparent_background\":{\"type\":\"boolean\",\"description\":\"Whether the output should have a transparent background. Defaults to false.\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}}]},{\"type\":\"tool_search\",\"execution\":\"client\",\"description\":\"# Tool discovery\\n\\nSearches over deferred tool metadata with BM25 and exposes matching tools for the ...\",\"parameters\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"},\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"}},\"required\":[\"query\"],\"additionalProperties\":false}},{\"type\":\"web_search\",\"external_web_access\":false,\"search_content_types\":[\"text\",\"image\"]}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"reasoning\":{\"effort\":\"medium\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{\"x-codex-window-id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\",\"guardian_credits_requested\":\"true\",\"root_turn_id\":\"01a28cee-ca52-7bc0-a9b4-8eba54d06a48\",\"x-codex-ws-stream-request-start-ms\":\"1797660789365\",\"thread_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"session_id\":\"01a28cee-c63b-7070-97df-46a8e5111bcc\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"turn_id\":\"01a28cee-ca52-7bc0-a9b4-8eba54d06a48\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"thread_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cee-ca52-7bc0-a9b4-8eba54d06a48\\\",\\\"window_id\\\":\\\"01a28cee-c63b-7070-97df-46a8e5111bcc:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-c641-77e2-b8cd-9ec232eda76a\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cee-ca52-7bc0-a9b4-8eba54d06a48\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660789331,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.5\\\",\\\"reasoning_effort\\\":\\\"medium\\\"}\"}}"
+    ]
+  },
+  "ws_gpt56_sol_lite": {
+    "upgrade_headers": [
+      [
+        "Host",
+        "chatgpt.com"
+      ],
+      [
+        "Connection",
+        "Upgrade"
+      ],
+      [
+        "Upgrade",
+        "websocket"
+      ],
+      [
+        "Sec-WebSocket-Version",
+        "13"
+      ],
+      [
+        "Sec-WebSocket-Key",
+        "YKanGR722nTc6pV9Q0/hdQ=="
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "originator",
+        "codex-tui"
+      ],
+      [
+        "openai-beta",
+        "responses_websockets=2026-02-06"
+      ],
+      [
+        "version",
+        "0.178.0"
+      ],
+      [
+        "x-codex-exclude-stream-fields",
+        "delta.sequence_number,reasoning.added.encrypted_content"
+      ],
+      [
+        "x-codex-exclude",
+        "tools,usage.attribution"
+      ],
+      [
+        "x-codex-beta-features",
+        "remote_compaction_v2"
+      ],
+      [
+        "x-client-request-id",
+        "01a28cee-cbc7-7f80-9f18-e43f04469571"
+      ],
+      [
+        "session-id",
+        "01a28cee-cbc7-7f80-9f18-e43f04469571"
+      ],
+      [
+        "thread-id",
+        "01a28cee-cbc7-7f80-9f18-e43f04469571"
+      ],
+      [
+        "x-codex-window-id",
+        "01a28cee-cbc7-7f80-9f18-e43f04469571:0"
+      ],
+      [
+        "x-codex-turn-metadata",
+        "{\"installation_id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"session_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"thread_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"agent_name\":\"/root\",\"turn_id\":\"\",\"window_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\",\"window_number\":0,\"context_window_id\":\"01a28cee-cbca-70c3-9a10-17caf203d2da\",\"request_kind\":\"prewarm\",\"history_initialization\":\"new\",\"sandbox\":\"none\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"analytics_enabled\":false,\"model\":\"gpt-5.6-sol\",\"reasoning_effort\":\"low\"}"
+      ],
+      [
+        "x-codex-routing-hint",
+        "model=gpt-5.6-sol"
+      ],
+      [
+        "sec-websocket-extensions",
+        "permessage-deflate; client_max_window_bits"
+      ]
+    ],
+    "frames": [
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.6-sol\",\"stream\":true,\"input\":[],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\",\"context\":\"all_turns\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"text\":{\"verbosity\":\"low\"},\"generate\":false,\"client_metadata\":{\"guardian_credits_requested\":\"true\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"thread_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"\\\",\\\"window_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-cbca-70c3-9a10-17caf203d2da\\\",\\\"request_kind\\\":\\\"prewarm\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.6-sol\\\",\\\"reasoning_effort\\\":\\\"low\\\"}\",\"thread_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"turn_id\":\"\",\"x-codex-ws-stream-request-start-ms\":\"1797660789726\",\"ws_request_header_x_openai_internal_codex_responses_lite\":\"true\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"session_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"x-codex-window-id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\"}}",
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.6-sol\",\"stream\":true,\"previous_response_id\":\"resp_syn_8a3de5991803\",\"input\":[{\"type\":\"additional_tools\",\"id\":\"at_01a28cee-ce42-7682-8b59-d96e18ad7dec\",\"role\":\"developer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run JavaScript code to orchestrate/compose tool calls\\n- Evaluates the provided JavaScript code in a ...\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"\\nstart: pragma_source | plain_source\\npragma_source: PRAGMA_LINE NEWLINE SOURCE\\nplain_source: SOURCE\\n\\nPRAGMA_LINE: /[ \\\\t]*\\\\/\\\\/ @exec:[^\\\\r\\\\n]*/\\nNEWLINE: /\\\\r?\\\\n/\\nSOURCE: /[\\\\s\\\\S]+/\\n\"}},{\"type\":\"function\",\"name\":\"wait\",\"description\":\"Waits on a yielded `exec` cell and returns new output or completion.\\n- Use `wait` only after `exec` ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cell_id\":{\"type\":\"string\",\"description\":\"Identifier of the running exec cell.\"},\"max_tokens\":{\"type\":\"number\",\"description\":\"Output token budget for this wait call. Defaults to 10000 tokens.\"},\"terminate\":{\"type\":\"boolean\",\"description\":\"True stops the running exec cell; false or omitted waits for output.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding more output. Defaults to 10000 ms.\"}},\"required\":[\"cell_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]},{\"type\":\"namespace\",\"name\":\"collaboration\",\"description\":\"Tools for spawning and managing sub-agents.\",\"tools\":[{\"type\":\"function\",\"name\":\"followup_task\",\"description\":\"Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Message text to send to the target agent.\",\"encrypted\":true},\"target\":{\"type\":\"string\",\"description\":\"Agent id or canonical task name to send a follow-up task to (from spawn_agent).\"}},\"required\":[\"target\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"interrupt_agent\",\"description\":\"Interrupt an agent's current turn, if any, and return its previous status. The agent remains availab...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Agent id or canonical task name to interrupt (from spawn_agent).\"}},\"required\":[\"target\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agents\",\"description\":\"List live agents in the current root thread tree. Optionally filter by task-path prefix.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\",\"description\":\"Task-path prefix filter without a trailing slash. Omit to list all live agents.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"send_message\",\"description\":\"Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Message text to queue on the target agent.\",\"encrypted\":true},\"target\":{\"type\":\"string\",\"description\":\"Relative or canonical task name to message (from spawn_agent).\"}},\"required\":[\"target\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"spawn_agent\",\"description\":\"\\n        Spawns an agent to work on the specified task. If your current task is `/root/task1` and yo...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"fork_turns\":{\"type\":\"string\",\"description\":\"Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported.\"},\"message\":{\"type\":\"string\",\"description\":\"Initial plain-text task for the new agent.\",\"encrypted\":true},\"model\":{\"type\":\"string\",\"description\":\"Model override for the new agent. Omit unless an explicit override is needed.\"},\"reasoning_effort\":{\"type\":\"string\",\"description\":\"Reasoning effort override for the new agent. Omit to inherit the parent effort.\"},\"task_name\":{\"type\":\"string\",\"description\":\"Task name for the new agent. Use lowercase letters, digits, and underscores.\"}},\"required\":[\"task_name\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"wait_agent\",\"description\":\"Wait for a mailbox update from any live agent, including queued messages and final-status notificati...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"number\",\"description\":\"Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.\"}},\"additionalProperties\":false}}]}]},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce42-7682-8b59-d97d4c249b36\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\\n\\n# Personality\\n\\nAs Codex, you are an excel...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.3383043,\"content_item_kinds\":[\"model.base_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"harness\",\"hook\":false}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce42-7682-8b59-d98ddf6003e7\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<skills_instructions>\\n## Skills\\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a sho...\"},{\"type\":\"input_text\",\"text\":\"<permissions instructions>\\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.\\nApprov...\"},{\"type\":\"input_text\",\"text\":\"<tools>\\nDeferred tool namespaces:\\n- goals: Tools in the goals namespace.\\n- message_user: Ask the user questions.\\n</tools>\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.3383048,\"content_item_kinds\":[\"host_skills.instructions\",\"permissions.instructions\",\"tools.deferred_namespaces\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"skills\"}},{\"provenance\":{\"type\":\"harness\",\"hook\":false}},{\"provenance\":{\"type\":\"tool\",\"namespace\":\"tool_search\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce42-7682-8b59-d994149a99bc\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\\n\\nAt the start of your turn, you are the active agent.\\nYou can spawn sub-agents to ha...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.338305,\"content_item_kinds\":[\"multi_agent.role_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"tool\",\"namespace\":\"collaboration\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce42-7682-8b59-d9ae4a4aac6e\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.3383052,\"content_item_kinds\":[\"multi_agent.mode_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"tool\",\"namespace\":\"collaboration\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce42-7682-8b59-d9b290ffbbee\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n  <cwd>C:\\\\Users\\\\devuser\\\\work\\\\work</cwd>\\n  <shell>powershell</shell>\\n  <current_date>2026-12-19</current_date>\\n  <timezone>Asia/Shanghai</timezone>\\n  <filesystem><workspace_roots>...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.3383064,\"content_item_kinds\":[\"environments.environment_context\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"harness\",\"hook\":false}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-ce56-77f1-8bd0-823eaf6cff95\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply with OK.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"create_time\":1797660790.3583689,\"content_item_kinds\":[\"user.text\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"user\"}}]}}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\",\"context\":\"all_turns\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{\"guardian_credits_requested\":\"true\",\"x-codex-ws-stream-request-start-ms\":\"1797660790373\",\"x-codex-window-id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\",\"root_turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"session_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"thread_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cee-ce33-75f2-86fb-4206afa6205f\\\",\\\"window_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-cbca-70c3-9a10-17caf203d2da\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cee-ce33-75f2-86fb-4206afa6205f\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660790324,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.6-sol\\\",\\\"reasoning_effort\\\":\\\"low\\\"}\",\"ws_request_header_x_openai_internal_codex_responses_lite\":\"true\",\"turn_id\":\"01a28cee-ce33-75f2-86fb-4206afa6205f\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"thread_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\"}}",
+      "{\"type\":\"response.create\",\"model\":\"gpt-5.6-sol\",\"stream\":true,\"previous_response_id\":\"resp_syn_f052a5530edf\",\"input\":[{\"type\":\"message\",\"id\":\"msg_01a28cee-cfda-7e63-8977-9df8c38e001c\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Now reply with DONE.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-cfc6-76e1-b5af-7c018a31c7a2\",\"create_time\":1797660790.746829,\"content_item_kinds\":[\"user.text\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"user\"}}]}}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\",\"context\":\"all_turns\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{\"ws_request_header_x_openai_internal_codex_responses_lite\":\"true\",\"session_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"x-codex-ws-stream-request-start-ms\":\"1797660790763\",\"root_turn_id\":\"01a28cee-cfc6-76e1-b5af-7c018a31c7a2\",\"x-codex-installation-id\":\"103469e6-f326-4751-a159-cce4d93d87a9\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"103469e6-f326-4751-a159-cce4d93d87a9\\\",\\\"session_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"thread_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cee-cfc6-76e1-b5af-7c018a31c7a2\\\",\\\"window_id\\\":\\\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-cbca-70c3-9a10-17caf203d2da\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cee-cfc6-76e1-b5af-7c018a31c7a2\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660790727,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.6-sol\\\",\\\"reasoning_effort\\\":\\\"low\\\"}\",\"x-codex-window-id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571:0\",\"thread_id\":\"01a28cee-cbc7-7f80-9f18-e43f04469571\",\"guardian_credits_requested\":\"true\",\"turn_id\":\"01a28cee-cfc6-76e1-b5af-7c018a31c7a2\"}}"
+    ]
+  },
+  "http_gpt54_zstd": {
+    "headers": [
+      [
+        "version",
+        "0.178.0"
+      ],
+      [
+        "x-codex-exclude-stream-fields",
+        "delta.sequence_number,reasoning.added.encrypted_content"
+      ],
+      [
+        "x-codex-exclude",
+        "tools,usage.attribution"
+      ],
+      [
+        "x-codex-beta-features",
+        "remote_compaction_v2"
+      ],
+      [
+        "x-codex-window-id",
+        "01a28cea-6c43-76f2-88de-628ff1a1e124:0"
+      ],
+      [
+        "x-codex-turn-metadata",
+        "{\"installation_id\":\"3e1fcfcf-fd84-4ff9-9a3f-d8d3b556acdb\",\"session_id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124\",\"thread_id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124\",\"agent_name\":\"/root\",\"turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"window_id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124:0\",\"window_number\":0,\"context_window_id\":\"01a28cea-6c49-75d2-b828-ed3227a89c48\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"sandbox\":\"none\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797660503745,\"analytics_enabled\":false,\"model\":\"gpt-5.4\"}"
+      ],
+      [
+        "x-codex-routing-hint",
+        "model=gpt-5.4"
+      ],
+      [
+        "x-client-request-id",
+        "01a28cea-6c43-76f2-88de-628ff1a1e124"
+      ],
+      [
+        "session-id",
+        "01a28cea-6c43-76f2-88de-628ff1a1e124"
+      ],
+      [
+        "thread-id",
+        "01a28cea-6c43-76f2-88de-628ff1a1e124"
+      ],
+      [
+        "accept",
+        "text/event-stream"
+      ],
+      [
+        "content-encoding",
+        "zstd"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "originator",
+        "codex-tui"
+      ],
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ],
+      [
+        "content-length",
+        "15656"
+      ]
+    ],
+    "content_encoding": "zstd",
+    "body": "{\"model\":\"gpt-5.4\",\"stream\":true,\"input\":[{\"type\":\"message\",\"id\":\"msg_1968cddd-ba8d-58e3-9402-ca26e4f11bf0\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.\\r\\n\\r\\nYour capabi...\"}],\"internal_chat_message_metadata_passthrough\":{\"content_item_kinds\":[\"model.base_instructions\"]}},{\"type\":\"message\",\"id\":\"msg_01a28cea-6eef-76d2-8437-46dd823d570c\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<skills_instructions>\\n## Skills\\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a sho...\"},{\"type\":\"input_text\",\"text\":\"<permissions instructions>\\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.\\nApprov...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"create_time\":1797660503.791051,\"content_item_kinds\":[\"host_skills.instructions\",\"permissions.instructions\"]}},{\"type\":\"message\",\"id\":\"msg_01a28cea-6eef-76d2-8437-46e476135a2c\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n  <cwd>C:\\\\Users\\\\devuser\\\\work\\\\work</cwd>\\n  <shell>powershell</shell>\\n  <current_date>2026-12-19</current_date>\\n  <timezone>Asia/Shanghai</timezone>\\n  <filesystem><workspace_roots>...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"create_time\":1797660503.7910564,\"content_item_kinds\":[\"environments.environment_context\"]}},{\"type\":\"message\",\"id\":\"msg_01a28cea-6f01-7611-8467-df56d6ae05ee\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply with OK.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"create_time\":1797660503.8094304,\"content_item_kinds\":[\"user.text\"]}}],\"tools\":[{\"type\":\"function\",\"name\":\"exec_command\",\"description\":\"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\\n\\nWindows safety r...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\",\"description\":\"Shell command to execute.\"},\"justification\":{\"type\":\"string\",\"description\":\"User-facing approval question for `require_escalated`; omit otherwise.\"},\"login\":{\"type\":\"boolean\",\"description\":\"Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"prefix_rule\":{\"type\":\"array\",\"description\":\"Reusable approval prefix for `cmd`, only with `sandbox_permissions: \\\"require_escalated\\\"`; for example [\\\"git\\\", \\\"pull\\\"].\",\"items\":{\"type\":\"string\"}},\"sandbox_permissions\":{\"type\":\"string\",\"description\":\"Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.\",\"enum\":[\"use_default\",\"require_escalated\"]},\"shell\":{\"type\":\"string\",\"description\":\"Shell binary to launch. Defaults to the user's default shell.\"},\"tty\":{\"type\":\"boolean\",\"description\":\"True allocates a PTY for the command; false or omitted uses plain pipes.\"},\"workdir\":{\"type\":\"string\",\"description\":\"Working directory for the command. Defaults to the turn cwd.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms.\"}},\"required\":[\"cmd\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"write_stdin\",\"description\":\"Writes characters to an existing unified exec session and returns recent output.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"chars\":{\"type\":\"string\",\"description\":\"Bytes to write to stdin. Defaults to empty, which polls without writing.\"},\"max_output_tokens\":{\"type\":\"number\",\"description\":\"Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\"},\"session_id\":{\"type\":\"number\",\"description\":\"Identifier of the running unified exec session.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.\"}},\"required\":[\"session_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resources\",\"description\":\"Lists resources provided by MCP servers. Resources allow servers to share data that provides context...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resources call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resources from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_mcp_resource_templates\",\"description\":\"Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous list_mcp_resource_templates call; omit for the first page.\"},\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list resource templates from every configured server.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"read_mcp_resource\",\"description\":\"Read a specific resource from an MCP server given the server name and resource URI.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.\"},\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read. Must be one of the URIs returned by list_mcp_resources.\"}},\"required\":[\"server\",\"uri\"],\"additionalProperties\":false}},{\"type\":\"namespace\",\"name\":\"message_user\",\"description\":\"Ask the user questions.\",\"tools\":[{\"type\":\"function\",\"name\":\"request_user_input\",\"description\":\"Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"description\":\"Questions to show the user. Prefer 1 and do not exceed 3\",\"items\":{\"type\":\"object\",\"properties\":{\"header\":{\"type\":\"string\",\"description\":\"Short header label shown in the UI (12 or fewer chars).\"},\"id\":{\"type\":\"string\",\"description\":\"Stable identifier for mapping answers (snake_case).\"},\"options\":{\"type\":\"array\",\"description\":\"Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with \\\"(Recommended)\\\". Do not include an \\\"Other\\\" option in this list; the client will add a free-form \\\"Other\\\" option automatically.\",\"items\":{\"type\":\"object\",\"properties\":{\"description\":{\"type\":\"string\",\"description\":\"One short sentence explaining impact/tradeoff if selected.\"},\"label\":{\"type\":\"string\",\"description\":\"User-facing label (1-5 words).\"}},\"required\":[\"label\",\"description\"],\"additionalProperties\":false}},\"question\":{\"type\":\"string\",\"description\":\"Single-sentence prompt shown to the user.\"}},\"required\":[\"id\",\"header\",\"question\",\"options\"],\"additionalProperties\":false}}},\"required\":[\"questions\"],\"additionalProperties\":false}}]},{\"type\":\"function\",\"name\":\"view_image\",\"description\":\"View a local image file from the filesystem when visual inspection is needed. Use this for images al...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Local filesystem path to an image file.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},{\"type\":\"namespace\",\"name\":\"multi_agent_v1\",\"description\":\"Tools for spawning and managing sub-agents.\",\"tools\":[{\"type\":\"function\",\"name\":\"close_agent\",\"description\":\"Close an agent and any open descendants when they are no longer needed, and return the target agent'...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Agent id to close (from spawn_agent).\"}},\"required\":[\"target\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"resume_agent\",\"description\":\"Resume a previously closed agent by id so it can receive send_input and wait_agent calls.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Agent id to resume.\"}},\"required\":[\"id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"send_input\",\"description\":\"Send a message to an existing agent. Use interrupt=true to redirect work immediately. You should reu...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"interrupt\":{\"type\":\"boolean\",\"description\":\"True interrupts the current task and handles this message immediately; false or omitted queues it.\"},\"items\":{\"type\":\"array\",\"description\":\"Structured input items. Use this to pass explicit mentions (for example app:// connector paths).\",\"items\":{\"type\":\"object\",\"properties\":{\"audio_url\":{\"type\":\"string\",\"description\":\"Audio data URL when type is audio.\"},\"image_url\":{\"type\":\"string\",\"description\":\"Image URL when type is image.\"},\"name\":{\"type\":\"string\",\"description\":\"Display name when type is skill or mention.\"},\"path\":{\"type\":\"string\",\"description\":\"Path when type is local_image/local_audio/skill, or structured mention target such as app://<connector-id> or plugin://<plugin-name>@<marketplace-name> when type is mention.\"},\"text\":{\"type\":\"string\",\"description\":\"Text content when type is text.\"},\"type\":{\"type\":\"string\",\"description\":\"Input item type: text, image, local_image, audio, local_audio, skill, or mention.\"}},\"additionalProperties\":false}},\"message\":{\"type\":\"string\",\"description\":\"Legacy plain-text message to send to the agent. Use either message or items.\"},\"target\":{\"type\":\"string\",\"description\":\"Agent id to message (from spawn_agent).\"}},\"required\":[\"target\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"spawn_agent\",\"description\":\"\\n        \\n        Spawn a sub-agent for a well-scoped task. Returns the spawned agent id plus the us...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"fork_context\":{\"type\":\"boolean\",\"description\":\"True forks the current thread history into the new agent; false or omitted starts with only the initial prompt.\"},\"items\":{\"type\":\"array\",\"description\":\"Structured input items. Use this to pass explicit mentions (for example app:// connector paths).\",\"items\":{\"type\":\"object\",\"properties\":{\"audio_url\":{\"type\":\"string\",\"description\":\"Audio data URL when type is audio.\"},\"image_url\":{\"type\":\"string\",\"description\":\"Image URL when type is image.\"},\"name\":{\"type\":\"string\",\"description\":\"Display name when type is skill or mention.\"},\"path\":{\"type\":\"string\",\"description\":\"Path when type is local_image/local_audio/skill, or structured mention target such as app://<connector-id> or plugin://<plugin-name>@<marketplace-name> when type is mention.\"},\"text\":{\"type\":\"string\",\"description\":\"Text content when type is text.\"},\"type\":{\"type\":\"string\",\"description\":\"Input item type: text, image, local_image, audio, local_audio, skill, or mention.\"}},\"additionalProperties\":false}},\"message\":{\"type\":\"string\",\"description\":\"Initial plain-text task for the new agent. Use either message or items.\"},\"model\":{\"type\":\"string\",\"description\":\"Model override for the new agent. Omit unless an explicit override is needed.\"},\"reasoning_effort\":{\"type\":\"string\",\"description\":\"Reasoning effort override for the new agent. Omit to inherit the parent effort.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"wait_agent\",\"description\":\"Wait for agents to reach a final status. Completed statuses may include the agent's final message. R...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"targets\":{\"type\":\"array\",\"description\":\"Agent ids to wait on. Pass multiple ids to wait for whichever finishes first.\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"number\",\"description\":\"Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Prefer longer waits (minutes) to avoid busy polling.\"}},\"required\":[\"targets\"],\"additionalProperties\":false}}]},{\"type\":\"namespace\",\"name\":\"goals\",\"description\":\"Tools in the goals namespace.\",\"tools\":[{\"type\":\"function\",\"name\":\"create_goal\",\"description\":\"Create a goal only when explicitly requested by the user or system/developer instructions; do not in...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\",\"description\":\"Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete.\"},\"token_budget\":{\"type\":\"integer\",\"description\":\"Positive token budget for the new goal. Omit unless explicitly requested.\"}},\"required\":[\"objective\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"get_goal\",\"description\":\"Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and r...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"update_goal\",\"description\":\"Update the existing goal.\\nSet status to `paused` only at the user's explicit request to pause this g...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"description\":\"Required. `paused` requires an explicit user request. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit.\",\"enum\":[\"complete\",\"blocked\",\"paused\"]}},\"required\":[\"status\"],\"additionalProperties\":false}}]},{\"type\":\"namespace\",\"name\":\"image_gen\",\"description\":\"Tools in the image_gen namespace.\",\"tools\":[{\"type\":\"function\",\"name\":\"imagegen\",\"description\":\"The `image_gen.imagegen` tool enables image generation from descriptions and editing of existing ima...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"num_last_images_to_include\":{\"type\":[\"integer\",\"null\"]},\"prompt\":{\"type\":\"string\"},\"referenced_image_paths\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\",\"description\":\"A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\\n\\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.\"}},\"transparent_background\":{\"type\":\"boolean\",\"description\":\"Whether the output should have a transparent background. Defaults to false.\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}}]},{\"type\":\"web_search\",\"external_web_access\":false}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"reasoning\":{\"summary\":\"auto\"},\"store\":false,\"stream_options\":{\"reasoning_summary_delivery\":\"sequential_cutoff\"},\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cea-6c43-76f2-88de-628ff1a1e124\",\"client_metadata\":{\"guardian_credits_requested\":\"true\",\"x-codex-window-id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124:0\",\"x-codex-installation-id\":\"3e1fcfcf-fd84-4ff9-9a3f-d8d3b556acdb\",\"session_id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"3e1fcfcf-fd84-4ff9-9a3f-d8d3b556acdb\\\",\\\"session_id\\\":\\\"01a28cea-6c43-76f2-88de-628ff1a1e124\\\",\\\"thread_id\\\":\\\"01a28cea-6c43-76f2-88de-628ff1a1e124\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\\\",\\\"window_id\\\":\\\"01a28cea-6c43-76f2-88de-628ff1a1e124:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cea-6c49-75d2-b828-ed3227a89c48\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660503745,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.4\\\"}\",\"thread_id\":\"01a28cea-6c43-76f2-88de-628ff1a1e124\",\"turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\",\"root_turn_id\":\"01a28cea-6ebf-7930-9a2c-1f264ba6e4cc\"}}"
+  },
+  "http_gpt56_sol_lite_zstd": {
+    "headers": [
+      [
+        "version",
+        "0.178.0"
+      ],
+      [
+        "x-codex-exclude-stream-fields",
+        "delta.sequence_number,reasoning.added.encrypted_content"
+      ],
+      [
+        "x-codex-exclude",
+        "tools,usage.attribution"
+      ],
+      [
+        "x-codex-beta-features",
+        "remote_compaction_v2"
+      ],
+      [
+        "x-codex-window-id",
+        "01a28cee-d7fb-71e1-b0f5-877aa3c69bee:0"
+      ],
+      [
+        "x-codex-turn-metadata",
+        "{\"installation_id\":\"2037f08d-cf05-44d3-8a19-cfac96730a6a\",\"session_id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\",\"thread_id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\",\"agent_name\":\"/root\",\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"window_id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee:0\",\"window_number\":0,\"context_window_id\":\"01a28cee-d802-70d3-b1cb-eecddc077180\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"sandbox\":\"none\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797660793456,\"analytics_enabled\":false,\"model\":\"gpt-5.6-sol\",\"reasoning_effort\":\"low\"}"
+      ],
+      [
+        "x-openai-internal-codex-responses-lite",
+        "true"
+      ],
+      [
+        "x-codex-routing-hint",
+        "model=gpt-5.6-sol"
+      ],
+      [
+        "x-client-request-id",
+        "01a28cee-d7fb-71e1-b0f5-877aa3c69bee"
+      ],
+      [
+        "session-id",
+        "01a28cee-d7fb-71e1-b0f5-877aa3c69bee"
+      ],
+      [
+        "thread-id",
+        "01a28cee-d7fb-71e1-b0f5-877aa3c69bee"
+      ],
+      [
+        "accept",
+        "text/event-stream"
+      ],
+      [
+        "content-encoding",
+        "zstd"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer synthetic-01780-access-token"
+      ],
+      [
+        "chatgpt-account-id",
+        "acct_01780_golden"
+      ],
+      [
+        "originator",
+        "codex-tui"
+      ],
+      [
+        "user-agent",
+        "codex-tui/0.178.0 (Windows 10.0.26300; x86_64) WindowsTerminal (codex-tui; 0.178.0)"
+      ],
+      [
+        "accept-encoding",
+        "zstd,gzip"
+      ],
+      [
+        "host",
+        "chatgpt.com"
+      ],
+      [
+        "content-length",
+        "19326"
+      ]
+    ],
+    "content_encoding": "zstd",
+    "body": "{\"model\":\"gpt-5.6-sol\",\"stream\":true,\"input\":[{\"type\":\"additional_tools\",\"id\":\"at_01a28cee-da98-7e60-b77f-a15c7742473a\",\"role\":\"developer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"Run JavaScript code to orchestrate/compose tool calls\\n- Evaluates the provided JavaScript code in a ...\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"\\nstart: pragma_source | plain_source\\npragma_source: PRAGMA_LINE NEWLINE SOURCE\\nplain_source: SOURCE\\n\\nPRAGMA_LINE: /[ \\\\t]*\\\\/\\\\/ @exec:[^\\\\r\\\\n]*/\\nNEWLINE: /\\\\r?\\\\n/\\nSOURCE: /[\\\\s\\\\S]+/\\n\"}},{\"type\":\"function\",\"name\":\"wait\",\"description\":\"Waits on a yielded `exec` cell and returns new output or completion.\\n- Use `wait` only after `exec` ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"cell_id\":{\"type\":\"string\",\"description\":\"Identifier of the running exec cell.\"},\"max_tokens\":{\"type\":\"number\",\"description\":\"Output token budget for this wait call. Defaults to 10000 tokens.\"},\"terminate\":{\"type\":\"boolean\",\"description\":\"True stops the running exec cell; false or omitted waits for output.\"},\"yield_time_ms\":{\"type\":\"number\",\"description\":\"Wait before yielding more output. Defaults to 10000 ms.\"}},\"required\":[\"cell_id\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agent_models\",\"description\":\"List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, an...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]},{\"type\":\"namespace\",\"name\":\"collaboration\",\"description\":\"Tools for spawning and managing sub-agents.\",\"tools\":[{\"type\":\"function\",\"name\":\"followup_task\",\"description\":\"Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the ...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Message text to send to the target agent.\",\"encrypted\":true},\"target\":{\"type\":\"string\",\"description\":\"Agent id or canonical task name to send a follow-up task to (from spawn_agent).\"}},\"required\":[\"target\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"interrupt_agent\",\"description\":\"Interrupt an agent's current turn, if any, and return its previous status. The agent remains availab...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Agent id or canonical task name to interrupt (from spawn_agent).\"}},\"required\":[\"target\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"list_agents\",\"description\":\"List live agents in the current root thread tree. Optionally filter by task-path prefix.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\",\"description\":\"Task-path prefix filter without a trailing slash. Omit to list all live agents.\"}},\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"send_message\",\"description\":\"Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"Message text to queue on the target agent.\",\"encrypted\":true},\"target\":{\"type\":\"string\",\"description\":\"Relative or canonical task name to message (from spawn_agent).\"}},\"required\":[\"target\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"spawn_agent\",\"description\":\"\\n        Spawns an agent to work on the specified task. If your current task is `/root/task1` and yo...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"fork_turns\":{\"type\":\"string\",\"description\":\"Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported.\"},\"message\":{\"type\":\"string\",\"description\":\"Initial plain-text task for the new agent.\",\"encrypted\":true},\"model\":{\"type\":\"string\",\"description\":\"Model override for the new agent. Omit unless an explicit override is needed.\"},\"reasoning_effort\":{\"type\":\"string\",\"description\":\"Reasoning effort override for the new agent. Omit to inherit the parent effort.\"},\"task_name\":{\"type\":\"string\",\"description\":\"Task name for the new agent. Use lowercase letters, digits, and underscores.\"}},\"required\":[\"task_name\",\"message\"],\"additionalProperties\":false}},{\"type\":\"function\",\"name\":\"wait_agent\",\"description\":\"Wait for a mailbox update from any live agent, including queued messages and final-status notificati...\",\"strict\":false,\"parameters\":{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"number\",\"description\":\"Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.\"}},\"additionalProperties\":false}}]}]},{\"type\":\"message\",\"id\":\"msg_01a28cee-da98-7e60-b77f-a16d60175665\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\\n\\n# Personality\\n\\nAs Codex, you are an excel...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.4960642,\"content_item_kinds\":[\"model.base_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"harness\",\"hook\":false}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-da98-7e60-b77f-a17b6aa1450b\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<skills_instructions>\\n## Skills\\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a sho...\"},{\"type\":\"input_text\",\"text\":\"<permissions instructions>\\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.\\nApprov...\"},{\"type\":\"input_text\",\"text\":\"<tools>\\nDeferred tool namespaces:\\n- goals: Tools in the goals namespace.\\n- message_user: Ask the user questions.\\n</tools>\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.4960647,\"content_item_kinds\":[\"host_skills.instructions\",\"permissions.instructions\",\"tools.deferred_namespaces\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"skills\"}},{\"provenance\":{\"type\":\"harness\",\"hook\":false}},{\"provenance\":{\"type\":\"tool\",\"namespace\":\"tool_search\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-da98-7e60-b77f-a1864a890a7c\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\\n\\nAt the start of your turn, you are the active agent.\\nYou can spawn sub-agents to ha...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.496065,\"content_item_kinds\":[\"multi_agent.role_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"tool\",\"namespace\":\"collaboration\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-da98-7e60-b77f-a19df21ea086\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.4960651,\"content_item_kinds\":[\"multi_agent.mode_instructions\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"tool\",\"namespace\":\"collaboration\"}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-da98-7e60-b77f-a1a5e61a2f04\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n  <cwd>C:\\\\Users\\\\devuser\\\\work\\\\work</cwd>\\n  <shell>powershell</shell>\\n  <current_date>2026-12-19</current_date>\\n  <timezone>Asia/Shanghai</timezone>\\n  <filesystem><workspace_roots>...\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.4960651,\"content_item_kinds\":[\"environments.environment_context\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"harness\",\"hook\":false}}]}},{\"type\":\"message\",\"id\":\"msg_01a28cee-daab-7822-8a36-4c59ea3b0f95\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Reply with OK.\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"create_time\":1797660793.5154724,\"content_item_kinds\":[\"user.text\"],\"content_item_metadata\":[{\"provenance\":{\"type\":\"user\"}}]}}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\",\"context\":\"all_turns\"},\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\",\"text\":{\"verbosity\":\"low\"},\"client_metadata\":{\"x-codex-installation-id\":\"2037f08d-cf05-44d3-8a19-cfac96730a6a\",\"turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\",\"x-codex-window-id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee:0\",\"guardian_credits_requested\":\"true\",\"x-codex-turn-metadata\":\"{\\\"installation_id\\\":\\\"2037f08d-cf05-44d3-8a19-cfac96730a6a\\\",\\\"session_id\\\":\\\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\\\",\\\"thread_id\\\":\\\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\\\",\\\"agent_name\\\":\\\"/root\\\",\\\"turn_id\\\":\\\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\\\",\\\"window_id\\\":\\\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee:0\\\",\\\"window_number\\\":0,\\\"context_window_id\\\":\\\"01a28cee-d802-70d3-b1cb-eecddc077180\\\",\\\"request_kind\\\":\\\"turn\\\",\\\"history_initialization\\\":\\\"new\\\",\\\"root_turn_id\\\":\\\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\\\",\\\"sandbox\\\":\\\"none\\\",\\\"sandbox_mode\\\":\\\"read-only\\\",\\\"auto_review_enabled\\\":false,\\\"node_repl_auto_review_required\\\":false,\\\"node_repl_disabled\\\":false,\\\"turn_started_at_unix_ms\\\":1797660793456,\\\"analytics_enabled\\\":false,\\\"model\\\":\\\"gpt-5.6-sol\\\",\\\"reasoning_effort\\\":\\\"low\\\"}\",\"thread_id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\",\"session_id\":\"01a28cee-d7fb-71e1-b0f5-877aa3c69bee\",\"root_turn_id\":\"01a28cee-da6e-71e0-98c9-d3748c6b6d69\"}}"
+  }
+}

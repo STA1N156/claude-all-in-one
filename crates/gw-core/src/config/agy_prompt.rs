@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const SETTING_KEY: &str = "agy_prompt_rewrites";
+pub const KILO_SETTING_KEY: &str = "kilo_prompt_rewrites";
 
 const MAX_RULES: usize = 64;
 const MAX_NAME_LEN: usize = 64;
@@ -48,6 +49,11 @@ pub enum PromptRewriteSetting {
 
 /// 解析并校验设置字符串。
 pub fn parse(raw: &str) -> Result<PromptRewriteSetting, String> {
+    parse_for_key(SETTING_KEY, raw)
+}
+
+/// 按指定设置键名解析并校验规则字符串（`agy_prompt_rewrites` 与 `kilo_prompt_rewrites` 共用）。
+pub fn parse_for_key(setting_key: &str, raw: &str) -> Result<PromptRewriteSetting, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(PromptRewriteSetting::Defaults);
@@ -55,13 +61,13 @@ pub fn parse(raw: &str) -> Result<PromptRewriteSetting, String> {
     if s.eq_ignore_ascii_case("off") {
         return Ok(PromptRewriteSetting::Rules(Vec::new()));
     }
-    let rules: Vec<PromptRewriteRule> =
-        serde_json::from_str(s).map_err(|e| format!("{SETTING_KEY} 须为空串、off 或规则 JSON 数组: {e}"))?;
-    validate_rules(&rules)?;
+    let rules: Vec<PromptRewriteRule> = serde_json::from_str(s)
+        .map_err(|e| format!("{setting_key} 须为空串、off 或规则 JSON 数组: {e}"))?;
+    validate_rules_for(setting_key, &rules)?;
     Ok(PromptRewriteSetting::Rules(rules))
 }
 
-/// 编译一条规则的正则(gw-agy 执行侧也用它,保证两边编译选项一致)。
+/// 编译一条规则的正则(gw-agy / gw-kilo 执行侧也用它,保证两边编译选项一致)。
 pub fn compile_pattern(pattern: &str) -> Result<regex::Regex, String> {
     regex::RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
@@ -69,22 +75,22 @@ pub fn compile_pattern(pattern: &str) -> Result<regex::Regex, String> {
         .map_err(|e| format!("正则编译失败: {e}"))
 }
 
-fn validate_rules(rules: &[PromptRewriteRule]) -> Result<(), String> {
+fn validate_rules_for(setting_key: &str, rules: &[PromptRewriteRule]) -> Result<(), String> {
     if rules.len() > MAX_RULES {
-        return Err(format!("{SETTING_KEY} 最多 {MAX_RULES} 条,收到 {}", rules.len()));
+        return Err(format!("{setting_key} 最多 {MAX_RULES} 条,收到 {}", rules.len()));
     }
     let mut seen = std::collections::HashSet::new();
     for (i, r) in rules.iter().enumerate() {
-        validate_rule(i, r)?;
+        validate_rule_for(setting_key, i, r)?;
         if !seen.insert(r.name.trim()) {
-            return Err(format!("{SETTING_KEY} 第 {i} 条规则名 `{}` 重复", r.name.trim()));
+            return Err(format!("{setting_key} 第 {i} 条规则名 `{}` 重复", r.name.trim()));
         }
     }
     Ok(())
 }
 
-fn validate_rule(i: usize, r: &PromptRewriteRule) -> Result<(), String> {
-    let at = |msg: String| format!("{SETTING_KEY} 第 {i} 条: {msg}");
+fn validate_rule_for(setting_key: &str, i: usize, r: &PromptRewriteRule) -> Result<(), String> {
+    let at = |msg: String| format!("{setting_key} 第 {i} 条: {msg}");
     let name = r.name.trim();
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(at(format!("name 须为 1..={MAX_NAME_LEN} 字节")));
@@ -105,16 +111,16 @@ fn validate_rule(i: usize, r: &PromptRewriteRule) -> Result<(), String> {
 /// admin `PUT /settings` 写侧校验:接受字符串或 JSON 数组,归一化成存储用的字符串。
 /// 不是本模块的键返回 `None`。
 pub fn validate_setting(key: &str, v: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
-    if key != SETTING_KEY {
+    if key != SETTING_KEY && key != KILO_SETTING_KEY {
         return None;
     }
     let raw = match v {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(_) => v.to_string(),
         serde_json::Value::Null => String::new(),
-        _ => return Some(Err(format!("{SETTING_KEY} 须为字符串或规则数组"))),
+        _ => return Some(Err(format!("{key} 须为字符串或规则数组"))),
     };
-    Some(parse(&raw).map(|parsed| serde_json::Value::String(canonical(&raw, &parsed))))
+    Some(parse_for_key(key, &raw).map(|parsed| serde_json::Value::String(canonical(&raw, &parsed))))
 }
 
 /// 存储形态:空串 / `off` / 紧凑 JSON(字段顺序固定,同一规则表永远存成同一个字符串)。
@@ -184,5 +190,11 @@ mod tests {
         assert!(validate_setting(SETTING_KEY, &json!(3)).unwrap().is_err());
         assert!(validate_setting(SETTING_KEY, &json!("[{\"name\":\"a\",\"pattern\":\"(\"}]")).unwrap().is_err());
         assert!(validate_setting("agy_tool_guard", &json!("x")).is_none(), "不是本模块的键");
+
+        let kilo_ok = validate_setting(KILO_SETTING_KEY, &arr).unwrap().unwrap();
+        assert_eq!(kilo_ok, from_arr);
+        assert_eq!(validate_setting(KILO_SETTING_KEY, &json!("off")).unwrap().unwrap(), json!("off"));
+        let kilo_err = validate_setting(KILO_SETTING_KEY, &json!(123)).unwrap().unwrap_err();
+        assert!(kilo_err.contains(KILO_SETTING_KEY), "报错应带准确键名: {kilo_err}");
     }
 }

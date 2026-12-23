@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,15 +15,19 @@ use serde_json::Value;
 
 use crate::auth::{
     account_jwt_plan_type, map_transport_error, map_transport_error_with_guard, normalize_plan_type,
-    refresh_account_with_guard, RefreshReason,
+    refresh_account_with_identity_and_guard, RefreshReason,
 };
 use crate::companion;
 use crate::config::CodexConfig;
 use crate::diag::CodexDiagSnapshot;
 use crate::guard::{logical_request_key, ProtocolGuard};
-use crate::identity::{CodexClientMode, CodexIdentity, CODEX_CLIENT_VERSION};
+use crate::identity::{
+    is_dynamic_client_mode, parse_account_client_mode_override, resolve_control_plane_client_mode,
+    resolve_effective_client_mode, CodexClientMode, CodexClientModePolicy, CodexIdentity,
+    CODEX_CLIENT_VERSION,
+};
 use crate::quota::{
-    fetch_account_quota_with_pool, plan_display_name, stamp_windows_observed_at,
+    fetch_account_quota_with_options, plan_display_name, stamp_windows_observed_at,
     windows_from_snapshots,
 };
 use crate::translator::{
@@ -80,6 +84,12 @@ static ACCOUNT_SCHEMA: &[FieldSpec] = &[
     FieldSpec::new("codex_terminal", "Codex Terminal", FieldType::String, false),
     FieldSpec::new("codex_timezone", "Codex Timezone", FieldType::String, false),
     FieldSpec::new("codex_home_dir", "Codex Home Dir", FieldType::String, false),
+    FieldSpec::new(
+        "codex_client_mode",
+        "Codex Client Mode (cli / desktop / dynamic)",
+        FieldType::String,
+        false,
+    ),
 ];
 
 #[derive(Clone)]
@@ -120,6 +130,23 @@ fn codex_cred_fingerprint(account: &Account) -> u64 {
     u64::from_be_bytes(digest[..8].try_into().unwrap())
 }
 
+/// 计算账号出站客户端模式/身份投影指纹（`codex_client_mode` + `codex_originator` + `codex_os_type`），
+/// 变更时及时驱逐旧模式空闲 WS 连接并清理 `account_active_modes`，不破坏 HTTP/2 池与配额缓存。
+fn codex_mode_fingerprint(account: &Account) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for key in ["codex_client_mode", "codex_originator", "codex_os_type"] {
+        h.update(key.as_bytes());
+        h.update(b"=");
+        if let Some(val) = account.extra_str(key).map(str::trim) {
+            h.update(val.to_ascii_lowercase().as_bytes());
+        }
+        h.update(b"\0");
+    }
+    let digest = h.finalize();
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
+}
+
 type RequestKey = (String, String);
 type SharedSession = Arc<tokio::sync::Mutex<CodexSessionManager>>;
 type RenderedPayload = Arc<Mutex<Option<String>>>;
@@ -127,6 +154,7 @@ type RenderedPayload = Arc<Mutex<Option<String>>>;
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 struct WsSessionKey {
     account_id: String,
+    client_mode: CodexClientMode,
     scope_key: String,
     raw_thread_id: String,
     wire_thread_id: String,
@@ -143,59 +171,68 @@ struct ManagedSession {
 
 struct SessionInFlightGuard {
     session_in_flight: Arc<AtomicUsize>,
-    account_active: Arc<AtomicUsize>,
 }
 
 impl Drop for SessionInFlightGuard {
     fn drop(&mut self) {
         self.session_in_flight.fetch_sub(1, Ordering::AcqRel);
-        self.account_active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// 同一把互斥锁同步维护会话注册表、单账号并发 WS 上限与独立于注册表的账号级活跃流计数，
-/// 彻底消除锁外读旧上限竞态与 `evict_account_sessions()` 漏记在途流。
+/// 同一把互斥锁同步维护会话注册表、单账号并发 WS 上限与被驱逐但仍在推流的会话集合，
+/// 彻底消除锁外读旧上限竞态、单会话多排队虚增计数与 `evict_account_sessions()` 漏记在途流。
 struct SessionRegistry {
     max_ws_per_account: usize,
+    max_ws_explicit: bool,
     sessions: HashMap<WsSessionKey, ManagedSession>,
-    account_active_ws: HashMap<String, Arc<AtomicUsize>>,
+    evicted_sessions: HashMap<String, Vec<Arc<AtomicUsize>>>,
 }
 
 impl SessionRegistry {
     fn new(max_ws_per_account: usize) -> Self {
         Self {
             max_ws_per_account: max_ws_per_account.max(1),
+            max_ws_explicit: false,
             sessions: HashMap::new(),
-            account_active_ws: HashMap::new(),
+            evicted_sessions: HashMap::new(),
         }
     }
 
-    fn account_active_counter(&mut self, account_id: &str) -> Arc<AtomicUsize> {
-        Arc::clone(
-            self.account_active_ws
-                .entry(account_id.to_owned())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
-        )
+    fn effective_max_ws(&self, account_max_concurrency: usize) -> usize {
+        if self.max_ws_explicit {
+            self.max_ws_per_account.max(1)
+        } else {
+            self.max_ws_per_account
+                .max(account_max_concurrency)
+                .max(1)
+        }
     }
 
-    /// 已被 `evict_account_sessions()` 或覆盖移除、但仍在推流中的活跃会话数。
+    fn record_evicted(&mut self, account_id: &str, in_flight: Arc<AtomicUsize>) {
+        if in_flight.load(Ordering::Acquire) > 0 {
+            let list = self
+                .evicted_sessions
+                .entry(account_id.to_owned())
+                .or_default();
+            if !list.iter().any(|existing| Arc::ptr_eq(existing, &in_flight)) {
+                list.push(in_flight);
+            }
+        }
+    }
+
+    /// 已被 `evict_account_sessions()` 或覆盖移除、但仍在推流中的活跃会话（socket）数。
     fn evicted_active_count(&self, account_id: &str) -> usize {
-        let total = self
-            .account_active_ws
-            .get(account_id)
-            .map_or(0, |counter| counter.load(Ordering::Acquire));
-        let registered: usize = self
-            .sessions
-            .iter()
-            .filter(|(key, _)| key.account_id == account_id)
-            .map(|(_, managed)| managed.in_flight.load(Ordering::Acquire))
-            .sum();
-        total.saturating_sub(registered)
+        self.evicted_sessions.get(account_id).map_or(0, |list| {
+            list.iter()
+                .filter(|counter| counter.load(Ordering::Acquire) > 0)
+                .count()
+        })
     }
 
     fn prune_dead_account_counters(&mut self) {
-        self.account_active_ws.retain(|_, counter| {
-            Arc::strong_count(counter) > 1 || counter.load(Ordering::Acquire) > 0
+        self.evicted_sessions.retain(|_, list| {
+            list.retain(|counter| counter.load(Ordering::Acquire) > 0);
+            !list.is_empty()
         });
     }
 }
@@ -213,6 +250,8 @@ pub struct CodexProvider {
     config_revision: AtomicU64,
     synced_accounts_active: AtomicBool,
     account_revisions: Mutex<HashMap<String, (u64, Option<String>, u64, Option<u64>)>>,
+    /// 每个账号最近一次 `sync_accounts` 观测到的客户端模式/OS 投影指纹，用于检测 `extra.codex_client_mode` 变更并驱逐旧模式空闲 WS。
+    account_mode_fps: Mutex<HashMap<String, u64>>,
     session_tracker: Arc<SessionAccountTracker>,
     companion_state: Arc<companion::CompanionState>,
     companion_enabled: AtomicBool,
@@ -228,7 +267,12 @@ pub struct CodexProvider {
     /// 锁序固定 `quotas` → `quota_gens`。
     quota_gens: Arc<Mutex<HashMap<String, u64>>>,
     /// 最近因上游返回 401（`TokenInvalid`）需要恢复刷新的账号时间戳，供 `refresh_auth` 精准上报 `unauthorized_recovery`。
-    recent_unauthorized: Mutex<HashMap<String, Instant>>,
+    recent_unauthorized: Arc<Mutex<HashMap<String, Instant>>>,
+    /// B9：记录动态模式下每个账号最近活跃推理客户端模式（CLI / Desktop）；
+    /// 在 `SingleCli` / `LockPerAccount` / 账号级显式锁定模式下完全跳过该表，由冻结配置单源决定。
+    account_active_modes: Mutex<HashMap<String, CodexClientMode>>,
+    /// 全局出站客户端模式锁定策略（默认 `SingleCli`，支持热更）。
+    client_mode_policy: AtomicU8,
     /// 运行时 fail-closed 协议守卫（account / model / lane 三层隔离与多号滑窗确认）。
     guard: Arc<ProtocolGuard>,
 }
@@ -253,22 +297,33 @@ impl CodexProvider {
         {
             config.default_reasoning_effort = Some(effort.to_owned());
         }
+        if let Some(policy) = cfg
+            .get("codex_client_mode_policy")
+            .and_then(Value::as_str)
+            .and_then(CodexClientModePolicy::parse)
+        {
+            config.client_mode_policy = policy;
+        }
         let provider = Self::new(config);
         if let Some(limit) = cfg.get("codex_max_ws_per_account").and_then(Value::as_u64) {
-            provider
+            let mut reg = provider
                 .registry
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .max_ws_per_account = (limit as usize).max(1);
+                .unwrap_or_else(|poison| poison.into_inner());
+            reg.max_ws_per_account = (limit as usize).max(1);
+            reg.max_ws_explicit = true;
         }
         Ok(provider)
     }
 
     pub fn with_max_ws_per_account(self, limit: usize) -> Self {
-        self.registry
+        let mut reg = self
+            .registry
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .max_ws_per_account = limit.max(1);
+            .unwrap_or_else(|poison| poison.into_inner());
+        reg.max_ws_per_account = limit.max(1);
+        reg.max_ws_explicit = true;
+        drop(reg);
         self
     }
 
@@ -276,6 +331,7 @@ impl CodexProvider {
         let companion_enabled = config.companion_enabled;
         let analytics_enabled = config.analytics_enabled;
         let allow_fast_tier = config.allow_fast_tier;
+        let client_mode_policy = config.client_mode_policy;
         let default_reasoning_effort = config
             .default_reasoning_effort
             .as_deref()
@@ -288,7 +344,7 @@ impl CodexProvider {
         companion_state.set_analytics_enabled(analytics_enabled);
         Self {
             config,
-            registry: Mutex::new(SessionRegistry::new(3)),
+            registry: Mutex::new(SessionRegistry::new(4)),
             rendered_payloads: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             quotas: Arc::new(Mutex::new(HashMap::new())),
@@ -297,6 +353,7 @@ impl CodexProvider {
             config_revision: AtomicU64::new(1),
             synced_accounts_active: AtomicBool::new(false),
             account_revisions: Mutex::new(HashMap::new()),
+            account_mode_fps: Mutex::new(HashMap::new()),
             session_tracker: Arc::new(SessionAccountTracker::new()),
             companion_state,
             companion_enabled: AtomicBool::new(companion_enabled),
@@ -306,9 +363,90 @@ impl CodexProvider {
             session_use_seq: AtomicU64::new(1),
             last_session_reap: Mutex::new(None),
             quota_gens: Arc::new(Mutex::new(HashMap::new())),
-            recent_unauthorized: Mutex::new(HashMap::new()),
+            recent_unauthorized: Arc::new(Mutex::new(HashMap::new())),
+            account_active_modes: Mutex::new(HashMap::new()),
+            client_mode_policy: AtomicU8::new(client_mode_policy.to_u8()),
             guard,
         }
+    }
+
+    pub fn client_mode_policy(&self) -> CodexClientModePolicy {
+        CodexClientModePolicy::from_u8(self.client_mode_policy.load(Ordering::Relaxed))
+    }
+
+    pub fn set_client_mode_policy(&self, policy: CodexClientModePolicy) {
+        let resolved = policy.resolved();
+        let prev = CodexClientModePolicy::from_u8(
+            self.client_mode_policy
+                .swap(resolved.to_u8(), Ordering::AcqRel),
+        );
+        if prev != resolved {
+            // 策略变更立即清空动态内存态并驱逐冲突模式下的空闲 WS，防止旧模式长连接继续挂在同出口上。
+            self.account_active_modes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clear();
+            let mut connections = Vec::new();
+            {
+                let mut reg = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let to_evict: Vec<WsSessionKey> = reg
+                    .sessions
+                    .iter()
+                    .filter(|(k, _entry)| match resolved {
+                        CodexClientModePolicy::SingleCli | CodexClientModePolicy::Unknown => {
+                            k.client_mode == CodexClientMode::Desktop
+                        }
+                        CodexClientModePolicy::LockPerAccount => true,
+                        CodexClientModePolicy::Dynamic => false,
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in to_evict {
+                    if let Some(entry) = reg.sessions.remove(&k) {
+                        reg.record_evicted(&k.account_id, Arc::clone(&entry.in_flight));
+                        if let Ok(mut locked) = entry.manager.try_lock() {
+                            if let Some(conn) = locked.take_connection_for_reap() {
+                                connections.push(conn);
+                            }
+                        }
+                    }
+                    self.companion_state
+                        .remove_thread(&k.account_id, &k.wire_thread_id);
+                }
+                reg.prune_dead_account_counters();
+            }
+            for mut conn in connections {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        conn.close().await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// 返回该账号当前控制面应使用的出站身份：
+    /// 锁定模式下严格由账号覆写与全局策略确定性决定（零内存漂移）；动态模式下延续最近活跃推理模式。
+    fn active_identity(&self, account: &Account) -> CodexIdentity {
+        let base = self.identity(account);
+        let account_override =
+            parse_account_client_mode_override(account.extra_str("codex_client_mode"));
+        let policy = self.client_mode_policy();
+        let active_runtime = if is_dynamic_client_mode(account_override, policy) {
+            self.account_active_modes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(&account.account_id)
+                .copied()
+        } else {
+            None
+        };
+        let mode =
+            resolve_control_plane_client_mode(&base, account_override, policy, active_runtime);
+        base.for_client_mode(mode)
     }
 
     pub fn protocol_guard(&self) -> &Arc<ProtocolGuard> {
@@ -328,6 +466,25 @@ impl CodexProvider {
         entry.extend(filtered);
     }
 
+    /// 携带当前完整 `account.extra` 对账后再合入待写增量队列，确保 B15 地理时区（`egress_geo`/`timezone`）
+    /// 与 `codex_os_type` 等上下文在同周期多次更新时绝不因稀疏 `entry` 缺失上下文而被误丢。
+    fn record_extra_update_for_account(&self, account: &Account, delta: BTreeMap<String, Value>) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .updates
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = guard.entry(account.account_id.clone()).or_default();
+        let mut merged = account.extra.clone();
+        for (k, v) in entry.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+        let filtered = reconcile_codex_identity_delta(&merged, &delta);
+        entry.extend(filtered);
+    }
+
     fn identity(&self, account: &Account) -> CodexIdentity {
         let extra_map = account.extra.clone().into_iter().collect();
         let proxy = account
@@ -336,7 +493,7 @@ impl CodexProvider {
             .filter(|s| !s.is_empty());
         let (identity, delta) =
             CodexIdentity::resolve_preserving_with_proxy(&extra_map, &account.account_id, proxy);
-        self.record_extra_update(&account.account_id, delta);
+        self.record_extra_update_for_account(account, delta);
         identity
     }
 
@@ -355,6 +512,7 @@ impl CodexProvider {
                 .collect();
             for key in keys {
                 if let Some(managed) = registry.sessions.remove(&key) {
+                    registry.record_evicted(&key.account_id, Arc::clone(&managed.in_flight));
                     if let Ok(mut locked) = managed.manager.try_lock() {
                         if let Some(conn) = locked.take_connection_for_reap() {
                             connections.push(conn);
@@ -364,6 +522,7 @@ impl CodexProvider {
                 self.companion_state
                     .remove_thread(&key.account_id, &key.wire_thread_id);
             }
+            registry.prune_dead_account_counters();
         }
         // P2-7：不在此处按账号清空 rendered_payloads，避免在途流因代理切换/令牌刷新被驱逐后日志丢失 payload；
         // 每个请求完成后会自行按 request_key 取出并移除，insert_rendered_payload 另有容量上限防泄漏。
@@ -419,6 +578,7 @@ impl CodexProvider {
                 ),
             )
             .as_fresh_conn_retry()
+            .as_collateral_failure()
             .with_delivery(RequestDelivery::NotSubmitted));
         }
         let cred_fp = codex_cred_fingerprint(account);
@@ -434,7 +594,8 @@ impl CodexProvider {
                 if auth_proxy == proxy && auth_cred_fp == cred_fp {
                     (auth_rev, false)
                 } else if synced_mode {
-                    // DB 同步已确立权威配置版本：拒绝使用携带旧代理或旧根凭据的迟到账号快照，绝不覆盖新状态。
+                    // DB 同步已确立权威配置版本：拒绝使用携带旧代理或旧根凭据的迟到账号快照，绝不覆盖新状态；
+                    // 标为 collateral_failure 防止本地快照滞后误累加健康账号的 failure_count。
                     return Err(UpstreamError::new(
                         UpstreamErrorKind::Other,
                         format!(
@@ -443,6 +604,7 @@ impl CodexProvider {
                         ),
                     )
                     .as_fresh_conn_retry()
+                    .as_collateral_failure()
                     .with_delivery(RequestDelivery::NotSubmitted));
                 } else {
                     let next_rev = self.next_authoritative_revision(&account.account_id);
@@ -469,7 +631,8 @@ impl CodexProvider {
                     }
                 }
             } else if synced_mode {
-                // 权威同步模式下未登记/已移除的账号绝不得经由迟到快照重建传输槽位。
+                // 权威同步模式下未登记/已移除的账号绝不得经由迟到快照重建传输槽位；
+                // 标为 collateral_failure 避免同步微窗误累加健康账号的 failure_count。
                 return Err(UpstreamError::new(
                     UpstreamErrorKind::Other,
                     format!(
@@ -478,6 +641,7 @@ impl CodexProvider {
                     ),
                 )
                 .as_fresh_conn_retry()
+                .as_collateral_failure()
                 .with_delivery(RequestDelivery::NotSubmitted));
             } else {
                 let next_rev = self.next_authoritative_revision(&account.account_id);
@@ -570,15 +734,47 @@ impl CodexProvider {
         let internal_scope_key = internal_session_scope(&request, ctx);
         let logical_req_key =
             logical_request_key(&internal_scope_key, &request.model, &request.body);
+        let account_override =
+            parse_account_client_mode_override(account.extra_str("codex_client_mode"));
+        let client_mode_policy = self.client_mode_policy();
+        let dynamic_mode = is_dynamic_client_mode(account_override, client_mode_policy);
+        let desired_mode = resolve_effective_client_mode(
+            &base_identity,
+            account_override,
+            client_mode_policy,
+            requested_mode,
+        );
         let mut session_ids = self.session_tracker.resolve_with_mode(
             &internal_scope_key,
             &account.account_id,
             &raw_thread_id,
-            requested_mode,
+            desired_mode,
         );
-        // 同一 Windows/macOS 账号按线程锁定 CLI 或 Desktop 客户端模式；Linux 账号恒保持 CLI 模式，绝不伪装 Desktop。
-        let identity =
-            base_identity.for_client_mode(session_ids.client_mode.unwrap_or(requested_mode));
+        // 锁定模式下（含默认 single_cli / lock_per_account / 账号级 cli|desktop 覆写）强制覆盖线程缓存模式，
+        // 确保配置热切后立即生效且单账号跨端永不横跳；仅动态模式下沿用同线程锁定模式。
+        let effective_mode = if dynamic_mode {
+            session_ids.client_mode.unwrap_or(desired_mode)
+        } else {
+            session_ids.client_mode = Some(desired_mode);
+            desired_mode
+        };
+        let identity = base_identity.for_client_mode(effective_mode);
+        let effective_projected_mode = if identity.is_desktop_mode() {
+            CodexClientMode::Desktop
+        } else {
+            CodexClientMode::Cli
+        };
+        if dynamic_mode {
+            self.account_active_modes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(account.account_id.clone(), effective_projected_mode);
+        } else {
+            self.account_active_modes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&account.account_id);
+        }
         let resolved_generation = session_ids.generation;
         let (raw_turn_id, turn_started_at_ms) = self.session_tracker.resolve_turn(
             &internal_scope_key,
@@ -609,6 +805,15 @@ impl CodexProvider {
             UpstreamError::bad_request(error.to_string())
                 .with_delivery(RequestDelivery::NotSubmitted)
         })?;
+        if !translated.fixes.dropped_lite_tools.is_empty() {
+            tracing::warn!(
+                account = %account.account_id,
+                model = %request.model,
+                flavor = ?translated.flavor,
+                dropped_lite_tools = ?translated.fixes.dropped_lite_tools,
+                "codex Lite 请求包含不支持的 hosted 工具，已按白名单剥离"
+            );
+        }
         let wire_thread_id = translated.thread_id;
         let turn_id = translated.turn_id;
         let analytics_facts = if analytics_enabled {
@@ -647,6 +852,8 @@ impl CodexProvider {
         let session_request = SessionRequest {
             account_id: account
                 .extra_str("chatgpt_account_id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| UpstreamError::bad_request("codex 缺少 chatgpt_account_id"))?
                 .to_owned(),
             thread_id: wire_thread_id.clone(),
@@ -654,6 +861,8 @@ impl CodexProvider {
             identity: identity.clone(),
             access_token: account
                 .extra_str("access_token")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| UpstreamError::bad_request("codex 缺少 access_token"))?
                 .to_owned(),
             client_headers: translated.headers,
@@ -672,18 +881,20 @@ impl CodexProvider {
         }
         let session_key = WsSessionKey {
             account_id: account.account_id.clone(),
+            client_mode: translated.client_mode,
             scope_key: internal_scope_key.clone(),
             raw_thread_id: raw_thread_id.clone(),
             wire_thread_id: wire_thread_id.clone(),
         };
-        // P1-1：在同一把 `registry` 互斥锁内读取权威 `max_ws_per_account`、复核 proxy_revision、
+        // P1-1 / B14：在同一把 `registry` 互斥锁内读取权威 `max_ws`、复核 proxy_revision、
         // 计入被驱逐但仍在推流的活跃会话 (`evicted_active`) 并执行准入/LRU 驱逐，彻底消除热更新竞态。
         let (manager, in_flight_guard, connections_to_close) = {
             let mut registry = self
                 .registry
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let max_ws = registry.max_ws_per_account.max(1);
+            registry.prune_dead_account_counters();
+            let max_ws = registry.effective_max_ws(account.max_concurrency as usize);
             let current_pool_rev = self.transport_pool.account_revision(&account.account_id);
             if self.transport_pool.is_account_retired(&account.account_id)
                 || current_pool_rev > proxy_rev
@@ -786,16 +997,13 @@ impl CodexProvider {
                 .local_capacity()
                 .with_delivery(RequestDelivery::NotSubmitted));
             }
-            let account_active = registry.account_active_counter(&account.account_id);
             if matches_current {
                 let entry = registry.sessions.get_mut(&session_key).unwrap();
                 entry.last_used = now;
                 entry.last_used_seq = use_seq;
                 entry.in_flight.fetch_add(1, Ordering::AcqRel);
-                account_active.fetch_add(1, Ordering::AcqRel);
                 let guard = SessionInFlightGuard {
                     session_in_flight: Arc::clone(&entry.in_flight),
-                    account_active,
                 };
                 (entry.manager.clone(), guard, connections_to_close)
             } else {
@@ -805,11 +1013,10 @@ impl CodexProvider {
                         .with_allow_fast_tier(allow_fast_tier),
                 ));
                 let in_flight = Arc::new(AtomicUsize::new(1));
-                account_active.fetch_add(1, Ordering::AcqRel);
                 let guard = SessionInFlightGuard {
                     session_in_flight: Arc::clone(&in_flight),
-                    account_active,
                 };
+                let old_account_id = session_key.account_id.clone();
                 if let Some(old) = registry.sessions.insert(
                     session_key,
                     ManagedSession {
@@ -821,6 +1028,7 @@ impl CodexProvider {
                         manager: Arc::clone(&fresh),
                     },
                 ) {
+                    registry.record_evicted(&old_account_id, Arc::clone(&old.in_flight));
                     if let Ok(mut locked) = old.manager.try_lock() {
                         if let Some(conn) = locked.take_connection_for_reap() {
                             connections_to_close.push(conn);
@@ -895,13 +1103,11 @@ impl CodexProvider {
                     &account.account_id,
                     &logical_req_key,
                 );
-                if mapped.kind == UpstreamErrorKind::TokenInvalid {
-                    let mut unauth = self
-                        .recent_unauthorized
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    unauth.retain(|_, seen| seen.elapsed() < Duration::from_secs(120));
-                    unauth.insert(account.account_id.clone(), Instant::now());
+                if mapped.kind == UpstreamErrorKind::TokenInvalid
+                    && !mapped.non_refreshable
+                    && matches!(mapped.status_code, Some(401) | None)
+                {
+                    self.record_recent_unauthorized_if_current(&account.account_id, quota_gen);
                 }
                 return Err(mapped);
             }
@@ -946,6 +1152,7 @@ impl CodexProvider {
         let diagnostics = Arc::clone(&self.diagnostics);
         let session_tracker = Arc::clone(&self.session_tracker);
         let guard = Arc::clone(&self.guard);
+        let recent_unauthorized = Arc::clone(&self.recent_unauthorized);
         let stream_logical_req_key = logical_req_key;
         // 降级诊断(见 crate::diag):回包模型名不再可信,按请求收集其余线索；
         // 使用 RAII 守卫确保无论正常结束、流内错误还是客户端提前断连 Drop，都会落盘日志并写入 diagnostics 供 worker 收集。
@@ -975,13 +1182,25 @@ impl CodexProvider {
                     Err(error) => {
                         observer.fail();
                         diag_guard.flush("ws", None);
-                        Err(map_transport_error_with_guard(
+                        let mapped = map_transport_error_with_guard(
                             error,
                             RequestDelivery::Submitted,
                             Some(&guard),
                             &account_id,
                             &stream_logical_req_key,
-                        ))?;
+                        );
+                        if mapped.kind == UpstreamErrorKind::TokenInvalid
+                            && !mapped.non_refreshable
+                            && matches!(mapped.status_code, Some(401) | None)
+                        {
+                            record_recent_unauthorized_if_current_maps(
+                                &quota_gens,
+                                &recent_unauthorized,
+                                &account_id,
+                                quota_gen,
+                            );
+                        }
+                        Err(mapped)?;
                         unreachable!("上一行已返回错误")
                     }
                 };
@@ -1198,6 +1417,7 @@ impl CodexProvider {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             registry.max_ws_per_account = max_ws;
+            registry.max_ws_explicit = true;
             let mut per_account_total: HashMap<String, usize> = HashMap::new();
             let mut per_account_idle: HashMap<String, Vec<(WsSessionKey, Instant, u64)>> =
                 HashMap::new();
@@ -1339,6 +1559,66 @@ impl CodexProvider {
             .filter(|cached| cached.rt_fp == cur_rt_fp)
             .cloned()
     }
+
+    #[cfg(test)]
+    fn record_recent_unauthorized(&self, account_id: &str) {
+        let mut unauth = self
+            .recent_unauthorized
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unauth.retain(|_, seen| seen.elapsed() < Duration::from_secs(120));
+        unauth.insert(account_id.to_owned(), Instant::now());
+    }
+
+    fn record_recent_unauthorized_if_current(&self, account_id: &str, expected_gen: u64) {
+        record_recent_unauthorized_if_current_maps(
+            &self.quota_gens,
+            &self.recent_unauthorized,
+            account_id,
+            expected_gen,
+        );
+    }
+
+    async fn refresh_auth_with_mode(
+        &self,
+        account: &Account,
+        forced: bool,
+    ) -> Result<Account, UpstreamError> {
+        self.guard.check_account_before_send(&account.account_id)?;
+        let cfg = self.config_for_account(account)?;
+        let recent_unauth = {
+            let mut unauth = self
+                .recent_unauthorized
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            unauth
+                .remove(&account.account_id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        };
+        // 对齐官方 `login/src/auth/manager.rs:2346-2349`：60s 内刚发生过 401 时（含 `wham/usage` 兜底刷新），
+        // 即使上层走 forced 刷新入口也统一发送 `unauthorized_recovery`，纯手动强刷才发 `forced`。
+        let reason = if recent_unauth {
+            RefreshReason::UnauthorizedRecovery
+        } else if forced {
+            RefreshReason::Forced
+        } else {
+            RefreshReason::ProactiveExpiry
+        };
+        let active_id = self.active_identity(account);
+        let refreshed = refresh_account_with_identity_and_guard(
+            account,
+            &cfg,
+            reason,
+            Some(&active_id),
+            Some(&self.guard),
+        )
+        .await?;
+        // 注：不再在提交 scheduler/DB 之前抢跑修改 `companion_state.accounts`、`updates` 或 `account_revisions`
+        // （防止 CAS 冲突被丢弃的刷新污染伴随快照或待写增量）；调用方（gw-app `do_refresh_and_persist`）在
+        // `scheduler` 落盘新凭据后立即串行调 `sync_accounts` 同步权威 revision、伴随快照与 JWT 档位。
+        self.evict_account_sessions(&account.account_id);
+        Ok(refreshed)
+    }
 }
 
 #[async_trait]
@@ -1416,69 +1696,11 @@ impl Provider for CodexProvider {
     }
 
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> {
-        self.guard.check_lane_before_send()?;
-        let cfg = self.config_for_account(account)?;
-        let reason = {
-            let mut unauth = self
-                .recent_unauthorized
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let recent = unauth
-                .remove(&account.account_id)
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
-            if recent {
-                RefreshReason::UnauthorizedRecovery
-            } else {
-                RefreshReason::ProactiveExpiry
-            }
-        };
-        let refreshed = refresh_account_with_guard(account, &cfg, reason, Some(&self.guard)).await?;
-        self.companion_state.update_account(&refreshed);
-        if let Some(plan) = account_jwt_plan_type(&refreshed) {
-            let cur_plan = account
-                .extra_str("plan_type")
-                .and_then(normalize_plan_type);
-            let title = plan_display_name(&plan);
-            let cur_title = account
-                .extra_str("subscription_title")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if cur_plan.as_deref() != Some(plan.as_str()) || cur_title != Some(title.as_str()) {
-                let mut delta = BTreeMap::new();
-                delta.insert("plan_type".to_owned(), Value::String(plan));
-                delta.insert("subscription_title".to_owned(), Value::String(title));
-                self.record_extra_update(&account.account_id, delta);
-            }
-        }
-        // P1-02: 若 OAuth 刷新轮换了 RT，仅在当前权威记录仍对应刷新前的旧根凭据时推进权威 revision，
-        // 使紧随其后的推理请求立即命中新凭据而不必等下一轮 30s DB 同步，同时不覆盖期间管理员换绑的新身份。
-        let old_cred_fp = codex_cred_fingerprint(account);
-        let new_cred_fp = codex_cred_fingerprint(&refreshed);
-        if new_cred_fp != old_cred_fp {
-            let new_rt_fp = codex_rt_fp(&refreshed);
-            let mut revs = self
-                .account_revisions
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some((_, existing_proxy, existing_cred_fp, _)) =
-                revs.get(&account.account_id).cloned()
-            {
-                if existing_cred_fp == old_cred_fp {
-                    let next_rev = self.next_authoritative_revision(&account.account_id);
-                    let _ = self.transport_pool.sync_account_proxy_revision(
-                        &account.account_id,
-                        next_rev,
-                        existing_proxy.as_deref(),
-                    );
-                    revs.insert(
-                        account.account_id.clone(),
-                        (next_rev, existing_proxy, new_cred_fp, new_rt_fp),
-                    );
-                }
-            }
-        }
-        self.evict_account_sessions(&account.account_id);
-        Ok(refreshed)
+        self.refresh_auth_with_mode(account, false).await
+    }
+
+    async fn refresh_auth_forced(&self, account: &Account) -> Result<Account, UpstreamError> {
+        self.refresh_auth_with_mode(account, true).await
     }
 
     fn poll_token_updates(&self) -> Vec<(String, BTreeMap<String, Value>)> {
@@ -1499,7 +1721,7 @@ impl Provider for CodexProvider {
         &self,
         account: &Account,
     ) -> Result<Option<AccountQuota>, UpstreamError> {
-        self.guard.check_lane_before_send()?;
+        self.guard.check_account_before_send(&account.account_id)?;
         let cfg = self.config_for_account(account)?;
         // 代际必须在读旧缓存**之前**记下:这份旧缓存及其失败回写都绑定这个代际,
         // 读完缓存后才发生的用卡会让回写被拒(Kimi 三审 Medium-1)。
@@ -1521,26 +1743,21 @@ impl Provider for CodexProvider {
                 return Ok(Some(cached.quota.clone()));
             }
         }
-        match fetch_account_quota_with_pool(
+        let active_id = self.active_identity(account);
+        match fetch_account_quota_with_options(
             account,
             &cfg,
             Some(Arc::clone(&self.transport_pool)),
+            Some(&active_id),
+            Some(&self.guard),
         )
         .await
         {
             Ok(mut quota) => {
                 let observed_at = SystemTime::now();
                 stamp_windows_observed_at(&mut quota, observed_at);
-                if let Some(plan) = quota.currency.as_deref().and_then(normalize_plan_type) {
-                    let cur_plan = account.extra_str("plan_type").and_then(normalize_plan_type);
-                    if cur_plan.as_deref() != Some(plan.as_str()) {
-                        let mut delta = BTreeMap::new();
-                        delta.insert("plan_type".to_owned(), Value::String(plan));
-                        self.record_extra_update(&account.account_id, delta);
-                    }
-                }
-                // 查询途中该号用过重置卡或已换绑:这份结果可能是旧代际的,不写缓存(照常返回给本次调用方)。
-                store_quota_if_current(
+                // 查询途中该号用过重置卡或已换绑:这份结果可能是旧代际的,既不写缓存也不污染新代际 updates。
+                let stored = store_quota_if_current(
                     &self.quotas,
                     &self.quota_gens,
                     &account.account_id,
@@ -1552,21 +1769,54 @@ impl Provider for CodexProvider {
                         rt_fp,
                     },
                 );
+                if stored {
+                    if let Some(plan) = quota.currency.as_deref().and_then(normalize_plan_type) {
+                        let cur_plan = account.extra_str("plan_type").and_then(normalize_plan_type);
+                        let title = plan_display_name(&plan);
+                        let cur_title = account
+                            .extra_str("subscription_title")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if cur_plan.as_deref() != Some(plan.as_str())
+                            || cur_title != Some(title.as_str())
+                        {
+                            let mut delta = BTreeMap::new();
+                            delta.insert("plan_type".to_owned(), Value::String(plan));
+                            delta.insert("subscription_title".to_owned(), Value::String(title));
+                            self.record_extra_update_for_account(account, delta);
+                        }
+                    }
+                }
                 Ok(Some(quota))
             }
             Err(error) => {
-                if let Some(mut cached) = cached {
-                    // 失败也推进节流时刻，避免面板轮询把故障接口打爆；仍展示最后快照。
-                    // 代际已变(期间用过卡或换绑)= 旧快照作废,不写回也不返回。
-                    cached.fetched_at = Instant::now();
-                    if store_quota_if_current(
-                        &self.quotas,
-                        &self.quota_gens,
-                        &account.account_id,
-                        gen,
-                        cached.clone(),
-                    ) {
-                        return Ok(Some(cached.quota));
+                if error.kind == UpstreamErrorKind::TokenInvalid
+                    && !error.non_refreshable
+                    && error.status_code == Some(401)
+                {
+                    self.record_recent_unauthorized_if_current(&account.account_id, gen);
+                }
+                // 仅对瞬态网络/5xx/过载/429 错误回退旧配额缓存；对 401/402/403/守卫阻断/配额耗尽/账号问题必须原样上抛，
+                // 保证 worker 的 401 刷新自愈与 402/403 自动停号绝不被旧缓存吞掉。
+                let can_fallback_stale = matches!(
+                    error.kind,
+                    UpstreamErrorKind::Network
+                        | UpstreamErrorKind::ServerError
+                        | UpstreamErrorKind::Overloaded
+                        | UpstreamErrorKind::RateLimited
+                ) && error.account_issue.is_none();
+                if can_fallback_stale {
+                    if let Some(mut cached) = cached {
+                        cached.fetched_at = Instant::now();
+                        if store_quota_if_current(
+                            &self.quotas,
+                            &self.quota_gens,
+                            &account.account_id,
+                            gen,
+                            cached.clone(),
+                        ) {
+                            return Ok(Some(cached.quota));
+                        }
                     }
                 }
                 Err(error)
@@ -1614,22 +1864,47 @@ impl Provider for CodexProvider {
         account: &Account,
         redeem_request_id: &str,
     ) -> Result<gw_core::provider::ResetCreditOutcome, UpstreamError> {
-        self.guard.check_lane_before_send()?;
+        self.guard.check_account_before_send(&account.account_id)?;
         let cfg = self.config_for_account(account)?;
         // 发出前、拿到结果后各作废一次:任何与用卡交错的旧配额查询都写不回缓存。
         self.invalidate_quota(&account.account_id);
-        let result =
-            crate::reset_credit::consume_reset_credit(account, &cfg, redeem_request_id).await;
-        self.invalidate_quota(&account.account_id);
-        let outcome = result?;
+        let req_gen = self.quota_gen(&account.account_id);
+        let active_id = self.active_identity(account);
+        let result = crate::reset_credit::consume_reset_credit_with_options(
+            account,
+            &cfg,
+            redeem_request_id,
+            Some(Arc::clone(&self.transport_pool)),
+            Some(&active_id),
+            Some(&self.guard),
+        )
+        .await;
+        let outcome = match result {
+            Ok(outcome) => {
+                self.invalidate_quota(&account.account_id);
+                outcome
+            }
+            Err(error) => {
+                if error.kind == UpstreamErrorKind::TokenInvalid
+                    && !error.non_refreshable
+                    && error.status_code == Some(401)
+                {
+                    self.record_recent_unauthorized_if_current(&account.account_id, req_gen);
+                }
+                self.invalidate_quota(&account.account_id);
+                return Err(error);
+            }
+        };
         // 立刻真打一次 wham/usage 写入新快照(代际在两次作废之后记下,允许写回),
         // 调用方随后读到的就是用卡后的额度与卡数。失败不影响用卡结果。
         let gen = self.quota_gen(&account.account_id);
         let rt_fp = codex_rt_fp(account);
-        match fetch_account_quota_with_pool(
+        match fetch_account_quota_with_options(
             account,
             &cfg,
             Some(Arc::clone(&self.transport_pool)),
+            Some(&active_id),
+            Some(&self.guard),
         )
         .await
         {
@@ -1689,6 +1964,8 @@ impl Provider for CodexProvider {
             .collect();
         let mut evicted_accounts: Vec<String> = Vec::new();
         let mut invalidated_quotas: Vec<String> = Vec::new();
+        let mut proxy_changed_only: Vec<String> = Vec::new();
+        let mut companion_revs: Vec<(String, u64)> = Vec::new();
         let mut plan_backfills: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
         {
             let mut revs = self
@@ -1696,31 +1973,6 @@ impl Provider for CodexProvider {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             for account in accounts {
-                // 对存量缺少 plan_type 或 subscription_title 的账号，直接从本地 id_token/access_token JWT 无网络回填。
-                let missing_plan = account
-                    .extra_str("plan_type")
-                    .and_then(normalize_plan_type)
-                    .is_none();
-                let missing_title = account
-                    .extra_str("subscription_title")
-                    .is_none_or(|s| s.trim().is_empty());
-                if missing_plan || missing_title {
-                    if let Some(plan) = account_jwt_plan_type(account) {
-                        let mut delta = BTreeMap::new();
-                        if missing_plan {
-                            delta.insert("plan_type".to_owned(), Value::String(plan.clone()));
-                        }
-                        if missing_title {
-                            delta.insert(
-                                "subscription_title".to_owned(),
-                                Value::String(plan_display_name(&plan)),
-                            );
-                        }
-                        if !delta.is_empty() {
-                            plan_backfills.push((account.account_id.clone(), delta));
-                        }
-                    }
-                }
                 let proxy = account
                     .extra_str("proxy")
                     .map(str::trim)
@@ -1728,8 +1980,26 @@ impl Provider for CodexProvider {
                     .map(ToOwned::to_owned);
                 let cred_fp = codex_cred_fingerprint(account);
                 let rt_fp = codex_rt_fp(account);
+                let mode_fp = codex_mode_fingerprint(account);
+                let mode_changed = {
+                    let mut mode_fps = self
+                        .account_mode_fps
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    mode_fps
+                        .insert(account.account_id.clone(), mode_fp)
+                        .is_some_and(|prev| prev != mode_fp)
+                };
+                if mode_changed {
+                    self.account_active_modes
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(&account.account_id);
+                    evicted_accounts.push(account.account_id.clone());
+                }
                 let is_retired = self.transport_pool.is_account_retired(&account.account_id);
                 let mut cred_changed = false;
+                let mut unchanged_active = false;
                 if let Some((existing_rev, existing_proxy, existing_cred_fp, _)) =
                     revs.get(&account.account_id)
                 {
@@ -1741,8 +2011,36 @@ impl Provider for CodexProvider {
                             *existing_rev,
                             proxy.as_deref(),
                         );
-                        continue;
+                        companion_revs.push((account.account_id.clone(), *existing_rev));
+                        unchanged_active = true;
                     }
+                }
+                // 对存量缺少 plan_type/subscription_title 的账号，或根凭据已提交变更后的账号，
+                // 直接从本地已落库的 id_token/access_token JWT 无网络回填/校正。
+                let cur_plan = account.extra_str("plan_type").and_then(normalize_plan_type);
+                let cur_title = account
+                    .extra_str("subscription_title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let missing_plan = cur_plan.is_none();
+                let missing_title = cur_title.is_none();
+                if missing_plan || missing_title || cred_changed {
+                    if let Some(plan) = account_jwt_plan_type(account) {
+                        let title = plan_display_name(&plan);
+                        let mut delta = BTreeMap::new();
+                        if missing_plan || (cred_changed && cur_plan.as_deref() != Some(plan.as_str())) {
+                            delta.insert("plan_type".to_owned(), Value::String(plan.clone()));
+                        }
+                        if missing_title || (cred_changed && cur_title != Some(title.as_str())) {
+                            delta.insert("subscription_title".to_owned(), Value::String(title));
+                        }
+                        if !delta.is_empty() {
+                            plan_backfills.push((account.account_id.clone(), delta));
+                        }
+                    }
+                }
+                if unchanged_active {
+                    continue;
                 }
                 // P1-02 & P1-03: 首次出现、有效代理变更、根凭据身份原地换绑或已退役账号重新激活时
                 // 均推进 revision、驱逐旧认证 WS 连接，并在身份变化或重新激活时作废旧配额缓存。
@@ -1751,12 +2049,18 @@ impl Provider for CodexProvider {
                     .transport_pool
                     .sync_account_proxy_revision(&account.account_id, next_rev, proxy.as_deref())
                     .unwrap_or(false);
+                if cred_changed || is_retired {
+                    self.transport_pool.reset_account_state(&account.account_id);
+                }
                 revs.insert(account.account_id.clone(), (next_rev, proxy, cred_fp, rt_fp));
+                companion_revs.push((account.account_id.clone(), next_rev));
                 if changed || cred_changed || is_retired {
                     evicted_accounts.push(account.account_id.clone());
                 }
                 if cred_changed || is_retired {
                     invalidated_quotas.push(account.account_id.clone());
+                } else if changed {
+                    proxy_changed_only.push(account.account_id.clone());
                 }
             }
             let removed: Vec<String> = revs
@@ -1766,14 +2070,40 @@ impl Provider for CodexProvider {
                 .collect();
             for id in removed {
                 revs.remove(&id);
+                let retire_rev = self.next_authoritative_revision(&id);
+                companion_revs.push((id.clone(), retire_rev));
+                self.account_mode_fps
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&id);
                 invalidated_quotas.push(id.clone());
                 evicted_accounts.push(id);
             }
         }
+        for (account_id, rev) in companion_revs {
+            self.companion_state.set_authoritative_rev(&account_id, rev);
+        }
+        for account_id in proxy_changed_only {
+            self.companion_state.reset_account_check(&account_id);
+        }
         for account_id in invalidated_quotas {
             self.invalidate_quota(&account_id);
+            // 严格先 reset_account 再 clear_account：与 companion::begin_request_inner 的
+            // guard.account_epoch() -> claim_account_check() 形成 happens-before 偏序，杜绝 TOCTOU。
+            self.companion_state.reset_account(&account_id);
             self.guard.clear_account(&account_id);
-            self.companion_state.clear_account_plan(&account_id);
+            self.updates
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&account_id);
+            self.recent_unauthorized
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&account_id);
+            self.account_active_modes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&account_id);
         }
         for (account_id, delta) in plan_backfills {
             self.record_extra_update(&account_id, delta);
@@ -1839,6 +2169,13 @@ impl Provider for CodexProvider {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = effort.to_owned();
         }
+        if let Some(policy) = settings
+            .get("codex_client_mode_policy")
+            .and_then(Value::as_str)
+            .and_then(CodexClientModePolicy::parse)
+        {
+            self.set_client_mode_policy(policy);
+        }
         if let Some(limit) = settings
             .get("codex_max_ws_per_account")
             .and_then(Value::as_u64)
@@ -1862,6 +2199,30 @@ impl Provider for CodexProvider {
 
     fn reset_protocol_guard_if_seq(&self, expected_seq: Option<u64>) -> Result<u64, u64> {
         self.guard.reset_if_seq(expected_seq)
+    }
+
+    fn clear_account_protocol_guard(&self, account_id: &str) {
+        self.companion_state.reset_account(account_id);
+        self.guard.clear_account(account_id);
+        self.invalidate_quota(account_id);
+    }
+
+    async fn oauth_exchange(
+        &self,
+        proxy: Option<&str>,
+        code: &str,
+        verifier: &str,
+        state: &str,
+    ) -> Result<Value, UpstreamError> {
+        crate::oauth::exchange_authorization_code(
+            &self.config,
+            Some(&self.guard),
+            proxy,
+            code,
+            verifier,
+            state,
+        )
+        .await
     }
 }
 
@@ -1924,7 +2285,8 @@ fn delivery_for_start_error(error: &crate::transport::TransportError) -> Request
         | E::Http(_)
         | E::WebSocket(_)
         | E::PreviousResponseNotFound
-        | E::WebSocketConnectionLimitReached => RequestDelivery::NotSubmitted,
+        | E::WebSocketConnectionLimitReached
+        | E::WebsocketMessageTooLarge => RequestDelivery::NotSubmitted,
         E::Json(_) | E::Rewrite(_) | E::Protocol(_) => RequestDelivery::Unknown,
     }
 }
@@ -1935,6 +2297,27 @@ fn current_gen(gens: &Mutex<HashMap<String, u64>>, account_id: &str) -> u64 {
         .get(account_id)
         .copied()
         .unwrap_or(0)
+}
+
+/// 锁序严格 `quota_gens -> recent_unauthorized`：仅当账号配额代际仍与请求发起时一致才登记 401 恢复标记，
+/// 杜绝凭据换绑/移除后在途旧流或旧用卡请求污染新凭据的 `unauthorized_recovery`。
+fn record_recent_unauthorized_if_current_maps(
+    quota_gens: &Mutex<HashMap<String, u64>>,
+    recent_unauthorized: &Mutex<HashMap<String, Instant>>,
+    account_id: &str,
+    expected_gen: u64,
+) {
+    let gens = quota_gens
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if gens.get(account_id).copied().unwrap_or(0) != expected_gen {
+        return;
+    }
+    let mut unauth = recent_unauthorized
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    unauth.retain(|_, seen| seen.elapsed() < Duration::from_secs(120));
+    unauth.insert(account_id.to_owned(), Instant::now());
 }
 
 /// 代际没变才写入(比对与写入在同一把 `quotas` 锁内,锁序 quotas → gens)。返回是否写入。
@@ -2043,11 +2426,38 @@ pub fn reconcile_codex_identity_delta(
                 out.insert(key.clone(), Value::String(incoming.to_owned()));
             }
         } else if key.starts_with("codex_") {
-            let has_existing = current_extra
+            let current = current_extra
                 .get(key)
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !has_existing {
+                .map(str::trim)
+                .unwrap_or_default();
+            let incoming = value.as_str().map(str::trim).unwrap_or_default();
+            let allow_canonical_migration = match key.as_str() {
+                "codex_terminal" => {
+                    crate::identity::is_legacy_invalid_terminal(current)
+                        && incoming == "WindowsTerminal"
+                }
+                "codex_arch" => {
+                    current.eq_ignore_ascii_case("aarch64")
+                        && incoming == "arm64"
+                        && current_extra
+                            .get("codex_os_type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|os| crate::identity::runtime_os_for_type(os) == "macos")
+                }
+                "codex_originator" => {
+                    current.eq_ignore_ascii_case("codex_desktop") && incoming == "Codex Desktop"
+                }
+                "codex_timezone" => {
+                    !incoming.is_empty()
+                        && crate::identity::explicit_geo_timezone_from_btree(current_extra)
+                            .as_deref()
+                            == Some(incoming)
+                        && current != incoming
+                }
+                _ => false,
+            };
+            if current.is_empty() || allow_canonical_migration {
                 out.insert(key.clone(), value.clone());
             }
         } else {
@@ -2058,16 +2468,10 @@ pub fn reconcile_codex_identity_delta(
 }
 
 fn semver_gt(lhs: &str, rhs: &str) -> bool {
-    let parse = |s: &str| -> Option<(u64, u64, u64)> {
-        let mut parts = s.trim().split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch_raw = parts.next()?;
-        let patch_digits: String = patch_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let patch = patch_digits.parse().ok()?;
-        Some((major, minor, patch))
-    };
-    match (parse(lhs), parse(rhs)) {
+    match (
+        crate::guard::parse_semver_triple(lhs),
+        crate::guard::parse_semver_triple(rhs),
+    ) {
         (Some(a), Some(b)) => a > b,
         _ => false,
     }
@@ -2370,6 +2774,7 @@ mod tests {
             assert_eq!(
                 delivery_for_start_error(&TransportError::UpstreamStatus {
                     status,
+                    headers: Vec::new(),
                     message: String::new(),
                 }),
                 RequestDelivery::NotSubmitted
@@ -2400,6 +2805,7 @@ mod tests {
         assert_eq!(
             delivery_for_start_error(&TransportError::UpstreamStatus {
                 status: 500,
+                headers: Vec::new(),
                 message: String::new(),
             }),
             RequestDelivery::Unknown
@@ -2521,6 +2927,42 @@ mod tests {
                 .contains_key("codex_home_dir"),
             "不得把水印 home_dir 写入账号 extra"
         );
+
+        // 5 项官方 0.178.0 规范化迁移：
+        // 1) Windows 水印 C:\Users\codex -> 非水印路径
+        // 2) Windows terminal windows_terminal -> WindowsTerminal
+        // 3) macOS arch aarch64 -> arm64
+        // 4) originator codex_desktop -> Codex Desktop
+        // 5) B15 显式出口地理时区对齐（仅在出口明确声明 geo 时区时覆写旧时区）
+        let mut cur = BTreeMap::from([
+            ("codex_home_dir".to_owned(), Value::String(r"C:\Users\codex".to_owned())),
+            ("codex_os_type".to_owned(), Value::String("Windows".to_owned())),
+            ("codex_terminal".to_owned(), Value::String("windows_terminal".to_owned())),
+            ("codex_originator".to_owned(), Value::String("codex_desktop".to_owned())),
+            (
+                "egress_geo".to_owned(),
+                serde_json::json!({"iana_timezone": "Asia/Tokyo"}),
+            ),
+            ("codex_timezone".to_owned(), Value::String("America/New_York".to_owned())),
+        ]);
+        let delta = BTreeMap::from([
+            ("codex_home_dir".to_owned(), Value::String(r"C:\Users\alex".to_owned())),
+            ("codex_terminal".to_owned(), Value::String("WindowsTerminal".to_owned())),
+            ("codex_originator".to_owned(), Value::String("Codex Desktop".to_owned())),
+            ("codex_timezone".to_owned(), Value::String("Asia/Tokyo".to_owned())),
+        ]);
+        let migrated_all = reconcile_codex_identity_delta(&cur, &delta);
+        assert_eq!(migrated_all.get("codex_home_dir").and_then(Value::as_str), Some(r"C:\Users\alex"));
+        assert_eq!(migrated_all.get("codex_terminal").and_then(Value::as_str), Some("WindowsTerminal"));
+        assert_eq!(migrated_all.get("codex_originator").and_then(Value::as_str), Some("Codex Desktop"));
+        assert_eq!(migrated_all.get("codex_timezone").and_then(Value::as_str), Some("Asia/Tokyo"));
+
+        // macOS aarch64 -> arm64 迁移
+        cur.insert("codex_os_type".to_owned(), Value::String("Mac OS".to_owned()));
+        cur.insert("codex_arch".to_owned(), Value::String("aarch64".to_owned()));
+        let mac_delta = BTreeMap::from([("codex_arch".to_owned(), Value::String("arm64".to_owned()))]);
+        let mac_migrated = reconcile_codex_identity_delta(&cur, &mac_delta);
+        assert_eq!(mac_migrated.get("codex_arch").and_then(Value::as_str), Some("arm64"));
     }
 
     #[test]
@@ -2542,6 +2984,7 @@ mod tests {
             for (i, thread) in ["t1", "t2", "t3"].into_iter().enumerate() {
                 let key = WsSessionKey {
                     account_id: "acct-ws".to_owned(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope".to_owned(),
                     raw_thread_id: thread.to_owned(),
                     wire_thread_id: thread.to_owned(),
@@ -2617,11 +3060,10 @@ mod tests {
         let now = Instant::now();
         {
             let mut registry = p.registry.lock().unwrap();
-            let acct_counter = registry.account_active_counter(&account.account_id);
-            acct_counter.fetch_add(1, Ordering::AcqRel);
             registry.sessions.insert(
                 WsSessionKey {
                     account_id: account.account_id.clone(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope-a\0sess-t1".to_owned(),
                     raw_thread_id: t1_uuid.to_owned(),
                     wire_thread_id: t1_uuid.to_owned(),
@@ -2641,6 +3083,7 @@ mod tests {
             registry.sessions.insert(
                 WsSessionKey {
                     account_id: account.account_id.clone(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope-a\0sess-t2".to_owned(),
                     raw_thread_id: t2_uuid.to_owned(),
                     wire_thread_id: t2_uuid.to_owned(),
@@ -2660,7 +3103,11 @@ mod tests {
         }
 
         // 将上限直接改为 1（模拟两个会话同时活跃时热更新下调后，t2 刚变空闲又来复用请求）
-        p.registry.lock().unwrap().max_ws_per_account = 1;
+        {
+            let mut reg = p.registry.lock().unwrap();
+            reg.max_ws_per_account = 1;
+            reg.max_ws_explicit = true;
+        }
         let req = NativeRequest::from_responses_body(
             serde_json::json!({
                 "model": "gpt-6.3-astra",
@@ -2713,11 +3160,10 @@ mod tests {
         let t2_uuid = "22222222-2222-4222-8222-222222222222";
         {
             let mut registry = p.registry.lock().unwrap();
-            let counter = registry.account_active_counter(&account.account_id);
-            counter.fetch_add(1, Ordering::AcqRel);
             registry.sessions.insert(
                 WsSessionKey {
                     account_id: account.account_id.clone(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope-race\0s1".to_owned(),
                     raw_thread_id: t1_uuid.to_owned(),
                     wire_thread_id: t1_uuid.to_owned(),
@@ -2737,7 +3183,7 @@ mod tests {
         }
 
         // 用 Barrier 严格同步：热更新线程先拿锁并将上限降到 1，在释放锁瞬间准入任务竞争同一把锁，
-        // 绝不可能读到过期上限 3。
+        // 绝不可能读到过期上限。
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let p_hot = Arc::clone(&p);
         let b_hot = Arc::clone(&barrier);
@@ -2745,6 +3191,7 @@ mod tests {
             let mut guard = p_hot.registry.lock().unwrap();
             b_hot.wait();
             guard.max_ws_per_account = 1;
+            guard.max_ws_explicit = true;
             drop(guard);
         });
 
@@ -2810,15 +3257,14 @@ mod tests {
         p.sync_accounts(std::slice::from_ref(&acct1));
         let rev1 = p.transport_pool.account_revision(&acct1.account_id);
 
-        // 模拟一条正在推流中的活跃 WS 会话持有 SessionInFlightGuard
-        let in_flight_guard = {
+        // 模拟一条正在推流中的活跃 WS 会话持有 SessionInFlightGuard（且同时挂 2 个排队请求，验证按会话数计 1 而非 2）
+        let (in_flight_guard, queued_guard) = {
             let mut registry = p.registry.lock().unwrap();
-            let account_active = registry.account_active_counter(&acct1.account_id);
-            let session_in_flight = Arc::new(AtomicUsize::new(1));
-            account_active.fetch_add(1, Ordering::AcqRel);
+            let session_in_flight = Arc::new(AtomicUsize::new(2));
             registry.sessions.insert(
                 WsSessionKey {
                     account_id: acct1.account_id.clone(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope\0s1".to_owned(),
                     raw_thread_id: "11111111-1111-4111-8111-111111111111".to_owned(),
                     wire_thread_id: "11111111-1111-4111-8111-111111111111".to_owned(),
@@ -2835,10 +3281,12 @@ mod tests {
                     ))),
                 },
             );
-            SessionInFlightGuard {
-                session_in_flight,
-                account_active,
-            }
+            (
+                SessionInFlightGuard {
+                    session_in_flight: Arc::clone(&session_in_flight),
+                },
+                SessionInFlightGuard { session_in_flight },
+            )
         };
 
         // 代理修订号切换：evict_account_sessions() 移除旧 manager，但旧流仍在推流（guard 未 Drop）
@@ -2881,7 +3329,13 @@ mod tests {
         assert!(err.local_capacity);
         assert_eq!(err.delivery, RequestDelivery::NotSubmitted);
 
-        // 旧流结束后（guard Drop），evicted_active 归零
+        // 仅释放一个排队请求后，该被驱逐会话仍有 1 条在途流，evicted_active 保持为 1
+        drop(queued_guard);
+        assert_eq!(
+            p.registry.lock().unwrap().evicted_active_count(&acct2.account_id),
+            1
+        );
+        // 旧流全部结束后（guard Drop），evicted_active 归零
         drop(in_flight_guard);
         assert_eq!(
             p.registry.lock().unwrap().evicted_active_count(&acct2.account_id),
@@ -3062,6 +3516,7 @@ mod tests {
             reg.sessions.insert(
                 WsSessionKey {
                     account_id: "cx-swap".to_owned(),
+                    client_mode: CodexClientMode::Cli,
                     scope_key: "scope\0s1".to_owned(),
                     raw_thread_id: "11111111-1111-4111-8111-111111111111".to_owned(),
                     wire_thread_id: "11111111-1111-4111-8111-111111111111".to_owned(),
@@ -3113,5 +3568,453 @@ mod tests {
         );
         assert!(p.cached_quota("cx-swap").is_none(), "原地换绑必须作废旧配额缓存");
         assert_ne!(p.quota_gen("cx-swap"), gen_a, "原地换绑必须递增 quota_gen");
+    }
+
+    #[test]
+    fn sync_accounts_and_policy_change_evict_conflicting_ws_sessions_and_active_modes() {
+        let p = CodexProvider::new(CodexConfig::default());
+        let proxy = "http://127.0.0.1:18082";
+        let mk = |mode: Option<&str>| {
+            let mut extra = BTreeMap::from([
+                ("refresh_token".to_owned(), Value::String("rt-mode".to_owned())),
+                ("access_token".to_owned(), Value::String("at-mode".to_owned())),
+                ("id_token".to_owned(), Value::String("id-mode".to_owned())),
+                ("chatgpt_account_id".to_owned(), Value::String("ws-mode".to_owned())),
+                ("codex_os_type".to_owned(), Value::String("Windows".to_owned())),
+                ("proxy".to_owned(), Value::String(proxy.to_owned())),
+            ]);
+            if let Some(m) = mode {
+                extra.insert("codex_client_mode".to_owned(), Value::String(m.to_owned()));
+            }
+            Arc::new(Account {
+                account_id: "cx-mode".to_owned(),
+                provider: "codex".to_owned(),
+                max_concurrency: 1,
+                disabled: false,
+                created_at: 0,
+                extra,
+            })
+        };
+
+        let acct_cli = mk(Some("cli"));
+        p.sync_accounts(std::slice::from_ref(&acct_cli));
+        let rev = p.transport_pool.account_revision("cx-mode");
+        {
+            let mut reg = p.registry.lock().unwrap();
+            reg.sessions.insert(
+                WsSessionKey {
+                    account_id: "cx-mode".to_owned(),
+                    client_mode: CodexClientMode::Cli,
+                    scope_key: "scope\0s1".to_owned(),
+                    raw_thread_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+                    wire_thread_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+                },
+                ManagedSession {
+                    proxy_url: Some(proxy.to_owned()),
+                    proxy_revision: rev,
+                    last_used: Instant::now(),
+                    last_used_seq: 1,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    manager: Arc::new(tokio::sync::Mutex::new(CodexSessionManager::new(
+                        TransportConfig::default(),
+                        p.config.endpoints(),
+                    ))),
+                },
+            );
+            p.account_active_modes
+                .lock()
+                .unwrap()
+                .insert("cx-mode".to_owned(), CodexClientMode::Cli);
+        }
+
+        // 1) 单号覆写 extra.codex_client_mode 从 cli -> desktop，sync_accounts 必须驱逐旧 CLI WS 会话与缓存模式
+        let acct_desk = mk(Some("desktop"));
+        p.sync_accounts(std::slice::from_ref(&acct_desk));
+        {
+            let reg = p.registry.lock().unwrap();
+            assert!(reg.sessions.is_empty(), "改单号 codex_client_mode 必须驱逐旧 WS 会话");
+            assert!(
+                !p.account_active_modes
+                    .lock()
+                    .unwrap()
+                    .contains_key("cx-mode"),
+                "改单号 codex_client_mode 必须清除旧 account_active_modes 锁存"
+            );
+        }
+
+        // 2) 先切到 Dynamic 模拟运行态存在 Desktop WS 会话，再热切回 SingleCli 时必须驱逐冲突的空闲 Desktop WS 会话并清空 active_modes
+        p.set_client_mode_policy(gw_core::config::CodexClientModePolicy::Dynamic);
+        {
+            let mut reg = p.registry.lock().unwrap();
+            reg.sessions.insert(
+                WsSessionKey {
+                    account_id: "cx-mode".to_owned(),
+                    client_mode: CodexClientMode::Desktop,
+                    scope_key: "scope\0s2".to_owned(),
+                    raw_thread_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                    wire_thread_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                },
+                ManagedSession {
+                    proxy_url: Some(proxy.to_owned()),
+                    proxy_revision: rev,
+                    last_used: Instant::now(),
+                    last_used_seq: 2,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    manager: Arc::new(tokio::sync::Mutex::new(CodexSessionManager::new(
+                        TransportConfig::default(),
+                        p.config.endpoints(),
+                    ))),
+                },
+            );
+            p.account_active_modes
+                .lock()
+                .unwrap()
+                .insert("cx-mode".to_owned(), CodexClientMode::Desktop);
+        }
+        p.set_client_mode_policy(gw_core::config::CodexClientModePolicy::SingleCli);
+        {
+            let reg = p.registry.lock().unwrap();
+            assert!(
+                reg.sessions.is_empty(),
+                "全局热切 SingleCli 必须驱逐冲突的空闲 Desktop WS 会话"
+            );
+            assert!(p.account_active_modes.lock().unwrap().is_empty());
+        }
+
+        // 3) Round 2 P1-5: 即使 Desktop WS 正有在途请求（in_flight == 1），热切 SingleCli 也必须将其移出 sessions 并记入 evicted_sessions
+        p.set_client_mode_policy(gw_core::config::CodexClientModePolicy::Dynamic);
+        {
+            let mut reg = p.registry.lock().unwrap();
+            reg.sessions.insert(
+                WsSessionKey {
+                    account_id: "cx-mode".to_owned(),
+                    client_mode: CodexClientMode::Desktop,
+                    scope_key: "scope\0s3".to_owned(),
+                    raw_thread_id: "44444444-4444-4444-8444-444444444444".to_owned(),
+                    wire_thread_id: "44444444-4444-4444-8444-444444444444".to_owned(),
+                },
+                ManagedSession {
+                    proxy_url: Some(proxy.to_owned()),
+                    proxy_revision: rev,
+                    last_used: Instant::now(),
+                    last_used_seq: 3,
+                    in_flight: Arc::new(AtomicUsize::new(1)),
+                    manager: Arc::new(tokio::sync::Mutex::new(CodexSessionManager::new(
+                        TransportConfig::default(),
+                        p.config.endpoints(),
+                    ))),
+                },
+            );
+        }
+        p.set_client_mode_policy(gw_core::config::CodexClientModePolicy::SingleCli);
+        {
+            let reg = p.registry.lock().unwrap();
+            assert!(
+                reg.sessions.is_empty(),
+                "在途冲突模式 WS 必须移出连接池，避免结束后与新模式 WS 同号并存"
+            );
+            assert_eq!(reg.evicted_active_count("cx-mode"), 1);
+        }
+
+        // 4) Round 2 P1-5 (identity): record_extra_update_for_account 携带完整 account.extra，同周期内二次更新 B15 地理时区不被丢弃
+        let mut acct_geo = (*acct_cli).clone();
+        acct_geo.extra.insert(
+            "egress_geo".to_owned(),
+            serde_json::json!({"iana_timezone": "Asia/Tokyo"}),
+        );
+        p.record_extra_update_for_account(
+            &acct_geo,
+            BTreeMap::from([("codex_timezone".to_owned(), Value::String("America/New_York".to_owned()))]),
+        );
+        p.record_extra_update_for_account(
+            &acct_geo,
+            BTreeMap::from([("codex_timezone".to_owned(), Value::String("Asia/Tokyo".to_owned()))]),
+        );
+        let polled = p.poll_token_updates();
+        let tz = polled
+            .iter()
+            .find(|(id, _)| id == "cx-mode")
+            .and_then(|(_, d)| d.get("codex_timezone"))
+            .and_then(Value::as_str);
+        assert_eq!(tz, Some("Asia/Tokyo"), "同周期内 B15 地理时区更新不得被稀疏 entry 拦截丢弃");
+    }
+
+    #[tokio::test]
+    async fn round3_slice2_per_account_guard_clear_quota_block_unauth_gate_and_semver() {
+        let p = CodexProvider::new(CodexConfig::default());
+        let mut acct = Account {
+            account_id: "cx-r3-s2".to_owned(),
+            provider: "codex".to_owned(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([
+                ("proxy".to_owned(), Value::String("http://127.0.0.1:18080".to_owned())),
+                ("refresh_token".to_owned(), Value::String("rt-a".to_owned())),
+                ("chatgpt_account_id".to_owned(), Value::String("ws-a".to_owned())),
+            ]),
+        };
+        p.sync_accounts(&[Arc::new(acct.clone())]);
+
+        // 1) P1-4: account_quota 本地缺少 access_token（status_code=None）不得写入 recent_unauthorized
+        let missing_err = p.account_quota(&acct).await.unwrap_err();
+        assert_eq!(missing_err.kind, UpstreamErrorKind::TokenInvalid);
+        assert!(
+            !p.recent_unauthorized.lock().unwrap().contains_key("cx-r3-s2"),
+            "本地缺少 access_token 不得污染 recent_unauthorized"
+        );
+
+        // 2) P1-3 & P1-2: 单号协议守卫隔离后，account_quota 与 consume_reset_credit 均须在入口直接 GuardBlocked，
+        //    即使已有新鲜缓存也不得返回；调用 clear_account_protocol_guard 后单号解除隔离
+        acct.extra.insert("access_token".to_owned(), Value::String("at-a".to_owned()));
+        let gen = p.quota_gen("cx-r3-s2");
+        assert!(store_quota_if_current(
+            &p.quotas,
+            &p.quota_gens,
+            "cx-r3-s2",
+            gen,
+            CachedQuota {
+                quota: AccountQuota {
+                    percent_used: 10.0,
+                    ..AccountQuota::default()
+                },
+                fetched_at: Instant::now(),
+                observed_at: SystemTime::now(),
+                rt_fp: codex_rt_fp(&acct),
+            },
+        ));
+        p.guard.block_account("cx-r3-s2", "account_deactivated", "is_deactivated");
+        let q_err = p.account_quota(&acct).await.unwrap_err();
+        assert_eq!(
+            q_err.kind,
+            UpstreamErrorKind::GuardBlocked,
+            "P1-3: 被隔离账号调用 account_quota 不得返回缓存配额"
+        );
+        let rc_err = p.consume_reset_credit(&acct, "redeem-1").await.unwrap_err();
+        assert_eq!(
+            rc_err.kind,
+            UpstreamErrorKind::GuardBlocked,
+            "P1-3: 被隔离账号调用 consume_reset_credit 必须在失效缓存前拦截"
+        );
+        p.clear_account_protocol_guard("cx-r3-s2");
+        assert!(
+            p.guard.check_account_before_send("cx-r3-s2").is_ok(),
+            "P1-2: clear_account_protocol_guard 必须解除单号协议守卫隔离"
+        );
+
+        // 3) P1-1: sync_accounts 凭据换绑时同步清空旧账号待写 updates 与 recent_unauthorized
+        p.record_extra_update(
+            "cx-r3-s2",
+            BTreeMap::from([("codex_timezone".to_owned(), Value::String("UTC".to_owned()))]),
+        );
+        p.record_recent_unauthorized("cx-r3-s2");
+        let mut acct_rebound = acct.clone();
+        acct_rebound.extra.insert("refresh_token".to_owned(), Value::String("rt-b".to_owned()));
+        p.sync_accounts(&[Arc::new(acct_rebound)]);
+        assert!(
+            p.poll_token_updates().is_empty(),
+            "凭据换绑后旧待写 updates 必须清空"
+        );
+        assert!(
+            !p.recent_unauthorized.lock().unwrap().contains_key("cx-r3-s2"),
+            "凭据换绑后旧 recent_unauthorized 必须清空"
+        );
+
+        // 4) P2-4: semver_gt 兼容 v 前缀与 2 段版本
+        assert!(semver_gt("v0.179.0", "0.178.0"));
+        assert!(semver_gt("0.179", "0.178.9"));
+        assert!(!semver_gt("0.178", "v0.178.0"));
+    }
+
+    #[tokio::test]
+    async fn round4_slice2_stale_quota_does_not_pollute_updates_or_recent_unauthorized() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn spawn_local_proxy() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = client.read(&mut buf).await.unwrap_or(0);
+                        let first = String::from_utf8_lossy(&buf[..n]);
+                        let target = first
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_owned();
+                        if let Ok(mut remote) = TcpStream::connect(target).await {
+                            let _ = client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                        }
+                    });
+                }
+            });
+            addr
+        }
+
+        // Case A: 200 wham/usage 在途期间账号换绑 -> 旧 plan_type 不得写入 updates
+        let srv_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = srv_ok.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = srv_ok.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let body = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":1900000000}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let proxy_addr = spawn_local_proxy().await;
+        let provider = Arc::new(CodexProvider::new(CodexConfig {
+            chatgpt_base_url: format!("http://{addr_ok}/backend-api/"),
+            companion_enabled: false,
+            ..CodexConfig::default()
+        }));
+        let mk_acct = |rt: &str, ws: &str| {
+            let mut a = Account {
+                account_id: "cx-r4-quota".to_owned(),
+                provider: "codex".to_owned(),
+                max_concurrency: 1,
+                disabled: false,
+                created_at: 0,
+                extra: Default::default(),
+            };
+            a.extra
+                .insert("proxy".to_owned(), Value::String(format!("http://{proxy_addr}")));
+            a.extra
+                .insert("access_token".to_owned(), Value::String("at-1".to_owned()));
+            a.extra
+                .insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
+            a.extra
+                .insert("chatgpt_account_id".to_owned(), Value::String(ws.to_owned()));
+            a
+        };
+        let old_acct = mk_acct("rt-old", "ws-old");
+        let new_acct = mk_acct("rt-new", "ws-new");
+        provider.sync_accounts(&[Arc::new(old_acct.clone())]);
+
+        let p_bg = Arc::clone(&provider);
+        let old_bg = old_acct.clone();
+        let handle = tokio::spawn(async move { p_bg.account_quota(&old_bg).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        provider.sync_accounts(&[Arc::new(new_acct.clone())]);
+        let _ = handle.await.unwrap().unwrap();
+        assert!(
+            provider.poll_token_updates().is_empty(),
+            "P1-3: 旧代际 wham/usage 延迟返回不得把 plus 写入换绑后的 updates"
+        );
+
+        // Case B: 401 wham/usage 在途期间账号换绑 -> 旧 401 不得污染新账号 recent_unauthorized
+        let srv_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = srv_401.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = srv_401.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let body = r#"{"error":{"code":"token_expired"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let provider_401 = Arc::new(CodexProvider::new(CodexConfig {
+            chatgpt_base_url: format!("http://{addr_401}/backend-api/"),
+            companion_enabled: false,
+            ..CodexConfig::default()
+        }));
+        provider_401.sync_accounts(&[Arc::new(old_acct.clone())]);
+        let p_bg2 = Arc::clone(&provider_401);
+        let old_bg2 = old_acct.clone();
+        let handle2 = tokio::spawn(async move { p_bg2.account_quota(&old_bg2).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        provider_401.sync_accounts(&[Arc::new(new_acct)]);
+        assert!(handle2.await.unwrap().is_err());
+        assert!(
+            !provider_401
+                .recent_unauthorized
+                .lock()
+                .unwrap()
+                .contains_key("cx-r4-quota"),
+            "P1-3: 旧代际 401 不得写入换绑后新账号的 recent_unauthorized"
+        );
+    }
+
+    #[test]
+    fn round5_slice2_proxy_only_sync_resets_companion_check_and_fences_recent_unauthorized() {
+        let provider = CodexProvider::new(CodexConfig::default());
+        let mk = |proxy: &str| {
+            let mut extra = BTreeMap::new();
+            extra.insert("access_token".to_owned(), Value::String("at-1".to_owned()));
+            extra.insert("refresh_token".to_owned(), Value::String("rt-1".to_owned()));
+            extra.insert("chatgpt_account_id".to_owned(), Value::String("ws-1".to_owned()));
+            extra.insert("proxy".to_owned(), Value::String(proxy.to_owned()));
+            Account {
+                account_id: "cx-r5-proxy".to_owned(),
+                provider: "codex".to_owned(),
+                max_concurrency: 1,
+                disabled: false,
+                created_at: 0,
+                extra,
+            }
+        };
+
+        let a1 = mk("http://127.0.0.1:18081");
+        provider.sync_accounts(&[Arc::new(a1.clone())]);
+        let ep1 = provider.companion_state.account_epoch("cx-r5-proxy");
+        provider
+            .companion_state
+            .record_account_plan_type_if_epoch(&a1, "team".to_owned(), Some(ep1));
+
+        // 仅切换代理（凭据不变）：推进 companion check epoch 以清除旧代理状态，同时保留 plan_type
+        let a2 = mk("http://127.0.0.1:18082");
+        provider.sync_accounts(&[Arc::new(a2)]);
+        assert!(
+            provider.companion_state.account_epoch("cx-r5-proxy") > ep1,
+            "P1-1: 仅切换代理必须重置 companion_state 检查代际"
+        );
+        assert_eq!(
+            provider
+                .companion_state
+                .plan_type_for("cx-r5-proxy", codex_rt_fp(&a1))
+                .as_deref(),
+            Some("team"),
+            "仅切换代理应保留未变更凭据的 plan_type"
+        );
+
+        // P2-2: quota_gen 推进后旧代际 401 不得写入 recent_unauthorized
+        let old_gen = provider.quota_gen("cx-r5-proxy");
+        provider.invalidate_quota("cx-r5-proxy");
+        provider.record_recent_unauthorized_if_current("cx-r5-proxy", old_gen);
+        assert!(
+            !provider
+                .recent_unauthorized
+                .lock()
+                .unwrap()
+                .contains_key("cx-r5-proxy"),
+            "P2-2: 旧代际 401 不得写入 recent_unauthorized"
+        );
+        let cur_gen = provider.quota_gen("cx-r5-proxy");
+        provider.record_recent_unauthorized_if_current("cx-r5-proxy", cur_gen);
+        assert!(provider
+            .recent_unauthorized
+            .lock()
+            .unwrap()
+            .contains_key("cx-r5-proxy"));
     }
 }

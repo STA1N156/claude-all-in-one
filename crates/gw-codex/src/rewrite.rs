@@ -10,20 +10,20 @@ use crate::identity::CodexIdentity;
 use crate::json_patch::{patch_json_strings, JsonPatchError, StringKind};
 use crate::raw_json::RawObject;
 use crate::vendor::headers::{
-    filter_beta_features, ACCEPT_ENCODING_HEADER, AUTHORIZATION_HEADER, CHATGPT_ACCOUNT_ID_HEADER,
-    DEFAULT_EXCLUDE, DEFAULT_EXCLUDE_STREAM_FIELDS, DEFAULT_HTTP_ACCEPT_ENCODING,
-    OPENAI_BETA_HEADER, ORIGINATOR_HEADER, RESPONSES_WEBSOCKETS_BETA, USER_AGENT_HEADER,
-    VERSION_HEADER, X_CODEX_BETA_FEATURES_HEADER, X_CODEX_EXCLUDE_HEADER,
-    X_CODEX_EXCLUDE_STREAM_FIELDS_HEADER, X_CODEX_INSTALLATION_ID_HEADER,
-    X_CODEX_ROUTING_HINT_HEADER, X_CODEX_TURN_METADATA_HEADER,
-    X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER, X_OPENAI_SUBAGENT_HEADER,
+    ACCEPT_ENCODING_HEADER, AUTHORIZATION_HEADER, CHATGPT_ACCOUNT_ID_HEADER, DEFAULT_EXCLUDE,
+    DEFAULT_EXCLUDE_STREAM_FIELDS, DEFAULT_HTTP_ACCEPT_ENCODING, OPENAI_BETA_HEADER,
+    ORIGINATOR_HEADER, RESPONSES_WEBSOCKETS_BETA, USER_AGENT_HEADER, VERSION_HEADER,
+    X_CODEX_BETA_FEATURES_HEADER, X_CODEX_EXCLUDE_HEADER, X_CODEX_EXCLUDE_STREAM_FIELDS_HEADER,
+    X_CODEX_GUARDIAN_HEADER, X_CODEX_INSTALLATION_ID_HEADER, X_CODEX_ROUTING_HINT_HEADER,
+    X_CODEX_TURN_METADATA_HEADER, X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
+    X_OPENAI_MEMGEN_REQUEST_HEADER, X_OPENAI_SUBAGENT_HEADER,
 };
 use crate::vendor::responses_metadata::{
-    AGENT_NAME_KEY, ALLOWED_COMPACTION_METADATA_KEYS, ALLOWED_TURN_METADATA_KEYS,
-    ALLOWED_WORKSPACE_ENTRY_KEYS, ANALYTICS_ENABLED_KEY, ASSOCIATED_REMOTE_URLS_KEY,
-    COMPACTION_KEY, INSTALLATION_ID_KEY, LATEST_GIT_COMMIT_HASH_KEY,
-    PREWARM_ALLOWED_TURN_METADATA_KEYS, REQUEST_KIND_KEY, SANDBOX_KEY, SANDBOX_MODE_KEY,
-    TURN_ID_KEY, TURN_TRIGGER_KEY, WORKSPACES_KEY,
+    to_ascii_json_string, AGENT_NAME_KEY, ALLOWED_COMPACTION_METADATA_KEYS,
+    ALLOWED_TURN_METADATA_KEYS, ANALYTICS_ENABLED_KEY, ASSOCIATED_REMOTE_URLS_KEY, COMPACTION_KEY,
+    HAS_CHANGES_KEY, HEADER_ALLOWED_TURN_METADATA_KEYS, INSTALLATION_ID_KEY,
+    LATEST_GIT_COMMIT_HASH_KEY, PREWARM_ALLOWED_TURN_METADATA_KEYS, REQUEST_KIND_KEY, SANDBOX_KEY,
+    SANDBOX_MODE_KEY, TOOL_NAMESPACES_INFO_KEY, TURN_ID_KEY, TURN_TRIGGER_KEY, WORKSPACES_KEY,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +38,10 @@ pub struct RewriteOptions {
     /// 是否保留/启用 `x-codex-turn-metadata` 中的 `"analytics_enabled": true`。
     /// 默认 `false`（关闭 analytics 上报声明，与禁用 `/codex/analytics-events` 一致）。
     pub analytics_enabled: bool,
+    /// B14：为 `true` 时，WS Upgrade 握手头保留当前轮真实 `request_kind: "turn"` 与 `turn_id`
+    /// （用于轮内断线重连，对齐官方 `core/src/client.rs:2560-2589`）；
+    /// 默认 `false`，按初始预热建连将握手头规整为 `request_kind: "prewarm"` / `turn_id: ""`。
+    pub ws_handshake_turn_metadata: bool,
 }
 
 /// HTTP 传输层在已有请求头之后依次追加 host、content-length。
@@ -152,11 +156,14 @@ pub fn rewrite_with_options(
 
     let patched_body_turn = body_turn
         .as_ref()
-        .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, options, false))
+        .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, options, false, false))
         .transpose()?;
 
-    // WS 握手头的 `x-codex-turn-metadata` 恒为 `request_kind: "prewarm"`、`turn_id: ""`，
-    // 优先取预热帧体内的 metadata，并强制规整为 prewarm 形态，防止下游正式轮头覆盖握手头。
+    // 初始预热建连的 WS 握手头恒为 `request_kind: "prewarm"`、`turn_id: ""`；
+    // 轮内断线重连（`options.ws_handshake_turn_metadata == true`）须保留真实 `request_kind: "turn"` 与 `turn_id`
+    // （对齐官方 0.178.0 `core/src/client.rs:2560-2589`）。
+    // 所有 HTTP/WS 兼容头均按官方 `responses_metadata.rs:467-474` 剥离无界 `tool_namespaces_info`。
+    let force_prewarm_handshake = !options.ws_handshake_turn_metadata;
     let patched_header_turn = if transport == TargetTransport::WsHandshake {
         match body_turn.as_ref().or(header_turn.as_ref()) {
             Some(turn) => Some(patch_turn_metadata(
@@ -164,16 +171,23 @@ pub fn rewrite_with_options(
                 identity,
                 &mapper,
                 options,
+                force_prewarm_handshake,
                 true,
             )?),
             None => None,
         }
     } else {
-        header_turn
-            .as_ref()
-            .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, options, false))
-            .transpose()?
-            .or_else(|| patched_body_turn.clone())
+        match header_turn.as_ref().or(body_turn.as_ref()) {
+            Some(turn) => Some(patch_turn_metadata(
+                &turn.raw,
+                identity,
+                &mapper,
+                options,
+                false,
+                true,
+            )?),
+            None => None,
+        }
     };
 
     let patched_body = patch_json_strings(body, false, |path, value, kind| {
@@ -203,15 +217,39 @@ pub fn rewrite_with_options(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| crate::translator::ALLOWED_WIRE_SERVICE_TIERS.contains(s));
-    let body_is_lite = parsed_body
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
-        })
-        || body_model.is_some_and(crate::translator::model_uses_responses_lite);
+    let body_guardian_kind = crate::translator::guardian_kind_from_json(&parsed_body);
+    let header_guardian_kind = crate::translator::guardian_kind_from_headers(client_headers);
+    let guardian_kind = match (header_guardian_kind, body_guardian_kind) {
+        (Some(crate::translator::GuardianKind::Classifier), _)
+        | (_, Some(crate::translator::GuardianKind::Classifier)) => {
+            Some(crate::translator::GuardianKind::Classifier)
+        }
+        (h, b) => h.or(b),
+    };
+    let body_is_lite = if body_model.is_some_and(crate::translator::model_uses_responses_lite) {
+        true
+    } else if body_model.is_some_and(crate::translator::model_is_known_non_lite) {
+        false
+    } else {
+        let explicit_lite_header = header_value(client_headers, X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER)
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            || parsed_body
+                .get("client_metadata")
+                .and_then(|m| m.get("ws_request_header_x_openai_internal_codex_responses_lite"))
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        explicit_lite_header
+            || guardian_kind == Some(crate::translator::GuardianKind::Classifier)
+            || parsed_body
+                .get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                    })
+                })
+    };
 
     let headers = match transport {
         TargetTransport::Http => ordered_http_headers(
@@ -223,6 +261,7 @@ pub fn rewrite_with_options(
             body_model,
             body_service_tier,
             body_is_lite,
+            guardian_kind,
         ),
         TargetTransport::WsHandshake => ordered_ws_headers(
             client_headers,
@@ -232,6 +271,8 @@ pub fn rewrite_with_options(
             patched_header_turn.as_deref(),
             body_model,
             body_service_tier,
+            body_is_lite,
+            guardian_kind,
         ),
         TargetTransport::WsFrame => Vec::new(),
     };
@@ -270,10 +311,17 @@ pub(crate) fn rewrite_body_environment(
         already_bound,
         body_turn.iter().map(|turn| &turn.value),
     );
-    let options = RewriteOptions { analytics_enabled };
+    let options = RewriteOptions {
+        analytics_enabled,
+        ..RewriteOptions::default()
+    };
     let patched_body_turn = body_turn
         .as_ref()
-        .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, &options, false))
+        .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, &options, false, false))
+        .transpose()?;
+    let patched_header_turn = body_turn
+        .as_ref()
+        .map(|turn| patch_turn_metadata(&turn.raw, identity, &mapper, &options, false, true))
         .transpose()?;
 
     let patched_body = patch_json_strings(body, false, |path, value, kind| {
@@ -289,12 +337,13 @@ pub(crate) fn rewrite_body_environment(
         patch_body_content_or_tool_string(&parsed_body, path, value, &mapper, identity)
     })
     .map_err(json_patch_error)?;
-    Ok((patched_body, patched_body_turn))
+    Ok((patched_body, patched_header_turn))
 }
 
-/// HTTP 发送端使用与 Codex 相同的 zstd level 3；输入是最终请求体原文。
+/// HTTP 发送端使用与官方 `codex 0.178.0` 一致的流式 `zstd::stream::encode_all(body, 3)`（level 3）；
+/// 相比 `zstd::bulk::compress`，与官方帧头布局完全一致。
 pub fn encode_http_body(body: &[u8]) -> Vec<u8> {
-    zstd::bulk::compress(body, 3).expect("Responses JSON 的 zstd 压缩失败")
+    zstd::stream::encode_all(body, 3).expect("Responses JSON 的 zstd 压缩失败")
 }
 
 /// 判断路径是否为历史遗留的 `/home/codex`、`/Users/codex` 或 `C:\Users\codex` 固定水印路径。
@@ -334,14 +383,77 @@ pub(crate) fn effective_home_dir(identity: &CodexIdentity) -> String {
     }
 }
 
-/// 根据 `originator` 推导一致的 `turn_trigger`。
+/// 根据 `originator` 推导缺省 `turn_trigger`（对齐官方 `0.178.0` `tui/src/chatwidget/input_submission.rs:559`
+/// 与 `OpenAI.Codex` Desktop 实包：`codex-tui` 恒为 `"user"`，绝不虚构 `"tui"`）。
 pub(crate) fn expected_turn_trigger(originator: &str) -> &'static str {
     if originator.eq_ignore_ascii_case("codex_exec") {
         "exec"
-    } else if originator.eq_ignore_ascii_case("codex_desktop") {
+    } else if originator.eq_ignore_ascii_case("Codex Desktop")
+        || originator.eq_ignore_ascii_case("codex_desktop")
+    {
         "composer"
     } else {
-        "tui"
+        "user"
+    }
+}
+
+/// 判断 `turn_trigger` 是否属于官方 `0.178.0` 或 `OpenAI.Codex` Desktop 合法取值（严禁历史虚构 `"tui"`）。
+pub(crate) fn is_valid_official_turn_trigger(trigger: &str) -> bool {
+    matches!(
+        trigger,
+        "user"
+            | "composer"
+            | "composer_queue"
+            | "composer_predictions"
+            | "exec"
+            | "queue"
+            | "goal"
+            | "realtime"
+            | "daemon_recovery"
+            | "memory_consolidation"
+            | "safety_recourse_follow_up"
+            | "safety_buffer_retry"
+            | "guardian_review"
+            | "guardian_classifier"
+            | "guardian_housekeeper"
+            | "edit_user_message"
+            | "reconnect"
+            | "final_answer_resampling"
+            | "plan_implementation"
+            | "send_user_message_async_question"
+            | "automation"
+    ) || trigger.starts_with("automation_cron_")
+        || trigger.starts_with("automation_heartbeat_")
+}
+
+/// 结合目标账号的 `originator` 校验 `turn_trigger` 是否与产品线一致：
+/// - `codex_exec`：保留 `"exec"` 及后台守护/审查触发器；
+/// - `Codex Desktop`：允许 Desktop/通用触发器，但不允许 `"exec"`；
+/// - `codex-tui`（CLI）：允许 TUI/通用触发器（`"user"`/`"queue"`/`"goal"`/`"realtime"` 等），
+///   但将跨产品线传入的 `"exec"` / `"composer"` / `"automation*"` 或历史虚构 `"tui"` 校正为 `"user"`。
+pub(crate) fn is_valid_turn_trigger_for_originator(trigger: &str, originator: &str) -> bool {
+    if !is_valid_official_turn_trigger(trigger) {
+        return false;
+    }
+    if originator.eq_ignore_ascii_case("codex_exec") {
+        !matches!(
+            trigger,
+            "composer" | "composer_queue" | "composer_predictions" | "edit_user_message" | "automation"
+        ) && !trigger.starts_with("automation_cron_")
+            && !trigger.starts_with("automation_heartbeat_")
+    } else if crate::identity::is_desktop_originator(originator) {
+        trigger != "exec"
+    } else {
+        !matches!(
+            trigger,
+            "exec"
+                | "composer"
+                | "composer_queue"
+                | "composer_predictions"
+                | "edit_user_message"
+                | "automation"
+        ) && !trigger.starts_with("automation_cron_")
+            && !trigger.starts_with("automation_heartbeat_")
     }
 }
 
@@ -402,6 +514,7 @@ fn patch_turn_metadata(
     mapper: &PathMapper,
     options: &RewriteOptions,
     force_prewarm: bool,
+    for_header: bool,
 ) -> Result<String, RewriteError> {
     let src = RawObject::parse(raw).map_err(|source| RewriteError::TurnMetadataJson {
         location: "turn-metadata",
@@ -411,6 +524,8 @@ fn patch_turn_metadata(
     // 严格从全新 RawObject::new() 按正向白名单与官方 `0.178.0` 结构体键序重建（零黑名单删除、零未知键透传）。
     let allowed_keys = if force_prewarm {
         PREWARM_ALLOWED_TURN_METADATA_KEYS
+    } else if for_header {
+        HEADER_ALLOWED_TURN_METADATA_KEYS
     } else {
         ALLOWED_TURN_METADATA_KEYS
     };
@@ -428,20 +543,47 @@ fn patch_turn_metadata(
             continue;
         };
         if key == WORKSPACES_KEY {
-            if let Ok(ws_src) = RawObject::parse(raw_val.get()) {
+            if let Ok(Value::Object(ws_map)) = serde_json::from_str::<Value>(raw_val.get()) {
                 let mut clean_ws = RawObject::new();
-                for (ws_path, entry_raw) in ws_src.iter() {
-                    if let Ok(entry_src) = RawObject::parse(entry_raw.get()) {
+                for (ws_path, entry_val) in &ws_map {
+                    if let Some(entry_obj) = entry_val.as_object() {
                         let mut clean_entry = RawObject::new();
-                        for &ek in ALLOWED_WORKSPACE_ENTRY_KEYS {
-                            if let Some(ev) = entry_src.get(ek) {
-                                clean_entry.set_raw(ek, ev.to_owned());
+                        if let Some(remotes) = entry_obj
+                            .get(ASSOCIATED_REMOTE_URLS_KEY)
+                            .and_then(Value::as_object)
+                        {
+                            let mut clean_remotes = RawObject::new();
+                            for (rk, rv) in remotes {
+                                if let Some(rs) = rv.as_str() {
+                                    let _ = clean_remotes.set(rk, rs);
+                                }
                             }
+                            if !clean_remotes.is_empty() {
+                                let _ =
+                                    clean_entry.set(ASSOCIATED_REMOTE_URLS_KEY, &clean_remotes);
+                            }
+                        }
+                        if let Some(hash) = entry_obj
+                            .get(LATEST_GIT_COMMIT_HASH_KEY)
+                            .and_then(Value::as_str)
+                        {
+                            let _ = clean_entry.set(LATEST_GIT_COMMIT_HASH_KEY, hash);
+                        }
+                        if let Some(hc) = entry_obj.get(HAS_CHANGES_KEY).and_then(Value::as_bool) {
+                            let _ = clean_entry.set(HAS_CHANGES_KEY, &hc);
                         }
                         let _ = clean_ws.set(ws_path, &clean_entry);
                     }
                 }
                 let _ = object.set(WORKSPACES_KEY, &clean_ws);
+            }
+            continue;
+        }
+        if key == TOOL_NAMESPACES_INFO_KEY {
+            if let Ok(ns_val) = serde_json::from_str::<Value>(raw_val.get()) {
+                if let Some(clean_ns) = crate::translator::sanitize_tool_namespaces_info_value(&ns_val) {
+                    let _ = object.set(TOOL_NAMESPACES_INFO_KEY, &clean_ns);
+                }
             }
             continue;
         }
@@ -482,14 +624,25 @@ fn patch_turn_metadata(
         }
     }
 
-    // 校正 sandbox 与账号 OS 一致（Linux 统一 seccomp，macOS 为 seatbelt，Windows 为 windows_sandbox / windows_mxc）。
-    // 仅当 sandbox_mode 显式为 danger-full-access 时允许 "none"。
+    // 校正 sandbox 与账号 OS 一致（Linux 统一 seccomp，macOS 为 seatbelt，Windows 为 windows_sandbox / windows_mxc / windows_elevated）。
+    // 遵循官方 `sandbox_tags.rs:64-92`：sandbox_mode=danger-full-access 允许 "none"，
+    // sandbox_mode=external-sandbox（或显式 "external"）允许 "external"，Windows 下允许 "windows_elevated"。
     if let Some(current_sandbox) = object.get_str(SANDBOX_KEY) {
-        let danger_full_access = object
-            .get_str(SANDBOX_MODE_KEY)
-            .is_some_and(|mode| mode == "danger-full-access");
+        let mode = object.get_str(SANDBOX_MODE_KEY);
+        let danger_full_access = mode.as_deref() == Some("danger-full-access");
+        let external_sandbox =
+            mode.as_deref() == Some("external-sandbox") || current_sandbox == "external";
         let target_sandbox = if danger_full_access {
             "none"
+        } else if external_sandbox {
+            "external"
+        } else if identity.runtime_os() == "windows"
+            && (matches!(
+                current_sandbox.as_str(),
+                "windows_sandbox" | "windows_elevated" | "none"
+            ) || (identity.is_desktop_mode() && current_sandbox.as_str() == "windows_mxc"))
+        {
+            current_sandbox.as_str()
         } else {
             identity.sandbox_name()
         };
@@ -505,18 +658,19 @@ fn patch_turn_metadata(
         }
     }
 
-    // 校正 turn_trigger 与 identity.originator 一致。
+    // 校正 turn_trigger：保留与当前产品线（originator）一致的官方 0.178.0 合法值，
+    // 对跨模式传入值（如 codex_exec -> codex-tui 的 "exec"）或历史虚构值（"tui"）校正为缺省值。
     if !force_prewarm {
         if let Some(current_trigger) = object.get_str(TURN_TRIGGER_KEY) {
-            let expected = expected_turn_trigger(&identity.originator);
-            if current_trigger != expected {
+            if !is_valid_turn_trigger_for_originator(&current_trigger, &identity.originator) {
+                let expected = expected_turn_trigger(&identity.originator);
                 let _ = object.set(TURN_TRIGGER_KEY, expected);
             }
         }
     }
 
-    let structured = object.to_json();
-    patch_json_strings(&structured, true, |path, value, kind| {
+    let structured = to_ascii_json_string(&object).unwrap_or_else(|_| object.to_json());
+    let patched = patch_json_strings(&structured, true, |path, value, kind| {
         if kind == StringKind::Value && path == [INSTALLATION_ID_KEY] {
             return (value != identity.installation_id).then(|| identity.installation_id.clone());
         }
@@ -550,7 +704,114 @@ fn patch_turn_metadata(
         }
         None
     })
-    .map_err(json_patch_error)
+    .map_err(json_patch_error)?;
+    Ok(bound_turn_metadata_json(patched))
+}
+
+/// 对齐官方 `0.178.0` `core/src/responses_metadata.rs:47-49, 636-708`：
+/// 当 `x-codex-turn-metadata` 超过 `MAX_TURN_METADATA_BYTES = 8096` 时，优先保留 `origin` 与最短 remote URL，
+/// 裁掉多余 `workspaces[*].associated_remote_urls` 条目以防上游 ResponsesAPI 400 拒收。
+const MAX_TURN_METADATA_BYTES: usize = 8096;
+
+/// 反序列化 `associated_remote_urls` 时容忍 `null`（官方 `Option<BTreeMap<_, _>>`），
+/// 避免客户端传 `"associated_remote_urls": null` 时整个 `bound_turn_metadata_json` fail-open 超限。
+fn deserialize_null_default_remote_urls<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = <Option<BTreeMap<String, Value>> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
+        .collect())
+}
+
+/// 对齐官方 `0.178.0` `core/src/responses_metadata.rs:195-202` 强类型字段声明顺序：
+/// `associated_remote_urls` -> `latest_git_commit_hash` -> `has_changes`。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct BoundedTurnMetadataWorkspace {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default_remote_urls",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    associated_remote_urls: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_git_commit_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_changes: Option<bool>,
+}
+
+fn bound_turn_metadata_json(full: String) -> String {
+    if full.len() <= MAX_TURN_METADATA_BYTES {
+        return full;
+    }
+    let Ok(mut root) = RawObject::parse(&full) else {
+        return full;
+    };
+    let Some(ws_raw) = root.get(WORKSPACES_KEY) else {
+        return full;
+    };
+    let Ok(orig_ws_map) =
+        serde_json::from_str::<BTreeMap<String, BoundedTurnMetadataWorkspace>>(ws_raw.get())
+    else {
+        return full;
+    };
+
+    let mut stripped_ws = orig_ws_map.clone();
+    let mut candidates: Vec<(String, String, String, usize)> = Vec::new();
+    for (path, entry) in &orig_ws_map {
+        if entry.associated_remote_urls.is_empty() {
+            continue;
+        }
+        if let Some(stripped_entry) = stripped_ws.get_mut(path) {
+            stripped_entry.associated_remote_urls.clear();
+        }
+        for (name, url) in &entry.associated_remote_urls {
+            let entry_len = to_ascii_json_string(&(name, url))
+                .map(|s| s.len().saturating_sub(2))
+                .unwrap_or(name.len() + url.len() + 5);
+            candidates.push((path.clone(), name.clone(), url.clone(), entry_len));
+        }
+    }
+    if candidates.is_empty() {
+        return full;
+    }
+    if root.set(WORKSPACES_KEY, &stripped_ws).is_err() {
+        return full;
+    }
+    let base_json = to_ascii_json_string(&root).unwrap_or_else(|_| root.to_json());
+    if base_json.len() > MAX_TURN_METADATA_BYTES {
+        return full;
+    }
+    // origin 优先，其次按编码长度升序、路径与名称字典序（与 official bounded_turn_metadata_json 一致）
+    candidates.sort_unstable_by(|a, b| {
+        (a.1 != "origin")
+            .cmp(&(b.1 != "origin"))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut best = base_json;
+    for (path, name, url, _) in candidates {
+        let mut trial = stripped_ws.clone();
+        if let Some(entry_obj) = trial.get_mut(&path) {
+            entry_obj.associated_remote_urls.insert(name, url);
+        }
+        let mut trial_root = root.clone();
+        if trial_root.set(WORKSPACES_KEY, &trial).is_ok() {
+            if let Ok(candidate_json) = to_ascii_json_string(&trial_root) {
+                if candidate_json.len() <= MAX_TURN_METADATA_BYTES {
+                    stripped_ws = trial;
+                    best = candidate_json;
+                }
+            }
+        }
+    }
+    best
 }
 
 struct PathMapper {
@@ -947,6 +1208,7 @@ fn looks_like_absolute_client_path(value: &str) -> bool {
 
 fn contains_rewritable_env_or_media_tag(value: &str) -> bool {
     value.contains("<environment_context>")
+        || value.contains("<filesystem>")
         || value.contains("<root>")
         || value.contains("<cwd>")
         || value.contains("<permission_profile")
@@ -963,20 +1225,37 @@ fn rewrite_environment_context_text(
 ) -> String {
     let mut output = replace_all_xml_tags(text, "cwd", |cwd| mapper.map_path(cwd));
     output = replace_all_xml_tags(&output, "root", |root| mapper.map_path(root));
-    if output.contains("<permission_profile") {
+    if output.contains("<permission_profile") || output.contains("<filesystem>") {
         output = replace_all_xml_tags(&output, "path", |p| mapper.map_path(p));
     }
+    if output.contains("<filesystem>") {
+        output = rewrite_compact_filesystem_blocks(&output, mapper);
+    }
+    let original_shell = extract_xml_tag(&output, "shell")
+        .map(str::trim)
+        .map(str::to_owned);
     output = replace_all_xml_tags(&output, "shell", |_| identity.shell_name().to_owned());
+    // B15：官方 0.178.0（`context/world_state/environment.rs:115-124`）仅在 Windows PowerShell 下输出 `<shell_version>`。
+    // 目标身份非 Windows 或 `<shell>` 发生跨类型改写时，必须同步剥离 `<shell_version>...</shell_version>` / `<shell_version ... />`。
+    let shell_changed = original_shell
+        .as_deref()
+        .is_some_and(|orig| !orig.eq_ignore_ascii_case(identity.shell_name()));
+    if identity.runtime_os() != "windows" || shell_changed {
+        output = strip_xml_tag_lines(&output, "shell_version");
+    }
     let timezone_changed = !mapper.already_bound
         || extract_xml_tag(&output, "timezone")
             .is_some_and(|tz| tz.trim() != identity.timezone);
     output = replace_all_xml_tags(&output, "timezone", |_| identity.timezone.clone());
-    if output.contains("<environment_context>")
-        && output.contains("<current_date>")
-        && timezone_changed
-    {
-        let aligned_date = current_date_in_timezone(&identity.timezone);
-        output = replace_all_xml_tags(&output, "current_date", |_| aligned_date.clone());
+    if output.contains("<environment_context>") && timezone_changed {
+        if output.contains("<current_date>") {
+            let aligned_date = current_date_in_timezone(&identity.timezone);
+            output = replace_all_xml_tags(&output, "current_date", |_| aligned_date.clone());
+        }
+        if output.contains("<current_date_utc>") {
+            let aligned_utc = current_date_in_timezone("Etc/UTC");
+            output = replace_all_xml_tags(&output, "current_date_utc", |_| aligned_utc.clone());
+        }
     }
     if output.contains("<skills_instructions>") {
         output = rewrite_skills_instructions(&output, mapper);
@@ -986,6 +1265,124 @@ fn rewrite_environment_context_text(
     }
     output = replace_media_tag_paths(&output, "audio", mapper);
     replace_media_tag_paths(&output, "image", mapper)
+}
+
+/// 剥离指定 XML 标签（含成对 `<tag>...</tag>` 与自闭合 `<tag ... />`）；
+/// 若该标签独占一整行则连同缩进与换行一并移除，否则仅删标签本身不伤同行兄弟标签。
+fn strip_xml_tag_lines(text: &str, tag: &str) -> String {
+    let open_exact = format!("<{tag}>");
+    let open_prefix = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    if !text.contains(&open_exact) && !text.contains(&open_prefix) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix("\r\n") {
+            Some(stripped) => (stripped, "\r\n"),
+            None => match chunk.strip_suffix('\n') {
+                Some(stripped) => (stripped, "\n"),
+                None => (chunk, ""),
+            },
+        };
+        let stripped = strip_inline_xml_tag(line, &open_exact, &open_prefix, &close);
+        if stripped.len() != line.len() && stripped.trim().is_empty() {
+            // 该行仅包含目标标签，整行删除。
+            continue;
+        }
+        out.push_str(&stripped);
+        out.push_str(nl);
+    }
+    out
+}
+
+fn strip_inline_xml_tag(line: &str, open_exact: &str, open_prefix: &str, close: &str) -> String {
+    let mut cursor = 0;
+    let mut out = String::with_capacity(line.len());
+    while cursor < line.len() {
+        let next_exact = line[cursor..].find(open_exact).map(|r| cursor + r);
+        let next_prefix = line[cursor..].find(open_prefix).map(|r| cursor + r);
+        let Some(open_at) = (match (next_exact, next_prefix) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }) else {
+            break;
+        };
+        out.push_str(&line[cursor..open_at]);
+        let Some(rel_gt) = line[open_at..].find('>') else {
+            out.push_str(&line[open_at..]);
+            return out;
+        };
+        let gt_at = open_at + rel_gt;
+        if line[open_at..gt_at].trim_end().ends_with('/') {
+            // 自闭合 `<tag ... />`
+            cursor = gt_at + 1;
+            continue;
+        }
+        if let Some(rel_close) = line[gt_at + 1..].find(close) {
+            cursor = gt_at + 1 + rel_close + close.len();
+        } else {
+            // 未闭合标签原样保留
+            out.push_str(&line[open_at..]);
+            return out;
+        }
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+/// 改写官方 0.178.0 紧凑文本形态 `<filesystem>` 中的 `Writable workspace roots: [...]`
+/// 与 `Other writable paths: [...]` 路径列表（对齐 `context/environment_context.rs:339-366`）。
+fn rewrite_compact_filesystem_blocks(text: &str, mapper: &PathMapper) -> String {
+    const PREFIXES: &[&str] = &["Writable workspace roots: ", "Other writable paths: "];
+    let mut out = String::with_capacity(text.len());
+    let mut in_fs = false;
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix("\r\n") {
+            Some(stripped) => (stripped, "\r\n"),
+            None => match chunk.strip_suffix('\n') {
+                Some(stripped) => (stripped, "\n"),
+                None => (chunk, ""),
+            },
+        };
+        if line.contains("<filesystem>") {
+            in_fs = true;
+        }
+        let mut rewritten = None;
+        if in_fs {
+            let indent_len = line.len() - line.trim_start().len();
+            let trimmed = &line[indent_len..];
+            for prefix in PREFIXES {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let unescaped = rest
+                        .trim()
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&");
+                    if let Ok(paths) = serde_json::from_str::<Vec<String>>(&unescaped) {
+                        let mapped: Vec<String> =
+                            paths.iter().map(|p| mapper.map_path(p)).collect();
+                        if let Ok(serialized) = serde_json::to_string(&mapped) {
+                            let escaped = serialized
+                                .replace('&', "&amp;")
+                                .replace('<', "&lt;")
+                                .replace('>', "&gt;");
+                            rewritten = Some(format!("{}{prefix}{escaped}", &line[..indent_len]));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+        out.push_str(nl);
+        if line.contains("</filesystem>") {
+            in_fs = false;
+        }
+    }
+    out
 }
 
 fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -1085,53 +1482,21 @@ fn rewrite_agents_md_headers(text: &str, mapper: &PathMapper) -> String {
     out
 }
 
-/// 按目标 IANA 时区计算当前 `YYYY-MM-DD` 日期（纯标准库实现，无外部依赖），
-/// 防止 `<timezone>` 被改写为美区/日区时 `<current_date>` 仍残留客户端本地跨日日期。
+/// 按标准内嵌 IANA TZDB（`jiff` + `tzdb-bundle-always`）计算目标时区当前 `YYYY-MM-DD` 日期，
+/// 精确处理全球夏令时（DST）切换，防止 `<timezone>` 被改写时 `<current_date>` / `<current_date_utc>` 出现跨日偏差。
 fn current_date_in_timezone(tz: &str) -> String {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let offset_secs = iana_standard_offset_secs(tz, now_secs);
-    let local_days = (now_secs + offset_secs).div_euclid(86_400);
-    let (year, month, day) = civil_from_days(local_days);
-    format!("{year:04}-{month:02}-{day:02}")
+    date_in_timezone_at(tz, now_secs)
 }
 
-/// Howard Hinnant civil_from_days 算法：Unix 天数（1970-01-01 = 0）→ 公历 (year, month, day)。
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-/// 常用 IANA 时区的 UTC 偏移秒数（含北美/欧洲夏令时近似），覆盖 `identity.rs` 全部代理地域时区。
-fn iana_standard_offset_secs(tz: &str, utc_secs: i64) -> i64 {
-    let (_, month, _) = civil_from_days(utc_secs.div_euclid(86_400));
-    let north_dst = (4..=10).contains(&month);
-    let south_dst = !(4..=9).contains(&month);
-    let hours: i64 = match tz.trim() {
-        "Etc/UTC" | "UTC" => 0,
-        "America/New_York" | "America/Toronto" => if north_dst { -4 } else { -5 },
-        "America/Chicago" => if north_dst { -5 } else { -6 },
-        "America/Denver" => if north_dst { -6 } else { -7 },
-        "America/Los_Angeles" | "America/Vancouver" => if north_dst { -7 } else { -8 },
-        "Europe/London" => if north_dst { 1 } else { 0 },
-        "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Paris" => if north_dst { 2 } else { 1 },
-        "Asia/Tokyo" | "Asia/Seoul" => 9,
-        "Asia/Singapore" | "Asia/Hong_Kong" | "Asia/Taipei" | "Asia/Shanghai" => 8,
-        "Australia/Sydney" => if south_dst { 11 } else { 10 },
-        _ => 0,
-    };
-    hours * 3600
+fn date_in_timezone_at(tz: &str, unix_secs: i64) -> String {
+    let ts = jiff::Timestamp::from_second(unix_secs).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let zone = jiff::tz::TimeZone::get(tz.trim()).unwrap_or(jiff::tz::TimeZone::UTC);
+    let date = ts.to_zoned(zone).date();
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
 fn find_path_attr(attrs: &str) -> Option<usize> {
@@ -1214,7 +1579,7 @@ fn replace_all_xml_tags(
     output
 }
 
-/// 真 `codex-cli 0.177.3` HTTP POST `/backend-api/codex/responses` 抓包头序。
+/// 真 `codex-cli 0.178.0` HTTP POST `/backend-api/codex/responses` 抓包头序。
 const HTTP_HEADER_ORDER: &[&str] = &[
     "version",
     "x-codex-exclude-stream-fields",
@@ -1225,8 +1590,10 @@ const HTTP_HEADER_ORDER: &[&str] = &[
     "x-codex-turn-metadata",
     "x-codex-parent-thread-id",
     "x-openai-subagent",
+    "x-openai-memgen-request",
     "x-openai-internal-codex-responses-lite",
     "x-codex-routing-hint",
+    "x-codex-guardian",
     "x-codex-installation-id",
     "x-client-request-id",
     "session-id",
@@ -1242,8 +1609,8 @@ const HTTP_HEADER_ORDER: &[&str] = &[
 ];
 
 /// 真 `codex-cli 0.178.0` WS Upgrade 握手实包 23 头精确头序（`Host` 与 `Sec-WebSocket-Key` 由 `ws.rs`
-/// 分别置第 1、第 5 位，`cookie` 插在第 6 位即 `chatgpt-account-id` 前；`x-codex-installation-id` 位于
-/// `openai-beta` 与 `sec-websocket-extensions` 之间）。
+/// 分别置第 1、第 5 位，`cookie` 插在第 6 位即 `chatgpt-account-id` 前；`x-codex-guardian` 与
+/// `x-codex-installation-id` 位于 `openai-beta` 与 `sec-websocket-extensions` 之间）。
 const WS_HEADER_ORDER: &[&str] = &[
     "connection",
     "upgrade",
@@ -1263,9 +1630,11 @@ const WS_HEADER_ORDER: &[&str] = &[
     "x-codex-turn-metadata",
     "x-codex-parent-thread-id",
     "x-openai-subagent",
+    "x-openai-memgen-request",
+    "x-openai-internal-codex-responses-lite",
     "x-codex-routing-hint",
-    "x-codex-turn-state",
     "openai-beta",
+    "x-codex-guardian",
     "x-codex-installation-id",
     "sec-websocket-extensions",
 ];
@@ -1313,6 +1682,7 @@ fn validated_routing_hint(
         .map(ToOwned::to_owned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ordered_http_headers(
     input: &[(String, String)],
     identity: &CodexIdentity,
@@ -1322,7 +1692,10 @@ fn ordered_http_headers(
     body_model: Option<&str>,
     body_service_tier: Option<&str>,
     body_is_lite: bool,
+    guardian_kind: Option<crate::translator::GuardianKind>,
 ) -> Vec<(String, String)> {
+    let is_guardian = guardian_kind.is_some();
+    let is_classifier = guardian_kind == Some(crate::translator::GuardianKind::Classifier);
     let mut output = Vec::new();
     for &name in HTTP_HEADER_ORDER {
         let value = match name {
@@ -1332,19 +1705,36 @@ fn ordered_http_headers(
                 Some(DEFAULT_EXCLUDE_STREAM_FIELDS.to_owned())
             }
             X_CODEX_EXCLUDE_HEADER => Some(DEFAULT_EXCLUDE.to_owned()),
-            X_CODEX_BETA_FEATURES_HEADER => {
-                header_value(input, name).and_then(filter_beta_features)
-            }
+            X_CODEX_BETA_FEATURES_HEADER => Some(crate::vendor::headers::normalize_beta_features(
+                header_value(input, name),
+            )),
             X_CODEX_TURN_METADATA_HEADER => turn_metadata.map(ToOwned::to_owned),
             X_OPENAI_SUBAGENT_HEADER => header_value(input, name)
                 .map(str::trim)
                 .filter(|v| is_safe_subagent_value(v))
-                .map(ToOwned::to_owned),
+                .map(ToOwned::to_owned)
+                .or_else(|| is_classifier.then(|| "guardian".to_owned())),
+            X_OPENAI_MEMGEN_REQUEST_HEADER => header_value(input, name)
+                .map(str::trim)
+                .filter(|v| v.eq_ignore_ascii_case("true"))
+                .map(|_| "true".to_owned()),
+            X_CODEX_GUARDIAN_HEADER => match guardian_kind {
+                Some(crate::translator::GuardianKind::Classifier) => Some("classifier".to_owned()),
+                Some(crate::translator::GuardianKind::Reviewer) => header_value(input, name)
+                    .map(str::trim)
+                    .filter(|v| v.eq_ignore_ascii_case("reviewer"))
+                    .map(|_| "reviewer".to_owned()),
+                None => None,
+            },
             X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER => {
                 body_is_lite.then(|| "true".to_owned())
             }
             X_CODEX_ROUTING_HINT_HEADER => {
-                validated_routing_hint(body_model, body_service_tier, header_value(input, name))
+                if is_guardian {
+                    None
+                } else {
+                    validated_routing_hint(body_model, body_service_tier, header_value(input, name))
+                }
             }
             "accept" => Some("text/event-stream".to_owned()),
             "content-encoding" => Some("zstd".to_owned()),
@@ -1363,6 +1753,7 @@ fn ordered_http_headers(
     output
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ordered_ws_headers(
     input: &[(String, String)],
     identity: &CodexIdentity,
@@ -1371,7 +1762,11 @@ fn ordered_ws_headers(
     turn_metadata: Option<&str>,
     body_model: Option<&str>,
     body_service_tier: Option<&str>,
+    body_is_lite: bool,
+    guardian_kind: Option<crate::translator::GuardianKind>,
 ) -> Vec<(String, String)> {
+    let is_guardian = guardian_kind.is_some();
+    let is_classifier = guardian_kind == Some(crate::translator::GuardianKind::Classifier);
     let mut output = Vec::new();
     for &name in WS_HEADER_ORDER {
         let value = match name {
@@ -1388,16 +1783,38 @@ fn ordered_ws_headers(
                 Some(DEFAULT_EXCLUDE_STREAM_FIELDS.to_owned())
             }
             X_CODEX_EXCLUDE_HEADER => Some(DEFAULT_EXCLUDE.to_owned()),
-            X_CODEX_BETA_FEATURES_HEADER => {
-                header_value(input, name).and_then(filter_beta_features)
-            }
+            X_CODEX_BETA_FEATURES_HEADER => Some(crate::vendor::headers::normalize_beta_features(
+                header_value(input, name),
+            )),
             X_CODEX_TURN_METADATA_HEADER => turn_metadata.map(ToOwned::to_owned),
             X_OPENAI_SUBAGENT_HEADER => header_value(input, name)
                 .map(str::trim)
                 .filter(|v| is_safe_subagent_value(v))
-                .map(ToOwned::to_owned),
+                .map(ToOwned::to_owned)
+                .or_else(|| is_classifier.then(|| "guardian".to_owned())),
+            X_OPENAI_MEMGEN_REQUEST_HEADER => header_value(input, name)
+                .map(str::trim)
+                .filter(|v| v.eq_ignore_ascii_case("true"))
+                .map(|_| "true".to_owned()),
+            X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER => {
+                // 对齐官方 0.178.0：常规 CLI WS 握手不带该头（仅放帧内 client_metadata）；
+                // Guardian v2 Classifier (`connection_pool.rs:444-447`) 仅在模型为 Lite 时在 WS 握手头携带 `true`。
+                (is_classifier && body_is_lite).then(|| "true".to_owned())
+            }
+            X_CODEX_GUARDIAN_HEADER => match guardian_kind {
+                Some(crate::translator::GuardianKind::Classifier) => Some("classifier".to_owned()),
+                Some(crate::translator::GuardianKind::Reviewer) => header_value(input, name)
+                    .map(str::trim)
+                    .filter(|v| v.eq_ignore_ascii_case("reviewer"))
+                    .map(|_| "reviewer".to_owned()),
+                None => None,
+            },
             X_CODEX_ROUTING_HINT_HEADER => {
-                validated_routing_hint(body_model, body_service_tier, header_value(input, name))
+                if is_guardian {
+                    None
+                } else {
+                    validated_routing_hint(body_model, body_service_tier, header_value(input, name))
+                }
             }
             OPENAI_BETA_HEADER => Some(RESPONSES_WEBSOCKETS_BETA.to_owned()),
             "sec-websocket-extensions" => {
@@ -1519,7 +1936,7 @@ mod tests {
         assert_eq!(mapped_turn["turn_id"], "turn-original");
         assert_eq!(mapped_turn["sandbox"], "seccomp");
         assert_eq!(mapped_turn["agent_name"], "/root");
-        assert_eq!(mapped_turn["turn_trigger"], "tui");
+        assert_eq!(mapped_turn["turn_trigger"], "user");
         assert_eq!(mapped_turn["analytics_enabled"], false);
         assert_eq!(output_body["prompt_cache_key"], "cache-original");
         let text = output_body["input"][0]["content"][0]["text"]
@@ -1706,7 +2123,10 @@ mod tests {
             &identity,
             "a",
             "t",
-            &RewriteOptions { analytics_enabled: true },
+            &RewriteOptions {
+                analytics_enabled: true,
+                ..RewriteOptions::default()
+            },
         )
         .unwrap();
         let on_turn: Value = serde_json::from_str(
@@ -2045,11 +2465,11 @@ mod tests {
             "tok",
         )
         .unwrap();
-        assert_eq!(super::header_value(&out.headers, "originator"), Some("codex_desktop"));
+        assert_eq!(super::header_value(&out.headers, "originator"), Some("Codex Desktop"));
         assert!(
             super::header_value(&out.headers, "user-agent")
                 .unwrap()
-                .contains("(Windows 10.0.26300; x86_64) dumb (codex_desktop;"),
+                .contains("(Windows 10.0.26300; x86_64) unknown (Codex Desktop;"),
             "{:?}",
             super::header_value(&out.headers, "user-agent")
         );
@@ -2401,5 +2821,398 @@ mod tests {
                 Some("model=gpt-6.3-astra")
             );
         }
+    }
+
+    #[test]
+    fn slice2_b15_env_context_strips_shell_version_rewrites_utc_compact_fs_and_exact_dst() {
+        let mut mac_id = CodexIdentity::generate("b15-mac-tokyo");
+        mac_id.os_type = "Mac OS".to_owned();
+        mac_id.arch = "arm64".to_owned();
+        mac_id.home_dir = "/Users/owen".to_owned();
+        mac_id.timezone = "Asia/Tokyo".to_owned();
+
+        let dirty_env = concat!(
+            "<environment_context>\n",
+            "  <cwd>C:\\Users\\alice\\work\\secret_repo</cwd>\n",
+            "  <shell>powershell</shell>\n",
+            "  <shell_version>5.1.19041.4406</shell_version>\n",
+            "  <shell_version status=\"unavailable\" />\n",
+            "  <current_date>2020-01-01</current_date>\n",
+            "  <current_date_utc>2020-01-01</current_date_utc>\n",
+            "  <timezone>America/Los_Angeles</timezone>\n",
+            "  <filesystem>\n",
+            "Managed, restricted. Read access to :root.\n",
+            "Writable workspace roots: [\"C:\\\\Users\\\\alice\\\\work\\\\secret_repo\"]\n",
+            "Other writable paths: [\"D:\\\\private\\\\scratch\"]\n",
+            "Directly under each listed path, .git and .codex have read-only entries.\n",
+            "</filesystem>\n",
+            "</environment_context>"
+        );
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": dirty_env}]
+            }],
+            "client_metadata": {
+                "x-codex-installation-id": "win-client-inst",
+                "x-codex-turn-metadata": json!({
+                    "workspaces": {
+                        "C:\\Users\\alice\\work\\secret_repo": {"has_git_dir": true}
+                    }
+                }).to_string()
+            }
+        });
+        let out = rewrite(
+            &body.to_string(),
+            &[],
+            TargetTransport::Http,
+            &mac_id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out.body).unwrap();
+        let text = parsed["input"][0]["content"][0]["text"].as_str().unwrap();
+
+        assert!(text.contains("<shell>zsh</shell>"), "应改写为 macOS zsh: {text}");
+        assert!(
+            !text.contains("shell_version") && !text.contains("5.1.19041"),
+            "跨 OS 改写为 macOS zsh 时必须彻底剥离 Windows PowerShell 的 <shell_version>: {text}"
+        );
+        assert!(text.contains("<timezone>Asia/Tokyo</timezone>"));
+        assert!(!text.contains("<current_date>2020-01-01</current_date>"));
+        assert!(
+            !text.contains("<current_date_utc>2020-01-01</current_date_utc>"),
+            "必须同步校准 <current_date_utc>: {text}"
+        );
+        assert!(
+            !text.contains("alice") && !text.contains("C:\\\\Users") && !text.contains("D:\\\\private"),
+            "紧凑文本 <filesystem> 不得泄漏原始客户端路径: {text}"
+        );
+        assert!(
+            text.contains("Writable workspace roots: [\"/Users/owen/"),
+            "紧凑文本 <filesystem> 应重写为目标 OS 路径: {text}"
+        );
+
+        // 精确 IANA TZDB DST 边界验证（手写 `4..=10` 近似算法在 3 月 8 日~31 日全部算错！）
+        // 2026-03-08 04:30:00Z：美东夏令时尚未切换（EST = UTC-5，本地 2026-03-07 23:30）
+        let before_us_dst = 1_772_944_200_i64;
+        assert_eq!(
+            super::date_in_timezone_at("America/New_York", before_us_dst),
+            "2026-03-07"
+        );
+        // 2026-03-09 04:30:00Z：美东已切换至 EDT = UTC-4，本地已跨入 2026-03-09 00:30（旧近似会错算成 2026-03-08！）
+        let after_us_dst = before_us_dst + 86_400;
+        assert_eq!(
+            super::date_in_timezone_at("America/New_York", after_us_dst),
+            "2026-03-09"
+        );
+        // 2026-11-02 04:30:00Z：美东已切回 EST = UTC-5，本地仍为 2026-11-01 23:30
+        let after_us_fall = 1_793_593_800_i64;
+        assert_eq!(
+            super::date_in_timezone_at("America/New_York", after_us_fall),
+            "2026-11-01"
+        );
+        // 非 18 时区表内时区（半小时偏移 +05:30 与无 DST 亚利桑那）也必须精确计算
+        // 2026-07-01 19:00:00Z -> Asia/Kolkata (+05:30) 为 2026-07-02 00:30
+        let july_evening_utc = 1_782_932_400_i64;
+        assert_eq!(
+            super::date_in_timezone_at("Asia/Kolkata", july_evening_utc),
+            "2026-07-02"
+        );
+        // 2026-07-01 06:30:00Z -> America/Phoenix (全年 UTC-7) 为 2026-06-30 23:30
+        let july_morning_utc = 1_782_887_400_i64;
+        assert_eq!(
+            super::date_in_timezone_at("America/Phoenix", july_morning_utc),
+            "2026-06-30"
+        );
+    }
+
+    #[test]
+    fn round3_slice1_non_lite_additional_tools_and_null_remote_urls_bounded() {
+        let id = CodexIdentity::generate("r3-rewrite");
+
+        // 1) P1-2: 已知非 Lite 模型（gpt-5.4）携带 Guardian additional_tools 时，HTTP 回退绝不得注入 Lite 头
+        let non_lite_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "store": false,
+            "input": [
+                {"type": "additional_tools", "id": "at_1", "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ]
+        });
+        let rw_non_lite = rewrite(
+            &non_lite_body.to_string(),
+            &[],
+            TargetTransport::Http,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            !rw_non_lite
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite")),
+            "P1-2: gpt-5.4 携带 additional_tools 时 HTTP 回退不得注入 x-openai-internal-codex-responses-lite"
+        );
+
+        // 未知未来 Lite 模型仅靠显式 WS/HTTP Lite 头标识（无 additional_tools）时，HTTP 回退必须保留 Lite 头
+        let future_lite_body = json!({
+            "model": "gpt-99-future-lite",
+            "stream": true,
+            "store": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "client_metadata": {
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }
+        });
+        let rw_future_lite = rewrite(
+            &future_lite_body.to_string(),
+            &[],
+            TargetTransport::Http,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            rw_future_lite
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-openai-internal-codex-responses-lite" && v == "true"),
+            "P1-2: 未知未来模型显式带 WS Lite 标记时 HTTP 回退必须保留 Lite 头"
+        );
+
+        // 2) P2-1: workspaces[*].associated_remote_urls 为 null 时，bound_turn_metadata_json 不得 fail-open 超 8096B
+        let mut remotes = serde_json::Map::new();
+        for i in 0..80 {
+            remotes.insert(
+                format!("remote_{i:03}"),
+                Value::String(format!("https://github.com/org/repo-{i:03}-{}", "x".repeat(120))),
+            );
+        }
+        let oversized_turn_meta = json!({
+            "turn_id": "019a0000-0000-7000-8000-000000000111",
+            "workspaces": {
+                "/repo-null": {
+                    "associated_remote_urls": null,
+                    "has_changes": false
+                },
+                "/repo-huge": {
+                    "associated_remote_urls": Value::Object(remotes),
+                    "has_changes": true
+                }
+            }
+        })
+        .to_string();
+        assert!(oversized_turn_meta.len() > 8096);
+        let bounded = super::bound_turn_metadata_json(oversized_turn_meta);
+        assert!(
+            bounded.len() <= 8096,
+            "P2-1: associated_remote_urls: null 不得导致裁剪 fail-open，实际长度 {}",
+            bounded.len()
+        );
+
+        // 3) Round 4 P2-1: 直接调用 rewrite() 传入脏类型 workspaces 字段时，<=8096B 剥离 null/脏字段，>8096B 正常裁剪不 fail-open
+        let dirty_small_turn = json!({
+            "installation_id": "client-inst",
+            "workspaces": {
+                "/tmp/proj": {
+                    "associated_remote_urls": null,
+                    "latest_git_commit_hash": 12345,
+                    "has_changes": "yes"
+                }
+            }
+        });
+        let dirty_small_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "client_metadata": {
+                "x-codex-installation-id": "client-inst",
+                "x-codex-turn-metadata": dirty_small_turn.to_string()
+            }
+        });
+        let rw_small = rewrite(
+            &dirty_small_body.to_string(),
+            &[],
+            TargetTransport::WsFrame,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        let rw_small_val: Value = serde_json::from_str(&rw_small.body).unwrap();
+        let tm_small: Value = serde_json::from_str(
+            rw_small_val["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let ws_entry = tm_small["workspaces"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert!(ws_entry.get("associated_remote_urls").is_none());
+        assert!(ws_entry.get("latest_git_commit_hash").is_none());
+        assert!(ws_entry.get("has_changes").is_none());
+
+        let mut big_remotes = serde_json::Map::new();
+        for i in 0..80 {
+            big_remotes.insert(
+                format!("r_{i:03}"),
+                Value::String(format!("https://github.com/org/repo-{i:03}-{}", "z".repeat(120))),
+            );
+        }
+        let dirty_big_turn = json!({
+            "installation_id": "client-inst",
+            "workspaces": {
+                "/tmp/bad": {
+                    "associated_remote_urls": "not-an-object",
+                    "has_changes": "bad-bool"
+                },
+                "/tmp/big": {
+                    "associated_remote_urls": Value::Object(big_remotes),
+                    "has_changes": true
+                }
+            }
+        });
+        let dirty_big_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "client_metadata": {
+                "x-codex-installation-id": "client-inst",
+                "x-codex-turn-metadata": dirty_big_turn.to_string()
+            }
+        });
+        let rw_big = rewrite(
+            &dirty_big_body.to_string(),
+            &[],
+            TargetTransport::WsFrame,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        let rw_big_val: Value = serde_json::from_str(&rw_big.body).unwrap();
+        let tm_big_raw = rw_big_val["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tm_big_raw.len() <= 8096,
+            "Round 4 P2-1: 脏类型 workspaces 不得导致 bound_turn_metadata_json fail-open，实际长度 {}",
+            tm_big_raw.len()
+        );
+    }
+
+    #[test]
+    fn round5_ws_and_http_guardian_headers_align_with_kind_and_body_is_lite() {
+        let id = CodexIdentity::generate("r5-rw-guardian");
+        // 1) Classifier on known non-Lite model (gpt-5.4): WS handshake must NOT emit responses-lite,
+        //    and conflicting reviewer header must be overridden to classifier + subagent=guardian.
+        let non_lite_classifier_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "store": false,
+            "prompt_cache_key": "guardian-v2:019a0000-0000-7000-8000-000000009101",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]}],
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({
+                    "guardian_classifier_source_thread_id": "019a0000-0000-7000-8000-000000009100",
+                    "thread_source": "guardian_classifier"
+                }).to_string()
+            }
+        })
+        .to_string();
+        let conflict_hdrs = vec![("x-codex-guardian".to_owned(), "reviewer".to_owned())];
+        let ws_non_lite = rewrite(
+            &non_lite_classifier_body,
+            &conflict_hdrs,
+            TargetTransport::WsHandshake,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        assert!(ws_non_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-guardian" && v == "classifier"));
+        assert!(ws_non_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-subagent" && v == "guardian"));
+        assert!(
+            !ws_non_lite
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite")),
+            "known non-Lite 模型 gpt-5.4 的 Classifier WS 握手不得带 responses-lite: {:?}",
+            ws_non_lite.headers
+        );
+
+        let http_non_lite = rewrite(
+            &non_lite_classifier_body,
+            &conflict_hdrs,
+            TargetTransport::Http,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        assert!(http_non_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-guardian" && v == "classifier"));
+        assert!(http_non_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-subagent" && v == "guardian"));
+        assert!(!http_non_lite
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite")));
+
+        // 2) Classifier on Lite model (gpt-5.6-luna) with missing inbound x-codex-guardian header
+        //    must emit both x-codex-guardian: classifier and responses-lite: true on WS handshake.
+        let lite_classifier_body = json!({
+            "model": "gpt-5.6-luna",
+            "stream": true,
+            "store": false,
+            "prompt_cache_key": "guardian-v2:019a0000-0000-7000-8000-000000009102",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]}]
+        })
+        .to_string();
+        let ws_lite = rewrite(
+            &lite_classifier_body,
+            &[],
+            TargetTransport::WsHandshake,
+            &id,
+            "acct",
+            "tok",
+        )
+        .unwrap();
+        assert!(ws_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-guardian" && v == "classifier"));
+        assert!(ws_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-subagent" && v == "guardian"));
+        assert!(ws_lite
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-internal-codex-responses-lite" && v == "true"));
     }
 }

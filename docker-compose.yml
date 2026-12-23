@@ -167,3 +167,21 @@ services:
   #     - /usr/local/bin/agy:/usr/local/bin/agy:ro
   #   environment:
   #     - RUST_LOG=info
+
+  # ── Kilo Gateway(ChatGPT SIWC,provider: kilo)独立 worker 示例 ────────────
+  # 无需额外 feature flag，纯 Rust Bun 1.4.4 TLS + 原生 /v1/responses（主推 openai/gpt-6.3-astra）。
+  # 出口铁律：账号必须在 /admin 经专属代理完成 Device Code 上号，后续刷新/目录/推理恒定复用该出口。
+  # worker-kilo:
+  #   image: claude-all-in-one:local
+  #   container_name: caio-worker-kilo
+  #   stop_grace_period: 150s
+  #   command: ["--mode", "worker", "--instance", "7", "--instances", "config/instances-kilo.yaml"]
+  #   network_mode: host
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - router
+  #   volumes:
+  #     - ./config:/app/config:ro
+  #     - ./data:/app/data
+  #   environment:
+  #     - RUST_LOG=info

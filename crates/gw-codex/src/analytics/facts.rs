@@ -167,8 +167,10 @@ pub struct SamplingObservation {
     pub end: SamplingEnd,
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    pub cache_write_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
+    pub total_tokens: Option<u64>,
 }
 
 impl SamplingObservation {
@@ -180,8 +182,10 @@ impl SamplingObservation {
             end: SamplingEnd::ClientAborted,
             input_tokens: 0,
             cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
             output_tokens: 0,
             reasoning_output_tokens: 0,
+            total_tokens: None,
         }
     }
 

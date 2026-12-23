@@ -3474,6 +3474,8 @@ impl Provider for ScriptedProvider {
         }
     }
     async fn refresh_auth(&self, account: &Account) -> Result<Account, UpstreamError> { Ok(account.clone()) }
+    /// 固定会话键:换号测试必须在「会话粘着坏号」的前提下成立,否则 LRU 碰巧换号也能过。
+    fn affinity_key(&self, _req: &ChatRequest) -> Option<String> { Some("sess".into()) }
 }
 
 fn scripted_state(provider: Arc<dyn Provider>, accounts: &[&str]) -> Arc<WorkerState> {
@@ -3520,6 +3522,68 @@ async fn non_3p_pools_retry_same_account_within_switch_cap() {
         assert_eq!(status, StatusCode::OK, "family={family}: {body}");
         assert_eq!(*provider.calls.lock(), vec!["a".to_string(), "a".to_string()], "family={family}");
     }
+}
+
+/// 2026-12-22 事故回归:号的出口代理断了(网络失败),同一请求必须换到别的号上成功,
+/// 不能两次机会都落在同一个坏号上回 502。
+#[tokio::test]
+async fn network_failure_switches_to_another_account_within_the_request() {
+    for family in ["kiro", "agy", "cursor"] {
+        let provider = ScriptedProvider::new(family, vec![Some(UpstreamErrorKind::Network), None], vec![]);
+        let st = scripted_state(provider.clone(), &["a", "b"]);
+        let (status, body) = refusal_call(&st, "m", "hello net", false).await;
+        assert_eq!(status, StatusCode::OK, "family={family}: {body}");
+        let calls = provider.calls.lock().clone();
+        assert_eq!(calls.len(), 2, "family={family}: {calls:?}");
+        assert_ne!(calls[0], calls[1], "family={family}: 网络失败后不得又选回同一个号");
+    }
+}
+
+/// 只有这一个号能接时退回同号重试(原行为),不能把一次网络抖动变成 400 / 503;
+/// 同号仍失败就如实回错误,且总尝试次数守住换号上限。
+#[tokio::test]
+async fn network_failure_on_the_only_account_retries_it_and_stays_bounded() {
+    for family in ["kiro", "agy", "cursor"] {
+        let provider = ScriptedProvider::new(family, vec![Some(UpstreamErrorKind::Network), None], vec!["b"]);
+        let st = scripted_state(provider.clone(), &["a", "b"]);
+        let (status, body) = refusal_call(&st, "m", "hello solo", false).await;
+        assert_eq!(status, StatusCode::OK, "family={family}: {body}");
+        assert_eq!(*provider.calls.lock(), vec!["a".to_string(), "a".to_string()], "family={family}");
+
+        let provider = ScriptedProvider::new(family, vec![Some(UpstreamErrorKind::Network); 8], vec!["b"]);
+        let st = scripted_state(provider.clone(), &["a", "b"]);
+        let (status, _) = refusal_call(&st, "m", "hello solo down", false).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "family={family}");
+        assert_eq!(provider.calls.lock().len(), 2, "family={family}: 尝试次数守住 max_switch_attempts");
+    }
+}
+
+/// 坏号连续网络失败之后,后面的请求直接派给好号,不再每条请求都先去坏号上等一遍超时。
+#[tokio::test]
+async fn repeated_network_failures_steer_later_requests_away() {
+    let provider = ScriptedProvider::new("agy", vec![], vec![]);
+    let st = scripted_state(provider.clone(), &["a", "b"]);
+    for _ in 0..2 {
+        st.scheduler.report_failure("a", UpstreamErrorKind::Network);
+    }
+    for i in 0..4 {
+        let (status, body) = refusal_call(&st, "m", &format!("req {i}"), false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(provider.calls.lock().iter().all(|a| a == "b"), "{:?}", provider.calls.lock());
+}
+
+/// 唯一的活号网络失败一次,不得触发「全灭自愈」把别的已停用号放出来接单。
+#[tokio::test]
+async fn network_failure_does_not_revive_disabled_accounts() {
+    let provider = ScriptedProvider::new("agy", vec![Some(UpstreamErrorKind::Network), None], vec![]);
+    let st = scripted_state(provider.clone(), &["a", "b"]);
+    for _ in 0..200 {
+        st.scheduler.report_failure("b", UpstreamErrorKind::ServerError);
+    }
+    let (status, body) = refusal_call(&st, "m", "hello revive", false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(*provider.calls.lock(), vec!["a".to_string(), "a".to_string()], "b 是连败停用的号,不得被放出来");
 }
 
 /// `quota_is_local()` 的慢额度 provider(dario 形态:account_quota 逐号调 supervisor)。

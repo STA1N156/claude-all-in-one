@@ -93,6 +93,15 @@ export const PROVIDER_SETTING_FIELDS: Record<string, SettingField[]> = {
     { key: 'agy_tool_loop_nudge', name: '工具回路折叠提醒', type: 'text', description: '自定义工具回路提醒，空串恢复内置默认。' },
     { key: 'agy_prompt_rewrites', name: '客户端系统提示改写', type: 'promptRewrites', description: '空串=内置默认；off 或 []=关闭；否则为 [{name,pattern,replace,enabled}] 规则数组，最多 64 条。' },
   ],
+  kilo: [
+    {
+      key: 'kilo_prompt_rewrites',
+      name: '客户端系统提示改写',
+      type: 'promptRewrites',
+      description: '空串=内置默认（17 类竞品客户端中性化改写）；off 或 []=关闭；否则为 [{name,pattern,replace,enabled}] 规则数组，最多 64 条。',
+    },
+    integer('kilo_max_output_tokens', '最大输出 Token 上限', '发往 Kilo Gateway 的单次 max_output_tokens 钳制上限（1–128000，默认 32000）。', 1, 128000),
+  ],
 }
 
 export const GUARD_SETTING_FIELDS: SettingField[] = [
@@ -108,6 +117,19 @@ export const GUARD_SETTING_FIELDS: SettingField[] = [
     },
     description: '全局一份，所有线路、所有账号同一个值。认得出的客户端（Claude Code、OpenCode 等）不受影响；DeepSeek Harness 的系统提示无论选哪个都不发上游。',
     descriptionKey: 'settings.clientSystemPolicyHint',
+  },
+  {
+    key: 'unknown_client_policy',
+    name: '认不出的客户端',
+    nameKey: 'settings.unknownClientPolicy',
+    type: 'select',
+    options: ['reject', 'allow'],
+    optionLabelKeys: {
+      reject: 'settings.unknownClientPolicy.reject',
+      allow: 'settings.unknownClientPolicy.allow',
+    },
+    description: '全局一份，所有账号同一个值。拒绝 = 认不出的客户端带系统提示或工具的请求直接拒绝（防批量脚本）；放行 = 照常接单并按兜底处理，它的系统提示按上一项设定丢弃或保留。',
+    descriptionKey: 'settings.unknownClientPolicyHint',
   },
   integer('batch_guard_volume_threshold', '单轮量阈值', '同一终端用户窗口内短请求达到该数量即判定。', 2, 100000),
   mode('batch_guard_volume_mode', '单轮量模式', '按终端用户的短请求批量检测模式。'),

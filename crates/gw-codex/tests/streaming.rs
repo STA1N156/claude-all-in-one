@@ -14,7 +14,7 @@ use tungstenite::extensions::compression::deflate::DeflateConfig;
 use tungstenite::extensions::ExtensionsConfig;
 
 use gw_codex::config::CodexConfig;
-use gw_codex::identity::CodexIdentity;
+use gw_codex::identity::{CodexClientModePolicy, CodexIdentity};
 use gw_codex::provider::CodexProvider;
 
 #[derive(Clone, Copy)]
@@ -233,8 +233,26 @@ async fn ws_response_metadata_turn_state_propagates_and_overwrites_client_state(
         session_id: "turn-state-thread".to_owned(),
         cache_key: String::new(),
     };
-    // 第一轮：上游通过 response.metadata 签发 x-codex-turn-state；验证下游 SSE 帧绝不泄漏该字段
-    let mut stream1 = provider.chat_native(test_request(), &ctx).await.unwrap();
+    let turn_1_id = "019c1111-aaaa-7bbb-8ccc-111111111111";
+    let turn_2_id = "019c1111-aaaa-7bbb-8ccc-222222222222";
+    let req1 = NativeRequest::from_responses_body(
+        json!({
+            "model": "gpt-test",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "secret-developer-content"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "secret-user-content"}]}
+            ],
+            "client_metadata": {
+                "turn_id": turn_1_id
+            }
+        })
+        .to_string(),
+        Vec::new(),
+    )
+    .unwrap();
+    // 第一轮（Turn 1）：上游通过 response.metadata 签发 x-codex-turn-state；验证下游 SSE 帧绝不泄漏该字段
+    let mut stream1 = provider.chat_native(req1, &ctx).await.unwrap();
     let mut saw_metadata_frame = false;
     while let Some(item) = stream1.next().await {
         if let NativeItem::Frame(frame) = item.unwrap() {
@@ -254,8 +272,8 @@ async fn ws_response_metadata_turn_state_propagates_and_overwrites_client_state(
     }
     assert!(saw_metadata_frame, "应向下游转发脱敏后的 response.metadata 帧");
 
-    // 第二轮：客户端伪造一个错误的 x-codex-turn-state，必须被服务端签发值覆盖
-    let req2 = NativeRequest::from_responses_body(
+    // 同一轮续跑（同 turn_id = turn_1_id）：客户端伪造错误的 x-codex-turn-state，必须被服务端签发值覆盖
+    let req1_cont = NativeRequest::from_responses_body(
         json!({
             "model": "gpt-test",
             "stream": true,
@@ -264,7 +282,7 @@ async fn ws_response_metadata_turn_state_propagates_and_overwrites_client_state(
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "secret-user-content"}]}
             ],
             "client_metadata": {
-                "turn_id": "turn-test-2",
+                "turn_id": turn_1_id,
                 "x-codex-turn-state": "spoofed-client-state"
             }
         })
@@ -272,17 +290,46 @@ async fn ws_response_metadata_turn_state_propagates_and_overwrites_client_state(
         vec![("x-codex-turn-state".to_owned(), "spoofed-header-state".to_owned())],
     )
     .unwrap();
-    let mut stream = provider.chat_native(req2, &ctx).await.unwrap();
-    while let Some(item) = stream.next().await {
+    let mut stream2 = provider.chat_native(req1_cont, &ctx).await.unwrap();
+    while let Some(item) = stream2.next().await {
+        item.unwrap();
+    }
+
+    // 新轮次（不同 turn_id = turn_2_id）：对齐官方 0.178.0 `core/src/client.rs:399-422`，
+    // 绝不得跨轮重放 Turn 1 的粘性路由票据，且同样剥离客户端伪造值。
+    let req2_new_turn = NativeRequest::from_responses_body(
+        json!({
+            "model": "gpt-test",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "secret-developer-content"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "new-turn-user-content"}]}
+            ],
+            "client_metadata": {
+                "turn_id": turn_2_id,
+                "x-codex-turn-state": "spoofed-turn2-state"
+            }
+        })
+        .to_string(),
+        vec![("x-codex-turn-state".to_owned(), "spoofed-turn2-header".to_owned())],
+    )
+    .unwrap();
+    let mut stream3 = provider.chat_native(req2_new_turn, &ctx).await.unwrap();
+    while let Some(item) = stream3.next().await {
         item.unwrap();
     }
     server.await.unwrap();
     let captures = captures.lock().unwrap();
-    assert_eq!(captures.len(), 2);
+    assert_eq!(captures.len(), 3);
     assert_eq!(
         captures[1]["client_metadata"]["x-codex-turn-state"],
         "srv-ts-01773",
-        "第二轮必须回传上游 response.metadata 签发的 turn-state，覆盖客户端伪造值"
+        "同轮续跑必须回传上游 response.metadata 签发的 turn-state，覆盖客户端伪造值"
+    );
+    assert!(
+        captures[2]["client_metadata"].get("x-codex-turn-state").is_none(),
+        "跨新 turn_id 不得重放上一轮的 x-codex-turn-state，也不得透传客户端伪造值: {}",
+        captures[2]["client_metadata"]
     );
 }
 
@@ -422,31 +469,35 @@ async fn spawn_server(
                 )
                 .await
                 .unwrap();
-                let prewarm: Value = read_json_frame(&mut socket).await;
-                assert_eq!(prewarm["generate"], false);
-                if matches!(behavior, Behavior::PrewarmRejected) {
-                    send_json(&mut socket, &json!({
-                        "type": "error", "status": 400,
-                        "error": {"type": "invalid_request_error", "code": null, "param": "input",
-                                  "message": "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}
-                    }))
+                let first: Value = read_json_frame(&mut socket).await;
+                let formal = if first["generate"] == false {
+                    if matches!(behavior, Behavior::PrewarmRejected) {
+                        send_json(&mut socket, &json!({
+                            "type": "error", "status": 400,
+                            "error": {"type": "invalid_request_error", "code": null, "param": "input",
+                                      "message": "Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}
+                        }))
+                        .await;
+                        captures.lock().unwrap().push(first.clone());
+                        return first;
+                    }
+                    send_json(
+                        &mut socket,
+                        &json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": format!("prewarm-{}", index + 1),
+                                "output": [],
+                                "usage": usage(),
+                            }
+                        }),
+                    )
                     .await;
-                    captures.lock().unwrap().push(prewarm.clone());
-                    return prewarm;
-                }
-                send_json(
-                    &mut socket,
-                    &json!({
-                        "type": "response.completed",
-                        "response": {
-                            "id": format!("prewarm-{}", index + 1),
-                            "output": [],
-                            "usage": usage(),
-                        }
-                    }),
-                )
-                .await;
-                let formal = read_json_frame(&mut socket).await;
+                    read_json_frame(&mut socket).await
+                } else {
+                    // 轮内断线重连（B14）：直接发正式 turn 帧，无 generate=false 预热帧
+                    first
+                };
                 assert_eq!(formal["type"], "response.create");
                 match behavior {
                     Behavior::SlowFirst => {
@@ -522,6 +573,11 @@ async fn spawn_server(
                         send_json(&mut socket, &json!({"type": "response.created"})).await;
                         send_completed(&mut socket, index).await;
                         captures.lock().unwrap().push(second);
+                        let third = read_json_frame(&mut socket).await;
+                        assert_eq!(third["type"], "response.create");
+                        send_json(&mut socket, &json!({"type": "response.created"})).await;
+                        send_completed(&mut socket, index).await;
+                        captures.lock().unwrap().push(third);
                         return formal;
                     }
                     Behavior::CompleteThenDropAfterSecondFormal => {
@@ -606,10 +662,18 @@ fn websocket_config() -> WebSocketConfig {
 }
 
 fn test_provider(addr: std::net::SocketAddr) -> CodexProvider {
+    test_provider_with_policy(addr, CodexClientModePolicy::SingleCli)
+}
+
+fn test_provider_with_policy(
+    addr: std::net::SocketAddr,
+    client_mode_policy: CodexClientModePolicy,
+) -> CodexProvider {
     CodexProvider::new(CodexConfig {
         chatgpt_base_url: format!("http://{addr}/backend-api/"),
         websocket_url: Some(format!("ws://{addr}/backend-api/codex/responses")),
         companion_enabled: false,
+        client_mode_policy,
         ..CodexConfig::default()
     })
 }
@@ -1032,12 +1096,12 @@ async fn b_line_opencode_multiturn_wire_parity_01773() {
     );
     let h1_names: Vec<&str> = h1.iter().map(|(k, _)| k.as_str()).collect();
     let pos = |n: &str| h1_names.iter().position(|k| *k == n).unwrap_or_else(|| panic!("缺少头 {n}: {h1_names:?}"));
-    assert!(pos("originator") < pos("version"));
+    assert!(pos("originator") < pos("x-codex-installation-id"));
+    assert!(pos("x-codex-installation-id") < pos("version"));
     assert!(pos("version") < pos("x-codex-exclude-stream-fields"));
     assert!(pos("x-codex-exclude-stream-fields") < pos("x-codex-exclude"));
     assert!(pos("x-codex-routing-hint") < pos("openai-beta"));
-    assert!(pos("openai-beta") < pos("x-codex-installation-id"));
-    assert!(pos("x-codex-installation-id") < pos("sec-websocket-extensions"));
+    assert!(pos("openai-beta") < pos("sec-websocket-extensions"));
     let hs_turn: Value = serde_json::from_str(header_val(h1, "x-codex-turn-metadata").unwrap()).unwrap();
     assert_eq!(hs_turn["request_kind"], "prewarm");
     assert_eq!(hs_turn["turn_id"], "");
@@ -1148,11 +1212,15 @@ async fn b_line_opencode_multiturn_wire_parity_01773() {
     assert_eq!(f1_tm["analytics_enabled"], false);
     assert_eq!(f1_tm["request_kind"], "turn");
 
-    // 4) 校验 Turn 2 增量帧与服务端 turn-state 回传
+    // 4) 校验 Turn 2 增量帧：跨新用户轮次绝不重放 Turn 1 的粘性 x-codex-turn-state（对齐官方 0.178.0 client.rs:399-422）
     let f2 = &cap.formals[1];
     assert_eq!(f2["previous_response_id"], "resp-opencode-1");
     assert_eq!(f2["prompt_cache_key"], wire_sid);
-    assert_eq!(f2["client_metadata"]["x-codex-turn-state"], "srv-opencode-ts-1");
+    assert!(
+        f2["client_metadata"].get("x-codex-turn-state").is_none(),
+        "新用户轮次不得跨轮重放 Turn 1 的 x-codex-turn-state: {}",
+        f2["client_metadata"]
+    );
     let f2_input = f2["input"].as_array().unwrap();
     assert_eq!(f2_input.len(), 1, "Turn 2 应走增量只发新增用户消息: {f2}");
     assert_eq!(f2_input[0]["type"], "message");
@@ -1394,8 +1462,15 @@ async fn hostile_fake_codex_cli_is_strictly_sanitized_and_unknown_item_rejected_
         "A-line reasoning 必须先 effort 后 context: {formal_raw}"
     );
     assert_eq!(formal["store"], false);
-    assert_eq!(formal["instructions"], "Follow strict rules.");
-    assert_eq!(formal["input"][0]["type"], "message");
+    assert!(
+        formal.get("instructions").is_none(),
+        "0.178.0 A-line 顶层 instructions 必须下沉为 input 首条 developer 消息"
+    );
+    assert_eq!(formal["input"][0]["type"], "additional_tools");
+    assert!(formal.get("tools").is_none(), "Lite A 线不得残留顶层 tools");
+    assert_eq!(formal["input"][1]["type"], "message");
+    assert_eq!(formal["input"][1]["role"], "developer");
+    assert_eq!(formal["input"][1]["content"][0]["text"], "Follow strict rules.");
     assert_eq!(formal["client_metadata"]["guardian_credits_requested"], "true");
     let tm_raw = formal["client_metadata"]["x-codex-turn-metadata"]
         .as_str()
@@ -1865,14 +1940,17 @@ async fn same_windows_account_serves_codex_desktop_and_opencode_cleanly_over_ws(
         }
     });
 
-    let provider = Arc::new(test_provider(addr));
+    let provider = Arc::new(test_provider_with_policy(
+        addr,
+        CodexClientModePolicy::Dynamic,
+    ));
     let proxy = spawn_proxy().await;
     let mut acct = test_account(proxy);
     let mut win_id = gw_codex::CodexIdentity::generate(&acct.account_id);
     win_id.os_type = "Windows".to_owned();
     win_id.os_version = "10.0.26100".to_owned();
     win_id.arch = "x86_64".to_owned();
-    win_id.terminal = "windows_terminal".to_owned();
+    win_id.terminal = "WindowsTerminal".to_owned();
     win_id.home_dir = "C:\\Users\\alex".to_owned();
     for (k, v) in win_id.to_extra() {
         acct.extra.insert(k, v);
@@ -1990,13 +2068,13 @@ async fn same_windows_account_serves_codex_desktop_and_opencode_cleanly_over_ws(
 
     // 线程 1：Desktop 握手与帧校验
     let h_desktop = &cap.handshakes[0];
-    assert_eq!(header_val(h_desktop, "originator"), Some("codex_desktop"));
+    assert_eq!(header_val(h_desktop, "originator"), Some("Codex Desktop"));
     assert_eq!(
         header_val(h_desktop, "x-codex-installation-id"),
         Some(win_id.installation_id.as_str())
     );
     assert!(header_val(h_desktop, "user-agent").unwrap().contains(&format!(
-        "codex_desktop/{} (Windows 10.0.26100; x86_64) dumb (codex_desktop; {})",
+        "Codex Desktop/{} (Windows 10.0.26100; x86_64) unknown (Codex Desktop; {})",
         gw_codex::identity::CODEX_CLIENT_VERSION,
         gw_codex::identity::CODEX_DESKTOP_APP_VERSION
     )));
@@ -2018,7 +2096,8 @@ async fn same_windows_account_serves_codex_desktop_and_opencode_cleanly_over_ws(
     assert_eq!(f_desktop["input"][1]["namespace"], "agent");
     assert!(f_desktop["input"][1].get("call_id").is_none());
     assert_eq!(f_desktop["input"][2]["output"].as_array().unwrap().len(), 1);
-    assert_eq!(f_desktop["input"][2]["output"][0]["detail"], "original");
+    // 对齐官方 0.178.0 `core/src/client_common.rs:130-136`：Responses Lite 模型剥离 input_image.detail
+    assert!(f_desktop["input"][2]["output"][0].get("detail").is_none());
     let tm_desktop: Value = serde_json::from_str(
         f_desktop["client_metadata"]["x-codex-turn-metadata"]
             .as_str()
@@ -2043,7 +2122,7 @@ async fn same_windows_account_serves_codex_desktop_and_opencode_cleanly_over_ws(
         Some(win_id.installation_id.as_str())
     );
     assert!(header_val(h_cli, "user-agent").unwrap().contains(&format!(
-        "codex-tui/{} (Windows 10.0.26100; x86_64) windows_terminal (codex-tui; {})",
+        "codex-tui/{} (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; {})",
         gw_codex::identity::CODEX_CLIENT_VERSION,
         gw_codex::identity::CODEX_CLIENT_VERSION
     )));
@@ -2055,7 +2134,387 @@ async fn same_windows_account_serves_codex_desktop_and_opencode_cleanly_over_ws(
     )
     .unwrap();
     assert_eq!(tm_cli["sandbox"], "windows_sandbox");
-    assert_eq!(tm_cli["turn_trigger"], "tui");
+    assert_eq!(tm_cli["turn_trigger"], "user");
+}
+
+/// 默认 `SingleCli` 策略下：下游 Codex Desktop 请求（含 `Codex Desktop` originator、
+/// `windows_mxc`、`client_metadata.originator`、无 `call_id` 的 `browser_tabs` 与 CUA 图像）
+/// 发往上游必须严格锁定为 `codex-tui` + `WindowsTerminal` + `windows_sandbox` 且剥离 Desktop 专属字段，
+/// 同时完整保留 `browser_tabs` / CUA 图像让下游 Desktop 正常可用，且不得改写 DB extra。
+#[tokio::test]
+async fn single_cli_default_locks_desktop_request_to_cli_identity_and_preserves_functionality() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    #[derive(Default)]
+    struct Cap {
+        handshakes: Vec<Vec<(String, String)>>,
+        formals: Vec<Value>,
+        formal_raws: Vec<String>,
+    }
+    let capture = Arc::new(Mutex::new(Cap::default()));
+    let cap_srv = Arc::clone(&capture);
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut handshake_headers = Vec::new();
+        let mut socket = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                for (k, v) in req.headers() {
+                    if let Ok(vs) = v.to_str() {
+                        handshake_headers.push((k.as_str().to_owned(), vs.to_owned()));
+                    }
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .unwrap();
+        cap_srv.lock().unwrap().handshakes.push(handshake_headers);
+        let (_prewarm_raw, _prewarm) = read_raw_and_json_frame(&mut socket).await;
+        send_json(
+            &mut socket,
+            &json!({
+                "type": "response.completed",
+                "response": {"id": "prewarm-scli-1", "output": [], "usage": usage()}
+            }),
+        )
+        .await;
+        let (formal_raw, formal) = read_raw_and_json_frame(&mut socket).await;
+        {
+            let mut g = cap_srv.lock().unwrap();
+            g.formal_raws.push(formal_raw);
+            g.formals.push(formal);
+        }
+        send_json(&mut socket, &json!({"type": "response.created"})).await;
+        send_json(
+            &mut socket,
+            &json!({
+                "type": "response.completed",
+                "response": {"id": "resp-scli-1", "output": [], "usage": usage()}
+            }),
+        )
+        .await;
+    });
+
+    // 默认策略即 SingleCli
+    let provider = Arc::new(test_provider(addr));
+    assert_eq!(provider.client_mode_policy(), CodexClientModePolicy::SingleCli);
+    let proxy = spawn_proxy().await;
+    let mut acct = test_account(proxy);
+    let mut win_id = CodexIdentity::generate(&acct.account_id);
+    win_id.os_type = "Windows".to_owned();
+    win_id.os_version = "10.0.26100".to_owned();
+    win_id.arch = "x86_64".to_owned();
+    win_id.terminal = "WindowsTerminal".to_owned();
+    win_id.home_dir = "C:\\Users\\alex".to_owned();
+    for (k, v) in win_id.to_extra() {
+        acct.extra.insert(k, v);
+    }
+    // 脏覆写值应静默回退到全局策略 SingleCli
+    acct.extra
+        .insert("codex_client_mode".to_owned(), json!("nonsense_dirty_value"));
+    let account = Arc::new(acct);
+
+    let desktop_turn = json!({
+        "installation_id": "client-inst",
+        "session_id": "019c8888-aaaa-7bbb-8ccc-111111111111",
+        "thread_id": "019c8888-aaaa-7bbb-8ccc-111111111111",
+        "turn_id": "019c8888-aaaa-7bbb-8ccc-222222222222",
+        "sandbox": "windows_mxc",
+        "sandbox_mode": "workspace-write"
+    })
+    .to_string();
+    let desktop_req = NativeRequest::from_responses_body(
+        json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [
+                {"type": "future_desktop_event", "payload": 1},
+                {
+                    "type": "function_call_output",
+                    "id": "fco_tabs_scli",
+                    "name": "browser_tabs",
+                    "namespace": "agent",
+                    "output": "<in-app-browser-context/>"
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "fco_cua_scli",
+                    "call_id": "call_cua_scli",
+                    "output": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                    ]
+                }
+            ],
+            "client_metadata": {
+                "originator": "Codex Desktop",
+                "x-codex-installation-id": "client-inst",
+                "x-codex-turn-metadata": desktop_turn
+            }
+        })
+        .to_string(),
+        vec![
+            ("originator".to_owned(), "Codex Desktop".to_owned()),
+            (
+                "user-agent".to_owned(),
+                "Codex Desktop/0.178.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.2850.0)".to_owned(),
+            ),
+            ("session-id".to_owned(), "019c8888-aaaa-7bbb-8ccc-111111111111".to_owned()),
+            ("thread-id".to_owned(), "019c8888-aaaa-7bbb-8ccc-111111111111".to_owned()),
+        ],
+    )
+    .unwrap();
+    let ctx = CallCtx {
+        account: account.clone(),
+        session_id: "019c8888-aaaa-7bbb-8ccc-111111111111".to_owned(),
+        cache_key: String::new(),
+    };
+    let mut s = provider.chat_native(desktop_req, &ctx).await.unwrap();
+    while let Some(item) = s.next().await {
+        item.unwrap();
+    }
+    server.await.unwrap();
+
+    assert!(provider.poll_token_updates().is_empty());
+
+    let cap = capture.lock().unwrap();
+    assert_eq!(cap.handshakes.len(), 1);
+    let h = &cap.handshakes[0];
+    assert_eq!(header_val(h, "originator"), Some("codex-tui"));
+    assert_eq!(
+        header_val(h, "version"),
+        Some(gw_codex::identity::CODEX_CLIENT_VERSION)
+    );
+    assert!(
+        header_val(h, "user-agent").unwrap().contains(&format!(
+            "codex-tui/{} (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; {})",
+            gw_codex::identity::CODEX_CLIENT_VERSION,
+            gw_codex::identity::CODEX_CLIENT_VERSION
+        )),
+        "SingleCli 下 UA 必须锁定为 codex-tui: {:?}",
+        header_val(h, "user-agent")
+    );
+
+    let formal = &cap.formals[0];
+    let formal_raw = &cap.formal_raws[0];
+    assert!(!formal_raw.contains("Codex Desktop"), "SingleCli 下正式帧绝不得泄漏 Codex Desktop: {formal_raw}");
+    assert!(!formal_raw.contains("windows_mxc"), "SingleCli 下正式帧绝不得泄漏 windows_mxc: {formal_raw}");
+    assert!(!formal_raw.contains("future_desktop_event"));
+    assert!(formal["client_metadata"].get("originator").is_none());
+    // 下游 Desktop 功能条目必须完整保留
+    assert_eq!(formal["input"].as_array().unwrap().len(), 2);
+    assert_eq!(formal["input"][0]["name"], "browser_tabs");
+    assert_eq!(formal["input"][1]["call_id"], "call_cua_scli");
+    let tm: Value = serde_json::from_str(
+        formal["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tm["sandbox"], "windows_sandbox");
+}
+
+/// 验证单号覆写与热更新：
+/// 1) 全局 `SingleCli` 下，`extra.codex_client_mode = "desktop"` 的 Windows 号可显式切为 Desktop；
+/// 2) Linux 号即使配置 `extra.codex_client_mode = "desktop"` 仍强制锁为 `codex-tui`；
+/// 3) 运行中 `apply_hot_settings` 将全局策略从 `Dynamic` 切回 `SingleCli` 后，同一已缓存会话下一轮立即锁定为 `codex-tui`。
+#[tokio::test]
+async fn client_mode_override_linux_guard_and_hot_reload_switch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handshakes: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::new(Mutex::new(Vec::new()));
+    let hs_srv = Arc::clone(&handshakes);
+
+    let server = tokio::spawn(async move {
+        // 共 3 条连接：1) Windows desktop 覆写账号；2) Linux desktop 覆写账号（被硬锁 CLI）；
+        // 3) Dynamic 建连（首轮 Desktop），热切换 SingleCli 后在同会话第二轮重建 CLI 连接。
+        for idx in 0..4 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut hdrs = Vec::new();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    for (k, v) in req.headers() {
+                        if let Ok(vs) = v.to_str() {
+                            hdrs.push((k.as_str().to_owned(), vs.to_owned()));
+                        }
+                    }
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            hs_srv.lock().unwrap().push(hdrs);
+            let _ = read_raw_and_json_frame(&mut socket).await;
+            send_json(
+                &mut socket,
+                &json!({
+                    "type": "response.completed",
+                    "response": {"id": format!("pw-ov-{idx}"), "output": [], "usage": usage()}
+                }),
+            )
+            .await;
+            let _ = read_raw_and_json_frame(&mut socket).await;
+            send_json(&mut socket, &json!({"type": "response.created"})).await;
+            send_json(
+                &mut socket,
+                &json!({
+                    "type": "response.completed",
+                    "response": {"id": format!("rs-ov-{idx}"), "output": [], "usage": usage()}
+                }),
+            )
+            .await;
+        }
+    });
+
+    let proxy = spawn_proxy().await;
+    let provider = Arc::new(test_provider(addr)); // SingleCli
+
+    let mk_desktop_req = |sid: &str| {
+        NativeRequest::from_responses_body(
+            json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "input": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+            vec![
+                ("originator".to_owned(), "Codex Desktop".to_owned()),
+                ("session-id".to_owned(), sid.to_owned()),
+                ("thread-id".to_owned(), sid.to_owned()),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 1) Windows + extra.codex_client_mode = "desktop" -> 生效为 Codex Desktop
+    let mut win_desk = test_account(proxy.clone());
+    win_desk.account_id = "acct-win-desk-ov".to_owned();
+    let mut wid = CodexIdentity::generate(&win_desk.account_id);
+    wid.os_type = "Windows".to_owned();
+    wid.os_version = "10.0.26100".to_owned();
+    wid.arch = "x86_64".to_owned();
+    wid.terminal = "WindowsTerminal".to_owned();
+    for (k, v) in wid.to_extra() {
+        win_desk.extra.insert(k, v);
+    }
+    win_desk
+        .extra
+        .insert("codex_client_mode".to_owned(), json!("desktop"));
+    let win_desk = Arc::new(win_desk);
+    let mut s1 = provider
+        .chat_native(
+            mk_desktop_req("019c7777-aaaa-7bbb-8ccc-111111111111"),
+            &CallCtx {
+                account: win_desk,
+                session_id: "019c7777-aaaa-7bbb-8ccc-111111111111".to_owned(),
+                cache_key: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    while let Some(it) = s1.next().await {
+        it.unwrap();
+    }
+
+    // 2) Linux + extra.codex_client_mode = "desktop" -> 依然强制 codex-tui
+    let mut linux_ov = test_account(proxy.clone());
+    linux_ov.account_id = "acct-linux-desk-ov".to_owned();
+    let mut lid = CodexIdentity::generate(&linux_ov.account_id);
+    lid.os_type = "Ubuntu".to_owned();
+    lid.os_version = "24.04".to_owned();
+    lid.arch = "x86_64".to_owned();
+    lid.terminal = "xterm-256color".to_owned();
+    for (k, v) in lid.to_extra() {
+        linux_ov.extra.insert(k, v);
+    }
+    linux_ov
+        .extra
+        .insert("codex_client_mode".to_owned(), json!("desktop"));
+    let linux_ov = Arc::new(linux_ov);
+    let mut s2 = provider
+        .chat_native(
+            mk_desktop_req("019c7777-aaaa-7bbb-8ccc-222222222222"),
+            &CallCtx {
+                account: linux_ov,
+                session_id: "019c7777-aaaa-7bbb-8ccc-222222222222".to_owned(),
+                cache_key: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    while let Some(it) = s2.next().await {
+        it.unwrap();
+    }
+
+    // 3) 热切测试：先切到 Dynamic 跑一轮 Desktop，再热切回 SingleCli 在同会话跑第二轮 -> 必须强制切回 codex-tui
+    provider
+        .apply_hot_settings(&json!({ "codex_client_mode_policy": "dynamic" }))
+        .unwrap();
+    assert_eq!(provider.client_mode_policy(), CodexClientModePolicy::Dynamic);
+
+    let mut hot_acct = test_account(proxy);
+    hot_acct.account_id = "acct-hot-switch".to_owned();
+    let mut hid = CodexIdentity::generate(&hot_acct.account_id);
+    hid.os_type = "Windows".to_owned();
+    hid.os_version = "10.0.26100".to_owned();
+    hid.arch = "x86_64".to_owned();
+    hid.terminal = "WindowsTerminal".to_owned();
+    for (k, v) in hid.to_extra() {
+        hot_acct.extra.insert(k, v);
+    }
+    let hot_acct = Arc::new(hot_acct);
+    let hot_sid = "019c7777-aaaa-7bbb-8ccc-333333333333";
+
+    let mut s3 = provider
+        .chat_native(
+            mk_desktop_req(hot_sid),
+            &CallCtx {
+                account: Arc::clone(&hot_acct),
+                session_id: hot_sid.to_owned(),
+                cache_key: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    while let Some(it) = s3.next().await {
+        it.unwrap();
+    }
+
+    // 热切回 SingleCli：缓存的 session_ids.client_mode(Desktop) 必须立即被 SingleCli 覆盖
+    provider
+        .apply_hot_settings(&json!({ "codex_client_mode_policy": "single_cli" }))
+        .unwrap();
+    assert_eq!(provider.client_mode_policy(), CodexClientModePolicy::SingleCli);
+
+    let mut s4 = provider
+        .chat_native(
+            mk_desktop_req(hot_sid),
+            &CallCtx {
+                account: hot_acct,
+                session_id: hot_sid.to_owned(),
+                cache_key: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    while let Some(it) = s4.next().await {
+        it.unwrap();
+    }
+
+    server.await.unwrap();
+
+    let hs = handshakes.lock().unwrap();
+    assert_eq!(hs.len(), 4);
+    assert_eq!(header_val(&hs[0], "originator"), Some("Codex Desktop"));
+    assert_eq!(header_val(&hs[1], "originator"), Some("codex-tui"));
+    assert_eq!(header_val(&hs[2], "originator"), Some("Codex Desktop"));
+    assert_eq!(header_val(&hs[3], "originator"), Some("codex-tui"));
 }
 
 /// 端到端实证 Slice 1 三大 0.178.0 协议对齐不变量：
@@ -2219,7 +2678,12 @@ async fn slice1_01780_cookie_order_transient_ws_retry_and_post_handshake_prewarm
         g.prewarm_start_ms,
         g.handshake_101_sent_ms
     );
-    assert_eq!(g.prewarm_access_programs, json!({"cyber": "standard"}));
+    // 对齐官方 0.178.0 `startup_prewarm.rs` 与实包 06：WS prewarm 帧绝不携带 access_programs。
+    assert!(
+        g.prewarm_access_programs.is_null(),
+        "prewarm 帧不得携带 access_programs: {}",
+        g.prewarm_access_programs
+    );
 }
 
 /// 端到端实证官方 `codex-cli 0.178.0` 真实抓包逐字节键序/头序对齐 + 脏输入彻底剥离：
@@ -3116,8 +3580,8 @@ async fn codex_exec_skips_speculative_prewarm_matching_01780_live_capture() {
         );
     }
 
-    // 2) 校验 codex_exec（非交互 CLI，对齐官方 startup_prewarm.rs:561-570 及实机 0.178.0 抓包）：
-    //    WS 握手头保留 request_kind="prewarm"，但跳过 generate:false，Frame 0 直接发全量，Turn 2 增量续接。
+    // 2) 校验 codex_exec（非交互 CLI，对齐实机抓包 04_cli_01780_exec.json）：
+    //    WS 握手头携带 request_kind="prewarm"，建连后先发 generate:false 预热帧，再发 Turn 1 与 Turn 2 增量续接。
     let frames = Arc::new(Mutex::new(Vec::<Value>::new()));
     let upgrade_meta = Arc::new(Mutex::new(None::<Value>));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3143,10 +3607,14 @@ async fn codex_exec_skips_speculative_prewarm_matching_01780_live_capture() {
         .await
         .unwrap();
 
-        for (idx, resp_id) in [(0, "resp_exec_t1"), (1, "resp_exec_t2")] {
+        for (idx, resp_id) in [
+            (0, "resp_exec_prewarm"),
+            (1, "resp_exec_t1"),
+            (2, "resp_exec_t2"),
+        ] {
             let f = read_json_frame(&mut socket).await;
             frames_srv.lock().unwrap().push(f);
-            let output = if idx == 0 {
+            let output = if idx == 1 {
                 json!([{
                     "type": "function_call",
                     "id": "fc_exec_1",
@@ -3274,16 +3742,15 @@ async fn codex_exec_skips_speculative_prewarm_matching_01780_live_capture() {
     assert_eq!(up["turn_id"], "");
 
     let cap = frames.lock().unwrap();
-    assert_eq!(cap.len(), 2, "codex_exec 跳过 generate:false，2 轮共 2 帧");
-    assert!(cap[0].get("generate").is_none(), "Frame 0 不得发 generate:false");
-    assert!(
-        cap[0].get("previous_response_id").is_none(),
-        "Frame 0 无 prewarm 响应，不得带 previous_response_id"
-    );
-    assert_eq!(cap[0]["input"].as_array().unwrap().len(), 3, "Frame 0 发送完整 3 条 input");
-    assert_eq!(cap[1]["previous_response_id"], "resp_exec_t1");
-    assert_eq!(cap[1]["input"].as_array().unwrap().len(), 1, "Turn 2 增量仅发 function_call_output");
-    assert_eq!(cap[1]["input"][0]["type"], "function_call_output");
+    assert_eq!(cap.len(), 3, "对齐 04_cli_01780_exec.json：prewarm + 2 轮共 3 帧");
+    assert_eq!(cap[0]["generate"], false, "Frame 0 必须先发 generate:false 预热帧");
+    assert_eq!(cap[0]["input"], json!([]), "lite prewarm input 必须为空数组");
+    assert!(cap[1].get("generate").is_none());
+    assert_eq!(cap[1]["previous_response_id"], "resp_exec_prewarm");
+    assert_eq!(cap[1]["input"].as_array().unwrap().len(), 3, "Frame 1 发送完整 3 条 input");
+    assert_eq!(cap[2]["previous_response_id"], "resp_exec_t1");
+    assert_eq!(cap[2]["input"].as_array().unwrap().len(), 1, "Turn 2 增量仅发 function_call_output");
+    assert_eq!(cap[2]["input"][0]["type"], "function_call_output");
 }
 
 /// 离线 1:1 线字节对照回归测试（覆盖官方 `0.178.0` 三处修复点）：
@@ -3435,7 +3902,7 @@ async fn offline_01780_wire_parity_ws_and_http_fallback_diff() {
     let raw_frames = ws_raw_frames.lock().unwrap().clone();
     assert_eq!(raw_frames.len(), 3, "codex-tui 2 轮应发送 prewarm + Turn 1 + Turn 2");
 
-    // 帧 0（Lite Prewarm）：100% 对齐 cap_01780_cli_ws_resume_analytics.jsonl[35]
+    // 帧 0（Lite Prewarm）：对齐官方 0.178.0 startup_prewarm.rs 与实包 01/06（预热帧不含 access_programs，带 summary 时含 stream_options）
     assert_eq!(
         raw_top_keys(&raw_frames[0]),
         vec![
@@ -3447,12 +3914,12 @@ async fn offline_01780_wire_parity_ws_and_http_fallback_diff() {
             "parallel_tool_calls",
             "reasoning",
             "store",
+            "stream_options",
             "include",
             "prompt_cache_key",
             "text",
             "generate",
             "client_metadata",
-            "access_programs",
         ]
     );
     let pw: Value = serde_json::from_str(&raw_frames[0]).unwrap();
@@ -3465,7 +3932,7 @@ async fn offline_01780_wire_parity_ws_and_http_fallback_diff() {
     );
     assert!(raw_frames[0].contains(r#""reasoning":{"effort":"medium","summary":"auto","context":"all_turns"}"#));
 
-    // 帧 1（正式 Turn 1）：完整 3 条 input（additional_tools + developer + user），保留合法 summary
+    // 帧 1（正式 Turn 1）：完整 3 条 input（additional_tools + developer + user），保留合法 summary 并自动补齐 stream_options
     assert_eq!(
         raw_top_keys(&raw_frames[1]),
         vec![
@@ -3478,6 +3945,7 @@ async fn offline_01780_wire_parity_ws_and_http_fallback_diff() {
             "parallel_tool_calls",
             "reasoning",
             "store",
+            "stream_options",
             "include",
             "prompt_cache_key",
             "text",
@@ -3639,6 +4107,7 @@ async fn offline_01780_wire_parity_ws_and_http_fallback_diff() {
             "parallel_tool_calls",
             "reasoning",
             "store",
+            "stream_options",
             "include",
             "prompt_cache_key",
             "text",

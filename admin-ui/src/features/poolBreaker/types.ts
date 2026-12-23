@@ -54,3 +54,47 @@ export interface PoolBreakerStatus {
   workers?: PoolBreakerWorkerStatus[]
   worker_results?: PoolBreakerWorkerStatus[]
 }
+
+/** `gw-kilo::guard::ProtocolGuard::snapshot()` 脱敏快照。 */
+export interface KiloGuardSnapshot {
+  scope: string
+  pinned_client: string
+  tripped: boolean
+  code: string
+  field: string
+  tripped_at: number
+  seq: number
+  blocked_accounts: number
+  blocked_models: string[]
+  unknown_sse_types: string[]
+}
+
+export interface KiloGuardWorkerEntry {
+  instance: number
+  group: string
+  listen: string
+  control_routes_enabled: boolean
+  guard: KiloGuardSnapshot | null
+}
+
+/** `GET /admin/api/guard/kilo` 聚合响应。 */
+export interface KiloGuardStatus {
+  scope: 'kilo'
+  tripped: boolean
+  workers: KiloGuardWorkerEntry[]
+  unreachable: string[]
+}
+
+/** `POST /admin/api/guard/kilo/reset` 响应。 */
+export interface KiloGuardResetResult {
+  reset: boolean
+  conflict?: boolean
+  workers?: Array<{
+    instance: number
+    group: string
+    listen: string
+    expected_seq?: number | null
+    reset: boolean
+  }>
+  errors?: string[]
+}

@@ -1,6 +1,6 @@
-// 来源：openai/codex core/src/client.rs、http-client/src/custom_ca.rs，tag rust-v0.177.3。
-// 已修改：移除 native-tls/OpenSSL，统一使用 vendored rustls-aws（ALPN ["h2", "http/1.1"]）+
-// hyper HTTP/2 & HTTP/1.1 按账号连接池；补齐流式 zstd/gzip 解压、默认端口省略与分段超时。
+// 来源：openai/codex core/src/client.rs、http-client/src/custom_ca.rs，tag rust-v0.178.0。
+// 已修改：移除 native-tls/OpenSSL，统一使用 vendored rustls-aws（HTTP_ALPN = []，与官方默认 native-tls 纯 HTTP/1.1 一致，
+// 同时保留按账号隔离的 hyper 连接池与 H2 兼容路径）；补齐流式 zstd/gzip 解压、默认端口省略与分段超时。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -545,8 +545,9 @@ pub(crate) fn decode_body_stream(
         .split(',')
         .next()
         .map(str::trim)
-        .unwrap_or("");
-    match encoding {
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match encoding.as_str() {
         "" | "identity" => Ok(stream),
         "zstd" => {
             let mut decoder = zstd::stream::write::Decoder::new(Vec::<u8>::new())

@@ -1,6 +1,7 @@
 import { meterWidth, normalizeMeterValue } from '@/components/ui/meter'
 
 import type { AccountQuota, AccountRow, AccountRuntimeEntry, QuotaWindow } from './types'
+import { deriveKiloFallbackAuthWindowFromRow } from './kilo-link'
 import { providerTabLabel, quotaKindForProvider } from './lib'
 
 export type MobileWindowSlot = 'fiveHour' | 'weekly'
@@ -11,15 +12,23 @@ export interface MobileQuotaPool {
   weekly?: QuotaWindow
 }
 
-const trailingWindow = /(?:\s*[-–—:：]?\s*)(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|week(?:ly)?)\s*$/i
-const leadingWindow = /^(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|week(?:ly)?)(?:\s*[-–—:：]\s*|\s+)(.+)$/i
+const trailingWindow = /(?:\s*[-–—:：]?\s*)(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|30\s*d(?:ays?)?|week(?:ly)?)\s*$/i
+const leadingWindow = /^(5\s*h(?:ours?)?|周|每周|7\s*d(?:ays?)?|30\s*d(?:ays?)?|week(?:ly)?)(?:\s*[-–—:：_]\s*|\s+)(.+)$/i
 
 export function isAuthLifetimeWindow(provider: string, window: Pick<QuotaWindow, 'label'>): boolean {
-  return provider === 'google-plan' || window.label.includes('授权寿命')
+  return (
+    provider === 'google-plan' ||
+    provider === 'kilo' ||
+    window.label.includes('授权寿命') ||
+    window.label === '30d_auth'
+  )
 }
 
 export function splitWindowLabel(label: string): { poolName: string; slot: MobileWindowSlot } | null {
   const trimmed = label.trim()
+  if (trimmed.toLowerCase() === '30d_auth') {
+    return { poolName: '30d Auth', slot: 'weekly' }
+  }
   const trailing = trimmed.match(trailingWindow)
   if (trailing && trailing.index !== undefined) {
     return {
@@ -60,7 +69,17 @@ export function collectMobilePoolNames(
   if (rows.length === 0) return []
   const poolsByRow = rows.map((row) => {
     const runtime = runtimeByAccount.get(row.account_id)
-    const windows = runtime?.online ? runtime.status.quota?.windows ?? [] : []
+    const onlineWindows = runtime?.online ? runtime.status.quota?.windows ?? [] : []
+    const fallbackKilo =
+      row.provider === 'kilo' && onlineWindows.length === 0
+        ? deriveKiloFallbackAuthWindowFromRow(row)
+        : null
+    const windows =
+      onlineWindows.length > 0
+        ? onlineWindows
+        : fallbackKilo !== null
+          ? [fallbackKilo]
+          : []
     return groupMobileQuotaPools(windows, providerTabLabel(row.provider))
   })
   const mostComplete = poolsByRow.reduce((best, pools, index) => pools.length > poolsByRow[best].length ? index : best, 0)

@@ -32,6 +32,7 @@ pub mod openai;
 pub mod pricing;
 pub mod prompt_rewrite;
 pub mod provider;
+pub mod wire_assert;
 
 /// 读一个**布尔** env 开关。只有明确的真值才算开:`1` / `true` / `yes` / `on`
 /// (大小写与前后空白不敏感)。

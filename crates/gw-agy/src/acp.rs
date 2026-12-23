@@ -1556,6 +1556,30 @@ const CATALOG_MISS_MARK: &str = "not in account catalog";
 /// 目录暂缺时 `(号,模型)` 短停多久。agy-wire 目录约 6 分钟刷新一拍,10 分钟足够跨过一拍。
 const CATALOG_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// agy-wire(Go net/http)报的「连接没建立」,请求确定没发出去:
+/// - 拨号 / 连代理失败:`proxyconnect tcp: …`、`dial tcp …`、`socks connect tcp …`;
+/// - 代理活着但转不出去:对 CONNECT 回非 200 时 Go 只给状态文字,`Post "https://…": Service Unavailable`;
+/// - 隧道通了但到目标握手超时:`Post "https://…": net/http: TLS handshake timeout`。
+///
+/// 2026-12-22 用假代理实测的原文。上游真回的 HTTP 错误不是 `Post "url": ` 这个形态,不会混。
+/// EOF / connection reset / 读超时不算:与「请求发出去之后断开」同一文案,可能已被上游执行。
+fn is_dial_failure(lower: &str) -> bool {
+    const DIAL: [&str; 3] = ["proxyconnect tcp", "dial tcp", "socks connect tcp"];
+    const REFUSED: [&str; 6] = [
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "forbidden",
+        "proxy authentication required",
+        "net/http: tls handshake timeout",
+    ];
+    DIAL.iter().any(|m| lower.contains(m))
+        || lower
+            .split_once("post \"https://")
+            .and_then(|(_, rest)| rest.split_once("\": "))
+            .is_some_and(|(_, tail)| REFUSED.iter().any(|m| tail.starts_with(m)))
+}
+
 fn classify_rpc_error(
     method: &str,
     account_id: &str,
@@ -1568,6 +1592,12 @@ fn classify_rpc_error(
         err.code,
         truncate_diag(&err.message, 360)
     );
+
+    // 连接根本没建立(拨号 / 代理握手失败,Go net 的固定文案):请求确定没发出去,是号的出口断了。
+    // 必须排在下面按子串认 403 / 429 / 503 之前 —— 报错里的地址和端口可能恰好含这些数字。
+    if err.code == -32603 && is_dial_failure(&lower) {
+        return UpstreamError::network(diag).with_delivery(RequestDelivery::NotSubmitted);
+    }
 
     if err.code == -32000
         || lower.contains("authentication required")
@@ -5412,5 +5442,35 @@ mod wire_quota_tests {
         assert_eq!(w.fetched_at, None);
         let w = WireQuota::from_rpc(&json!({"loadCodeAssist": {}, "summary": {}, "fetchedAtUnixMs": 0}));
         assert_eq!(w.fetched_at, None);
+    }
+
+    /// 连接没建立 → 网络失败且未提交(可换号);端口 / 地址里的数字不得误判成 403 / 429 / 503。
+    /// 连上之后断开的维持原口径:可能已执行,不换号。
+    #[test]
+    fn dial_failures_are_unsubmitted_network_errors() {
+        let classify = |code, m: &str| {
+            classify_rpc_error("_wire/chat", "a", RpcErrorObj { code, message: m.into() }, RequestDelivery::Submitted)
+        };
+        for m in [
+            "Post \"https://x.googleapis.com/v1\": proxyconnect tcp: dial tcp 10.4.29.1:4031: i/o timeout",
+            "Post \"https://x.googleapis.com/v1\": dial tcp 10.0.50.3:443: connect: connection refused",
+            "Post \"https://x.googleapis.com/v1\": socks connect tcp 127.0.0.1:18092->x:443: EOF",
+            "Post \"https://x.googleapis.com/v1\": Service Unavailable",
+            "Post \"https://x.googleapis.com/v1\": Bad Gateway",
+            "Post \"https://x.googleapis.com/v1\": Proxy Authentication Required",
+            "Post \"https://x.googleapis.com/v1\": net/http: TLS handshake timeout",
+        ] {
+            let e = classify(-32603, m);
+            assert_eq!(e.kind, UpstreamErrorKind::Network, "{m}");
+            assert_eq!(e.delivery, RequestDelivery::NotSubmitted, "{m}");
+        }
+        for m in ["UNAVAILABLE (code 503): Service Unavailable", "PERMISSION_DENIED (code 403): Forbidden"] {
+            let e = classify(-32603, m);
+            assert_ne!(e.kind, UpstreamErrorKind::Network, "上游真回的错误不是断线: {m}");
+            assert!(e.delivery.may_have_executed(), "{m}");
+        }
+        let e = classify(-32603, "Post \"https://x.googleapis.com/v1\": EOF");
+        assert_eq!(e.kind, UpstreamErrorKind::ServerError);
+        assert!(e.delivery.may_have_executed(), "连上之后断开:可能已执行");
     }
 }

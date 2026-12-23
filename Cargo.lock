@@ -988,6 +988,7 @@ dependencies = [
  "gw-cursor",
  "gw-dario",
  "gw-google-plan",
+ "gw-kilo",
  "gw-kiro",
  "gw-node",
  "gw-quick",
@@ -997,14 +998,17 @@ dependencies = [
  "mime_guess",
  "parking_lot",
  "rand 0.9.4",
+ "rcgen",
  "regex",
  "reqwest",
  "rust-embed",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-util",
  "tower",
  "tower-http",
@@ -1045,8 +1049,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff",
  "parking_lot",
  "psl",
+ "rand 0.9.4",
  "rcgen",
  "rustls 0.23.46",
  "rustls-native-certs",
@@ -1157,6 +1163,39 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "gw-kilo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "brotli-decompressor 6.4.2",
+ "bytes",
+ "flate2",
+ "futures",
+ "gw-core",
+ "parking_lot",
+ "rcgen",
+ "regex",
+ "ring",
+ "rustls 0.23.46",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tracing",
+ "url",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -1650,6 +1689,7 @@ checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -1676,6 +1716,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
 name = "jobserver"
@@ -2967,7 +3013,7 @@ dependencies = [
 [[package]]
 name = "tokio-tungstenite"
 version = "0.28.0"
-source = "git+https://github.com/openai-oss-forks/tokio-tungstenite?rev=7447c427513cfe685f236e1ac0513c4ea3dd9c0b#7447c427513cfe685f236e1ac0513c4ea3dd9c0b"
+source = "git+https://github.com/openai-oss-forks/tokio-tungstenite?rev=7a920470d62138955446b64220c7609e46ad770e#7a920470d62138955446b64220c7609e46ad770e"
 dependencies = [
  "futures-util",
  "log",
@@ -3118,7 +3164,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tungstenite"
 version = "0.27.0"
-source = "git+https://github.com/openai-oss-forks/tungstenite-rs?rev=bc589d684755a8c02da0fc7e58d0861cbfc306f1#bc589d684755a8c02da0fc7e58d0861cbfc306f1"
+source = "git+https://github.com/openai-oss-forks/tungstenite-rs?rev=e19950ef7828cb311e6d51a6bedcebf0192e055c#e19950ef7828cb311e6d51a6bedcebf0192e055c"
 dependencies = [
  "bytes",
  "data-encoding",

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ChevronRight, Info, Loader2 } from 'lucide-react'
+import { ChevronRight, Info, Link2, Loader2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -20,6 +20,13 @@ import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
 import { useUpdateAccount } from '../hooks'
+import {
+  KILO_GPT_PLAN_OPTIONS,
+  readKiloLinkedCodexId,
+  readKiloLinkedGptEmail,
+  readKiloLinkedGptNote,
+  readKiloLinkedGptPlan,
+} from '../kilo-link'
 import {
   diffMemberships,
   getMaskedRefreshToken,
@@ -42,6 +49,8 @@ interface EditAccountDialogProps {
   open: boolean
   /** 被编辑的账号行；open 为 true 时必有值。 */
   row: AccountRow | null
+  /** 池内全部 Codex 账号（用于 Kilo 账号选择关联 GPT/Codex，复用 AccountsPage 已有列表零额外请求）。 */
+  codexAccounts?: AccountRow[]
   onClose: () => void
 }
 
@@ -55,7 +64,12 @@ interface EditAccountDialogProps {
  * 凭据 textarea 留空 = 不动 extra；填了 = 增量合并（`extra_merge: true`，仅提交
  * `{ refresh_token }`，避免回传脱敏快照、`extra.proxy`、3P 配置或服务端独占 `egress_*` 字段）。
  */
-export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps) {
+export function EditAccountDialog({
+  open,
+  row,
+  codexAccounts = [],
+  onClose,
+}: EditAccountDialogProps) {
   const { t } = useI18n()
   const groupsQuery = useGroups()
   const egressPoolStatus = useEgressPoolStatus()
@@ -102,6 +116,15 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
   const [preferredLoad, setPreferredLoad] = useState('')
   const [initialPreferredLoad, setInitialPreferredLoad] = useState('')
   const [allowPaidModels, setAllowPaidModels] = useState(false)
+  // Kilo 专属：可选关联池内 Codex 账号或登记池外 GPT 邮箱/套餐/备注（纯本地看板聚合，零上游探测）。
+  const [kiloLinkedCodexId, setKiloLinkedCodexId] = useState('')
+  const [initialKiloLinkedCodexId, setInitialKiloLinkedCodexId] = useState('')
+  const [kiloLinkedGptEmail, setKiloLinkedGptEmail] = useState('')
+  const [initialKiloLinkedGptEmail, setInitialKiloLinkedGptEmail] = useState('')
+  const [kiloLinkedGptPlan, setKiloLinkedGptPlan] = useState('')
+  const [initialKiloLinkedGptPlan, setInitialKiloLinkedGptPlan] = useState('')
+  const [kiloLinkedGptNote, setKiloLinkedGptNote] = useState('')
+  const [initialKiloLinkedGptNote, setInitialKiloLinkedGptNote] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [pickerTarget, setPickerTarget] = useState<'primary' | 'gp' | null>(null)
@@ -148,6 +171,18 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
       setPreferredLoad(currentPreferred)
       setInitialPreferredLoad(currentPreferred)
       setAllowPaidModels(row.allow_paid_models ?? false)
+      const currentLinkedCodex = row.provider === 'kilo' ? (readKiloLinkedCodexId(row) ?? '') : ''
+      const currentLinkedEmail = row.provider === 'kilo' ? (readKiloLinkedGptEmail(row) ?? '') : ''
+      const currentLinkedPlan = row.provider === 'kilo' ? (readKiloLinkedGptPlan(row) ?? '') : ''
+      const currentLinkedNote = row.provider === 'kilo' ? (readKiloLinkedGptNote(row) ?? '') : ''
+      setKiloLinkedCodexId(currentLinkedCodex)
+      setInitialKiloLinkedCodexId(currentLinkedCodex)
+      setKiloLinkedGptEmail(currentLinkedEmail)
+      setInitialKiloLinkedGptEmail(currentLinkedEmail)
+      setKiloLinkedGptPlan(currentLinkedPlan)
+      setInitialKiloLinkedGptPlan(currentLinkedPlan)
+      setKiloLinkedGptNote(currentLinkedNote)
+      setInitialKiloLinkedGptNote(currentLinkedNote)
       setError(null)
       setSaving(false)
       setPickerTarget(null)
@@ -180,8 +215,24 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
     if (!row || busy) return
 
     const parsedConcurrency = parseConcurrency(concurrency)
-    if (parsedConcurrency === null) {
-      setError(t('accounts.error.invalidConcurrency'))
+    if (parsedConcurrency === null || (row.provider === 'kilo' && parsedConcurrency > 64)) {
+      setError(
+        t(
+          row.provider === 'kilo'
+            ? 'accounts.error.invalidKiloConcurrency'
+            : 'accounts.error.invalidConcurrency',
+        ),
+      )
+      return
+    }
+    if (
+      row.provider === 'kilo' &&
+      !row.disabled &&
+      selectedEgressProxyId === null &&
+      proxyUrl.trim() === '' &&
+      (initialProxyUrl.trim() !== '' || initialEgressProxyId !== null)
+    ) {
+      setError(t('accounts.edit.kiloEnabledProxyRequired'))
       return
     }
     // 只有改过才校验:库里可能存着上限外的旧值(比如经 API 写的 100),没动它就不该拦住
@@ -199,12 +250,31 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
     if (group !== row.group_name) patch.group_name = group
     if (parsedConcurrency !== row.max_concurrency) patch.max_concurrency = parsedConcurrency
     const isPure3pAgy = row.provider === 'agy' && row.agy_has_credentials === false
-    const trimmedToken = row.provider === 'google-plan' || isPure3pAgy ? '' : token.trim()
+    // Kilo 的 RT 绑定 DPoP 私钥，禁止单字段 RT 替换（需通过 Device Code 续签）。
+    const trimmedToken =
+      row.provider === 'google-plan' || row.provider === 'kilo' || isPure3pAgy
+        ? ''
+        : token.trim()
     if (trimmedToken !== '') {
       // 只提交新的 refresh_token(同 main):现有 access_token / expires_at 保留,由 worker 到期再刷。
-      // 能走到这里的都是非 3P 凭据(google-plan / 纯 3P AGY 不展示更换凭据),无需清 AT(审查 S4)。
+      // 能走到这里的都是非 3P 凭据(google-plan / 纯 3P AGY / kilo 不展示更换凭据),无需清 AT(审查 S4)。
       patch.extra = { refresh_token: trimmedToken }
       patch.extra_merge = true
+    }
+    if (row.provider === 'kilo') {
+      const nextCodex = kiloLinkedCodexId.trim()
+      const nextEmail = kiloLinkedGptEmail.trim()
+      const nextPlan = kiloLinkedGptPlan.trim()
+      const nextNote = kiloLinkedGptNote.trim()
+      const kiloExtra: Record<string, unknown> = {}
+      if (nextCodex !== initialKiloLinkedCodexId) kiloExtra.linked_codex_account_id = nextCodex
+      if (nextEmail !== initialKiloLinkedGptEmail) kiloExtra.linked_gpt_email = nextEmail
+      if (nextPlan !== initialKiloLinkedGptPlan) kiloExtra.linked_gpt_plan = nextPlan
+      if (nextNote !== initialKiloLinkedGptNote) kiloExtra.linked_gpt_note = nextNote
+      if (Object.keys(kiloExtra).length > 0) {
+        patch.extra = { ...(patch.extra ?? {}), ...kiloExtra }
+        patch.extra_merge = true
+      }
     }
     // 出口代理：在代理池手动点选了新节点时传 egress_proxy_id；否则沿用手动 proxy_url（''=清除，非空=设置）
     if (selectedEgressProxyId !== null && selectedEgressProxyId !== initialEgressProxyId) {
@@ -283,6 +353,21 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
             setSelectedGpEgressProxyId(nextGpEgressId)
             setInitialGpEgressProxyId(nextGpEgressId)
           }
+          if (row.provider === 'kilo') {
+            const hasRow = updated != null && typeof updated === 'object'
+            const nextCodex = hasRow ? (readKiloLinkedCodexId(updated) ?? '') : kiloLinkedCodexId.trim()
+            const nextEmail = hasRow ? (readKiloLinkedGptEmail(updated) ?? '') : kiloLinkedGptEmail.trim()
+            const nextPlan = hasRow ? (readKiloLinkedGptPlan(updated) ?? '') : kiloLinkedGptPlan.trim()
+            const nextNote = hasRow ? (readKiloLinkedGptNote(updated) ?? '') : kiloLinkedGptNote.trim()
+            setKiloLinkedCodexId(nextCodex)
+            setInitialKiloLinkedCodexId(nextCodex)
+            setKiloLinkedGptEmail(nextEmail)
+            setInitialKiloLinkedGptEmail(nextEmail)
+            setKiloLinkedGptPlan(nextPlan)
+            setInitialKiloLinkedGptPlan(nextPlan)
+            setKiloLinkedGptNote(nextNote)
+            setInitialKiloLinkedGptNote(nextNote)
+          }
           if (trimmedToken !== '') setToken('')
         }
         const { failures } = await saveMemberships.mutateAsync({
@@ -312,7 +397,8 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
     (row.provider === 'codex' || row.provider === 'claude-dario' || row.provider === 'quick')
       ? 'http'
       : undefined
-  const allowPrimaryDirect = row === null || row.provider !== 'codex' || row.disabled
+  const allowPrimaryDirect =
+    row === null || (row.provider !== 'codex' && row.provider !== 'kilo') || row.disabled
   const agyPrimaryActive =
     row !== null &&
     row.provider === 'agy' &&
@@ -476,6 +562,7 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
               id="edit-account-concurrency"
               type="number"
               min={1}
+              max={row.provider === 'kilo' ? 64 : undefined}
               step={1}
               value={concurrency}
               onChange={(event) => setConcurrency(event.target.value)}
@@ -565,6 +652,117 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
             />
           )}
 
+          {/* Kilo 号专属：关联 ChatGPT / Codex 账号元数据（面板本地聚合展示 GPT 套餐与实时 5h/周额度） */}
+          {row?.provider === 'kilo' && (
+            <div
+              data-edit-kilo-gpt-link
+              className="space-y-3 rounded-2xl border border-border bg-muted/20 p-3"
+            >
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Link2 className="h-3.5 w-3.5 text-primary" />
+                <span>{t('accounts.edit.kiloGptLinkTitle')}</span>
+              </div>
+              <p className="text-xs text-muted-foreground">{t('accounts.edit.kiloGptLinkHint')}</p>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-kilo-linked-codex"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  {t('accounts.edit.kiloLinkedCodex')}
+                </label>
+                <Select
+                  id="edit-kilo-linked-codex"
+                  value={kiloLinkedCodexId}
+                  onChange={(event) => setKiloLinkedCodexId(event.target.value)}
+                  className="w-full"
+                >
+                  <option value="">{t('accounts.edit.kiloLinkedCodexNone')}</option>
+                  {initialKiloLinkedCodexId !== '' &&
+                    !codexAccounts.some((c) => c.account_id === initialKiloLinkedCodexId) && (
+                      <option value={initialKiloLinkedCodexId}>
+                        {t('accounts.edit.kiloLinkedCodexDeleted', {
+                          id: initialKiloLinkedCodexId,
+                        })}
+                      </option>
+                    )}
+                  {codexAccounts.map((c) => {
+                    const email =
+                      typeof c.extra?.email === 'string' && c.extra.email.trim() !== ''
+                        ? c.extra.email.trim()
+                        : null
+                    const plan =
+                      typeof c.extra?.plan_type === 'string' && c.extra.plan_type.trim() !== ''
+                        ? c.extra.plan_type.trim().toUpperCase()
+                        : null
+                    return (
+                      <option key={c.account_id} value={c.account_id}>
+                        {[c.account_id, email, plan].filter(Boolean).join(' · ')}
+                      </option>
+                    )
+                  })}
+                </Select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="edit-kilo-linked-email"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    {t('accounts.edit.kiloLinkedGptEmail')}
+                  </label>
+                  <input
+                    id="edit-kilo-linked-email"
+                    value={kiloLinkedGptEmail}
+                    onChange={(event) => setKiloLinkedGptEmail(event.target.value)}
+                    placeholder={t('accounts.edit.kiloLinkedGptEmailPlaceholder')}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="edit-kilo-linked-plan"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    {t('accounts.edit.kiloLinkedGptPlan')}
+                  </label>
+                  <Select
+                    id="edit-kilo-linked-plan"
+                    value={kiloLinkedGptPlan}
+                    onChange={(event) => setKiloLinkedGptPlan(event.target.value)}
+                    className="w-full"
+                  >
+                    <option value="">{t('accounts.edit.kiloLinkedGptPlanNone')}</option>
+                    {KILO_GPT_PLAN_OPTIONS.map((p) => (
+                      <option key={p} value={p}>
+                        {p.toUpperCase()}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-kilo-linked-note"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  {t('accounts.edit.kiloLinkedGptNote')}
+                </label>
+                <input
+                  id="edit-kilo-linked-note"
+                  value={kiloLinkedGptNote}
+                  onChange={(event) => setKiloLinkedGptNote(event.target.value)}
+                  placeholder={t('accounts.edit.kiloLinkedGptNotePlaceholder')}
+                  className={inputClass}
+                />
+              </div>
+            </div>
+          )}
+
           {/* 出口代理（可选）：代理池在线时表单内展示摘要卡，点按钮在主弹窗右侧展开代理池管理面板 */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -625,6 +823,24 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
               autoComplete="off"
               className={cn(inputClass, hasDarioNode && 'cursor-not-allowed opacity-55')}
             />
+            {row.provider === 'kilo' &&
+              selectedEgressProxyId === null &&
+              proxyUrl.trim() === '' &&
+              (initialProxyUrl.trim() !== '' || initialEgressProxyId !== null) && (
+                <p
+                  data-edit-kilo-clear-proxy-warning
+                  className={cn(
+                    'rounded-xl border px-3 py-2 text-xs',
+                    row.disabled
+                      ? 'border-amber-300/80 bg-amber-50/70 text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-100'
+                      : 'border-destructive/40 bg-destructive/10 text-destructive',
+                  )}
+                >
+                  {row.disabled
+                    ? t('accounts.edit.kiloClearProxyWarning')
+                    : t('accounts.edit.kiloEnabledProxyRequired')}
+                </p>
+              )}
           </div>
 
           {/* 3P 独立代理（AGY 账号专用）：仅作用于内置第三方通道，清空即回落宿主代理 */}
@@ -729,6 +945,7 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
           {/* 更换凭据：默认折叠；展示脱敏尾号便于核对。
               google-plan 或纯 3P AGY 账号无独立可手换的 AGY refresh_token，隐藏该区块并展示引导提示。 */}
           {row.provider === 'google-plan' ||
+          row.provider === 'kilo' ||
           (row.provider === 'agy' && row.agy_has_credentials === false) ? (
             <p
               data-google-plan-rotate-note
@@ -737,7 +954,9 @@ export function EditAccountDialog({ open, row, onClose }: EditAccountDialogProps
               <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
               {row.provider === 'agy'
                 ? t('accounts.edit.rotateDisabledPure3p')
-                : t('accounts.edit.rotateDisabledGooglePlan')}
+                : row.provider === 'kilo'
+                  ? t('accounts.edit.rotateDisabledKilo')
+                  : t('accounts.edit.rotateDisabledGooglePlan')}
             </p>
           ) : (
             <div className="space-y-1.5">

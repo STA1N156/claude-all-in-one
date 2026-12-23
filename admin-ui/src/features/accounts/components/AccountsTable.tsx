@@ -10,11 +10,12 @@ import { useI18n } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
 
 import { exportAccount, type AccountExportFormat } from '../api'
+import type { KiloGptLinkView } from '../kilo-link'
 import { isAgyLaneInactive, type QuotaKind } from '../lib'
 import { collectMobilePoolNames, mobilePoolGridStyle, shouldShowMobilePoolHeader } from '../mobile-quota'
 import type { AccountRow, AccountRuntimeEntry, UpdateAccountPayload } from '../types'
 import { AccountMobileRow } from './AccountMobileRow'
-import { AccountTableRow, type RuntimeQueryState } from './AccountTableRow'
+import { AccountTableRow, resolveQuotaFetchTarget, type RuntimeQueryState } from './AccountTableRow'
 import { pendingRedeemIdOf } from './ResetCreditDialog'
 
 interface AccountsTableProps {
@@ -35,6 +36,7 @@ interface AccountsTableProps {
   onDelete: (id: string) => void
   onReset: (id: string) => void
   onRefresh: (id: string) => void
+  onFetchQuota?: (id: string) => void
   onViewModels: (row: AccountRow) => void
   onEditOnDemand: (row: AccountRow) => void
   onUseResetCard?: (row: AccountRow, anchor: HTMLButtonElement) => void
@@ -44,14 +46,15 @@ interface AccountsTableProps {
   onUpdateGooglePlan?: (id: string, patch: UpdateAccountPayload) => unknown | Promise<unknown>
   onResetGooglePlan?: (id: string) => void
   onBindGooglePlan?: (row: AccountRow) => void
+  kiloGptLinks?: Map<string, KiloGptLinkView>
 }
 
 export function AccountsTable(props: AccountsTableProps) {
   const {
     data, loading, empty, runtimeByAccount, runtimeState, groupColors, providerFilter = 'all', quotaKind, showOnDemand,
     loggedCreditsByAccount, windowCosts, busyId, onToggleDisabled, onEdit, onDelete,
-    onReset, onRefresh, onViewModels, onEditOnDemand, onUseResetCard, onTestChat, onResetCredit, onReauth,
-    onUpdateGooglePlan, onResetGooglePlan, onBindGooglePlan,
+    onReset, onRefresh, onFetchQuota, onViewModels, onEditOnDemand, onUseResetCard, onTestChat, onResetCredit, onReauth,
+    onUpdateGooglePlan, onResetGooglePlan, onBindGooglePlan, kiloGptLinks,
   } = props
   const { t } = useI18n()
   const [copyState, setCopyState] = useState<'idle' | 'pending' | 'copied' | 'failed'>('idle')
@@ -107,13 +110,33 @@ export function AccountsTable(props: AccountsTableProps) {
     return actions
   }
 
+  const isRowBusy = (row: AccountRow) => {
+    if (busyId === row.account_id) return true
+    const kiloLink = kiloGptLinks?.get(row.account_id)
+    return Boolean(kiloLink?.mode === 'codex' && kiloLink.codexAccountId && busyId === kiloLink.codexAccountId)
+  }
+
   const mobileActions = (row: AccountRow): ResponsiveAction[] => {
     const runtime = runtimeFor(row)
-    const busy = busyId === row.account_id
+    const busy = isRowBusy(row)
     const agyLaneInactive = isAgyLaneInactive(row, runtime)
+    const kiloLink = kiloGptLinks?.get(row.account_id)
+    const quotaTarget = onFetchQuota ? resolveQuotaFetchTarget(row, agyLaneInactive, kiloLink) : null
     const actions: ResponsiveAction[] = []
-    if (['kiro', 'cursor', 'agy', 'google-plan'].includes(row.provider)) actions.push({ id: 'models', label: t('accounts.action.viewModels'), onSelect: () => onViewModels(row), disabled: busy })
-    if (row.provider === 'google-plan') actions.push({ id: 'reauth', label: t('accounts.action.reauth'), onSelect: () => onReauth?.(row), disabled: busy })
+    if (['kiro', 'cursor', 'agy', 'google-plan', 'kilo'].includes(row.provider)) actions.push({ id: 'models', label: t('accounts.action.viewModels'), onSelect: () => onViewModels(row), disabled: busy })
+    if (row.provider === 'google-plan' || row.provider === 'codex' || row.provider === 'kilo') {
+      actions.push({
+        id: 'reauth',
+        label:
+          row.provider === 'kilo'
+            ? t('accounts.kilo.dialog.reauthTitle')
+            : row.provider === 'codex'
+              ? t('accounts.action.reauthCodex')
+              : t('accounts.action.reauth'),
+        onSelect: () => onReauth?.(row),
+        disabled: busy,
+      })
+    }
     if (row.provider === 'cursor') actions.push({ id: 'ondemand', label: t('table.onDemand'), onSelect: () => onEditOnDemand(row), disabled: busy })
     if (!agyLaneInactive) {
       actions.push({ id: 'testchat', label: t('accounts.testChat.title'), onSelect: () => onTestChat(row), disabled: busy })
@@ -121,6 +144,18 @@ export function AccountsTable(props: AccountsTableProps) {
     const credits = runtime?.online ? (runtime.status.quota?.reset_credits ?? 0) : 0
     if (credits > 0 || pendingRedeemIdOf(row.account_id) !== undefined) {
       actions.push({ id: 'resetcredit', label: t('accounts.resetCredit.action', { n: credits }), onSelect: () => onResetCredit(row), disabled: busy })
+    }
+    if (quotaTarget && onFetchQuota) {
+      actions.push({
+        id: 'quota',
+        label: t(
+          quotaTarget.linkedCodex
+            ? 'accounts.action.fetchLinkedCodexQuotaShort'
+            : 'accounts.action.fetchQuotaShort',
+        ),
+        onSelect: () => onFetchQuota(quotaTarget.targetId),
+        disabled: busy,
+      })
     }
     if (!agyLaneInactive) {
       actions.push({ id: 'refresh', label: t('accounts.action.refresh'), onSelect: () => onRefresh(row.account_id), disabled: busy })
@@ -160,22 +195,24 @@ export function AccountsTable(props: AccountsTableProps) {
           actions={mobileActions(row)}
           poolNames={poolNames}
           windowCosts={windowCosts}
-          busy={busyId === row.account_id}
+          busy={isRowBusy(row)}
           onUpdateGooglePlan={onUpdateGooglePlan}
           onResetGooglePlan={onResetGooglePlan}
           onBindGooglePlan={onBindGooglePlan}
+          kiloGptLink={kiloGptLinks?.get(row.account_id)}
         />
       )}
       desktopRows={rows.map((row) => (
         <AccountTableRow key={row.account_id} row={row} runtime={runtimeFor(row)} runtimeState={runtimeState}
           groupColors={groupColors} quotaKind={quotaKind} showOnDemand={showOnDemand} showResetCards={showResetCards}
           loggedCredits={loggedCreditsByAccount === undefined || row.provider !== 'kiro' ? undefined : (loggedCreditsByAccount.get(row.account_id) ?? 0)}
-          windowCosts={windowCosts} busy={busyId === row.account_id} onToggleDisabled={onToggleDisabled}
-          copyActions={copyActions(row)} onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh}
+          windowCosts={windowCosts} busy={isRowBusy(row)} onToggleDisabled={onToggleDisabled}
+          copyActions={copyActions(row)} onEdit={onEdit} onDelete={onDelete} onReset={onReset} onRefresh={onRefresh} onFetchQuota={onFetchQuota}
           onViewModels={onViewModels} onEditOnDemand={onEditOnDemand} onUseResetCard={onUseResetCard}
           onTestChat={onTestChat} onResetCredit={onResetCredit} onReauth={onReauth}
           colSpan={desktopColumns.length} onUpdateGooglePlan={onUpdateGooglePlan}
-          onResetGooglePlan={onResetGooglePlan} onBindGooglePlan={onBindGooglePlan} />
+          onResetGooglePlan={onResetGooglePlan} onBindGooglePlan={onBindGooglePlan}
+          kiloGptLink={kiloGptLinks?.get(row.account_id)} />
       ))}
     />
   )

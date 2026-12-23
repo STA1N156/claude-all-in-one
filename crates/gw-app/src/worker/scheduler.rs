@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gw_core::account::Account;
-use gw_core::config::{GroupWarmupPolicy, SchedulerAlgorithm, SchedulerConfig};
+use gw_core::config::{CodexClientModePolicy, GroupWarmupPolicy, SchedulerAlgorithm, SchedulerConfig};
 use gw_core::error::UpstreamErrorKind;
 use parking_lot::{Mutex, RwLock};
 
@@ -109,6 +109,8 @@ struct Tuning {
     codex_default_max_concurrency: usize,
     /// Codex 在全局 `affinity_hold_ms=0` 时的默认会话粘性等待时长（默认 20s）。
     codex_default_affinity_hold: Duration,
+    /// Codex 全局出站客户端模式锁定策略（默认 `SingleCli`，随热设置更新）。
+    codex_client_mode_policy: CodexClientModePolicy,
 }
 
 /// 低优先新号暖机参数(由 [`SchedulerConfig`] 的 `warmup_*` 字段注入,随 update_tuning 热更)。
@@ -172,6 +174,12 @@ const CURSOR_PROVIDER: &str = "cursor";
 const AGY_PROVIDER: &str = "agy";
 const CODEX_PROVIDER: &str = "codex";
 const GOOGLE_PLAN_PROVIDER: &str = "google-plan";
+const KILO_PROVIDER: &str = "kilo";
+
+/// 启用持久化 `rt_dead_fp` + `InvalidRefreshToken` 永久失效锁存的 provider 集合（Codex 与 Kilo 共享同一锁存不变量）。
+fn uses_dead_rt_latch(provider: &str) -> bool {
+    matches!(provider, CODEX_PROVIDER | KILO_PROVIDER)
+}
 
 /// 根身份凭据键：变更代表账号换绑/重授权，需要清除所有运行态禁用与配额锁。
 pub(super) const ROOT_IDENTITY_CREDENTIAL_KEYS: &[&str] =
@@ -265,6 +273,7 @@ impl From<&SchedulerConfig> for Tuning {
             codex_start_spacing: Duration::from_millis(c.codex_start_spacing_ms),
             codex_default_max_concurrency: c.codex_default_max_concurrency.max(1),
             codex_default_affinity_hold: Duration::from_millis(c.codex_default_affinity_hold_ms),
+            codex_client_mode_policy: CodexClientModePolicy::SingleCli,
         }
     }
 }
@@ -859,6 +868,9 @@ struct CredentialState {
     disabled: bool,
     /// 禁用原因(决定自愈)。
     disabled_reason: Option<DisabledReason>,
+    /// B11（对齐官方 `CachedAuth.permanent_refresh_failure`）：记录触发 `InvalidRefreshToken` 时的
+    /// `refresh_token` 指纹，防止未换凭据时误点 `/reset` 立刻拿死 token 再撞一次 401。
+    invalid_refresh_token_fp: Option<u64>,
     /// 最近一次从配置(DB)看到的 disabled 值。sync 只在**翻转**时动 runtime:
     /// 配置 false→false 不得反复清掉运行时冷却/封禁(admin 显式开关才算意图)。
     config_disabled: bool,
@@ -924,6 +936,12 @@ struct CredentialState {
     /// 软冷却截止时刻:期间该号**不接新会话**(已有亲和仍粘着;normal 全空时
     /// fail-open 仍可用,见 select_id 的 normal/draining 拆分)。
     drain_until: Option<Instant>,
+    /// 连续网络失败次数(成功一次即清零),见 [`CredentialState::note_network_failure`]。
+    net_fail_streak: u32,
+    /// 本轮网络冷却已升到第几档(成功一次即清零)。
+    net_cool_rounds: u32,
+    /// 网络冷却到期时刻:到期前选号优先避开该号,见 [`AccountScheduler::net_cooled_to_avoid`]。
+    net_cool_until: Option<Instant>,
     /// 上游显式过载(`Overloaded`)的时刻(升序,封顶 [`OVERLOADS_CAP`] 条)。只在开了过载避让
     /// 的 worker 上记,见 [`AccountScheduler::report_overload`];与 `cuts` 同代际,一起清。
     overloads: std::collections::VecDeque<Instant>,
@@ -964,7 +982,68 @@ struct CredentialState {
     anchor_ready: Arc<tokio::sync::Notify>,
 }
 
+/// 检查 Codex / Kilo 账号 `extra.rt_dead_fp` 是否与当前 `extra.refresh_token` 的 sha256-hex16 指纹匹配；
+/// 匹配时返回对应的 `credential_refresh_token_fp`（u64）用于重水合 `InvalidRefreshToken` 锁存，
+/// 防止 worker 重启或 `disabled: true -> false` 翻开后用同一条已吊销 RT 再次撞刷新端点。
+fn codex_persisted_dead_rt_fp(account: &Account) -> Option<u64> {
+    if !uses_dead_rt_latch(&account.provider) {
+        return None;
+    }
+    let dead_fp = account
+        .extra_str(super::RT_DEAD_FP_KEY)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let rt = account
+        .extra_str("refresh_token")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if super::rt_fingerprint(rt) == dead_fp {
+        Some(gw_core::error::credential_refresh_token_fp(rt))
+    } else {
+        None
+    }
+}
+
+/// 将携带匹配持久化/运行时 dead RT 指纹的 Codex 账号同步拉入 `InvalidRefreshToken` 禁用锁存态
+/// （保留终态 `SuspendedRetired` 不被覆盖），确保“启用态 + 死 RT 锁存”路由黑洞永不成立。
+fn apply_codex_dead_rt_latch(e: &mut CredentialState, dead_fp: u64) {
+    e.invalid_refresh_token_fp = Some(dead_fp);
+    if e.disabled_reason != Some(DisabledReason::SuspendedRetired) {
+        e.disabled = true;
+        e.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+        e.disabled_until = None;
+        e.quota_window_since = None;
+    }
+}
+
 impl CredentialState {
+    /// 记一次网络失败(号的出口代理断了、连不上上游),返回本次新进入的冷却时长。
+    ///
+    /// 连续 [`NET_COOL_THRESHOLD`] 次才冷却,单次抖动不算;到期后再失败直接进下一档
+    /// (60s 起翻倍,封顶 [`NET_COOL_MAX`])。冷却期内的失败是同一次故障的在途回声,不续期、不升档。
+    fn note_network_failure(&mut self, now: Instant) -> Option<Duration> {
+        if self.net_cool_until.is_some_and(|t| now < t) {
+            return None;
+        }
+        self.net_fail_streak = self.net_fail_streak.saturating_add(1);
+        if self.net_cool_rounds == 0 && self.net_fail_streak < NET_COOL_THRESHOLD {
+            return None;
+        }
+        let cool = NET_COOL_BASE
+            .saturating_mul(1u32 << self.net_cool_rounds.min(16))
+            .min(NET_COOL_MAX);
+        self.net_cool_rounds = self.net_cool_rounds.saturating_add(1);
+        self.net_cool_until = Some(now + cool);
+        Some(cool)
+    }
+
+    /// 清网络冷却:该号成功过一次,或被人工重置 / 重新启用。
+    fn clear_network_failure(&mut self) {
+        self.net_fail_streak = 0;
+        self.net_cool_rounds = 0;
+        self.net_cool_until = None;
+    }
+
     #[allow(dead_code)]
     fn new(account: Arc<Account>) -> Self {
         Self::new_with_codex_default_and_shared(account, 1, None)
@@ -1001,14 +1080,22 @@ impl CredentialState {
             ),
         };
         let initial_gen = next_credential_gen();
+        let persisted_dead_rt_fp = codex_persisted_dead_rt_fp(&account);
+        if persisted_dead_rt_fp.is_some() {
+            tracing::warn!(
+                account = %account.account_id,
+                "启动重水合: Codex refresh_token 匹配持久化 rt_dead_fp，锁定为 invalid_refresh_token"
+            );
+        }
         Self {
             semaphore,
             default_rank,
-            disabled: account.disabled,
+            disabled: account.disabled || persisted_dead_rt_fp.is_some(),
             config_disabled: account.disabled,
             pending_extra: Default::default(),
             extra_revision: 0,
-            disabled_reason: None,
+            disabled_reason: persisted_dead_rt_fp.map(|_| DisabledReason::InvalidRefreshToken),
+            invalid_refresh_token_fp: persisted_dead_rt_fp,
             disabled_until: None,
             quota_window_since: None,
             failure_count: 0,
@@ -1031,6 +1118,9 @@ impl CredentialState {
             daily_hits: std::collections::VecDeque::new(),
             cuts: std::collections::VecDeque::new(),
             drain_until: None,
+            net_fail_streak: 0,
+            net_cool_rounds: 0,
+            net_cool_until: None,
             overloads: std::collections::VecDeque::new(),
             epoch: next_cut_epoch(),
             root_cred_gen: initial_gen,
@@ -1682,13 +1772,24 @@ pub struct QueueStats {
     pub codex_thread_cap_rejects: u64,
 }
 
+/// `acknowledge_extra_outcome` 的结构化回执：区分纯 AT 冲突与根身份凭据轮换，
+/// 确保仅在真实根凭据轮换时触发 provider 侧单号协议守卫与目录缓存清理。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AckExtraOutcome {
+    pub conflict_or_rotated: bool,
+    pub root_cred_changed: bool,
+}
+
 /// [`AccountScheduler::sync_accounts`] 的变更统计(日志与缓存失效用)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
     pub added: usize,
     pub removed: usize,
-    /// 本次同步中认证凭据发生变化的账号 ID（如原位续签更新 `refresh_token`/`dpop_key`/`auth_issued_at`）。
+    /// 本次同步中认证凭据发生变化的账号 ID（含根凭据轮换与纯 AT 刷新，用于失效配额缓存与拒刷冷却）。
     pub credentials_changed: Vec<String>,
+    /// 本次同步中**根身份凭据**（`refresh_token`/`dpop_key`/`auth_issued_at` 等）发生变化的账号 ID，
+    /// 绝不含常规短效 `access_token` 刷新（防止常规刷新误解单号协议守卫或清空伴随状态）。
+    pub root_credentials_changed: Vec<String>,
 }
 
 /// 老会话「向上迁移」去抖窗口:一次跨层迁回高层后,距上次迁移不足此窗口不再迁。
@@ -1852,6 +1953,13 @@ fn next_credential_gen() -> u64 {
     CREDENTIAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 连续多少次网络失败后避开该号。
+const NET_COOL_THRESHOLD: u32 = 2;
+/// 网络冷却第一档时长,之后每档翻倍。
+const NET_COOL_BASE: Duration = Duration::from_secs(60);
+/// 网络冷却单档上限。
+const NET_COOL_MAX: Duration = Duration::from_secs(600);
+
 /// draining 软冷却参数(env OnceLock,对齐 KIRO_MIN_THINKING_BUDGET 模式)。
 ///
 /// **不进 SystemSettings**:旧镜像对设置项 deny_unknown_fields,加字段会让回滚
@@ -2014,8 +2122,10 @@ pub enum PreferredOs {
     Windows,
     /// macOS Desktop 请求：优先 macOS 身份号 → 回退 Windows → 回退任意可用号。
     MacOs,
-    /// 未能判别具体桌面 OS 的 Codex Desktop 请求：优先 Windows/macOS → 回退任意可用号。
+    /// 未能判别具体桌面 OS 的 Codex Desktop 请求：优先专职 Desktop 桌面号 → 再回退任意桌面 OS / 任意号。
     DesktopAny,
+    /// Codex CLI / OpenCode 请求：优先 CLI / 动态模式号，避免挤占专职 Desktop 号（全忙时无损借用）。
+    Cli,
 }
 
 /// 最优控制调度器的选号提示(调用方按请求算好传入;全 `None`/0 时退化为无热度信息)。
@@ -2255,6 +2365,9 @@ fn rank_by_id(
 pub struct AccountScheduler {
     /// account_id → 运行态。HashMap 以 id 索引(选号在锁内遍历,组规模小,O(n) 可接受)。
     entries: Mutex<HashMap<String, CredentialState>>,
+    /// 串行化「读取 scheduler 快照 → 调用 provider.sync_accounts」的专用锁（锁序严格早于 `entries`），
+    /// 杜绝并发 `sync_accounts_from_db` 与刷新回推乱序执行覆盖权威状态（Round2 P0-1）。
+    provider_sync_lock: Mutex<()>,
     /// 双通道共享的 per-account 并发信号量与 RPM 滑动窗口（H2；仅 AGY + 嵌入式 3P 启用）。
     shared_limits: Option<Arc<SharedLaneLimits>>,
     /// google-plan 通道的 quota-window 冷却落盘(只有 3P 调度器挂了路径;其余号池不落盘,同 main)。
@@ -2496,6 +2609,7 @@ impl AccountScheduler {
         }
         Self {
             entries: Mutex::new(entries),
+            provider_sync_lock: Mutex::new(()),
             shared_limits: None,
             quota_window: Arc::new(QuotaWindowPersist::default()),
             guard_blocked: Mutex::new(HashMap::new()),
@@ -2784,15 +2898,53 @@ impl AccountScheduler {
         None
     }
 
-    /// 软 OS 亲和分层（绝不硬排除可用号，且严格尊重 `GroupView` 优先级分层）：
-    /// 先限定在最高优先级层（`rank_by_id` 最小，与 `tiered_lru` 同口径），在同层内优先有空闲 permit 的目标 OS，
-    /// 再回退同层有空闲 permit 的另一桌面 OS，再回退同层有空闲 permit 的任意号（如存量 Linux）；
-    /// 若该层全部号当前无空闲 permit，则按相同 OS 顺序回退该层交由既有 busy/降层/排队逻辑处理。
+    fn account_codex_mode_class(
+        account: &Account,
+        os: Option<&'static str>,
+        policy: CodexClientModePolicy,
+    ) -> u8 {
+        // 0 = Cli, 1 = Dynamic, 2 = Desktop (Linux 账号恒为 Cli)
+        if !matches!(os, Some("windows" | "macos")) {
+            return 0;
+        }
+        if let Some(raw) = account
+            .extra_str("codex_client_mode")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match raw.to_ascii_lowercase().as_str() {
+                "cli" | "codex-tui" | "single_cli" => return 0,
+                "dynamic" | "auto" => return 1,
+                "desktop" | "codex_desktop" | "codex desktop" => return 2,
+                _ => {}
+            }
+        }
+        match policy.resolved() {
+            CodexClientModePolicy::SingleCli | CodexClientModePolicy::Unknown => 0,
+            CodexClientModePolicy::Dynamic => 1,
+            CodexClientModePolicy::LockPerAccount => {
+                let is_desktop_orig = account
+                    .extra_str("codex_originator")
+                    .map(str::trim)
+                    .is_some_and(|o| {
+                        o.eq_ignore_ascii_case("Codex Desktop")
+                            || o.eq_ignore_ascii_case("codex_desktop")
+                    });
+                if is_desktop_orig { 2 } else { 0 }
+            }
+        }
+    }
+
+    /// 软客户端模式与 OS 亲和分层（绝不硬排除可用号，且严格尊重 `GroupView` 优先级分层）：
+    /// - Desktop 请求：同层内优先专职 Desktop 且 OS 匹配号 → 专职 Desktop 另一桌面 OS → Dynamic 同/另 OS
+    ///   → CLI 同/另 OS → 存量 Linux（绝不 503，也绝不污染锁定账号身份）；
+    /// - CLI 请求：同层内优先 CLI / Dynamic 号，避免挤占专职 Desktop 号（CLI 全忙时平滑借用）。
     fn steer_by_preferred_os(
         entries: &HashMap<String, CredentialState>,
         ids: &[String],
         view: Option<&GroupView>,
         preferred: PreferredOs,
+        policy: CodexClientModePolicy,
     ) -> Vec<String> {
         if ids.is_empty() {
             return Vec::new();
@@ -2811,17 +2963,41 @@ impl AccountScheduler {
         }
         let classify = |id: &String| -> (u8, bool) {
             let Some(e) = entries.get(id) else {
-                return (2, false);
+                return (6, false);
             };
             let has_free = e.semaphore.available_permits() > 0;
             let os = Self::account_runtime_os(&e.account);
-            let tier = match (preferred, os) {
-                (PreferredOs::Windows, Some("windows")) => 0,
-                (PreferredOs::Windows, Some("macos")) => 1,
-                (PreferredOs::MacOs, Some("macos")) => 0,
-                (PreferredOs::MacOs, Some("windows")) => 1,
-                (PreferredOs::DesktopAny, Some("windows" | "macos")) => 0,
-                _ => 2,
+            let mode_class = Self::account_codex_mode_class(&e.account, os, policy);
+            let tier = match preferred {
+                PreferredOs::Windows => match (mode_class, os) {
+                    (2, Some("windows")) => 0,
+                    (2, Some("macos")) => 1,
+                    (1, Some("windows")) => 2,
+                    (1, Some("macos")) => 3,
+                    (0, Some("windows")) => 4,
+                    (0, Some("macos")) => 5,
+                    _ => 6,
+                },
+                PreferredOs::MacOs => match (mode_class, os) {
+                    (2, Some("macos")) => 0,
+                    (2, Some("windows")) => 1,
+                    (1, Some("macos")) => 2,
+                    (1, Some("windows")) => 3,
+                    (0, Some("macos")) => 4,
+                    (0, Some("windows")) => 5,
+                    _ => 6,
+                },
+                PreferredOs::DesktopAny => match (mode_class, os) {
+                    (2, Some("windows" | "macos")) => 0,
+                    (1, Some("windows" | "macos")) => 1,
+                    (0, Some("windows" | "macos")) => 2,
+                    _ => 3,
+                },
+                PreferredOs::Cli => match mode_class {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2,
+                },
             };
             (tier, has_free)
         };
@@ -2832,7 +3008,7 @@ impl AccountScheduler {
                 (id, tier, free)
             })
             .collect();
-        // 先在同层有空闲 permit 的号里找最高 OS 亲和层；若同层全忙，则在同层里找最高 OS 亲和层。
+        // 先在同层有空闲 permit 的号里找最高亲和层；若同层全忙，则在同层里找最高亲和层。
         let best_free_tier = tagged
             .iter()
             .filter(|(_, _, free)| *free)
@@ -2845,7 +3021,7 @@ impl AccountScheduler {
                 .map(|(id, _, _)| (*id).clone())
                 .collect()
         } else {
-            let best_tier = tagged.iter().map(|(_, tier, _)| *tier).min().unwrap_or(2);
+            let best_tier = tagged.iter().map(|(_, tier, _)| *tier).min().unwrap_or(6);
             tagged
                 .iter()
                 .filter(|(_, tier, _)| *tier == best_tier)
@@ -2918,14 +3094,27 @@ impl AccountScheduler {
     pub fn update_tuning(&self, cfg: &SchedulerConfig) {
         let mut guard = self.tuning.write();
         let prev_gp = guard.warmup.gp.clone();
+        let prev_codex_mode_policy = guard.codex_client_mode_policy;
         let mut next = Tuning::from(cfg);
         next.warmup.gp = prev_gp;
+        next.codex_client_mode_policy = prev_codex_mode_policy;
         *guard = next;
         drop(guard);
         self.model_unavailable_ttl_secs.store(
             clamp_model_ttl(cfg.model_unavailable_ttl_secs),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// 启动时配置 Codex 客户端模式锁定策略（供软亲和选号对齐账号锁定模式）。
+    pub fn with_codex_client_mode_policy(self, policy: CodexClientModePolicy) -> Self {
+        self.tuning.write().codex_client_mode_policy = policy.resolved();
+        self
+    }
+
+    /// 热更新 Codex 客户端模式锁定策略。
+    pub fn update_codex_client_mode_policy(&self, policy: CodexClientModePolicy) {
+        self.tuning.write().codex_client_mode_policy = policy.resolved();
     }
 
     /// 当前 `(号,模型)` 不可用标记的存活时长。
@@ -3281,6 +3470,7 @@ impl AccountScheduler {
                 && !e.config_disabled
                 && e.disabled_reason.map(|r| r.is_cooldown()).unwrap_or(false)
                 && e.disabled_until.map(|t| now >= t).unwrap_or(true)
+                && codex_persisted_dead_rt_fp(&e.account).is_none()
             {
                 if suspend_lifecycle_enabled
                     && e.disabled_reason == Some(DisabledReason::TemporarilySuspended)
@@ -3299,6 +3489,43 @@ impl AccountScheduler {
                 e.disabled_until = None;
             }
         }
+    }
+
+    /// 本次选号要避开的「网络冷却中」的号。
+    ///
+    /// 2026-12-22 事故:号的出口代理断了,网络失败既不冷却也不排除,会话亲和把同一批用户反复送回
+    /// 坏号,连败 50 次才自动停用,期间全是 502。
+    ///
+    /// 是**避让不是封禁**:本组没有别的号能接(未停用 + 支持本次模型)时返回空集放行 ——
+    /// 本机断网 / 上游整体故障会让所有号一起网络失败,那时绝不能把整池锁死。
+    /// 别的号只是忙(并发满 / RPM 满)也算能接:排队等好号,不回头撞坏号。
+    /// 与软冷却(draining)不同,已有亲和的会话同样避开:坏号上的会话正是要搬走的。
+    fn net_cooled_to_avoid(
+        entries: &HashMap<String, CredentialState>,
+        now: Instant,
+        supports: &dyn Fn(&Account) -> bool,
+        view: Option<&GroupView>,
+        wait_until: Option<Instant>,
+    ) -> HashSet<String> {
+        let cooled = |e: &CredentialState| e.net_cool_until.is_some_and(|t| now < t);
+        // 热路径:没有号在冷却时不分配、不求值 supports。
+        if !entries.values().any(cooled) {
+            return HashSet::new();
+        }
+        // 429 冷却在本次等号预算(`wait_until`)内到期的号算能接:等它几秒,好过去断线的号上等一遍超时。
+        let usable = |e: &CredentialState| {
+            !e.disabled
+                || (!e.config_disabled
+                    && e.disabled_reason == Some(DisabledReason::RateLimited)
+                    && e.disabled_until.zip(wait_until).is_some_and(|(t, until)| t <= until))
+        };
+        let has_other = entries
+            .values()
+            .any(|e| !cooled(e) && usable(e) && rank_of(view, e).is_some() && supports(&e.account));
+        if !has_other {
+            return HashSet::new();
+        }
+        entries.values().filter(|e| cooled(e)).map(|e| e.account.account_id.clone()).collect()
     }
 
     /// 合格账号 id 集:未禁用 + 不在 exclude(busy)内 + 支持本次模型 + **是本组成员**
@@ -3381,6 +3608,19 @@ impl AccountScheduler {
                 }
                 _ => Gate::Out,
             };
+        }
+        // 纵深防御（Round 4 P0-1）：任何携带匹配 dead RT 锁存的 Codex / Kilo 账号绝不得被选入用户流量。
+        if uses_dead_rt_latch(&e.account.provider)
+            && (e.invalid_refresh_token_fp.is_some()
+                && e.account
+                    .extra_str("refresh_token")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(gw_core::error::credential_refresh_token_fp)
+                    == e.invalid_refresh_token_fp
+                || codex_persisted_dead_rt_fp(&e.account).is_some())
+        {
+            return Gate::Out;
         }
         if !supports(&e.account) {
             return Gate::Out;
@@ -3638,6 +3878,8 @@ impl AccountScheduler {
         ids: &[String],
         worse_than: i64,
         view: Option<&GroupView>,
+        preferred_os: Option<PreferredOs>,
+        codex_mode_policy: CodexClientModePolicy,
     ) -> Option<String> {
         let cands: Vec<String> = ids
             .iter()
@@ -3651,6 +3893,13 @@ impl AccountScheduler {
             .collect();
         if cands.is_empty() {
             None
+        } else if let Some(pref) = preferred_os {
+            let steered = Self::steer_by_preferred_os(entries, &cands, view, pref, codex_mode_policy);
+            if steered.is_empty() {
+                Some(Self::tiered_lru(entries, &cands, view))
+            } else {
+                Some(Self::tiered_lru(entries, &steered, view))
+            }
         } else {
             Some(Self::tiered_lru(entries, &cands, view))
         }
@@ -3717,11 +3966,13 @@ impl AccountScheduler {
         now: Instant,
         overload_window: Option<Duration>,
         preferred_os: Option<PreferredOs>,
+        codex_mode_policy: CodexClientModePolicy,
     ) -> String {
         let pick = |ids: &[String]| -> String {
             let apply_os = |slice: &[String]| -> String {
                 if let Some(pref) = preferred_os {
-                    let os_steered = Self::steer_by_preferred_os(entries, slice, view, pref);
+                    let os_steered =
+                        Self::steer_by_preferred_os(entries, slice, view, pref, codex_mode_policy);
                     if !os_steered.is_empty() {
                         return Self::tiered_lru(entries, &os_steered, view);
                     }
@@ -3792,6 +4043,7 @@ impl AccountScheduler {
             codex_start_spacing,
             mut affinity_ttl,
             migrate_up,
+            codex_mode_policy,
         ) = {
             let t = self.tuning.read();
             let ow = if self.overload_steering && !t.overload_steer.is_zero() {
@@ -3809,7 +4061,15 @@ impl AccountScheduler {
             } else {
                 Duration::ZERO
             };
-            (t.warmup.clone(), ow, tc, sp, t.affinity_ttl, t.affinity_migrate_up)
+            (
+                t.warmup.clone(),
+                ow,
+                tc,
+                sp,
+                t.affinity_ttl,
+                t.affinity_migrate_up,
+                t.codex_client_mode_policy,
+            )
         };
         let now_unix = unix_now();
         let mut entries = self.entries.lock();
@@ -4145,6 +4405,7 @@ impl AccountScheduler {
                     now,
                     overload_window,
                     preferred_os,
+                    codex_mode_policy,
                 );
                 let lease = match Self::lease_and_reserve_rpm_locked(
                     &mut entries,
@@ -4175,6 +4436,7 @@ impl AccountScheduler {
                             now,
                             overload_window,
                             preferred_os,
+                            codex_mode_policy,
                         );
                         let lease = match Self::lease_and_reserve_rpm_locked(
                             &mut entries,
@@ -4218,6 +4480,8 @@ impl AccountScheduler {
                                     &pick_normal,
                                     primary_priority,
                                     view,
+                                    preferred_os,
+                                    codex_mode_policy,
                                 )
                             } else {
                                 None
@@ -4297,6 +4561,8 @@ impl AccountScheduler {
                                         &pick_normal,
                                         primary_priority,
                                         view,
+                                        preferred_os,
+                                        codex_mode_policy,
                                     )
                                     .is_some();
                                 if !should_migrate_up {
@@ -4407,6 +4673,7 @@ impl AccountScheduler {
                                                     now,
                                                     overload_window,
                                                     preferred_os,
+                                                    codex_mode_policy,
                                                 );
                                                 let lease =
                                                     match Self::lease_and_reserve_rpm_locked(
@@ -4444,7 +4711,7 @@ impl AccountScheduler {
                                                 let id = match preferred_os {
                                                     Some(pref) => {
                                                         let os_steered = Self::steer_by_preferred_os(
-                                                            &entries, &pick_pool, view, pref,
+                                                            &entries, &pick_pool, view, pref, codex_mode_policy,
                                                         );
                                                         if os_steered.is_empty() {
                                                             Self::tiered_lru(
@@ -4501,6 +4768,7 @@ impl AccountScheduler {
                                         now,
                                         overload_window,
                                         preferred_os,
+                                        codex_mode_policy,
                                     );
                                     let lease = match Self::lease_and_reserve_rpm_locked(
                                         &mut entries,
@@ -5640,6 +5908,17 @@ impl AccountScheduler {
                 return Err(AcquireError::AllBusy);
             }
             let now = Instant::now();
+            // 网络冷却中的号在这里统一避开:选号、等待判定、失败诊断都用下面这个 `supports`。
+            // 只包在选号里不行 —— 诊断会把被避开的号算成「可用且不忙」,好号只是忙时就误报
+            // 全部停用、立刻 503(评审发现)。
+            let net_avoid = {
+                let entries = self.entries.lock();
+                // 429 号「等一等就好」只在 cost_index 还有等号预算时成立;旧循环不为没开排队的号等,
+                // 那时把它算成能接会两头落空、直接 503。
+                let wait_until = ci_mode.then_some(ci_deadline);
+                Self::net_cooled_to_avoid(&entries, now, &supports, view, wait_until)
+            };
+            let supports = |a: &Account| !net_avoid.contains(&a.account_id) && supports(a);
             // 请求级绝对截止到本轮还剩多少。**四条等待分支的预算都要与它取小**
             // (对抗评审 [高]):否则「每次 acquire 各开一份本地预算」能把调用方的
             // `RETRY_DEADLINE`(180s)撑爆,客户拿到的是比报错更难查的中断。
@@ -6070,6 +6349,8 @@ impl AccountScheduler {
                 // 连续失败保护对它彻底失效;而它可能同时属于别的组,污染面不止本组。
                 if !hints.disable_whole_pool_heal
                     && !self_healed
+                    // 有号正因断线被避开 = 池子没死透,不许据此把连败停用的号放出来。
+                    && net_avoid.is_empty()
                     && self.whole_pool_exhausted(&supports)
                     && self.heal_too_many_failures(&supports, view)
                 {
@@ -6369,6 +6650,7 @@ impl AccountScheduler {
             }
             if e.disabled
                 && e.disabled_reason == Some(DisabledReason::TooManyFailures)
+                && codex_persisted_dead_rt_fp(&e.account).is_none()
                 && supports(&e.account)
             {
                 e.disabled = false;
@@ -6395,6 +6677,8 @@ impl AccountScheduler {
     pub fn sync_accounts_since(&self, accounts: Vec<Arc<Account>>, revisions: &HashMap<String, u64>) -> SyncOutcome {
         let mut out = SyncOutcome::default();
         let mut qw_dirty = false;
+        // Round 4 P2-3：遵循全局锁序 DAG `tuning -> entries`，先读 tuning 再锁 entries。
+        let codex_default_conc = self.tuning.read().codex_default_max_concurrency;
         let mut entries = self.entries.lock();
 
         let incoming: HashSet<String> =
@@ -6413,7 +6697,6 @@ impl AccountScheduler {
             out.removed += 1;
         }
 
-        let codex_default_conc = self.tuning.read().codex_default_max_concurrency;
         let mut route_changed_ids: Vec<String> = Vec::new();
         let mut root_cred_cleared_ids: Vec<String> = Vec::new();
         for acc in accounts {
@@ -6430,6 +6713,18 @@ impl AccountScheduler {
                     out.added += 1;
                 }
                 Some(e) => {
+                    let mut acc = (*acc).clone();
+                    if revisions.get(&acc.account_id) != Some(&e.extra_revision) {
+                        acc.extra = e.account.extra.clone();
+                    } else {
+                        for (key, change) in &e.pending_extra {
+                            match &change.value {
+                                Some(value) => { acc.extra.insert(key.clone(), value.clone()); }
+                                None => { acc.extra.remove(key); }
+                            }
+                        }
+                    }
+                    let acc = Arc::new(acc);
                     let mut bumped_root_gen = false;
                     // 配置 disabled 翻转才动 runtime(同值保持,避免周期 sync 洗状态)。
                     if acc.disabled != e.config_disabled {
@@ -6438,15 +6733,49 @@ impl AccountScheduler {
                         qw_dirty |= self.stage_quota_window(&acc.account_id, None, None);
                         self.guard_blocked.lock().remove(&acc.account_id);
                         e.config_disabled = acc.disabled;
-                        e.disabled = acc.disabled;
-                        e.disabled_reason = None;
                         e.disabled_until = None;
                         e.quota_windows.clear();
                         if acc.disabled {
+                            e.disabled = true;
+                            // 停用时保留 Codex / Kilo invalid_refresh_token_fp，防止未换凭据反复 disabled true->false 绕过锁存。
+                            if !(uses_dead_rt_latch(&acc.provider)
+                                && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken))
+                            {
+                                e.disabled_reason = None;
+                            }
                             tracing::info!(account = %acc.account_id, "sync:配置禁用");
                         } else {
-                            tracing::info!(account = %acc.account_id,
-                                "sync:配置启用(清运行时禁用 + suspend 生命周期)");
+                            let codex_rt_latched_fp = if uses_dead_rt_latch(&acc.provider) {
+                                let cur_fp = acc
+                                    .extra_str("refresh_token")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(gw_core::error::credential_refresh_token_fp);
+                                if e.invalid_refresh_token_fp.is_some()
+                                    && e.invalid_refresh_token_fp == cur_fp
+                                {
+                                    e.invalid_refresh_token_fp
+                                } else {
+                                    codex_persisted_dead_rt_fp(&acc)
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(dead_fp) = codex_rt_latched_fp {
+                                tracing::warn!(
+                                    account = %acc.account_id,
+                                    "sync:配置启用但 Codex refresh_token 仍与已失效指纹一致，维持 invalid_refresh_token 锁存（请先更换凭据或显式 force=true 重置）"
+                                );
+                                e.disabled = true;
+                                e.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+                                e.invalid_refresh_token_fp = Some(dead_fp);
+                            } else {
+                                tracing::info!(account = %acc.account_id,
+                                    "sync:配置启用(清运行时禁用 + suspend 生命周期)");
+                                e.disabled = false;
+                                e.disabled_reason = None;
+                                e.invalid_refresh_token_fp = None;
+                            }
                             e.failure_count = 0;
                             e.degraded_zero_reasoning_streak = 0;
                             e.codex_watchlist_window.clear();
@@ -6459,6 +6788,7 @@ impl AccountScheduler {
                             e.epoch = next_cut_epoch();
                             e.cuts.clear();
                             e.drain_until = None;
+                            e.clear_network_failure();
                             e.overloads.clear();
                             if self.suspend_lifecycle_enabled {
                                 e.persist_rev += 1;
@@ -6476,18 +6806,6 @@ impl AccountScheduler {
                             }
                         }
                     }
-                    let mut acc = (*acc).clone();
-                    if revisions.get(&acc.account_id) != Some(&e.extra_revision) {
-                        acc.extra = e.account.extra.clone();
-                    } else {
-                        for (key, change) in &e.pending_extra {
-                            match &change.value {
-                                Some(value) => { acc.extra.insert(key.clone(), value.clone()); }
-                                None => { acc.extra.remove(key); }
-                            }
-                        }
-                    }
-                    let acc = Arc::new(acc);
                     // 并发上限变化（或双通道共享门控）：原地调整容量，绝不替换门控对象，
                     // 彻底杜绝缩容/扩容瞬间因旧租约持旧池导致并发超发。
                     let conc = if acc.provider == CODEX_PROVIDER && acc.max_concurrency == 0 {
@@ -6549,16 +6867,59 @@ impl AccountScheduler {
                             e.bump_root_cred();
                         }
                         out.credentials_changed.push(acc.account_id.clone());
+                        out.root_credentials_changed.push(acc.account_id.clone());
                     } else if at_cred_changed {
                         // H3：纯 AT 刷新只推进 at_gen，不推进 root_cred_gen。
                         e.bump_at_only();
                         out.credentials_changed.push(acc.account_id.clone());
                     }
-                    // 自动清除运行时禁用仅限 google-plan（3P 7 天重授自愈），不影响 Kiro/Codex/AGY 等既有号池。
-                    if is_google_plan && root_cred_changed && !e.config_disabled {
+                    // 自动清除运行时禁用：
+                    // - google-plan（3P 7 天重授自愈）与 kilo（30 天 Device Code 原位续签自愈）：
+                    //   更换根凭据后清全部非封禁运行时禁用与配额冷却；
+                    // - codex（B11）：更换有效新凭据后自动解除 `InvalidRefreshToken` 禁用与失败指纹锁存，
+                    //   避免管理员通过 PATCH/重新导入换完新 token 后仍卡死在无效 RT 状态。
+                    if (is_google_plan || acc.provider == "kilo")
+                        && root_cred_changed
+                        && !e.config_disabled
+                    {
                         qw_dirty |=
                             self.clear_runtime_state_on_root_cred_change(&acc.account_id, e, "sync");
                         root_cred_cleared_ids.push(acc.account_id.clone());
+                    } else if acc.provider == "codex"
+                        && root_cred_changed
+                        && !e.config_disabled
+                        && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken)
+                        && codex_persisted_dead_rt_fp(&acc).is_none()
+                    {
+                        let new_rt_fp = acc
+                            .extra_str("refresh_token")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(gw_core::error::credential_refresh_token_fp);
+                        let rt_changed_from_dead = match (e.invalid_refresh_token_fp, new_rt_fp) {
+                            (Some(dead_fp), Some(cur_fp)) => cur_fp != dead_fp,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if rt_changed_from_dead {
+                            tracing::info!(
+                                account = %acc.account_id,
+                                "sync:codex refresh_token 已更新，自动清除 invalid_refresh_token 运行时禁用"
+                            );
+                            e.disabled = false;
+                            e.disabled_reason = None;
+                            e.disabled_until = None;
+                            e.invalid_refresh_token_fp = None;
+                            e.failure_count = 0;
+                            root_cred_cleared_ids.push(acc.account_id.clone());
+                        }
+                    }
+                    // Round 4 P0-1：只要同步吸收后的 Codex / Kilo 账号携带匹配当前 RT 的 persisted `rt_dead_fp`，
+                    // 无论原状态是否启用，必须同步拉入 InvalidRefreshToken 运行态禁用，绝不留“启用却挂死 RT”黑洞。
+                    if uses_dead_rt_latch(&acc.provider) {
+                        if let Some(dead_fp) = codex_persisted_dead_rt_fp(&acc) {
+                            apply_codex_dead_rt_latch(e, dead_fp);
+                        }
                     }
                     e.account = acc;
                 }
@@ -6672,8 +7033,9 @@ impl AccountScheduler {
         if is_suspended {
             tracing::warn!(
                 account = %id,
+                provider = %e.account.provider,
                 reason = ?e.disabled_reason,
-                "{source}:google-plan 根身份凭据变更，但账号处于封禁/暂停态，保留运行时禁用（需管理员显式恢复）"
+                "{source}:根身份凭据变更，但账号处于封禁/暂停态，保留运行时禁用（需管理员显式恢复）"
             );
             return false;
         }
@@ -6691,12 +7053,14 @@ impl AccountScheduler {
         if e.disabled {
             tracing::info!(
                 account = %id,
+                provider = %e.account.provider,
                 reason = ?e.disabled_reason,
-                "{source}:google-plan 根身份凭据已变更，自动清除非封禁运行时禁用与配额冷却"
+                "{source}:根身份凭据已变更，自动清除非封禁运行时禁用与配额冷却"
             );
             e.failure_count = 0;
             e.disabled = false;
             e.disabled_reason = None;
+            e.invalid_refresh_token_fp = None;
             e.disabled_until = None;
         }
         qw_dirty
@@ -6724,9 +7088,23 @@ impl AccountScheduler {
         written: &gw_core::account::ExtraChanges,
         actual: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> bool {
-        let (conflict_or_rotated, clear_external_marks, qw_dirty) = {
+        self.acknowledge_extra_outcome(id, written, actual)
+            .conflict_or_rotated
+    }
+
+    /// 结构化版本：除返回是否发生凭据冲突/轮换外，额外区分是否吸收了**根身份凭据轮换**
+    /// （纯 AT 冲突时 `root_cred_changed == false`，防止误解单号协议守卫）。
+    pub fn acknowledge_extra_outcome(
+        &self,
+        id: &str,
+        written: &gw_core::account::ExtraChanges,
+        actual: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> AckExtraOutcome {
+        let (conflict_or_rotated, root_cred_changed, clear_external_marks, qw_dirty) = {
             let mut entries = self.entries.lock();
-            let Some(e) = entries.get_mut(id) else { return false };
+            let Some(e) = entries.get_mut(id) else {
+                return AckExtraOutcome::default();
+            };
             let mut acc = (*e.account).clone();
             let credential_conflict = written.iter().any(|(key, change)|
                 gw_core::account::PRIMARY_CREDENTIAL_EXTRA_KEYS.contains(&key.as_str())
@@ -6754,19 +7132,105 @@ impl AccountScheduler {
                     let written_matches = written
                         .get(*k)
                         .is_some_and(|c| c.value.as_ref().filter(|v| !v.is_null()) == actual_val);
-                    extra_non_null(&e.account.extra, k) != actual_val && !written_matches
+                    // 本地已入队但本轮尚未落库的根凭据变更：DB 仍保持其变更前基准 `previous` 属于正常未刷盘，
+                    // 绝不可误判为外部换绑而把待刷盘的新凭据回滚丢弃；若 DB 变成第三值（既非 previous 也非
+                    // 当前内存值）则仍是外部换绑，必须立刻吸收。
+                    let matches_pending_baseline = e.pending_extra.get(*k).is_some_and(|p| {
+                        p.previous.as_ref().filter(|v| !v.is_null()) == actual_val
+                    });
+                    extra_non_null(&e.account.extra, k) != actual_val
+                        && !written_matches
+                        && !matches_pending_baseline
                 });
             if root_cred_changed {
+                // 根凭据轮换/原地换绑时必须同步整套配套凭据与身份/锁存键（含 access_token/expires_at/
+                // id_token/chatgpt_account_id/email/last_refresh/rt_dead_fp，以及 Codex 代理与客户端模式），
+                // 绝不保留旧号 AT+WS 配新号 RT 造成跨号撕裂或误判 `codex_persisted_dead_rt_fp`。
+                const ROTATION_IDENTITY_SYNC_KEYS: &[&str] = &[
+                    "id_token",
+                    "chatgpt_account_id",
+                    "email",
+                    "last_refresh",
+                    gw_core::account::RT_DEAD_FP_KEY,
+                ];
                 for k in ROOT_IDENTITY_CREDENTIAL_KEYS
                     .iter()
-                    .chain(gw_core::account::ROOT_CREDENTIAL_EXTRA_KEYS.iter())
+                    .chain(gw_core::account::PRIMARY_CREDENTIAL_EXTRA_KEYS.iter())
+                    .chain(ROTATION_IDENTITY_SYNC_KEYS.iter())
                 {
+                    e.pending_extra.remove(*k);
                     match extra_non_null(actual, k) {
                         Some(v) => {
                             acc.extra.insert((*k).to_string(), v.clone());
                         }
                         None => {
                             acc.extra.remove(*k);
+                        }
+                    }
+                }
+                if e.account.provider == CODEX_PROVIDER {
+                    // Round 4 P2-1 + Round 5 P2-2：Codex 根凭据原地换绑时同步全套伴随身份/模式/地理/套餐字段
+                    // （含高优先级的 `timezone` / `geo`），并清空这些键上残留的换绑前待写增量，防新旧画像混拼。
+                    const CODEX_ROTATION_COMPANION_KEYS: &[&str] = &[
+                        "proxy",
+                        "codex_client_mode",
+                        "codex_os_type",
+                        "codex_os_version",
+                        "codex_arch",
+                        "codex_terminal",
+                        "codex_home_dir",
+                        "codex_timezone",
+                        "timezone",
+                        "geo",
+                        "codex_installation_id",
+                        "codex_originator",
+                        "codex_client_version",
+                        "egress_geo",
+                        "egress_lease_id",
+                        "egress_proxy_id",
+                        "plan_type",
+                        "subscription_title",
+                    ];
+                    for &k in CODEX_ROTATION_COMPANION_KEYS {
+                        e.pending_extra.remove(k);
+                        match extra_non_null(actual, k) {
+                            Some(v) => {
+                                acc.extra.insert(k.to_string(), v.clone());
+                            }
+                            None => {
+                                acc.extra.remove(k);
+                            }
+                        }
+                    }
+                } else if e.account.provider == "kilo" {
+                    // Kilo 根凭据原地换绑（reauth / 换 RT+DPoP）时同步伴随路由与组织字段，
+                    // 防止 `/sync` 瞬态延迟或失败窗口内拿新凭据走旧代理或旧 organization_id。
+                    const KILO_ROTATION_COMPANION_KEYS: &[&str] = &[
+                        "proxy",
+                        "organization_id",
+                        "machine_id",
+                        "kilo_sub",
+                        "egress_geo",
+                        "egress_lease_id",
+                        "egress_proxy_id",
+                        "byok_verified_at",
+                        "byok_model_count",
+                        "has_gpt_6_3_astra",
+                        "byok_models_preview",
+                        "linked_codex_account_id",
+                        "linked_gpt_email",
+                        "linked_gpt_plan",
+                        "linked_gpt_note",
+                    ];
+                    for &k in KILO_ROTATION_COMPANION_KEYS {
+                        e.pending_extra.remove(k);
+                        match extra_non_null(actual, k) {
+                            Some(v) => {
+                                acc.extra.insert(k.to_string(), v.clone());
+                            }
+                            None => {
+                                acc.extra.remove(k);
+                            }
                         }
                     }
                 }
@@ -6781,16 +7245,63 @@ impl AccountScheduler {
             } else if credential_conflict {
                 e.bump_at_only();
             }
-            let clear_external_marks =
-                e.account.provider == "google-plan" && root_cred_changed && !e.config_disabled;
-            let qw_dirty = if clear_external_marks {
+            if root_cred_changed {
+                // P2-06: 根凭据身份更换时清空 Codex 降智/观察名单累计窗口与软排水。
+                e.degraded_zero_reasoning_streak = 0;
+                e.codex_watchlist_window.clear();
+                e.drain_until = None;
+            }
+            let clear_gp_marks = matches!(e.account.provider.as_str(), "google-plan" | "kilo")
+                && root_cred_changed
+                && !e.config_disabled;
+            let new_rt_fp = acc
+                .extra_str("refresh_token")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(gw_core::error::credential_refresh_token_fp);
+            let rt_changed_from_dead = match (e.invalid_refresh_token_fp, new_rt_fp) {
+                (Some(dead_fp), Some(cur_fp)) => cur_fp != dead_fp,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            let clear_codex_rt_latch = e.account.provider == CODEX_PROVIDER
+                && root_cred_changed
+                && !e.config_disabled
+                && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken)
+                && rt_changed_from_dead
+                && codex_persisted_dead_rt_fp(&acc).is_none();
+            let qw_dirty = if clear_gp_marks {
                 self.clear_runtime_state_on_root_cred_change(id, e, "acknowledge_extra")
             } else {
+                if clear_codex_rt_latch {
+                    tracing::info!(
+                        account = %id,
+                        "acknowledge_extra: codex 吸收到新根身份凭据，自动解除 invalid_refresh_token 运行时禁用"
+                    );
+                    e.disabled = false;
+                    e.disabled_reason = None;
+                    e.disabled_until = None;
+                    e.invalid_refresh_token_fp = None;
+                    e.failure_count = 0;
+                }
                 false
             };
+            let clear_external_marks = clear_gp_marks || clear_codex_rt_latch;
+            // Round 4 P0-1：acknowledge_extra 吸收到匹配当前 RT 的 persisted `rt_dead_fp` 时，
+            // 同步拉入 InvalidRefreshToken 运行态禁用，彻底杜绝“启用态 + 死 RT 锁存”路由黑洞。
+            if uses_dead_rt_latch(&acc.provider) {
+                if let Some(dead_fp) = codex_persisted_dead_rt_fp(&acc) {
+                    apply_codex_dead_rt_latch(e, dead_fp);
+                }
+            }
             e.account = Arc::new(acc);
             e.extra_revision += 1;
-            (credential_conflict || root_cred_changed, clear_external_marks, qw_dirty)
+            (
+                credential_conflict || root_cred_changed,
+                root_cred_changed,
+                clear_external_marks,
+                qw_dirty,
+            )
         };
         if qw_dirty {
             self.flush_quota_window();
@@ -6798,7 +7309,10 @@ impl AccountScheduler {
         if clear_external_marks {
             self.clear_external_runtime_marks(&[id.to_string()]);
         }
-        conflict_or_rotated
+        AckExtraOutcome {
+            conflict_or_rotated,
+            root_cred_changed,
+        }
     }
 
     /// 相对网络调用前的基准生成增量，合入当前账号；不回写整个旧 Account。
@@ -6827,6 +7341,126 @@ impl AccountScheduler {
         expected_root_gen: Option<u64>,
     ) -> (bool, bool) {
         self.queue_extra_inner(base, delta, true, expected_root_gen)
+    }
+
+    /// 原子检查 `(expected_root_gen, expected_at_gen, dead_rt)` 后按凭据链 CAS（`requires_credentials = true`）
+    /// 暂存 `rt_dead_fp`：全部检查与状态变更在同一 `entries` 临界区内完成，消除与 `reset?force=true` /
+    /// `sync_accounts` 的并发 TOCTOU，并确保 SQLite 事务在并发换绑时拒绝旧 RT 的 `rt_dead_fp` 脏写。
+    pub fn queue_codex_dead_rt_fp_checked(
+        &self,
+        id: &str,
+        dead_rt: &str,
+        dead_fp: &str,
+        expected_root_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+    ) -> bool {
+        use gw_core::account::{ExtraChange, PRIMARY_CREDENTIAL_EXTRA_KEYS, RT_DEAD_FP_KEY};
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else {
+            return false;
+        };
+        if expected_root_gen.is_some_and(|exp| exp != 0 && e.root_cred_gen != exp) {
+            return false;
+        }
+        if expected_at_gen.is_some_and(|exp| exp != 0 && e.at_gen != exp) {
+            return false;
+        }
+        let still_same_rt = e
+            .account
+            .extra_str("refresh_token")
+            .map(str::trim)
+            .is_some_and(|cur_rt| cur_rt == dead_rt);
+        if !still_same_rt {
+            return false;
+        }
+        let dead_val = serde_json::Value::String(dead_fp.to_owned());
+        let dead_fp_u64 = gw_core::error::credential_refresh_token_fp(dead_rt);
+        if e.account.extra.get(RT_DEAD_FP_KEY) == Some(&dead_val) {
+            if uses_dead_rt_latch(&e.account.provider) {
+                apply_codex_dead_rt_latch(e, dead_fp_u64);
+            }
+            return false;
+        }
+        let mut values: std::collections::BTreeMap<String, Option<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        values.insert(RT_DEAD_FP_KEY.to_owned(), Some(dead_val));
+        for &key in PRIMARY_CREDENTIAL_EXTRA_KEYS {
+            values
+                .entry(key.to_owned())
+                .or_insert_with(|| e.account.extra.get(key).cloned());
+        }
+        e.extra_revision += 1;
+        let mut acc = (*e.account).clone();
+        for (key, value) in values {
+            let previous = e
+                .pending_extra
+                .get(&key)
+                .map(|c| c.previous.clone())
+                .unwrap_or_else(|| e.account.extra.get(&key).cloned());
+            match &value {
+                Some(v) => {
+                    acc.extra.insert(key.clone(), v.clone());
+                }
+                None => {
+                    acc.extra.remove(&key);
+                }
+            }
+            e.pending_extra.insert(
+                key,
+                ExtraChange {
+                    previous,
+                    value,
+                    revision: e.extra_revision,
+                    requires_credentials: true,
+                },
+            );
+        }
+        if uses_dead_rt_latch(&acc.provider) {
+            apply_codex_dead_rt_latch(e, dead_fp_u64);
+        }
+        e.account = Arc::new(acc);
+        true
+    }
+
+    /// Round 5 P1-1：`reset_account?force=true` 清理 `rt_dead_fp` 落库失败或 DB 不存在时回滚内存清除并恢复死 RT 锁存，
+    /// 防止 DB 仍保留 `rt_dead_fp` 但内存已被提前抹除而误解锁。
+    pub fn rollback_codex_dead_rt_clear(
+        &self,
+        id: &str,
+        prev_dead_val: &serde_json::Value,
+        failed_changes: &gw_core::account::ExtraChanges,
+    ) {
+        use gw_core::account::{PRIMARY_CREDENTIAL_EXTRA_KEYS, RT_DEAD_FP_KEY};
+        let mut entries = self.entries.lock();
+        let Some(e) = entries.get_mut(id) else {
+            return;
+        };
+        let Some(dead_change) = failed_changes.get(RT_DEAD_FP_KEY) else {
+            return;
+        };
+        if e.pending_extra
+            .get(RT_DEAD_FP_KEY)
+            .is_some_and(|cur| cur.revision == dead_change.revision)
+        {
+            e.pending_extra.remove(RT_DEAD_FP_KEY);
+            for &k in PRIMARY_CREDENTIAL_EXTRA_KEYS {
+                if e.pending_extra.get(k).is_some_and(|cur| {
+                    cur.revision == dead_change.revision && cur.value == cur.previous
+                }) {
+                    e.pending_extra.remove(k);
+                }
+            }
+            let mut acc = (*e.account).clone();
+            acc.extra
+                .insert(RT_DEAD_FP_KEY.to_owned(), prev_dead_val.clone());
+            if uses_dead_rt_latch(&acc.provider) {
+                if let Some(dead_fp) = codex_persisted_dead_rt_fp(&acc) {
+                    apply_codex_dead_rt_latch(e, dead_fp);
+                }
+            }
+            e.account = Arc::new(acc);
+            e.extra_revision += 1;
+        }
     }
 
     fn queue_extra_inner(
@@ -6861,9 +7495,18 @@ impl AccountScheduler {
                 && extra_non_null(&base.extra, key) != (!value.is_null()).then_some(value)
         });
         let credentials_changed = root_changed || at_changed;
-        let mut values: std::collections::BTreeMap<String, Option<serde_json::Value>> = delta.into_iter()
-            .filter(|(key, value)| base.extra.get(key) != Some(value))
-            .map(|(key, value)| (key, Some(value))).collect();
+        let mut values: std::collections::BTreeMap<String, Option<serde_json::Value>> = delta
+            .into_iter()
+            .filter_map(|(key, value)| {
+                if key.as_str() == gw_core::account::RT_DEAD_FP_KEY && value.is_null() {
+                    base.extra.contains_key(&key).then_some((key, None))
+                } else if base.extra.get(&key) != Some(&value) {
+                    Some((key, Some(value)))
+                } else {
+                    None
+                }
+            })
+            .collect();
         if credentials_changed || (requires_credentials && !values.is_empty()) {
             for &key in PRIMARY_CREDENTIAL_EXTRA_KEYS {
                 values.entry(key.into()).or_insert_with(|| base.extra.get(key).cloned());
@@ -7113,12 +7756,40 @@ impl AccountScheduler {
     /// 配置层禁用(admin 开关 disabled=true)**不**在此解除——那是显式运营意图,
     /// 走 PATCH disabled=false。返回是否找到该账号。
     pub fn reset_account(&self, id: &str) -> bool {
+        self.reset_account_with_force(id, true).unwrap_or(false)
+    }
+
+    /// 带强制开关的人工救号（B11 防误触护栏）：
+    /// 对 Codex `InvalidRefreshToken` 账号，若未传 `force=true` 且当前 `refresh_token` 指纹与
+    /// 永久失效时锁存的指纹相同（即尚未更换凭据），拒绝盲目复活以防再次拿死 token 撞 `401 token_revoked -> 401 refresh_token_invalidated`。
+    pub fn reset_account_with_force(&self, id: &str, force: bool) -> Result<bool, String> {
         let qw_dirty = {
             let mut entries = self.entries.lock();
-            let Some(e) = entries.get_mut(id) else { return false };
+            let Some(e) = entries.get_mut(id) else {
+                return Ok(false);
+            };
+            if !force && uses_dead_rt_latch(&e.account.provider) {
+                let current_fp = e
+                    .account
+                    .extra_str("refresh_token")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(gw_core::error::credential_refresh_token_fp);
+                let memory_latched = e.disabled_reason == Some(DisabledReason::InvalidRefreshToken)
+                    && e.invalid_refresh_token_fp.is_some()
+                    && e.invalid_refresh_token_fp == current_fp;
+                let persisted_latched = codex_persisted_dead_rt_fp(&e.account).is_some();
+                if memory_latched || persisted_latched {
+                    return Err(format!(
+                        "{} 账号 refresh_token 已永久失效且凭据尚未更换；请先通过续签/PATCH 更新新凭据（更新后会自动解除禁用），或显式传 force=true 强制重置",
+                        e.account.provider
+                    ));
+                }
+            }
             let qw_dirty = self.stage_quota_window(id, None, None);
             e.disabled = e.config_disabled;
             e.disabled_reason = None;
+            e.invalid_refresh_token_fp = None;
             e.disabled_until = None;
             e.quota_windows.clear();
             e.failure_count = 0;
@@ -7142,6 +7813,7 @@ impl AccountScheduler {
             e.bump_root_cred();
             e.cuts.clear();
             e.drain_until = None;
+            e.clear_network_failure();
             e.overloads.clear();
             // (账号,模型) 不可用标记一并清:否则 reset 返回成功、面板显示已启用,
             // 号却仍被 INVALID_MODEL_ID 标记逐模型挡在选号池外直到 6h TTL 自然过期
@@ -7155,7 +7827,8 @@ impl AccountScheduler {
         if qw_dirty {
             self.flush_quota_window();
         }
-        true
+        tracing::info!(account = %id, force, "admin reset:清运行时禁用与计数(含节流/RPM 窗口/模型不可用/守卫拦截标记)");
+        Ok(true)
     }
 
     /// 额度提前恢复时解除额度窗口冷却(2026-11-26)。
@@ -7210,6 +7883,35 @@ impl AccountScheduler {
         self.entries.lock().values().map(|e| e.account.clone()).collect()
     }
 
+    /// 在独立串行锁内执行「采样 scheduler 快照 → 推送 provider.sync_accounts」，确保全进程调用严格单调有序。
+    pub fn with_provider_sync_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.provider_sync_lock.lock();
+        f()
+    }
+
+    /// 检查 Codex / Kilo 账号当前是否处于 `InvalidRefreshToken` 永久失效锁存态（含持久化 `rt_dead_fp` 匹配）。
+    pub fn is_codex_invalid_refresh_token_latched(&self, id: &str) -> bool {
+        let entries = self.entries.lock();
+        let Some(e) = entries.get(id) else {
+            return false;
+        };
+        if !uses_dead_rt_latch(&e.account.provider) {
+            return false;
+        }
+        if e.disabled_reason == Some(DisabledReason::InvalidRefreshToken) {
+            let current_fp = e
+                .account
+                .extra_str("refresh_token")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(gw_core::error::credential_refresh_token_fp);
+            if e.invalid_refresh_token_fp.is_none() || e.invalid_refresh_token_fp == current_fp {
+                return true;
+            }
+        }
+        codex_persisted_dead_rt_fp(&e.account).is_some()
+    }
+
     /// 上报成功:清失败计数。**完整成功**口径的便捷包装(测试/无 lease 路径用):
     /// 以当前世代 + complete=true 上报。生产链路应走
     /// [`Self::report_success_observed`] 显式传世代与完整标志。
@@ -7234,6 +7936,7 @@ impl AccountScheduler {
         let mut entries = self.entries.lock();
         if let Some(e) = entries.get_mut(id) {
             e.failure_count = 0;
+            e.clear_network_failure();
             // ksk_ 的凭据失效计数必须**连续**:一次完整成功即清零。
             e.api_key_invalid_streak = 0;
             e.api_key_invalid_since = None;
@@ -7332,7 +8035,13 @@ impl AccountScheduler {
         let entries = self.entries.lock();
         entries.get(id).is_some_and(|e| {
             let gp = e.account.provider == GOOGLE_PLAN_PROVIDER;
+            // Round 4 P1-2：Codex 多并发场景下若同号并发请求已触发 InvalidRefreshToken 锁存，
+            // 其余在途同号租约必须立刻判失效以安全切号，绝不继续撞入 do_refresh_and_persist。
+            let codex_rt_latched = uses_dead_rt_latch(&e.account.provider)
+                && (e.disabled_reason == Some(DisabledReason::InvalidRefreshToken)
+                    || codex_persisted_dead_rt_fp(&e.account).is_some());
             (!gp || !e.disabled)
+                && !codex_rt_latched
                 && !e.config_disabled
                 && !e.account.disabled
                 && !(e.account.provider == AGY_PROVIDER
@@ -7611,8 +8320,22 @@ impl AccountScheduler {
         let mut qw_dirty = false;
         let mut entries = self.entries.lock();
         let Some(e) = entries.get_mut(id) else { return };
-        // 已禁用(含手动/额度)不覆盖原因,幂等。
-        if e.disabled {
+        // 已禁用(含手动/额度/永久停用/API Key 态)默认不覆盖原因,幂等；
+        // 仅当启用态账号暂时处于可恢复冷却（RateLimited / QuotaWindow / TooManyFailures 等）期间
+        // 收到永久 `TokenInvalid` 时，才允许升级为 `InvalidRefreshToken`，防止冷却到期自动复活死 RT（Round2 P1-3）
+        // 且绝不穿透 `SuspendedRetired` / `InvalidApiKey` / `ApiKeyInvalidCooldown`（Round3 P2-2）。
+        let upgrade_to_permanent_rt_invalid = kind == UpstreamErrorKind::TokenInvalid
+            && !e.config_disabled
+            && !matches!(
+                e.disabled_reason,
+                Some(
+                    DisabledReason::InvalidRefreshToken
+                        | DisabledReason::InvalidApiKey
+                        | DisabledReason::SuspendedRetired
+                        | DisabledReason::ApiKeyInvalidCooldown
+                )
+            );
+        if e.disabled && !upgrade_to_permanent_rt_invalid {
             return;
         }
         let root_stale = expected_root_cred_gen
@@ -7882,10 +8605,17 @@ impl AccountScheduler {
                         tracing::warn!(account = %id, streak = e.api_key_invalid_streak, span_secs = span.as_secs(), "ksk_ 主推理返回凭据失效类错误:未达「连续≥3次且跨越≥10分钟」,不停用,短冷却 {}s: {detail}", API_KEY_INVALID_COOLDOWN.as_secs());
                     }
                 } else {
+                    let current_fp = e
+                        .account
+                        .extra_str("refresh_token")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(gw_core::error::credential_refresh_token_fp);
                     // refresh_token 永久失效:立即禁用(worker 区分 access vs refresh 失效;
-                    // 这里收到的是已判定的永久失效)。
+                    // 这里收到的是已判定的永久失效)。锁存失效凭据指纹防止未换凭据盲目 reset。
                     e.disabled = true;
                     e.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+                    e.invalid_refresh_token_fp = current_fp;
                     e.disabled_until = None;
                     if detail.is_empty() {
                         tracing::error!(account = %id, "refresh_token 永久失效,禁用");
@@ -7902,6 +8632,12 @@ impl AccountScheduler {
                     tracing::warn!(account = %id, kind = ?kind, "请求失败({}次)", e.failure_count);
                 } else {
                     tracing::warn!(account = %id, kind = ?kind, "请求失败({}次): {detail}", e.failure_count);
+                }
+                if kind == UpstreamErrorKind::Network {
+                    if let Some(cool) = e.note_network_failure(Instant::now()) {
+                        tracing::warn!(account = %id, cool_secs = cool.as_secs(),
+                            "连续网络失败,暂时避开该号(没有别的号可用时仍会用它)");
+                    }
                 }
                 if e.failure_count >= tuning.max_failures {
                     e.disabled = true;
@@ -8252,6 +8988,8 @@ impl AccountScheduler {
                 GOOGLE_PLAN_PROVIDER.to_string()
             } else if scope == "codex" || account_id == "codex" {
                 "codex".to_string()
+            } else if scope == "kilo" || account_id == "kilo" {
+                "kilo".to_string()
             } else {
                 account_id.to_string()
             }
@@ -8315,7 +9053,7 @@ impl AccountScheduler {
     /// 管理员人工解除通道级协议守卫后清理该通道的运行态守卫记录与告警去重窗口，
     /// 确保若随后再次触发新守卫异常能够第一时间重新发送告警。
     pub fn clear_guard_blocked_for(&self, subject: &str) {
-        let clear_all = subject == GOOGLE_PLAN_PROVIDER || subject == "codex";
+        let clear_all = matches!(subject, GOOGLE_PLAN_PROVIDER | "codex" | "kilo");
         self.guard_blocked.lock().retain(|k, _| {
             if clear_all {
                 false
@@ -11803,10 +12541,31 @@ mod tests {
         let ordinary = s.pending_extra("a").into_iter().filter(|(key, _)| key == "sand_agent_id").collect();
         s.acknowledge_extra("a", &ordinary, &[("sand_agent_id".into(), serde_json::json!("agent"))].into());
         assert!(s.pending_extra("a").contains_key("refresh_token"));
+        assert_eq!(
+            s.account("a").unwrap().extra_str("refresh_token"),
+            Some("rt-1"),
+            "仅确认普通字段时，DB 仍停留在待写 refresh_token 的旧基准不得误判为外部换绑并擦除内存新 RT"
+        );
         s.queue_extra(&s.account("a").unwrap(), [("refresh_token".into(), serde_json::json!("rt-2"))].into());
         s.acknowledge_extra("a", &first, &[("refresh_token".into(), serde_json::json!("rt-admin"))].into());
         assert_eq!(s.account("a").unwrap().extra_str("refresh_token"), Some("rt-admin"));
         assert!(!s.is_extra_dirty("a"), "冲突不能重设基准让下一次 flush 覆盖管理员凭据");
+        // 部分确认普通字段期间若 DB 根凭据确实被外部改写成第三值（偏离 pending.previous），仍必须立即吸收并清待写。
+        s.queue_extra(&s.account("a").unwrap(), [("refresh_token".into(), serde_json::json!("rt-local"))].into());
+        s.queue_extra(&s.account("a").unwrap(), [("sand_agent_id".into(), serde_json::json!("agent-2"))].into());
+        let ordinary2 = s.pending_extra("a").into_iter().filter(|(key, _)| key == "sand_agent_id").collect();
+        let rotated = s.acknowledge_extra(
+            "a",
+            &ordinary2,
+            &[
+                ("sand_agent_id".into(), serde_json::json!("agent-2")),
+                ("refresh_token".into(), serde_json::json!("rt-admin-2")),
+            ]
+            .into(),
+        );
+        assert!(rotated, "部分确认期间 DB 根凭据变成第三值必须判定外部换绑");
+        assert_eq!(s.account("a").unwrap().extra_str("refresh_token"), Some("rt-admin-2"));
+        assert!(!s.pending_extra("a").contains_key("refresh_token"));
     }
 
     #[test]
@@ -12984,6 +13743,136 @@ mod tests {
         }
         let CiPick::Lease(l) = ci_pick(&s, &hints("old", 200_000), false) else { panic!() };
         assert_eq!(l.account_id(), "a", "已热的线程可以留在 draining 号上");
+    }
+
+    /// 网络冷却的档位:单次不冷却、第 2 次 60s、到期后再失败翻倍、封顶 600s;成功清零。
+    #[test]
+    fn network_cooldown_escalates_and_resets() {
+        let s = sched(vec![acct("a", 2, None)]);
+        let mut entries = s.entries.lock();
+        let e = entries.get_mut("a").unwrap();
+        let mut now = Instant::now();
+        assert_eq!(e.note_network_failure(now), None, "单次抖动不冷却");
+        assert_eq!(e.note_network_failure(now), Some(Duration::from_secs(60)));
+        assert_eq!(e.note_network_failure(now + Duration::from_secs(1)), None, "冷却期内的在途回声不升档");
+        for want in [120, 240, 480, 600, 600] {
+            now = e.net_cool_until.unwrap();
+            assert_eq!(e.note_network_failure(now), Some(Duration::from_secs(want)));
+        }
+        e.clear_network_failure();
+        assert_eq!(e.note_network_failure(now), None, "成功过一次就从头计");
+    }
+
+    /// 走完整取号入口拿一个号(避让收口在取号循环里,只调 `select_ci` 测不到)。
+    async fn net_pick(s: &AccountScheduler, pin: &str, input: u64, wait: Duration) -> Result<AccountLease, AcquireError> {
+        let until = Instant::now() + wait;
+        let h = PickHints { ci_wait_deadline: Some(until), ..hints(pin, input) };
+        s.acquire_with_hints(None, &h, |_| true, None, true, Some(until)).await
+    }
+
+    fn net_down(s: &AccountScheduler, ids: &[&str]) {
+        for id in ids {
+            for _ in 0..2 {
+                s.report_failure(id, UpstreamErrorKind::Network);
+            }
+        }
+    }
+
+    /// 网络冷却中的号:热线程、粘着的会话都要搬走(与 draining 不同);成功一次立刻恢复。
+    #[tokio::test]
+    async fn network_cooled_account_is_avoided_by_warm_threads_and_sticky_sessions() {
+        let s = ci_sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        {
+            let now = Instant::now();
+            s.ci.lock().touch("old", "a", now, None, now);
+        }
+        net_down(&s, &["a"]);
+        let l = net_pick(&s, "old", 200_000, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(l.account_id(), "b", "已热的线程也不留在断网的号上");
+        drop(l);
+
+        let s = sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        let first = s.acquire(Some("sess")).await.unwrap().account_id().to_string();
+        net_down(&s, &[&first]);
+        let next = s.acquire(Some("sess")).await.unwrap().account_id().to_string();
+        assert_ne!(next, first, "粘着的会话要搬走");
+        s.report_success(&first);
+        assert!(s.entries.lock()[&first].net_cool_until.is_none(), "成功一次立刻解除");
+    }
+
+    /// 避让不是封禁:没有别的号能接(单号 / 全都断网 / 其余号停用或不支持该模型)时照常放行。
+    #[tokio::test]
+    async fn network_cooldown_fails_open_when_nothing_else_can_serve() {
+        let wait = Duration::from_secs(1);
+        let solo = ci_sched(vec![acct("a", 2, None)]);
+        net_down(&solo, &["a"]);
+        assert!(net_pick(&solo, "t", 1, wait).await.is_ok(), "单号组");
+        let all = ci_sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        net_down(&all, &["a", "b"]);
+        assert!(net_pick(&all, "t", 1, wait).await.is_ok(), "本机断网:全都在冷却");
+        let all = sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        net_down(&all, &["a", "b"]);
+        assert!(all.acquire(None).await.is_ok(), "旧算法同口径");
+        let other = sched(vec![acct("a", 2, None), acct("b", 2, None)]);
+        net_down(&other, &["a"]);
+        let got = other.acquire_where(None, |a| a.account_id == "a").await.unwrap();
+        assert_eq!(got.account_id(), "a", "b 不支持该模型,不算能接");
+    }
+
+    /// 高优先层整层断网时落到低优先层。
+    #[tokio::test]
+    async fn network_cooldown_falls_to_lower_tier() {
+        let s = ci_sched(vec![acct("hi", 2, Some(0)), acct("lo", 1, Some(100))]);
+        net_down(&s, &["hi"]);
+        let l = net_pick(&s, "t", 1, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(l.account_id(), "lo");
+    }
+
+    /// 评审回归:坏号在冷却、好号只是并发满时要**等好号**,不得误报全部停用立刻 503,
+    /// 也不得回头撞坏号。两种算法同口径。
+    #[tokio::test]
+    async fn network_cooldown_waits_for_a_busy_peer_instead_of_reporting_all_disabled() {
+        for ci in [true, false] {
+            let mk = if ci { ci_sched } else { sched };
+            let s = Arc::new(mk(vec![acct("a", 2, None), acct("b", 1, None)]));
+            net_down(&s, &["a"]);
+            let held = net_pick(&s, "t1", 1, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(held.account_id(), "b", "ci={ci}");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                drop(held);
+            });
+            let got = net_pick(&s, "t2", 1, Duration::from_secs(3)).await;
+            assert_eq!(got.expect("应等到 b 腾出位子").account_id(), "b", "ci={ci}");
+            let _held = net_pick(&s, "t3", 1, Duration::from_secs(1)).await.unwrap();
+            let err = net_pick(&s, "t4", 1, Duration::from_millis(200)).await.err().expect("一直满就该报忙");
+            assert!(matches!(err, AcquireError::AllBusy), "ci={ci}: 应报忙而不是全部停用: {err:?}");
+        }
+    }
+
+    /// 好号在等号预算内就结束 429 冷却:等它,不去断线的号上碰运气;等不到(预算外 / 旧算法不等)
+    /// 则放行断线的号。都走完整取号入口,且不得把连败停用的号自愈放出来。
+    #[tokio::test]
+    async fn network_cooldown_with_rate_limited_peer_waits_or_fails_open_without_reviving() {
+        for (ci, cool_ms, want) in [(true, 300u64, "b"), (true, 60_000, "a"), (false, 300, "a")] {
+            let mk = if ci { ci_sched } else { sched };
+            let s = mk(vec![acct("a", 2, None), acct("b", 2, None), acct("dead", 2, None)]);
+            for _ in 0..200 {
+                s.report_failure("dead", UpstreamErrorKind::ServerError);
+            }
+            net_down(&s, &["a"]);
+            {
+                let mut entries = s.entries.lock();
+                let b = entries.get_mut("b").unwrap();
+                b.disabled = true;
+                b.disabled_reason = Some(DisabledReason::RateLimited);
+                b.disabled_until = Some(Instant::now() + Duration::from_millis(cool_ms));
+            }
+            let got = net_pick(&s, "t", 1, Duration::from_secs(2)).await;
+            let tag = format!("ci={ci} cool={cool_ms}ms");
+            assert_eq!(got.unwrap_or_else(|e| panic!("{tag}: {e:?}")).account_id(), want, "{tag}");
+            assert!(s.entries.lock()["dead"].disabled, "{tag}: 连败停用的号不得被放出来");
+        }
     }
 
     /// 代码评审:过了 TTL 的老家若正在 draining,按陌生号对待,不把老线程拉回去;
@@ -16057,6 +16946,153 @@ mod tests {
         assert!(t_rpm.elapsed() < Duration::from_millis(500), "等待过久: {:?}", t_rpm.elapsed());
     }
 
+    fn codex_os_mode_account(
+        id: &str,
+        os_type: &str,
+        mode: Option<&str>,
+        max_concurrency: u32,
+    ) -> Arc<Account> {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "codex_os_type".to_owned(),
+            serde_json::Value::String(os_type.to_owned()),
+        );
+        if let Some(m) = mode {
+            extra.insert(
+                "codex_client_mode".to_owned(),
+                serde_json::Value::String(m.to_owned()),
+            );
+        }
+        Arc::new(Account {
+            account_id: id.to_owned(),
+            provider: CODEX_PROVIDER.to_owned(),
+            max_concurrency,
+            disabled: false,
+            created_at: 0,
+            extra,
+        })
+    }
+
+    #[tokio::test]
+    async fn codex_client_mode_affinity_steers_desktop_and_cli_cleanly_without_503() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 0,
+            codex_start_spacing_ms: 0,
+            codex_default_affinity_hold_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(
+            vec![
+                codex_os_mode_account("linux-cli", "Ubuntu", None, 1),
+                codex_os_mode_account("win-cli", "Windows", None, 1),
+                codex_os_mode_account("win-desk", "Windows", Some("desktop"), 1),
+                codex_os_mode_account("mac-desk", "Mac OS", Some("desktop"), 1),
+            ],
+            &cfg,
+        )
+        .with_codex_client_mode_policy(gw_core::config::CodexClientModePolicy::SingleCli)
+        .with_overload_steering();
+
+        let win_hints = PickHints {
+            preferred_os: Some(PreferredOs::Windows),
+            ..PickHints::default()
+        };
+        let cli_hints = PickHints {
+            preferred_os: Some(PreferredOs::Cli),
+            ..PickHints::default()
+        };
+
+        // 1) Windows Desktop 优先选同 OS 专属 Desktop 号 -> 其次异 OS Desktop 号 -> 其次同 OS CLI 号 -> 绝不 503
+        let l1 = s
+            .acquire_with_hints(Some("th-m-1"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l1.account_id(), "win-desk");
+
+        let l2 = s
+            .acquire_with_hints(Some("th-m-2"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l2.account_id(), "mac-desk");
+
+        let l3 = s
+            .acquire_with_hints(Some("th-m-3"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l3.account_id(), "win-cli");
+
+        let l4 = s
+            .acquire_with_hints(Some("th-m-4"), &win_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(l4.account_id(), "linux-cli");
+
+        drop((l1, l2, l3, l4));
+
+        // 2) CLI 请求优先选 CLI 号，仅在所有 CLI 号全忙时借用 Desktop 号
+        let c1 = s
+            .acquire_with_hints(Some("th-c-1"), &cli_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        let c2 = s
+            .acquire_with_hints(Some("th-c-2"), &cli_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        let cli_pair = [c1.account_id().to_owned(), c2.account_id().to_owned()];
+        assert!(
+            cli_pair.iter().all(|id| id == "linux-cli" || id == "win-cli"),
+            "CLI 请求前两槽应优先落在 CLI 账号，避免打扰专属 Desktop 号: {cli_pair:?}"
+        );
+        let c3 = s
+            .acquire_with_hints(Some("th-c-3"), &cli_hints, |_| true, None, false, None)
+            .await
+            .unwrap();
+        assert!(
+            c3.account_id() == "win-desk" || c3.account_id() == "mac-desk",
+            "所有 CLI 号占满后应平滑借用 Desktop 号而非 503: {}",
+            c3.account_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_client_mode_affinity_respects_group_priority_tiers_and_hot_update() {
+        let cfg = SchedulerConfig {
+            codex_max_active_threads: 0,
+            codex_start_spacing_ms: 0,
+            codex_default_affinity_hold_ms: 0,
+            ..SchedulerConfig::default()
+        };
+        let s = AccountScheduler::new(
+            vec![
+                codex_os_mode_account("tier0-cli", "Windows", None, 1),
+                codex_os_mode_account("tier1-desk", "Windows", Some("desktop"), 1),
+            ],
+            &cfg,
+        )
+        .with_codex_client_mode_policy(gw_core::config::CodexClientModePolicy::SingleCli)
+        .with_overload_steering();
+
+        // 热更新策略后再执行 update_tuning，确认策略不丢
+        s.update_codex_client_mode_policy(gw_core::config::CodexClientModePolicy::LockPerAccount);
+        s.update_tuning(&cfg);
+        assert_eq!(
+            s.tuning.read().codex_client_mode_policy,
+            gw_core::config::CodexClientModePolicy::LockPerAccount
+        );
+
+        let v = view(&[("tier0-cli", 0), ("tier1-desk", 10)]);
+        let win_hints = PickHints {
+            preferred_os: Some(PreferredOs::Windows),
+            ..PickHints::default()
+        };
+        // Tier 0 永远优先于 Tier 1，哪怕 Tier 1 是专属 Desktop 号
+        let l1 = s
+            .acquire_with_hints(Some("th-pt-1"), &win_hints, |_| true, Some(&v), false, None)
+            .await
+            .unwrap();
+        assert_eq!(l1.account_id(), "tier0-cli");
+    }
+
     /// ksk_ 主推理凭据失效类错误:未达门槛只短冷却(到期自愈、不判死);
     /// 连续 ≥3 次且跨越 ≥10 分钟才按 InvalidApiKey 持久禁用。
     #[test]
@@ -16100,5 +17136,539 @@ mod tests {
         assert!(e.disabled);
         assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidApiKey));
         assert!(e.disabled_until.is_none(), "达到门槛后是持久禁用");
+    }
+
+    /// B11：Codex `InvalidRefreshToken` 绑定失败时 `refresh_token` 指纹：
+    /// 1) 凭据未更换时，盲目 `reset_account_with_force(id, false)` 必须拒绝（防死循环再撞 401 -> 401）；
+    /// 2) 显式 `force = true` 允许强制重置；
+    /// 3) `sync_accounts` 检测到新的有效 `refresh_token` 时自动解除 Codex 的 `InvalidRefreshToken` 禁用。
+    #[test]
+    fn codex_invalid_refresh_token_latch_blocks_blind_reset_and_autoclears_on_rt_rotation() {
+        let mk = |rt: &str| {
+            Arc::new(Account {
+                account_id: "codex-b11".into(),
+                provider: "codex".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("access_token".into(), serde_json::json!("at-old")),
+                    ("chatgpt_account_id".into(), serde_json::json!("cgpt-1")),
+                ]),
+            })
+        };
+        let sched = AccountScheduler::new(vec![mk("rt-revoked-1")], &SchedulerConfig::default());
+
+        sched.report_failure("codex-b11", UpstreamErrorKind::TokenInvalid);
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-b11").unwrap();
+            assert!(e.disabled);
+            assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidRefreshToken));
+            assert!(e.invalid_refresh_token_fp.is_some());
+        }
+
+        // 1) 同一个已吊销 refresh_token 下，非 force 的 reset 必须被拦截
+        let err = sched
+            .reset_account_with_force("codex-b11", false)
+            .expect_err("凭据未换时不得允许盲目复活 InvalidRefreshToken 的 Codex 号");
+        assert!(err.contains("refresh_token"), "应明确提示需先更换 refresh_token: {err}");
+        assert!(sched.entries.lock().get("codex-b11").unwrap().disabled);
+
+        // 2) 同凭据仅在显式 force=true 时放行
+        assert!(sched.reset_account_with_force("codex-b11", true).unwrap());
+        assert!(!sched.entries.lock().get("codex-b11").unwrap().disabled);
+
+        // 3) 再次打上 InvalidRefreshToken 后，通过 sync_accounts 换绑新 refresh_token -> 自动解除禁用
+        sched.report_failure("codex-b11", UpstreamErrorKind::TokenInvalid);
+        assert!(sched.entries.lock().get("codex-b11").unwrap().disabled);
+        sched.sync_accounts(vec![mk("rt-fresh-2")]);
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-b11").unwrap();
+            assert!(
+                !e.disabled,
+                "Codex 换绑新 refresh_token 后 sync_accounts 应自动解除 InvalidRefreshToken"
+            );
+            assert_eq!(e.disabled_reason, None);
+            assert_eq!(e.invalid_refresh_token_fp, None);
+        }
+    }
+
+    #[test]
+    fn codex_rt_dead_fp_rehydrates_on_startup_and_survives_disabled_toggle_without_rt_rotation() {
+        let dead_rt = "rt-revoked-persisted";
+        let dead_fp = crate::worker::rt_fingerprint(dead_rt);
+        let mk = |rt: &str, disabled: bool, with_dead_fp: bool| {
+            let mut extra = BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!(rt)),
+                ("access_token".into(), serde_json::json!("at-old")),
+                ("chatgpt_account_id".into(), serde_json::json!("cgpt-1")),
+            ]);
+            if with_dead_fp {
+                extra.insert(
+                    crate::worker::RT_DEAD_FP_KEY.into(),
+                    serde_json::json!(dead_fp.clone()),
+                );
+            }
+            Arc::new(Account {
+                account_id: "codex-persist".into(),
+                provider: "codex".into(),
+                max_concurrency: 2,
+                disabled,
+                created_at: 0,
+                extra,
+            })
+        };
+
+        // 1) 重启加载时 extra.rt_dead_fp 匹配当前 refresh_token -> 立即重水合 InvalidRefreshToken 锁存
+        let sched = AccountScheduler::new(vec![mk(dead_rt, false, true)], &SchedulerConfig::default());
+        assert!(sched.is_codex_invalid_refresh_token_latched("codex-persist"));
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-persist").unwrap();
+            assert!(e.disabled);
+            assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidRefreshToken));
+            assert_eq!(
+                e.invalid_refresh_token_fp,
+                Some(gw_core::error::credential_refresh_token_fp(dead_rt))
+            );
+        }
+
+        // 2) 未换 refresh_token 时反复 PATCH disabled: true -> false 绝不能绕过锁存
+        sched.sync_accounts(vec![mk(dead_rt, true, true)]);
+        sched.sync_accounts(vec![mk(dead_rt, false, true)]);
+        assert!(sched.is_codex_invalid_refresh_token_latched("codex-persist"));
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-persist").unwrap();
+            assert!(e.disabled, "未更换 RT 时 disabled true->false 不得绕过 InvalidRefreshToken 锁存");
+            assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidRefreshToken));
+        }
+
+        // 3) 更换为全新 refresh_token 后（即使旧 rt_dead_fp 仍在 extra 中）指纹失配 -> 自动解锁
+        sched.sync_accounts(vec![mk("rt-rotated-new", false, true)]);
+        assert!(!sched.is_codex_invalid_refresh_token_latched("codex-persist"));
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-persist").unwrap();
+            assert!(!e.disabled);
+            assert_eq!(e.disabled_reason, None);
+            assert_eq!(e.invalid_refresh_token_fp, None);
+        }
+    }
+
+    #[test]
+    fn codex_round2_cooldown_upgrades_to_invalid_rt_and_acknowledge_extra_unlocks_on_rotation() {
+        let mk = |rt: &str| {
+            Arc::new(Account {
+                account_id: "codex-r2".into(),
+                provider: "codex".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra: BTreeMap::from([
+                    ("refresh_token".into(), serde_json::json!(rt)),
+                    ("access_token".into(), serde_json::json!("at-1")),
+                    ("chatgpt_account_id".into(), serde_json::json!("cgpt-r2")),
+                ]),
+            })
+        };
+        let sched = AccountScheduler::new(vec![mk("rt-old")], &SchedulerConfig::default());
+
+        // 1) 账号先进入临时冷却（RateLimited），再触发 TokenInvalid -> 必须穿透早退并升级为永久 InvalidRefreshToken
+        sched.report_failure("codex-r2", UpstreamErrorKind::RateLimited);
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-r2").unwrap();
+            assert!(e.disabled);
+            assert_eq!(e.disabled_reason, Some(DisabledReason::RateLimited));
+        }
+        sched.report_failure("codex-r2", UpstreamErrorKind::TokenInvalid);
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-r2").unwrap();
+            assert!(e.disabled);
+            assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidRefreshToken));
+            assert_eq!(
+                e.invalid_refresh_token_fp,
+                Some(gw_core::error::credential_refresh_token_fp("rt-old"))
+            );
+            assert!(e.disabled_until.is_none());
+        }
+        assert!(sched.is_codex_invalid_refresh_token_latched("codex-r2"));
+
+        // 2) 当 acknowledge_extra 吸收到管理员新写入的 refresh_token 时，必须立即解锁 InvalidRefreshToken，不遗留永久 409
+        let cur = sched.account("codex-r2").unwrap();
+        sched.queue_extra(&cur, BTreeMap::from([("plan_type".into(), serde_json::json!("plus"))]));
+        let pending = sched.pending_extra("codex-r2");
+        let mut db_actual = cur.extra.clone();
+        db_actual.insert("refresh_token".into(), serde_json::json!("rt-new-from-admin"));
+        db_actual.insert("plan_type".into(), serde_json::json!("plus"));
+        assert!(sched.acknowledge_extra("codex-r2", &pending, &db_actual));
+        assert!(!sched.is_codex_invalid_refresh_token_latched("codex-r2"));
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-r2").unwrap();
+            assert!(!e.disabled, "acknowledge_extra 吸收新 RT 后必须解除 InvalidRefreshToken 禁用");
+            assert_eq!(e.disabled_reason, None);
+            assert_eq!(e.invalid_refresh_token_fp, None);
+        }
+    }
+
+    #[test]
+    fn round3_slice3_acknowledge_extra_no_tearing_dead_rt_cas_and_upgrade_guards() {
+        let mk_codex = |rt: &str, at: &str, ws: &str, email: &str, dead_fp: Option<&str>| {
+            let mut extra = BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!(rt)),
+                ("access_token".into(), serde_json::json!(at)),
+                ("expires_at".into(), serde_json::json!("2099-01-01T00:00:00Z")),
+                ("id_token".into(), serde_json::json!(format!("id-{ws}"))),
+                ("chatgpt_account_id".into(), serde_json::json!(ws)),
+                ("email".into(), serde_json::json!(email)),
+                ("proxy".into(), serde_json::json!(format!("http://127.0.0.1:{}", if ws == "ws-a" { 1081 } else { 1082 }))),
+            ]);
+            if let Some(fp) = dead_fp {
+                extra.insert(
+                    gw_core::account::RT_DEAD_FP_KEY.into(),
+                    serde_json::json!(fp),
+                );
+            }
+            Arc::new(Account {
+                account_id: "codex-r3".into(),
+                provider: "codex".into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra,
+            })
+        };
+
+        // 1) P1-1: acknowledge_extra 吸收新根凭据时必须整套同步 AT/WS/id_token/email/proxy/rt_dead_fp，绝不跨号撕裂
+        let dead_a_fp = crate::worker::rt_fingerprint("rt-a");
+        let sched = AccountScheduler::new(
+            vec![mk_codex("rt-a", "at-a", "ws-a", "a@x.com", Some(&dead_a_fp))],
+            &SchedulerConfig::default(),
+        );
+        assert!(sched.is_codex_invalid_refresh_token_latched("codex-r3"));
+        let cur = sched.account("codex-r3").unwrap();
+        sched.queue_extra(&cur, BTreeMap::from([("plan_type".into(), serde_json::json!("plus"))]));
+        let pending = sched.pending_extra("codex-r3");
+        let healthy_b = mk_codex("rt-b", "at-b", "ws-b", "b@x.com", None);
+        assert!(sched.acknowledge_extra("codex-r3", &pending, &healthy_b.extra));
+        let synced = sched.account("codex-r3").unwrap();
+        assert_eq!(synced.extra_str("refresh_token"), Some("rt-b"));
+        assert_eq!(synced.extra_str("access_token"), Some("at-b"));
+        assert_eq!(synced.extra_str("chatgpt_account_id"), Some("ws-b"));
+        assert_eq!(synced.extra_str("email"), Some("b@x.com"));
+        assert_eq!(synced.extra_str("proxy"), Some("http://127.0.0.1:1082"));
+        assert!(synced.extra.get(gw_core::account::RT_DEAD_FP_KEY).is_none());
+        assert!(!sched.is_codex_invalid_refresh_token_latched("codex-r3"));
+
+        // 若新吸收的 RT 自身已在 DB 带匹配的 rt_dead_fp，则绝不可误解锁
+        let dead_c_fp = crate::worker::rt_fingerprint("rt-c");
+        sched.report_failure("codex-r3", UpstreamErrorKind::TokenInvalid);
+        let cur2 = sched.account("codex-r3").unwrap();
+        sched.queue_extra(&cur2, BTreeMap::from([("plan_type".into(), serde_json::json!("pro"))]));
+        let pending2 = sched.pending_extra("codex-r3");
+        let dead_c = mk_codex("rt-c", "at-c", "ws-c", "c@x.com", Some(&dead_c_fp));
+        assert!(sched.acknowledge_extra("codex-r3", &pending2, &dead_c.extra));
+        assert!(
+            sched.is_codex_invalid_refresh_token_latched("codex-r3"),
+            "DB 新 RT 若自身带匹配 rt_dead_fp，acknowledge_extra 不得误解锁"
+        );
+
+        // 2) P1-2: queue_codex_dead_rt_fp_checked 拒绝过期 root_cred_gen（如 reset?force=true 后）且打标 requires_credentials=true
+        let root_gen_before = sched.credential_gen("codex-r3");
+        let at_gen_before = sched.at_gen("codex-r3");
+        assert!(sched.reset_account_with_force("codex-r3", true).unwrap());
+        assert!(
+            !sched.queue_codex_dead_rt_fp_checked(
+                "codex-r3",
+                "rt-c",
+                &dead_c_fp,
+                root_gen_before,
+                at_gen_before,
+            ),
+            "reset?force=true 推进 root_cred_gen 后，旧世代迟到死 RT 落盘必须原子拒绝"
+        );
+        // 清理旧 rt_dead_fp 后，同世代写入必须成功且标记 requires_credentials = true
+        let cur3 = sched.account("codex-r3").unwrap();
+        sched.queue_extra(
+            &cur3,
+            BTreeMap::from([(
+                gw_core::account::RT_DEAD_FP_KEY.into(),
+                serde_json::Value::Null,
+            )]),
+        );
+        assert!(
+            !sched
+                .account("codex-r3")
+                .unwrap()
+                .extra
+                .contains_key(gw_core::account::RT_DEAD_FP_KEY),
+            "queue_extra 写 rt_dead_fp=null 必须立即删键"
+        );
+        let root_now = sched.credential_gen("codex-r3");
+        let at_now = sched.at_gen("codex-r3");
+        assert!(sched.queue_codex_dead_rt_fp_checked(
+            "codex-r3",
+            "rt-c",
+            &dead_c_fp,
+            root_now,
+            at_now,
+        ));
+        assert!(
+            sched
+                .pending_extra("codex-r3")
+                .get(gw_core::account::RT_DEAD_FP_KEY)
+                .is_some_and(|c| c.requires_credentials),
+            "rt_dead_fp 写入必须带 requires_credentials=true 走 SQLite 凭据链 CAS"
+        );
+
+        // 3) P2-2: report_failure_full 绝不穿透 SuspendedRetired / InvalidApiKey / ApiKeyInvalidCooldown
+        let kiro_acc = Arc::new(Account {
+            account_id: "kiro-r3".into(),
+            provider: "kiro".into(),
+            max_concurrency: 2,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::from([("refresh_token".into(), serde_json::json!("krt-1"))]),
+        });
+        let sched_k = AccountScheduler::new(vec![kiro_acc], &SchedulerConfig::default());
+        {
+            let mut entries = sched_k.entries.lock();
+            let e = entries.get_mut("kiro-r3").unwrap();
+            e.disabled = true;
+            e.disabled_reason = Some(DisabledReason::SuspendedRetired);
+        }
+        sched_k.report_failure("kiro-r3", UpstreamErrorKind::TokenInvalid);
+        assert_eq!(
+            sched_k.entries.lock().get("kiro-r3").unwrap().disabled_reason,
+            Some(DisabledReason::SuspendedRetired),
+            "TokenInvalid 不得覆盖 SuspendedRetired"
+        );
+
+        // sync_accounts_since 对已带匹配 rt_dead_fp 的新 Codex RT 同样拒绝自动解锁
+        let sched_sync = AccountScheduler::new(
+            vec![mk_codex("rt-a", "at-a", "ws-a", "a@x.com", None)],
+            &SchedulerConfig::default(),
+        );
+        sched_sync.report_failure("codex-r3", UpstreamErrorKind::TokenInvalid);
+        assert!(sched_sync.is_codex_invalid_refresh_token_latched("codex-r3"));
+        let dead_d_fp = crate::worker::rt_fingerprint("rt-d");
+        sched_sync.sync_accounts(vec![mk_codex("rt-d", "at-d", "ws-d", "d@x.com", Some(&dead_d_fp))]);
+        assert!(
+            sched_sync.is_codex_invalid_refresh_token_latched("codex-r3"),
+            "sync_accounts 换入的 RT 若自身带匹配 rt_dead_fp，绝不得自动解锁"
+        );
+    }
+
+    #[tokio::test]
+    async fn round4_slice3_dead_rt_latch_disables_routing_invalidates_sibling_lease_and_syncs_codex_keys() {
+        let mk_codex = |rt: &str, dead_fp: Option<&str>, os: &str, tz: &str| {
+            let mut extra = BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!(rt)),
+                ("access_token".into(), serde_json::json!(format!("at-{rt}"))),
+                ("chatgpt_account_id".into(), serde_json::json!(format!("ws-{rt}"))),
+                ("codex_os_type".into(), serde_json::json!(os)),
+                ("codex_timezone".into(), serde_json::json!(tz)),
+                ("egress_geo".into(), serde_json::json!("US")),
+            ]);
+            if let Some(fp) = dead_fp {
+                extra.insert(gw_core::account::RT_DEAD_FP_KEY.into(), serde_json::json!(fp));
+            }
+            Arc::new(Account {
+                account_id: "codex-r4".into(),
+                provider: CODEX_PROVIDER.into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra,
+            })
+        };
+
+        // 1) P0-1 & P1-2: 启用态账号仅经 queue_codex_dead_rt_fp_checked（模拟 /models 或 /probe）写死 RT 时，
+        //    必须同步置 disabled=true + InvalidRefreshToken，entry_gate 拒选，且并发同号租约 is_lease_still_valid=false
+        let sched = AccountScheduler::new(
+            vec![mk_codex("rt-1", None, "Ubuntu", "UTC")],
+            &SchedulerConfig::default(),
+        );
+        let root_gen = sched.credential_gen("codex-r4").unwrap();
+        let at_gen = sched.at_gen("codex-r4").unwrap();
+        assert!(sched.is_lease_still_valid("codex-r4", root_gen));
+
+        let dead_1 = crate::worker::rt_fingerprint("rt-1");
+        assert!(sched.queue_codex_dead_rt_fp_checked(
+            "codex-r4",
+            "rt-1",
+            &dead_1,
+            Some(root_gen),
+            Some(at_gen),
+        ));
+        {
+            let entries = sched.entries.lock();
+            let e = entries.get("codex-r4").unwrap();
+            assert!(e.disabled, "P0-1: 写入 dead RT 后必须立刻禁用以防路由黑洞");
+            assert_eq!(e.disabled_reason, Some(DisabledReason::InvalidRefreshToken));
+        }
+        assert!(
+            !sched.is_lease_still_valid("codex-r4", root_gen),
+            "P1-2: 同号并发租约在 InvalidRefreshToken 锁存后必须判失效以安全切号"
+        );
+        assert!(
+            sched.acquire(None).await.is_err(),
+            "P0-1: 写入 dead RT 锁存后调度器绝不得再把用户流量路由给该号"
+        );
+
+        // 2) P0-1: sync_accounts_since 吸收到启用态 + 匹配 rt_dead_fp 时同步禁用
+        let sched2 = AccountScheduler::new(
+            vec![mk_codex("rt-2", None, "Ubuntu", "UTC")],
+            &SchedulerConfig::default(),
+        );
+        let dead_2 = crate::worker::rt_fingerprint("rt-2");
+        sched2.sync_accounts(vec![mk_codex("rt-2", Some(&dead_2), "Ubuntu", "UTC")]);
+        assert!(
+            sched2.acquire(None).await.is_err(),
+            "P0-1: sync_accounts 吸收到匹配 rt_dead_fp 的启用账号必须立即禁选"
+        );
+
+        // 3) P2-1: acknowledge_extra 根凭据换绑同步 Codex 伴随身份/地理字段
+        let sched3 = AccountScheduler::new(
+            vec![mk_codex("rt-a", None, "Ubuntu", "UTC")],
+            &SchedulerConfig::default(),
+        );
+        let cur = sched3.account("codex-r4").unwrap();
+        sched3.queue_extra(&cur, BTreeMap::from([("access_token".into(), serde_json::json!("at-stale"))]));
+        let written = sched3.pending_extra("codex-r4");
+        let actual_new = BTreeMap::from([
+            ("refresh_token".into(), serde_json::json!("rt-b")),
+            ("access_token".into(), serde_json::json!("at-b")),
+            ("chatgpt_account_id".into(), serde_json::json!("ws-b")),
+            ("codex_os_type".into(), serde_json::json!("macOS")),
+            ("codex_timezone".into(), serde_json::json!("Asia/Tokyo")),
+            ("egress_geo".into(), serde_json::json!("JP")),
+            ("plan_type".into(), serde_json::json!("pro")),
+        ]);
+        sched3.acknowledge_extra("codex-r4", &written, &actual_new);
+        let synced = sched3.account("codex-r4").unwrap();
+        assert_eq!(synced.extra_str("codex_os_type"), Some("macOS"));
+        assert_eq!(synced.extra_str("codex_timezone"), Some("Asia/Tokyo"));
+        assert_eq!(synced.extra_str("egress_geo"), Some("JP"));
+        assert_eq!(synced.extra_str("plan_type"), Some("pro"));
+    }
+
+    #[tokio::test]
+    async fn round5_slice3_dead_rt_clear_rollback_non_rt_latch_guard_and_timezone_sync() {
+        let mk_codex = |rt: &str, ws: &str, dead_fp: Option<&str>, tz: &str, geo: &str| {
+            let mut extra = BTreeMap::from([
+                ("refresh_token".into(), serde_json::json!(rt)),
+                ("access_token".into(), serde_json::json!(format!("at-{rt}"))),
+                ("chatgpt_account_id".into(), serde_json::json!(ws)),
+                ("timezone".into(), serde_json::json!(tz)),
+                ("geo".into(), serde_json::json!(geo)),
+            ]);
+            if let Some(fp) = dead_fp {
+                extra.insert(gw_core::account::RT_DEAD_FP_KEY.into(), serde_json::json!(fp));
+            }
+            Arc::new(Account {
+                account_id: "codex-r5".into(),
+                provider: CODEX_PROVIDER.into(),
+                max_concurrency: 2,
+                disabled: false,
+                created_at: 0,
+                extra,
+            })
+        };
+
+        // 1) P1-1: rollback_codex_dead_rt_clear 恢复内存 rt_dead_fp 与 InvalidRefreshToken 锁存，不破坏其他待写项
+        let dead_1 = crate::worker::rt_fingerprint("rt-1");
+        let sched = AccountScheduler::new(
+            vec![mk_codex("rt-1", "ws-1", Some(&dead_1), "UTC", "US")],
+            &SchedulerConfig::default(),
+        );
+        let base = sched.account("codex-r5").unwrap();
+        sched.queue_extra(&base, BTreeMap::from([("note".into(), serde_json::json!("keep"))]));
+        let base2 = sched.account("codex-r5").unwrap();
+        assert!(!sched.queue_extra_for_credentials(
+            &base2,
+            BTreeMap::from([(gw_core::account::RT_DEAD_FP_KEY.into(), serde_json::Value::Null)]),
+        ));
+        let failed_changes = sched.pending_extra("codex-r5");
+        assert!(failed_changes.get(gw_core::account::RT_DEAD_FP_KEY).unwrap().requires_credentials);
+        assert!(sched.account("codex-r5").unwrap().extra.get(gw_core::account::RT_DEAD_FP_KEY).is_none());
+        sched.rollback_codex_dead_rt_clear("codex-r5", &serde_json::json!(dead_1), &failed_changes);
+        assert_eq!(
+            sched.account("codex-r5").unwrap().extra_str(gw_core::account::RT_DEAD_FP_KEY),
+            Some(dead_1.as_str()),
+            "P1-1: DB 落库失败回滚必须恢复 rt_dead_fp"
+        );
+        assert!(sched.pending_extra("codex-r5").contains_key("note"));
+        assert!(!sched.pending_extra("codex-r5").contains_key(gw_core::account::RT_DEAD_FP_KEY));
+        assert!(sched.acquire(None).await.is_err());
+
+        // 2) P2-3: 仅变更非 RT 根字段（chatgpt_account_id）且 RT 仍为死 RT 时，sync 与 acknowledge_extra 均不得误解锁
+        let sched2 = AccountScheduler::new(
+            vec![mk_codex("rt-dead", "ws-a", None, "UTC", "US")],
+            &SchedulerConfig::default(),
+        );
+        let dead_u64 = gw_core::error::credential_refresh_token_fp("rt-dead");
+        {
+            let mut entries = sched2.entries.lock();
+            let e = entries.get_mut("codex-r5").unwrap();
+            apply_codex_dead_rt_latch(e, dead_u64);
+        }
+        // sync 改变 ws-a -> ws-b 但 refresh_token 仍是 rt-dead
+        sched2.sync_accounts(vec![mk_codex("rt-dead", "ws-b", None, "UTC", "US")]);
+        {
+            let entries = sched2.entries.lock();
+            let e = entries.get("codex-r5").unwrap();
+            assert!(e.disabled && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken),
+                "P2-3: 仅变更非 RT 根键不得误解锁死 RT");
+        }
+        // sync 真正换成新 rt-fresh -> 应自动解除禁用
+        sched2.sync_accounts(vec![mk_codex("rt-fresh", "ws-b", None, "UTC", "US")]);
+        {
+            let entries = sched2.entries.lock();
+            let e = entries.get("codex-r5").unwrap();
+            assert!(!e.disabled && e.disabled_reason.is_none(),
+                "P2-3: 更换新 refresh_token 后应自动解除 InvalidRefreshToken");
+        }
+
+        // 3) P2-2: acknowledge_extra 根凭据换绑同步 timezone / geo 并清掉换绑前残留 pending_extra
+        let sched3 = AccountScheduler::new(
+            vec![mk_codex("rt-old", "ws-old", None, "America/New_York", "US")],
+            &SchedulerConfig::default(),
+        );
+        let cur3 = sched3.account("codex-r5").unwrap();
+        sched3.queue_extra(
+            &cur3,
+            BTreeMap::from([
+                ("access_token".into(), serde_json::json!("at-stale")),
+                ("timezone".into(), serde_json::json!("America/Chicago")),
+            ]),
+        );
+        let written3 = sched3.pending_extra("codex-r5");
+        let actual3 = BTreeMap::from([
+            ("refresh_token".into(), serde_json::json!("rt-new")),
+            ("access_token".into(), serde_json::json!("at-new")),
+            ("chatgpt_account_id".into(), serde_json::json!("ws-new")),
+            ("timezone".into(), serde_json::json!("Asia/Tokyo")),
+            ("geo".into(), serde_json::json!("JP")),
+        ]);
+        // 仅把 access_token 作为 written 确认，模拟 timezone 仍是尚未落盘的换绑前 pending
+        let partial_written: gw_core::account::ExtraChanges = written3
+            .into_iter()
+            .filter(|(k, _)| k == "access_token")
+            .collect();
+        sched3.acknowledge_extra("codex-r5", &partial_written, &actual3);
+        let acc3 = sched3.account("codex-r5").unwrap();
+        assert_eq!(acc3.extra_str("timezone"), Some("Asia/Tokyo"));
+        assert_eq!(acc3.extra_str("geo"), Some("JP"));
+        assert!(
+            !sched3.pending_extra("codex-r5").contains_key("timezone"),
+            "P2-2: 根凭据换绑时必须清掉残留的旧 timezone pending_extra"
+        );
     }
 }

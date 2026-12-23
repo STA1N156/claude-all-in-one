@@ -50,7 +50,7 @@ const DARIO_ACCOUNT_SCHEMA: &[FieldSpec] = &[
 /// 回退"的不对称——审查 Skeptic#4/Architect#2)。仅 http(s):dario sidecar 不支持
 /// socks。⚠️ 该代理必须是**固定单出口 IP**(非 rotating/backconnect)——refresh(reqwest)
 /// 与 chat(dario/Bun)是各自独立连接,只有静态出口才能保证刷新 IP==发包 IP(Skeptic#2)。
-pub(crate) fn normalize_dario_proxy(raw: &str) -> Result<String, String> {
+pub fn normalize_dario_proxy(raw: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid proxy URL: {e}"))?;
     match url.scheme() {
         "http" | "https" => {}

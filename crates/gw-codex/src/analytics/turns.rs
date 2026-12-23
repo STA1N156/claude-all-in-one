@@ -136,6 +136,12 @@ impl TurnTracker {
     pub fn open_turns(&self) -> usize {
         self.open.len()
     }
+
+    /// 原地换绑凭据或账号重置时清理该账号的全部活跃轮次与已见线程计数，防止旧身份串扰新身份。
+    pub fn clear_account(&mut self, account_id: &str) {
+        self.open.retain(|(acc, _), _| acc != account_id);
+        self.seen_turns.retain(|(acc, _), _| acc != account_id);
+    }
 }
 
 #[cfg(test)]

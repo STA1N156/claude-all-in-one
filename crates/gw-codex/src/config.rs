@@ -1,4 +1,5 @@
 use gw_core::account::Account;
+use gw_core::config::CodexClientModePolicy;
 use gw_core::error::{UpstreamError, UpstreamErrorKind};
 
 use crate::identity::{runtime_os_for_type, CodexIdentity};
@@ -19,6 +20,8 @@ pub struct CodexConfig {
     pub allow_fast_tier: bool,
     /// B 线（泛 `/v1/responses`）未显式指定 `reasoning.effort` 时的默认保底档位。
     pub default_reasoning_effort: Option<String>,
+    /// 出站客户端模式锁定策略（默认 `SingleCli`：未显式覆写的账号一律锁定 `codex-tui`）。
+    pub client_mode_policy: CodexClientModePolicy,
     /// 单账号 `wham/accounts/check` + `codex/models` 伴随检查的基准 TTL（实际按账号加 1x~2x 抖动）。
     pub companion_check_ttl: std::time::Duration,
     /// 全局线程会话 LRU 上限，活跃会话可暂时超过，结束后下一轮再回收。
@@ -37,6 +40,7 @@ impl Default for CodexConfig {
             analytics_enabled: false,
             allow_fast_tier: false,
             default_reasoning_effort: Some("medium".to_owned()),
+            client_mode_policy: CodexClientModePolicy::SingleCli,
             companion_check_ttl: std::time::Duration::from_secs(6 * 3600),
             session_lru_limit: 1024,
             session_reap_interval: std::time::Duration::from_secs(30),

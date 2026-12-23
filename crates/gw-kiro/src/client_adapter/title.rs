@@ -9,47 +9,15 @@
 //! 改写同时记下**原客户端要求的回包格式**([`TitleOutput`]),响应收尾时由
 //! `chat::BlockTracker` 恢复成纯文本、JSON 或 `<title>` 标签。
 //!
-//! 模板表 [`TEMPLATES`] 是唯一的扩展点:新客户端只加一行(识别 + 抽取 + 回包格式)。
-//! **不要猜模板**:没有线上样本、查不到公开源码的客户端(TraeCode / Grok Build / pi)不写进来。
+//! 模板表在各家翻译器里(`clients` 的 `title_templates()`),匹配顺序见
+//! `clients::TITLE_TRANSLATORS`;本文件只留改写流程和通用辅助。
+//! **不要猜模板**:没有线上样本、查不到公开源码的客户端(TraeCode / Grok Build / pi)不写模板。
 //! 认不出、抽不出第一条消息、或要求的格式不在表里 → 不改写,原样走现有逻辑。
 
 use serde_json::Value;
 
 use crate::anthropic_types::{Message, MessagesRequest};
 
-/// OpenCode 新版(12 月)标题提示词的开头。
-const OPENCODE_TITLE_SYSTEM: &str =
-    "You name conversations so the user can find them later in a list of past sessions.";
-/// OpenCode 旧版标题提示词的开头。
-const OPENCODE_LEGACY_TITLE_SYSTEM: &str = "You are a title generator";
-/// DeepSeek Harness 标题提示词的开头(task.md 里的 unknown_create_concise)。
-const DEEPSEEK_HARNESS_TITLE_SYSTEM: &str =
-    "Create a concise title for an AI coding-assistant session from the supplied human messages.";
-/// Claude Code 新版命名提示词(前面可能带计费头与身份行,故用 contains)。
-const CC_NAMING_TITLE_SYSTEM: &str =
-    "You are naming a coding session so the user can pick it out of a long list of sessions.";
-/// Claude Code 老版本命名提示词(同样可能带身份行)。
-const CC_LEGACY_TITLE_SYSTEM: &str = "Generate a concise, sentence-case title (3-7 words)";
-/// Claude Agent SDK 系标题提示词。
-const SDK_TAGGED_TITLE_SYSTEM: &str =
-    "You write short session titles. Reply with only the tagged fields the prompt asks for.";
-/// ZCode 标题提示词的开头(前两段固定)。
-const ZCODE_TITLE_SYSTEM: &str = "Generate a concise title for this coding session.\n\nThis is a title-generation task, not a conversation.";
-/// Chatbox 起名提示词:无 system,首尾两行固定。
-const CHATBOX_NAME_PREFIX: &str = "Based on the chat history, give this conversation a name.";
-const CHATBOX_NAME_SUFFIX: &str = "The name is:";
-
-const MESSAGE_OPEN: &str = "<message>";
-const MESSAGE_CLOSE: &str = "</message>";
-/// OpenCode 旧版在消息前加的引导语。
-const LEGACY_LEAD: &str = "Generate a title for this conversation:";
-/// DeepSeek Harness 在 JSON 数组前加的引导语。
-const DEEPSEEK_HARNESS_USER_LEAD: &str =
-    "Generate the session title from this JSON array of human messages:";
-/// SDK 模板里「只要求 <title> 一个字段」的判据。
-const TITLE_TAG_INSTRUCTION: &str = "Wrap the title in <title> tags.";
-/// Chatbox 把多条消息用一行连字符隔开。
-const CHATBOX_MESSAGE_SEPARATOR: &str = "---------";
 /// 改写后 user 文本的结尾标签。
 const TITLE_SUFFIX: &str = "\n</first_message>";
 
@@ -93,81 +61,6 @@ pub(crate) struct TitleRewrite {
     pub(crate) output: TitleOutput,
 }
 
-/// 已知的第三方标题模板。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Template {
-    OpenCodeNew,
-    OpenCodeLegacy,
-    DeepSeekHarness,
-    CcNaming,
-    CcLegacyConcise,
-    SdkTagged,
-    ZCode,
-    ChatboxNaming,
-}
-
-impl Template {
-    /// 该模板要求的回包格式。
-    fn output(self) -> TitleOutput {
-        match self {
-            Self::OpenCodeNew
-            | Self::OpenCodeLegacy
-            | Self::DeepSeekHarness
-            | Self::ChatboxNaming => TitleOutput::Plain,
-            Self::CcNaming | Self::CcLegacyConcise | Self::ZCode => TitleOutput::Json,
-            Self::SdkTagged => TitleOutput::Tagged,
-        }
-    }
-
-    /// 识别:只看提示词本身,不碰用户内容。
-    fn detect(self, req: &MessagesRequest, system: &str) -> bool {
-        match self {
-            Self::OpenCodeNew => system.starts_with(OPENCODE_TITLE_SYSTEM),
-            Self::OpenCodeLegacy => system.starts_with(OPENCODE_LEGACY_TITLE_SYSTEM),
-            Self::DeepSeekHarness => system.starts_with(DEEPSEEK_HARNESS_TITLE_SYSTEM),
-            Self::CcNaming => system.contains(CC_NAMING_TITLE_SYSTEM),
-            Self::CcLegacyConcise => system.contains(CC_LEGACY_TITLE_SYSTEM),
-            Self::SdkTagged => system.contains(SDK_TAGGED_TITLE_SYSTEM),
-            Self::ZCode => system.starts_with(ZCODE_TITLE_SYSTEM),
-            // Chatbox 起名请求没有 system,靠唯一一条 user 的首尾两行识别。
-            Self::ChatboxNaming => system.is_empty() && chatbox_naming_text(req).is_some(),
-        }
-    }
-
-    /// 抽取第一条消息;抽不出(结构不符 / 空)返回 `None` → 不改写。
-    fn first_message(self, req: &MessagesRequest) -> Option<String> {
-        let message = match self {
-            Self::OpenCodeNew => user_texts(req, unwrap_message_tag),
-            Self::OpenCodeLegacy => user_texts(req, strip_legacy_lead),
-            Self::DeepSeekHarness => deepseek_harness_messages(req)?,
-            Self::CcNaming | Self::CcLegacyConcise => tagged_user_text(req, "session")?,
-            Self::SdkTagged => {
-                let text = all_user_text(req);
-                if !requests_only_title_tag(&text) {
-                    return None;
-                }
-                extract_tag(&text, "description")?.trim().to_string()
-            }
-            Self::ZCode => first_user_text(req)?,
-            Self::ChatboxNaming => chatbox_first_message(req)?,
-        };
-        let message = message.trim();
-        (!message.is_empty()).then(|| message.to_string())
-    }
-}
-
-/// 模板表:顺序即匹配顺序,互不重叠。新客户端在这里加一行即可。
-const TEMPLATES: [Template; 8] = [
-    Template::OpenCodeNew,
-    Template::OpenCodeLegacy,
-    Template::DeepSeekHarness,
-    Template::CcNaming,
-    Template::CcLegacyConcise,
-    Template::SdkTagged,
-    Template::ZCode,
-    Template::ChatboxNaming,
-];
-
 /// 识别到已知的第三方标题请求时,返回改写后的 Kiro 原生标题请求及回包格式;否则 `None`。
 pub(crate) fn rewrite_third_party_title(req: &MessagesRequest) -> Option<TitleRewrite> {
     if req.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
@@ -175,21 +68,26 @@ pub(crate) fn rewrite_third_party_title(req: &MessagesRequest) -> Option<TitleRe
     }
     let system = system_text(req);
     let system = system.trim();
-    let template = TEMPLATES
+    let template = super::clients::TITLE_TRANSLATORS
         .iter()
-        .copied()
-        .find(|template| template.detect(req, system))?;
-    // Claude Code 新版靠结构化输出要 JSON;没带 output_config 的同名提示词格式要求不明,不改写。
-    if template == Template::CcNaming && !cc_naming_requests_json(req) {
+        .flat_map(|translator| translator.title_templates())
+        .find(|template| (template.detect)(req, system))?;
+    // 附加条件不满足(例如 Claude Code 新版没带只要求 title 的结构化输出,格式要求不明)→ 不改写。
+    if template.accepts.is_some_and(|accepts| !accepts(req)) {
         return None;
     }
-    let first_message = template.first_message(req)?;
+    let message = (template.first_message)(req)?;
+    let first_message = message.trim();
+    if first_message.is_empty() {
+        return None;
+    }
     let content = format!(
         "{}{}{}",
         crate::protocol::TITLE_PROMPT_PREFIX,
         first_message,
         TITLE_SUFFIX
     );
+    tracing::debug!(template = template.name, "第三方标题请求改写为 Kiro 原生标题请求");
     Some(TitleRewrite {
         request: MessagesRequest {
             model: req.model.clone(),
@@ -207,7 +105,7 @@ pub(crate) fn rewrite_third_party_title(req: &MessagesRequest) -> Option<TitleRe
             metadata: req.metadata.clone(),
             context_management: None,
         },
-        output: template.output(),
+        output: template.output,
     })
 }
 
@@ -226,7 +124,7 @@ fn system_text(req: &MessagesRequest) -> String {
 
 /// 所有 user 消息的文本(按顺序、各自经 `clean` 处理后用空行拼接)。进行中的会话 OpenCode 会给
 /// 原始请求加最近几条消息,一并作为「第一条消息」交给 Kiro 起标题。
-fn user_texts(req: &MessagesRequest, clean: fn(&str) -> &str) -> String {
+pub(super) fn user_texts(req: &MessagesRequest, clean: fn(&str) -> &str) -> String {
     req.messages
         .iter()
         .filter(|message| message.role == "user")
@@ -238,19 +136,11 @@ fn user_texts(req: &MessagesRequest, clean: fn(&str) -> &str) -> String {
         .join("\n\n")
 }
 
-fn all_user_text(req: &MessagesRequest) -> String {
+pub(super) fn all_user_text(req: &MessagesRequest) -> String {
     user_texts(req, |text| text)
 }
 
-/// 第一条 user 消息的文本(ZCode:user 就是第一条消息原文,无包装)。
-fn first_user_text(req: &MessagesRequest) -> Option<String> {
-    req.messages
-        .iter()
-        .find(|message| message.role == "user")
-        .map(|message| text_of(&message.content))
-}
-
-fn text_of(content: &Value) -> String {
+pub(super) fn text_of(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -262,128 +152,11 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-/// 取 `<message>` 与最后一个 `</message>` 之间的正文;没有这对标签就原样返回。
-fn unwrap_message_tag(text: &str) -> &str {
-    let Some(start) = text.find(MESSAGE_OPEN) else {
-        return text;
-    };
-    let body = &text[start + MESSAGE_OPEN.len()..];
-    match body.rfind(MESSAGE_CLOSE) {
-        Some(end) => &body[..end],
-        None => body,
-    }
-}
-
-/// 去掉 OpenCode 旧版的引导语;没有就原样返回。
-fn strip_legacy_lead(text: &str) -> &str {
-    text.trim_start().strip_prefix(LEGACY_LEAD).unwrap_or(text)
-}
-
-/// 取 user 文本里 `<tag>`…`</tag>` 之间的正文。
-fn tagged_user_text(req: &MessagesRequest, tag: &str) -> Option<String> {
-    Some(extract_tag(&all_user_text(req), tag)?.trim().to_string())
-}
-
-fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+pub(super) fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let body = &text[text.find(&open)? + open.len()..];
     Some(&body[..body.rfind(&close)?])
-}
-
-/// DeepSeek Harness:user 是 `引导语 + [{"seq":N,"text":"…"}, …]`,第一条消息 = 各元素文本按序拼接。
-/// 引导语对不上、JSON 解析失败、或有元素取不到文本 → 不改写。
-fn deepseek_harness_messages(req: &MessagesRequest) -> Option<String> {
-    let text = all_user_text(req);
-    let array = text
-        .trim_start()
-        .strip_prefix(DEEPSEEK_HARNESS_USER_LEAD)?
-        .trim();
-    let entries: Vec<Value> = serde_json::from_str(array).ok()?;
-    if entries.is_empty() {
-        return None;
-    }
-    entries
-        .iter()
-        .map(|entry| {
-            let object = entry.as_object()?;
-            // 线上样本字段是 `text`;`message` / `content` 是同族模板的常见别名,只在这三个里取。
-            ["text", "message", "content"]
-                .iter()
-                .find_map(|field| object.get(*field).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|messages| messages.join("\n\n"))
-}
-
-/// Claude Code 新版:结构化输出只要求 `title` 一个字段时才按 JSON 回包。
-fn cc_naming_requests_json(req: &MessagesRequest) -> bool {
-    let Some(schema) = req
-        .output_config
-        .as_ref()
-        .and_then(|config| config.json_schema())
-    else {
-        return false;
-    };
-    let only_title_property = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_some_and(|properties| properties.len() == 1 && properties.contains_key("title"));
-    let requires_title = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .is_some_and(|required| required.len() == 1 && required[0] == "title");
-    only_title_property && requires_title
-}
-
-/// SDK 模板:user 里只要求 `<title>` 一个标签字段(`Wrap the X in <Y> tags.` 只出现 title)。
-/// 要求多个字段(例如还要 `<summary>`)时格式对不上,不改写。
-fn requests_only_title_tag(text: &str) -> bool {
-    if !text.contains(TITLE_TAG_INSTRUCTION) {
-        return false;
-    }
-    let mut fields = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("Wrap the ") {
-        rest = &rest[start + "Wrap the ".len()..];
-        let Some(tag_start) = rest.find(" in <") else {
-            break;
-        };
-        let after = &rest[tag_start + " in <".len()..];
-        let Some(tag_end) = after.find("> tags") else {
-            break;
-        };
-        fields.push(&after[..tag_end]);
-        rest = &after[tag_end + "> tags".len()..];
-    }
-    fields == ["title"]
-}
-
-/// Chatbox 起名:无 system、唯一一条 user,首行与末行固定。
-fn chatbox_naming_text(req: &MessagesRequest) -> Option<String> {
-    if req.messages.len() != 1 || req.messages[0].role != "user" {
-        return None;
-    }
-    let text = text_of(&req.messages[0].content);
-    let trimmed = text.trim();
-    (trimmed.starts_with(CHATBOX_NAME_PREFIX) && trimmed.ends_with(CHATBOX_NAME_SUFFIX))
-        .then(|| text)
-}
-
-/// Chatbox 起名:对话内容在第一对与最后一对三个反引号之间,多条消息用 `---------` 隔开,
-/// 第一段就是第一条人类消息。
-fn chatbox_first_message(req: &MessagesRequest) -> Option<String> {
-    let text = chatbox_naming_text(req)?;
-    let fence = "```";
-    let start = text.find(fence)? + fence.len();
-    let rest = &text[start..];
-    let end = rest.rfind(fence)?;
-    let body = &rest[..end];
-    let first = body.split(CHATBOX_MESSAGE_SEPARATOR).next().unwrap_or(body);
-    Some(first.trim().to_string())
 }
 
 #[cfg(test)]
@@ -497,6 +270,111 @@ mod tests {
         // 改写结果必须被协议层认成 session-title。
         assert!(crate::protocol::classify_request(&out).session_title);
         out
+    }
+
+    /// 第 0 步钉行为:模板表的匹配顺序 + 每家模板命中的模板与回包格式。
+    /// 搬家(第 6 步)之后这张表必须一个字不改就过。
+    #[test]
+    fn 标题模板表顺序与回包格式对照表() {
+        let templates: Vec<&super::super::clients::TitleTemplate> =
+            super::super::clients::TITLE_TRANSLATORS
+                .iter()
+                .flat_map(|translator| translator.title_templates())
+                .collect();
+        assert_eq!(
+            templates
+                .iter()
+                .map(|template| template.name)
+                .collect::<Vec<_>>(),
+            [
+                "opencode_new",
+                "opencode_legacy",
+                "deepseek_harness",
+                "cc_naming",
+                "cc_legacy_concise",
+                "sdk_tagged",
+                "zcode",
+                "chatbox_naming",
+            ]
+        );
+        let cases: Vec<(&str, MessagesRequest, &str, TitleOutput)> = vec![
+            (
+                "opencode 新版",
+                req(
+                    OPENCODE_SYSTEM,
+                    &[json!("<message>\n修一下 fetch.ts 的重试逻辑\n</message>")],
+                    None,
+                ),
+                "opencode_new",
+                TitleOutput::Plain,
+            ),
+            (
+                "opencode 旧版",
+                req(
+                    "You are a title generator. You output ONLY a thread title. Nothing else.",
+                    &[json!("Generate a title for this conversation:\nfix login bug")],
+                    None,
+                ),
+                "opencode_legacy",
+                TitleOutput::Plain,
+            ),
+            (
+                "deepseek harness",
+                deepseek_harness_req(concat!(
+                    "Generate the session title from this JSON array of human messages:\n",
+                    "[{\"seq\":1,\"text\":\"修一下 fetch.ts 的重试逻辑\"}]"
+                )),
+                "deepseek_harness",
+                TitleOutput::Plain,
+            ),
+            (
+                "cc naming",
+                cc_naming_req(json!(
+                    "Write the title.\n<session>\n排查 OAuth 刷新令牌失效\n</session>"
+                )),
+                "cc_naming",
+                TitleOutput::Json,
+            ),
+            (
+                "cc 老版本",
+                req(
+                    CC_LEGACY_SYSTEM,
+                    &[json!("<session>\n修复移动端登录按钮\n</session>")],
+                    None,
+                ),
+                "cc_legacy_concise",
+                TitleOutput::Json,
+            ),
+            (
+                "sdk tagged",
+                sdk_req(SDK_USER),
+                "sdk_tagged",
+                TitleOutput::Tagged,
+            ),
+            (
+                "zcode",
+                zcode_req("帮我把登录按钮在移动端的样式修一下"),
+                "zcode",
+                TitleOutput::Json,
+            ),
+            (
+                "chatbox",
+                chatbox_req(CHATBOX_USER),
+                "chatbox_naming",
+                TitleOutput::Plain,
+            ),
+        ];
+        for (label, request, name, output) in cases {
+            let system = system_text(&request);
+            let system = system.trim();
+            let detected = templates
+                .iter()
+                .copied()
+                .find(|candidate| (candidate.detect)(&request, system));
+            assert_eq!(detected.map(|template| template.name), Some(name), "{label}");
+            assert_eq!(detected.unwrap().output, output, "{label}");
+            assert!((detected.unwrap().first_message)(&request).is_some(), "{label}");
+        }
     }
 
     #[test]

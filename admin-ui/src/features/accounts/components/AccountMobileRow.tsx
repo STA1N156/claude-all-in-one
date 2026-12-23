@@ -33,6 +33,11 @@ import {
 import { formatQuotaTime } from '../quota'
 import type { AccountDisplayStatus, AccountRow, AccountRuntimeEntry, QuotaWindow, UpdateAccountPayload } from '../types'
 import { googlePlanMonthlyCostKey } from '../window-cost'
+import { deriveKiloFallbackAuthWindow, type KiloGptLinkView } from '../kilo-link'
+import {
+  KiloLinkedGptQuotaBlock,
+  KiloProviderBadges,
+} from './KiloAccountInfo'
 import {
   deriveGooglePlanLaneView,
   formatGooglePlanMonthlyCostTitle,
@@ -54,6 +59,7 @@ interface AccountMobileRowProps {
   onUpdateGooglePlan?: (id: string, patch: UpdateAccountPayload) => unknown | Promise<unknown>
   onResetGooglePlan?: (id: string) => void
   onBindGooglePlan?: (row: AccountRow) => void
+  kiloGptLink?: KiloGptLinkView
 }
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'destructive' | 'muted'
@@ -61,7 +67,7 @@ type BadgeVariant = 'default' | 'success' | 'warning' | 'destructive' | 'muted'
 function tierVariant(tier: string): BadgeVariant {
   if (tier === 'FREE') return 'destructive'
   if (tier === 'ULTRA' || tier.startsWith('ULTRA ')) return 'default'
-  if (['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT'].includes(tier)) return 'success'
+  if (['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'SIWC BYOK'].includes(tier)) return 'success'
   return 'muted'
 }
 
@@ -137,6 +143,7 @@ export function AccountMobileRow({
   onUpdateGooglePlan,
   onResetGooglePlan,
   onBindGooglePlan,
+  kiloGptLink,
 }: AccountMobileRowProps) {
   const { t, lang } = useI18n()
   const [expanded, setExpanded] = useState(false)
@@ -155,10 +162,31 @@ export function AccountMobileRow({
     ? (liveQuota?.quota_share ?? runtime.status.quota_share ?? null)
     : null
   const shareHint = quotaShare != null ? t('table.quotaShare', { share: quotaShare }) : null
-  const windows = liveQuota?.windows ?? []
+  const fallbackKiloAuthWindow =
+    row.provider === 'kilo' && (!liveQuota?.windows || liveQuota.windows.length === 0)
+      ? deriveKiloFallbackAuthWindow(kiloGptLink)
+      : null
+  const windows =
+    liveQuota?.windows && liveQuota.windows.length > 0
+      ? liveQuota.windows
+      : fallbackKiloAuthWindow !== null
+        ? [fallbackKiloAuthWindow]
+        : []
   const creditProvider = row.provider === 'kiro' || row.provider === 'cursor'
   const accountPools = groupMobileQuotaPools(windows, providerTabLabel(row.provider))
-  const visiblePoolNames = poolNames ?? accountPools.map((pool) => pool.name)
+  const ownPoolNames = accountPools.map((pool) => pool.name)
+  const visiblePoolNames =
+    poolNames && poolNames.length > 0 && ownPoolNames.some((name) => poolNames.includes(name))
+      ? poolNames
+      : ownPoolNames
+  const hasKiloMobileMeta = Boolean(
+    row.provider === 'kilo' &&
+      kiloGptLink &&
+      (kiloGptLink.hasGpt63Astra === true ||
+        (kiloGptLink.byokModelCount != null && kiloGptLink.byokModelCount > 0) ||
+        kiloGptLink.mode !== 'none' ||
+        kiloGptLink.duplicatePeerIds.length > 0),
+  )
   const statusReason = (() => {
     if (status === null || ['ok', 'disabled', 'retired'].includes(status.kind)) return ''
     const lanePrefix = isAgyLaneInactive(row, runtime) ? '3P ' : ''
@@ -294,7 +322,11 @@ export function AccountMobileRow({
                   {providerFilter === 'all' && <span className="block truncate text-xs leading-4 text-muted-foreground">{name}</span>}
                   {pool ? authLifetime ? (
                     <>
-                      <WindowSlot label="7d" poolName={name} window={pool.weekly} />
+                      <WindowSlot
+                        label={pool.weekly?.label === '30d_auth' ? '30d' : '7d'}
+                        poolName={name}
+                        window={pool.weekly}
+                      />
                       <span className="block h-5 truncate text-xs leading-5 text-muted-foreground" data-quota-expiry title={expiryText ?? undefined}>
                         {expiryText}
                       </span>
@@ -344,6 +376,17 @@ export function AccountMobileRow({
       <div className="absolute right-0 top-0" data-account-actions>
         <ResponsiveActionMenu actions={actions} />
       </div>
+      {hasKiloMobileMeta && kiloGptLink && (
+        <div
+          data-kilo-mobile-section={row.account_id}
+          className="space-y-1.5 px-3 pb-2"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <KiloProviderBadges view={kiloGptLink} />
+          </div>
+          <KiloLinkedGptQuotaBlock view={kiloGptLink} align="left" />
+        </div>
+      )}
       {gpView !== null && (
         <div data-gp-mobile-section={row.account_id} className="px-3 pb-2">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -386,9 +429,13 @@ export function AccountMobileRow({
                 : expiry && window.reset_at <= nowSec
                   ? t('accounts.compact.expired')
                   : `${formatMarkTtl(Math.max(0, window.reset_at - nowSec))}${t(expiry ? 'accounts.compact.expireAfter' : 'accounts.compact.resetAfter')}`
+              const displayLabel =
+                expiry && (row.provider === 'kilo' || window.label === '30d_auth')
+                  ? t('accounts.kilo.authLifetime')
+                  : window.label
               return (
                 <div key={`${window.label}-${index}`} className={cn((normalizeMobileQuotaPercent(window.percent_used) ?? 0) >= 90 && 'text-destructive')}>
-                  {window.label} {formatMobileQuotaPercent(window.percent_used)}
+                  {displayLabel} {formatMobileQuotaPercent(window.percent_used)}
                   {` · ${timing}`}
                 </div>
               )

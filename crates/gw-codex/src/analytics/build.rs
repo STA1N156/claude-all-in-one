@@ -37,9 +37,10 @@ fn timing_jitter(seed_a: u64, seed_b: &str, min_ms: u64, span_ms: u64) -> u64 {
     min_ms + (x % span_ms.max(1))
 }
 
-/// 交互版里自带、只计入总数的控制类工具(`is_builtin_control_tool`)。
+/// 交互版里自带、只计入总数的控制类工具(`is_builtin_control_tool` + `plan.rs:101` `update_plan`)。
 const CONTROL_TOOLS: &[&str] = &[
     "view_image",
+    "update_plan",
     "request_user_input",
     "request_user_input_async",
     "sleep",
@@ -52,6 +53,10 @@ const CONTROL_TOOLS: &[&str] = &[
 const SHELL_TOOLS: &[&str] = &["exec_command", "shell", "shell_command", "local_shell"];
 const SUBAGENT_TOOLS: &[&str] = &[
     "spawn_agent",
+    "send_input",
+    "resume_agent",
+    "close_agent",
+    "stop_agent",
     "send_message",
     "followup_task",
     "wait_agent",
@@ -289,12 +294,16 @@ pub fn tool_counts(record: &TurnRecord) -> ToolCounts {
                     Some(&mut counts.file_change)
                 } else if SUBAGENT_TOOLS.contains(&name) {
                     Some(&mut counts.subagent_tool_call)
-                } else if CONTROL_TOOLS.contains(&name) {
-                    // 控制类工具只计入总数。
+                } else if CONTROL_TOOLS.contains(&name)
+                    || matches!(namespace, "notes" | "history")
+                    || name.starts_with("notes::")
+                    || name.starts_with("history::")
+                {
+                    // 控制类工具（含 update_plan、notes::*、history::*）只计入总数。
                     counts.total += 1;
                     None
                 } else {
-                    // update_plan、tool_search 等不计数。
+                    // tool_search 等不计数。
                     None
                 }
             }
@@ -323,6 +332,13 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
     };
     let input_tokens = sum(|s| s.input_tokens);
     let output_tokens = sum(|s| s.output_tokens);
+    let total_tokens = record
+        .samplings
+        .iter()
+        .map(|s| s.total_tokens.unwrap_or(s.input_tokens + s.output_tokens))
+        .sum::<u64>() as i64;
+    let sandbox_policy = sandbox_policy(facts);
+    let sandbox_network_access = sandbox_policy == "full_access";
     // 客户端主动断开(用户按 Esc)时,真 Codex 记下中断请求的时刻。
     let interrupt_at = record
         .samplings
@@ -351,7 +367,7 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
             subagent_source: None,
             parent_thread_id: None,
             model_provider: "openai".to_owned(),
-            sandbox_policy: Some(sandbox_policy(facts)),
+            sandbox_policy: Some(sandbox_policy),
             reasoning_effort: selected_effort(facts),
             reasoning_summary: facts.summary.clone().filter(|summary| summary != "none"),
             service_tier: service_tier(facts),
@@ -367,10 +383,10 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
             multi_agent_version: catalog::defaults(&model)
                 .multi_agent_version
                 .unwrap_or_else(|| "v2".to_owned()),
-            sandbox_network_access: false,
+            sandbox_network_access,
             collaboration_mode: Some("default".to_owned()),
             personality: None,
-            workspace_kind: None,
+            workspace_kind: facts.meta_str("workspace_kind"),
             model: Some(model),
             num_input_images: facts.trailing_user_images,
             image_preparations: Vec::new(),
@@ -383,6 +399,7 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
             codex_error_http_status_code: None,
             usage_limit_window_minutes: None,
             steer_count: Some(0),
+            used_dictation: None,
             total_tool_call_count: Some(counts.total),
             shell_command_count: Some(counts.shell_command),
             file_change_count: Some(counts.file_change),
@@ -393,10 +410,10 @@ pub fn build_turn_event(identity: &CodexIdentity, record: &TurnRecord) -> Option
             image_generation_count: Some(counts.image_generation),
             input_tokens: Some(input_tokens),
             cached_input_tokens: Some(sum(|s| s.cached_input_tokens)),
-            cache_write_input_tokens: Some(0),
+            cache_write_input_tokens: Some(sum(|s| s.cache_write_input_tokens)),
             output_tokens: Some(output_tokens),
             reasoning_output_tokens: Some(sum(|s| s.reasoning_output_tokens)),
-            total_tokens: Some(input_tokens + output_tokens),
+            total_tokens: Some(total_tokens),
             before_first_sampling_ms: Some(timing.before_first_sampling_ms),
             sampling_ms: Some(timing.sampling_ms),
             compaction_ms: Some(0),
@@ -520,6 +537,8 @@ mod tests {
             call("function_call", Some("wait"), Some("functions")),
             call("function_call", Some("view_image"), None),
             call("function_call", Some("update_plan"), None),
+            call("function_call", Some("write_note"), Some("notes")),
+            call("function_call", Some("history::read_item"), None),
             call("custom_tool_call", Some("apply_patch"), None),
             call("function_call", Some("exec_command"), None),
             call("function_call", Some("read"), Some("mcp__workspace")),
@@ -531,7 +550,10 @@ mod tests {
         assert_eq!(counts.shell_command, 1);
         assert_eq!(counts.mcp_tool_call, 1);
         assert_eq!(counts.web_search, 1);
-        assert_eq!(counts.total, 7, "view_image 只计总数,update_plan 不计");
+        assert_eq!(
+            counts.total, 10,
+            "view_image / update_plan / notes::* / history::* 均计入控制工具总数"
+        );
     }
 
     #[test]
@@ -585,5 +607,42 @@ mod tests {
         assert_eq!(event.event_params.status.as_deref(), Some("interrupted"));
         assert_eq!(event.event_params.explicit_client_interrupt_requested_at_ms, Some(1_000_900));
         assert_eq!(event.event_params.turn_trigger.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn slice3_b20_full_access_network_workspace_kind_tokens_and_optional_wire_keys() {
+        let identity = CodexIdentity::generate("b20");
+        let mut s = sampling(1_000_100, 1_000_600);
+        s.input_tokens = 120;
+        s.cached_input_tokens = 40;
+        s.cache_write_input_tokens = 15;
+        s.output_tokens = 30;
+        s.reasoning_output_tokens = 10;
+        s.total_tokens = Some(165);
+        let rec = TurnRecord {
+            thread_id: "th-b20".to_owned(),
+            turn_id: "tu-b20".to_owned(),
+            first: facts(json!({
+                "thread_id": "th-b20",
+                "turn_trigger": "user",
+                "sandbox_mode": "danger-full-access",
+                "workspace_kind": "git_repo"
+            })),
+            status: TurnStatus::Completed,
+            started_at_ms: 1_000_000,
+            samplings: vec![s],
+            is_first_turn: true,
+        };
+        let event = build_turn_event(&identity, &rec).unwrap();
+        assert_eq!(event.event_params.sandbox_policy.as_deref(), Some("full_access"));
+        assert!(event.event_params.sandbox_network_access);
+        assert_eq!(event.event_params.workspace_kind.as_deref(), Some("git_repo"));
+        assert_eq!(event.event_params.cache_write_input_tokens, Some(15));
+        assert_eq!(event.event_params.total_tokens, Some(165));
+        assert_eq!(event.event_params.used_dictation, None);
+        let serialized = serde_json::to_value(&event).unwrap();
+        let params = serialized["event_params"].as_object().unwrap();
+        assert!(!params.contains_key("used_dictation"));
+        assert!(!params.contains_key("critical_path_incomplete_reasons"));
     }
 }

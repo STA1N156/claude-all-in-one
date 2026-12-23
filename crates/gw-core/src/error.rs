@@ -569,6 +569,11 @@ const VENDOR_FINGERPRINTS: &[&str] = &[
     "interactions",
     "peruserquota",
     "createperuserquota",
+    // Kilo Gateway 通道(防上游拒答或 Enkrypt 护栏报错带出渠道/厂商指纹)
+    "kilo",
+    "kilocode",
+    "kiloapps",
+    "enkrypt",
 ];
 
 /// 说明里是否带上游厂商 / 接口指纹。按**单词**比对(词以指纹开头即算,如 `KiroIDE`、
@@ -894,5 +899,36 @@ mod tests {
         assert!(k.spares_account_health(), "拒的是内容,不扣号的健康");
         assert!(!k.should_cooldown());
         assert_eq!(k.to_string(), "content_filtered");
+    }
+
+    #[test]
+    fn guard_blocked_spares_health_and_allows_account_switch() {
+        let k = UpstreamErrorKind::GuardBlocked;
+        assert!(k.worth_switching_account());
+        assert!(k.spares_account_health());
+        assert!(!k.should_cooldown());
+        assert!(!k.worth_same_account_backoff());
+        assert_eq!(k.to_string(), "guard_blocked");
+    }
+
+    #[test]
+    fn kilo_and_enkrypt_vendor_fingerprints_are_redacted() {
+        for sample in [
+            "Blocked by Kilo Gateway policy",
+            "KiloCode workspace rejected request",
+            "Auth rejected by uts.kiloapps.io",
+            "Enkrypt guardrail blocked this prompt",
+        ] {
+            assert!(
+                contains_vendor_fingerprint(sample),
+                "应识别并屏蔽厂商指纹: {sample}"
+            );
+            let err = UpstreamError::content_filtered("SAFETY", sample);
+            let msg = err.client_message();
+            let lower = msg.to_ascii_lowercase();
+            assert!(!lower.contains("kilo"), "对外文案不得泄露 kilo: {msg}");
+            assert!(!lower.contains("enkrypt"), "对外文案不得泄露 enkrypt: {msg}");
+        }
+        assert!(!contains_vendor_fingerprint("Request blocked due to unsafe content."));
     }
 }

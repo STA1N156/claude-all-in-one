@@ -980,6 +980,13 @@ pub struct SystemConfig {
     /// 格式与校验见 [`crate::config::agy_prompt`]。
     #[serde(default)]
     pub agy_prompt_rewrites: String,
+    /// Kilo Gateway 客户端系统提示改写规则(空 = gw-kilo 内置默认;`off`/`[]` = 关闭;其余 = 规则 JSON)。
+    /// 格式与校验见 [`crate::config::agy_prompt`]。
+    #[serde(default)]
+    pub kilo_prompt_rewrites: String,
+    /// Kilo Gateway 输出 token 软上限覆盖(`None` = 默认 32000，合法范围 1..=128000)。
+    #[serde(default)]
+    pub kilo_max_output_tokens: Option<u32>,
     /// AGY 账号挂载的第三方 Agent 通道（Google Plan / 3P）全局总开关（默认关闭，未启用时零副作用）。
     #[serde(default)]
     pub agy_third_party_enabled: bool,
@@ -996,6 +1003,11 @@ pub struct SystemConfig {
     /// 认得出的客户端不受它影响。见 [`crate::clients::ClientSystemPolicy`]。
     #[serde(default)]
     pub client_system_policy: String,
+    /// 认不出的客户端带 system 或带工具的请求拒不拒,全局一份(所有线路、所有账号同一个值)。
+    /// 空 / `allow` = 放行(默认);`reject` = 拒绝。
+    /// 见 [`crate::clients::UnknownClientPolicy`]。
+    #[serde(default)]
+    pub unknown_client_policy: String,
     /// Codex 是否上报 analytics-events（默认 `false`，匹配官方 `[analytics] enabled = false`）。
     #[serde(default)]
     pub codex_analytics_enabled: bool,
@@ -1005,12 +1017,76 @@ pub struct SystemConfig {
     /// Codex 泛 `/v1/responses` 未显式指定 `reasoning.effort` 时的默认保底档位（默认 `"medium"`）。
     #[serde(default = "default_codex_default_reasoning_effort")]
     pub codex_default_reasoning_effort: String,
+    /// Codex 账号出站客户端模式策略（默认 `single_cli`：全池锁定纯 `codex-tui`，可按账号 `extra.codex_client_mode` 覆写）。
+    #[serde(default)]
+    pub codex_client_mode_policy: CodexClientModePolicy,
     /// 外部独立代理池 (`gw-egress`) 控制面连接配置（顶层可选段，老镜像自动忽略）。
     #[serde(default)]
     pub egress_service: EgressServiceConfig,
     /// Google Plan (3P) 拟人化调度与节律控制参数（Phase 3，老镜像忽略顶层未知段）。
     #[serde(default)]
     pub google_plan: GooglePlanSchedulerConfig,
+}
+
+/// Codex 账号出站客户端模式策略（控制未显式配置 `extra.codex_client_mode` 的账号如何选择 `Cli` / `Desktop` 身份）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexClientModePolicy {
+    /// 默认最稳：未单独覆写的账号全部锁定为 `codex-tui` (CLI) 身份，跨推理/伴随/配额/刷新 100% 一致；
+    /// 下游 Codex Desktop 流量仍透明无损承接。
+    #[default]
+    SingleCli,
+    /// 按账号持久化身份锁定单一模式（`codex_originator` 为 Desktop 且 OS 为 macOS/Windows 时锁 Desktop，否则锁 Cli）。
+    LockPerAccount,
+    /// 兼容旧行为：同一 macOS/Windows 账号按线程动态投影 `Cli` / `Desktop`（Linux 仍恒为 `Cli`）。
+    Dynamic,
+    /// 兼容滚动升级/回滚：较新镜像写入的未知策略值不阻断 `SystemSettings` 整体解析，执行口径回退 `SingleCli`。
+    #[serde(other)]
+    Unknown,
+}
+
+impl CodexClientModePolicy {
+    pub fn resolved(self) -> Self {
+        match self {
+            Self::Unknown => Self::SingleCli,
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self.resolved() {
+            Self::SingleCli => "single_cli",
+            Self::LockPerAccount => "lock_per_account",
+            Self::Dynamic => "dynamic",
+            Self::Unknown => "single_cli",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single_cli" | "cli" => Some(Self::SingleCli),
+            "lock_per_account" | "locked" => Some(Self::LockPerAccount),
+            "dynamic" | "auto" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self.resolved() {
+            Self::SingleCli => 0,
+            Self::LockPerAccount => 1,
+            Self::Dynamic => 2,
+            Self::Unknown => 0,
+        }
+    }
+
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::LockPerAccount,
+            2 => Self::Dynamic,
+            _ => Self::SingleCli,
+        }
+    }
 }
 
 fn default_codex_default_reasoning_effort() -> String {
@@ -1059,13 +1135,17 @@ impl Default for SystemConfig {
             agy_tool_guard: Default::default(),
             agy_tool_loop_nudge: Default::default(),
             agy_prompt_rewrites: Default::default(),
+            kilo_prompt_rewrites: Default::default(),
+            kilo_max_output_tokens: None,
             agy_third_party_enabled: false,
             agy_third_party_priority: default_agy_third_party_priority(),
             kiro_system_suffix: Default::default(),
             client_system_policy: Default::default(),
+            unknown_client_policy: Default::default(),
             codex_analytics_enabled: false,
             codex_allow_fast_tier: false,
             codex_default_reasoning_effort: default_codex_default_reasoning_effort(),
+            codex_client_mode_policy: CodexClientModePolicy::SingleCli,
             egress_service: Default::default(),
             google_plan: Default::default(),
         }
@@ -1075,6 +1155,10 @@ impl Default for SystemConfig {
 /// `kiro_system_suffix` 的长度上限(字符)。它会追加到几乎每条带工具的 Kiro 请求里,
 /// 粘进一大段会让每条请求多出成千上万 token、所有会话的 history[0] 全变 —— 写侧与 worker 侧同源拦。
 pub const KIRO_SYSTEM_SUFFIX_MAX_CHARS: usize = 2000;
+
+/// Kilo Gateway 默认输出 token 上限与最大允许配置值（对齐 `openai/gpt-6.3-astra` 的 128000 硬顶）。
+pub const KILO_MAX_OUTPUT_TOKENS_DEFAULT: u32 = 32_000;
+pub const KILO_MAX_OUTPUT_TOKENS_MAX: u32 = 128_000;
 
 impl SystemConfig {
     /// 有效的 hub 本地口地址。
@@ -2499,6 +2583,10 @@ pub struct SystemSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_prompt_rewrites: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kilo_prompt_rewrites: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kilo_max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_third_party_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_third_party_priority: Option<String>,
@@ -2507,11 +2595,15 @@ pub struct SystemSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_system_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_client_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_analytics_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_allow_fast_tier: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_default_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_client_mode_policy: Option<CodexClientModePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_max_active_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2787,6 +2879,14 @@ impl SystemSettings {
         if let Some(v) = &self.agy_prompt_rewrites {
             base.agy_prompt_rewrites = v.clone();
         }
+        if let Some(v) = &self.kilo_prompt_rewrites {
+            base.kilo_prompt_rewrites = v.clone();
+        }
+        if let Some(v) = self.kilo_max_output_tokens {
+            if (1..=KILO_MAX_OUTPUT_TOKENS_MAX).contains(&v) {
+                base.kilo_max_output_tokens = Some(v);
+            }
+        }
         if let Some(v) = self.agy_third_party_enabled {
             base.agy_third_party_enabled = v;
         }
@@ -2804,6 +2904,12 @@ impl SystemSettings {
                 base.client_system_policy = p.as_str().to_string();
             }
         }
+        // 同上:只认合法值,库里被手改成别的值时保留基线。
+        if let Some(v) = &self.unknown_client_policy {
+            if let Ok(p) = crate::clients::UnknownClientPolicy::parse(v) {
+                base.unknown_client_policy = p.as_str().to_string();
+            }
+        }
         if let Some(v) = self.codex_analytics_enabled {
             base.codex_analytics_enabled = v;
         }
@@ -2812,6 +2918,11 @@ impl SystemSettings {
         }
         if let Some(v) = &self.codex_default_reasoning_effort {
             base.codex_default_reasoning_effort = v.clone();
+        }
+        if let Some(v) = self.codex_client_mode_policy {
+            if v != CodexClientModePolicy::Unknown {
+                base.codex_client_mode_policy = v;
+            }
         }
         if let Some(v) = self.google_plan_affinity_ttl_secs { base.google_plan.affinity_ttl_secs = v; }
         if let Some(v) = self.google_plan_affinity_hold_ms { base.google_plan.affinity_hold_ms = v; }
@@ -2973,6 +3084,13 @@ impl SystemSettings {
             agy_tool_loop_nudge: Some(cfg.agy_tool_loop_nudge.clone()),
             // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认规则。
             agy_prompt_rewrites: Some(cfg.agy_prompt_rewrites.clone()),
+            // 总带有效值(空串 = 内置默认):overlay 删键后 worker 回到默认规则。
+            kilo_prompt_rewrites: Some(cfg.kilo_prompt_rewrites.clone()),
+            // 总带有效值(未设 = 内置默认 32000):overlay 删键后 worker 回到默认上限。
+            kilo_max_output_tokens: Some(
+                cfg.kilo_max_output_tokens
+                    .unwrap_or(KILO_MAX_OUTPUT_TOKENS_DEFAULT),
+            ),
             agy_third_party_enabled: Some(cfg.agy_third_party_enabled),
             agy_third_party_priority: Some(
                 crate::account::GlobalThirdPartyPriority::parse(&cfg.agy_third_party_priority)
@@ -2989,11 +3107,19 @@ impl SystemSettings {
                     .as_str()
                     .to_string(),
             ),
+            // 总带规范写法(基线空串或写错 = 默认 reject):面板和各 worker 回显的是实际生效值。
+            unknown_client_policy: Some(
+                crate::clients::UnknownClientPolicy::parse(&cfg.unknown_client_policy)
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
             codex_analytics_enabled: Some(cfg.codex_analytics_enabled),
             codex_allow_fast_tier: Some(cfg.codex_allow_fast_tier),
             codex_default_reasoning_effort: Some(
                 cfg.effective_codex_default_reasoning_effort().to_owned(),
             ),
+            codex_client_mode_policy: Some(cfg.codex_client_mode_policy.resolved()),
             codex_max_active_threads: Some(cfg.scheduler.codex_max_active_threads),
             codex_max_ws_per_account: Some(cfg.scheduler.codex_max_ws_per_account.max(1)),
             codex_start_spacing_ms: Some(cfg.scheduler.codex_start_spacing_ms),
@@ -3663,6 +3789,36 @@ workers:
     }
 
     #[test]
+    fn settings_unknown_client_policy_overlay_roundtrip() {
+        let mut base = SystemConfig::default();
+        // 空串按默认 allow 解析。
+        assert_eq!(base.unknown_client_policy, "");
+        assert_eq!(
+            crate::clients::UnknownClientPolicy::parse(&base.unknown_client_policy),
+            Ok(crate::clients::UnknownClientPolicy::Allow)
+        );
+        let full_default = SystemSettings::from_effective(&base, None);
+        assert_eq!(
+            full_default.unknown_client_policy.as_deref(),
+            Some("allow"),
+            "默认也要带规范写法"
+        );
+        SystemSettings::default().apply_to(&mut base);
+        assert_eq!(base.unknown_client_policy, "", "None 时保留基线");
+        let s = SystemSettings { unknown_client_policy: Some(" Allow ".into()), ..Default::default() };
+        s.apply_to(&mut base);
+        assert_eq!(base.unknown_client_policy, "allow", "落规范写法");
+        assert_eq!(
+            SystemSettings::from_effective(&base, None).unknown_client_policy.as_deref(),
+            Some("allow")
+        );
+        // 库里被手改成不认识的值:保留上一份,不当成某一种。
+        let bad = SystemSettings { unknown_client_policy: Some("deny".into()), ..Default::default() };
+        bad.apply_to(&mut base);
+        assert_eq!(base.unknown_client_policy, "allow");
+    }
+
+    #[test]
     fn settings_kiro_system_suffix_overlay_roundtrip() {
         // None 保留基线(空 = 内置默认);Some 覆盖;from_effective 必须回灌(worker 30s 轮询靠它,
         // 漏了的话后台删掉 overlay 后 worker 回不到默认文字)。
@@ -3733,6 +3889,7 @@ workers:
         assert!(!base.codex_analytics_enabled);
         assert!(!base.codex_allow_fast_tier);
         assert_eq!(base.effective_codex_default_reasoning_effort(), "medium");
+        assert_eq!(base.codex_client_mode_policy, CodexClientModePolicy::SingleCli);
         assert_eq!(base.scheduler.codex_max_active_threads, 0);
         assert_eq!(base.scheduler.codex_max_ws_per_account, 3);
         assert_eq!(base.scheduler.codex_start_spacing_ms, 3500);
@@ -3743,6 +3900,7 @@ workers:
             codex_analytics_enabled: Some(true),
             codex_allow_fast_tier: Some(true),
             codex_default_reasoning_effort: Some("high".into()),
+            codex_client_mode_policy: Some(CodexClientModePolicy::LockPerAccount),
             codex_max_active_threads: Some(2),
             codex_max_ws_per_account: Some(4),
             codex_start_spacing_ms: Some(4500),
@@ -3755,11 +3913,21 @@ workers:
         assert_eq!(full.codex_analytics_enabled, Some(true));
         assert_eq!(full.codex_allow_fast_tier, Some(true));
         assert_eq!(full.codex_default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(full.codex_client_mode_policy, Some(CodexClientModePolicy::LockPerAccount));
         assert_eq!(full.codex_max_active_threads, Some(2));
         assert_eq!(full.codex_max_ws_per_account, Some(4));
         assert_eq!(full.codex_start_spacing_ms, Some(4500));
         assert_eq!(full.codex_default_max_concurrency, Some(2));
         assert_eq!(full.codex_default_affinity_hold_ms, Some(30_000));
+        // 滚动升级/回滚兼容：未知未来策略枚举反序列化为 Unknown 而不拖垮整份 SystemSettings，apply_to 保留基线。
+        let future_overlay: SystemSettings =
+            serde_json::from_str(r#"{"codex_client_mode_policy":"future_mode_v2","codex_allow_fast_tier":false}"#)
+                .expect("未知 codex_client_mode_policy 不得让整份 SystemSettings 解析失败");
+        assert_eq!(future_overlay.codex_client_mode_policy, Some(CodexClientModePolicy::Unknown));
+        future_overlay.apply_to(&mut base);
+        assert_eq!(base.codex_client_mode_policy, CodexClientModePolicy::LockPerAccount);
+        assert!(!base.codex_allow_fast_tier);
+        assert_eq!(CodexClientModePolicy::Unknown.resolved(), CodexClientModePolicy::SingleCli);
     }
 
     #[test]

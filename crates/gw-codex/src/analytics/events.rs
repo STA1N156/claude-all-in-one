@@ -73,6 +73,8 @@ pub struct CriticalPath {
     pub critical_path_tools_ms: Option<u64>,
     pub critical_path_overhead_ms: Option<u64>,
     pub critical_path_unknown_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub critical_path_incomplete_reasons: Vec<String>,
 }
 
 impl CriticalPath {
@@ -91,6 +93,7 @@ impl CriticalPath {
             critical_path_tools_ms: None,
             critical_path_overhead_ms: None,
             critical_path_unknown_ms: None,
+            critical_path_incomplete_reasons: Vec::new(),
         }
     }
 }
@@ -140,6 +143,8 @@ pub struct TurnEventParams {
     pub codex_error_http_status_code: Option<u16>,
     pub usage_limit_window_minutes: Option<u16>,
     pub steer_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_dictation: Option<bool>,
     pub total_tool_call_count: Option<usize>,
     pub shell_command_count: Option<usize>,
     pub file_change_count: Option<usize>,

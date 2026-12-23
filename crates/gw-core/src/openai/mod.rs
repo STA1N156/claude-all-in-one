@@ -201,8 +201,10 @@ pub const ALLOWED_INBOUND_RESPONSES_HEADERS: &[&str] = &[
     "x-codex-turn-metadata",
     "x-codex-parent-thread-id",
     "x-openai-subagent",
+    "x-openai-memgen-request",
     "x-openai-internal-codex-responses-lite",
     "x-codex-routing-hint",
+    "x-codex-guardian",
 ];
 
 /// Router -> Worker `/v1/responses` 额外需要透传给 Worker 解压或识别的传输头（不直传上游）。

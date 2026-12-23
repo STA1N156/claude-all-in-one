@@ -58,7 +58,7 @@ fn log_scrub_regexes() -> &'static LogScrubRegexes {
 
     static REGEXES: OnceLock<LogScrubRegexes> = OnceLock::new();
     REGEXES.get_or_init(|| {
-        const JSON_SECRET_KEYS: &str = r"(?:(?:google_plan_)?(?:access_token|refresh_token|id_token|dpop_key|proxy)|client_secret|api_key|apikey|x-api-key|x_api_key|authorization|proxy-authorization|dpop|password|passwd|private_key|secret_key|session_token|cookie|set-cookie)";
+        const JSON_SECRET_KEYS: &str = r"(?:(?:google_plan_)?(?:access_token|refresh_token|id_token|dpop_key|proxy)|device_code|client_secret|api_key|apikey|x-api-key|x_api_key|authorization|proxy-authorization|dpop|password|passwd|private_key|secret_key|session_token|cookie|set-cookie)";
         LogScrubRegexes {
             url_re: Regex::new(r#"(?i)\b(?:socks5h?|https?)://[^\s"'<>\\)\]\},;]+"#).unwrap(),
             auth_scheme_re: Regex::new(r"(?i)\b(Bearer|DPoP)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
@@ -69,7 +69,7 @@ fn log_scrub_regexes() -> &'static LogScrubRegexes {
             jwt_re: Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
                 .unwrap(),
             token_prefix_re: Regex::new(
-                r"(?:sk-ant-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{16,}|1//[A-Za-z0-9._-]{16,}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,})",
+                r"(?:sk-ant-[A-Za-z0-9_-]{10,}|kilo_rt_[A-Za-z0-9._~+/=-]{16,}|ya29\.[A-Za-z0-9._-]{16,}|1//[A-Za-z0-9._-]{16,}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,})",
             )
             .unwrap(),
             json_secret_re: Regex::new(&format!(
@@ -206,6 +206,8 @@ fn scrub_log_payload_with_line_start(raw: &str, at_line_start: bool) -> String {
         let m = &caps[0];
         if m.starts_with("sk-ant-") {
             "sk-ant-[REDACTED]"
+        } else if m.starts_with("kilo_rt_") {
+            "kilo_rt_[REDACTED]"
         } else if m.starts_with("ya29.") {
             "ya29.[REDACTED]"
         } else if m.starts_with("1//") {
@@ -1405,5 +1407,15 @@ mod tests {
         assert!(!scrubbed.contains("dummy_opaque_value"), "内嵌转义 refresh_token 不得泄漏: {scrubbed}");
         assert!(!scrubbed.contains("u:pw@"), "内嵌转义 proxy 口令不得泄漏: {scrubbed}");
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scrub_log_payload_redacts_kilo_rt_and_device_code() {
+        let raw = r#"{"device_code":"kilo_dev_secret_987654321","note":"leaked kilo_rt_AbCdEf0123456789_XYZ9876543210 in text"}"#;
+        let scrubbed = scrub_log_payload(raw);
+        assert!(!scrubbed.contains("kilo_dev_secret_987654321"), "device_code 不得泄漏: {scrubbed}");
+        assert!(!scrubbed.contains("AbCdEf0123456789"), "裸 kilo_rt_* 不得泄漏: {scrubbed}");
+        assert!(scrubbed.contains(r#""device_code":"[REDACTED]""#), "device_code 应脱敏: {scrubbed}");
+        assert!(scrubbed.contains("kilo_rt_[REDACTED]"), "裸 kilo_rt_* 应脱敏: {scrubbed}");
     }
 }

@@ -1171,7 +1171,7 @@ mod mock_e2e_tests {
 
         assert_eq!(st.saw_dpop_on_chat.load(Ordering::SeqCst), 0);
         assert_eq!(st.saw_api_key_on_chat.load(Ordering::SeqCst), 0);
-        assert_eq!(st.last_ua.lock().as_deref(), Some("opencode/2.6.1"));
+        assert_eq!(st.last_ua.lock().as_deref(), Some("opencode/2.6.3"));
         assert_eq!(saw_tool_name.as_deref(), Some("mcp.read_file"));
         assert_eq!(stop_reason.as_deref(), Some("tool_use"));
 

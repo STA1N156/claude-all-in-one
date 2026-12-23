@@ -321,7 +321,7 @@ async fn put_settings(
             }
             continue;
         }
-        // agy 客户端系统提示改写规则:写侧与 worker 读侧同一套解析(gw_core::config::agy_prompt),
+        // agy / kilo 客户端系统提示改写规则:写侧与 worker 读侧同一套解析(gw_core::config::agy_prompt),
         // 非法正则 / 超限直接拒写,存进去的一定是 worker 认的值。
         if let Some(r) = gw_core::config::agy_prompt::validate_setting(&k, &v) {
             match r {
@@ -329,6 +329,21 @@ async fn put_settings(
                     overlay_map.insert(k, norm);
                 }
                 Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+            }
+            continue;
+        }
+        // kilo_max_output_tokens: Kilo Gateway 输出 token 上限覆盖（1..=128000；null 清回默认 32000）。
+        if k == "kilo_max_output_tokens" {
+            match v.as_u64() {
+                Some(n) if (1..=gw_core::config::KILO_MAX_OUTPUT_TOKENS_MAX as u64).contains(&n) => {
+                    overlay_map.insert(k, serde_json::json!(n));
+                }
+                _ => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "kilo_max_output_tokens 须为 1–128000 之间的正整数",
+                    );
+                }
             }
             continue;
         }
@@ -623,6 +638,28 @@ async fn put_settings(
             }
             continue;
         }
+        // unknown_client_policy:认不出的客户端带 system 或带工具的请求拒不拒,全局一份。
+        // 只接受已知取值,落规范写法;空串 = 清掉 overlay 回基线(默认 reject)。
+        if k == gw_core::clients::UNKNOWN_CLIENT_POLICY_KEY {
+            match v.as_str() {
+                Some(s) if s.trim().is_empty() => {
+                    overlay_map.remove(&k);
+                }
+                Some(s) => match gw_core::clients::UnknownClientPolicy::parse(s) {
+                    Ok(p) => {
+                        overlay_map.insert(k, serde_json::json!(p.as_str()));
+                    }
+                    Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
+                },
+                None => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "unknown_client_policy 须为字符串(reject 或 allow)",
+                    )
+                }
+            }
+            continue;
+        }
         // cache_strategy:同 scheduler_algorithm,只接受已知取值。
         if k == "cache_strategy" {
             let ok = v.as_str().and_then(|s| {
@@ -725,6 +762,52 @@ async fn put_settings(
                 }
                 Err(e) => return api_error(StatusCode::BAD_REQUEST, &e),
             }
+            continue;
+        }
+        // codex_client_mode_policy: 写侧归一化并拒绝 Unknown/拼错值（空串还原默认 single_cli）。
+        if k == "codex_client_mode_policy" {
+            let Some(s) = v.as_str() else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "codex_client_mode_policy 须为字符串（single_cli / lock_per_account / dynamic）",
+                );
+            };
+            if s.trim().is_empty() {
+                overlay_map.remove(&k);
+                continue;
+            }
+            let Some(parsed) = gw_core::config::CodexClientModePolicy::parse(s) else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "codex_client_mode_policy 仅支持 single_cli / lock_per_account / dynamic",
+                );
+            };
+            overlay_map.insert(k, serde_json::Value::String(parsed.as_str().to_owned()));
+            continue;
+        }
+        // codex_default_reasoning_effort: 写侧校验合法档位，避免面板显示无效值而运行态静默回落。
+        if k == "codex_default_reasoning_effort" {
+            let Some(s) = v.as_str() else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "codex_default_reasoning_effort 须为字符串（none / minimal / low / medium / high / xhigh / max / ultra / persistent / disabled）",
+                );
+            };
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                overlay_map.remove(&k);
+                continue;
+            }
+            if !matches!(
+                trimmed.as_str(),
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | "disabled"
+            ) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "codex_default_reasoning_effort 不受支持，仅允许 none / minimal / low / medium / high / xhigh / max / ultra / persistent / disabled",
+                );
+            }
+            overlay_map.insert(k, serde_json::Value::String(trimmed));
             continue;
         }
         // 数值参数(最优控制调度器 + 12-03 起的调度参数):范围与调度器内部钳位 / 前端一致;越界直接 400 给一句人话,
@@ -1414,6 +1497,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_json(resp).await["client_system_policy"], "drop_unknown", "空串清掉 overlay → 回默认");
+    }
+
+    /// unknown_client_policy:全局一份。默认回显 allow;合法值落规范写法;
+    /// 不认识的值和非字符串 400 且不改已存值;空串清回默认。
+    #[tokio::test]
+    async fn unknown_client_policy_roundtrip_and_validation() {
+        let (app, _store) = app();
+        let v0 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v0["unknown_client_policy"], "allow", "默认放行未知客户端");
+        let resp = app
+            .clone()
+            .oneshot(req("PUT", "/settings", Some(r#"{"unknown_client_policy": " Reject "}"#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(body_json(resp).await["unknown_client_policy"], "reject", "落规范写法");
+        for bad in [r#""deny""#, r#""allow_all""#, "1", "true"] {
+            let body = format!(r#"{{"unknown_client_policy": {bad}}}"#);
+            let resp = app.clone().oneshot(req("PUT", "/settings", Some(&body))).await.unwrap();
+            assert_eq!(resp.status(), 400, "{bad} 应 400");
+        }
+        let v1 = body_json(app.clone().oneshot(req("GET", "/settings", None)).await.unwrap()).await;
+        assert_eq!(v1["unknown_client_policy"], "reject", "非法写入不改动已存值");
+        let resp = app
+            .oneshot(req("PUT", "/settings", Some(r#"{"unknown_client_policy": ""}"#)))
+            .await
+            .unwrap();
+        assert_eq!(body_json(resp).await["unknown_client_policy"], "allow", "空串清掉 overlay → 回默认");
     }
 
     /// kiro_system_suffix:字符串去空白落库、空串清回默认、超长与非字符串 400 且不改已存值。

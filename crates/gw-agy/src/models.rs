@@ -11,6 +11,9 @@
 //!      - `gemini-4-hydrogen`(家族别名)及 `-xhigh` / `-high` / `-medium` / `-low`
 //!      - `gemini-4-neon`(家族别名)及 `-xhigh` / `-high` / `-medium` / `-low`(2026-11-19 上线,agy 目录默认模型)
 //!      - `gemini-pro-orchestrator` / `gemini-pro-orchestrator-argon`
+//!    - **Gemini Helium**(2026-12-18 谷歌发布,官方模型 ID `gemini-helium`;与 Gemini 4 Hydrogen 同价同档):
+//!      `gemini-helium`(家族别名)及 `-xhigh` / `-high` / `-medium` / `-low`
+//!      (agy 号目录里只有带档位的 4 个 ID,不带档位的名字由网关按 effort 选档;Ultra / PRO / G1-PLUS 号的目录里都有,**不是 Ultra 独占**)
 //! 2. **实时动态扩展与持久化回写**:
 //!    每当任一账号完成 `session/new` 返回 `models.availableModels` 时,自动收录其中所有非 `-disabled`
 //!    的 `gemini-*` 模型并派生对应家族别名,按账号粒度记录其实际可用集合并通过 `poll_token_updates`
@@ -44,9 +47,12 @@ pub const AGY_GEMINI4_CONTEXT_LIMIT_TOKENS: u64 = 450_000;
 /// Claude(2026-12-05 加,用户定「和 gemini 一样」):此前落到默认 240k/250k,客户反馈「agy Claude 上下文只有 250k」。
 /// 谷歌给 agy 的 Claude 目录是 1M 窗口(实验 `CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k`,
 /// 官方 agy 到 840k 才自己压缩);wire2 不做服务端压缩,超了照样 400 让客户端自己压缩。
+///
+/// Gemini Helium(2026-12-18 谷歌发布,官方模型 ID `gemini-helium`,名义 1M 上下文 / 最大输出 64K):
+/// 与 Gemini 4 Hydrogen 同价同档,上下文上限按 Gemini 4 档处理(名字不带 `gemini-4` 前缀,单独认)。
 fn uses_gemini4_tier(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m.starts_with("gemini-4") || m.starts_with("claude-")
+    m.starts_with("gemini-4") || m.starts_with("gemini-helium") || m.starts_with("claude-")
 }
 
 /// 某模型(客户端名或上游名均可)在本通道的上下文硬上限。
@@ -114,6 +120,14 @@ pub const DEFAULT_GEMINI_MODELS: &[&str] = &[
     "gemini-4-neon-high",
     "gemini-4-neon-medium",
     "gemini-4-neon-low",
+    // Gemini Helium(2026-12-18 谷歌发布,官方模型 ID `gemini-helium`;与 Gemini 4 Hydrogen 同价同档,
+    // 含 xhigh 超高推理档;agy 号目录里只有带档位的 4 个 ID,不带档位的家族别名由网关按 effort 选档。
+    // **非 Ultra 独占**:Ultra / PRO / G1-PLUS 号的目录里都有,所以不算进 `is_ultra_only_gemini_model`。)
+    "gemini-helium",
+    "gemini-helium-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     // Gemini Orchestrator (Ultra)
     "gemini-pro-orchestrator",
     "gemini-pro-orchestrator-argon",
@@ -126,6 +140,8 @@ const FAMILY_ALIASES: &[(&str, &str)] = &[
     ("gemini-4-argon", "gemini-4-argon-"),
     ("gemini-4-hydrogen", "gemini-4-hydrogen-"),
     ("gemini-4-neon", "gemini-4-neon-"),
+    // 2026-12-18 谷歌发布的 Gemini Helium(agy 目录只有带档位的 ID,别名由网关折叠)
+    ("gemini-helium", "gemini-helium-"),
     ("claude-opus-5-5", "claude-opus-5-5-"),
     ("claude-sonnet-5-5", "claude-sonnet-5-5-"),
 ];
@@ -159,7 +175,8 @@ pub(crate) fn account_claude_enabled(account: &Account) -> bool {
 }
 
 /// 有 `-xhigh` 档的 4 档家族(目录里 xhigh 的 thinkingLevel=100)。
-const FOUR_TIER_FAMILIES: &[&str] = &["gemini-4-hydrogen", "gemini-4-neon"];
+/// 2026-12-18 起含 `gemini-helium`(目录同样是 `-xhigh` / `-high` / `-medium` / `-low` 四档)。
+const FOUR_TIER_FAMILIES: &[&str] = &["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"];
 
 /// 4 档家族别名 → 具体档位:默认 `-high`(= agy 目录默认 `gemini-4-neon-high` 的档位),
 /// 客户端要了 low/medium/xhigh(max)就直达对应档。
@@ -428,7 +445,7 @@ pub fn resolve_model_and_thought_level(body: &Value) -> ResolvedModelSpec {
 
     // 家族别名折叠:
     // - 3 档家族(gemini-3.8-flash / gemini-4-carbon / gemini-4-argon)→ -{low|medium|high}(默认 -high)
-    // - 4 档家族(gemini-4-hydrogen / gemini-4-neon)→ -{low|medium|high|xhigh}(默认 -high,xhigh/max 直达 -xhigh)
+    // - 4 档家族(gemini-4-hydrogen / gemini-4-neon / gemini-helium)→ -{low|medium|high|xhigh}(默认 -high,xhigh/max 直达 -xhigh)
     let upstream_model = match norm.as_str() {
         "" | "gemini-3.8-flash" => map_three_tier("gemini-3.8-flash", explicit_effort.as_deref()),
         "gemini-4-carbon" => map_three_tier("gemini-4-carbon", explicit_effort.as_deref()),
@@ -743,5 +760,66 @@ mod tests {
         ] {
             assert_eq!(resolve_model_and_thought_level(&body).upstream_model, want, "{body}");
         }
+    }
+
+    /// 2026-12-18 谷歌发布 Gemini Helium(官方模型 ID `gemini-helium`,与 Gemini 4 Hydrogen 同价同档):
+    /// agy 号目录里只有带档位的 4 个 ID,不带档位的名字由网关按 effort 选档 —— 规则与 `gemini-4-neon` 完全一致。
+    #[test]
+    fn helium_家族别名按推理强度选档_上下文按_gemini4_档_且非_ultra_独占() {
+        // 默认目录(/v1/models 冷启动即列)含 5 个 helium 名字:家族别名 + 4 个档位。
+        let listed = AgyModelCatalog::default().supported_models();
+        for m in [
+            "gemini-helium",
+            "gemini-helium-xhigh",
+            "gemini-helium-high",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+        ] {
+            assert!(listed.contains(&m.to_string()), "默认目录缺 {m}: {listed:?}");
+        }
+
+        // 不带档位 → -high(与 neon 同一套规则);effort 直达对应档;带档位名原样。
+        for (body, want) in [
+            (json!({"model": "gemini-helium"}), "gemini-helium-high"),
+            (json!({"model": "gemini-helium", "thinking": {"type": "adaptive"}}), "gemini-helium-high"),
+            (json!({"model": "gemini-helium", "reasoning_effort": "low"}), "gemini-helium-low"),
+            (json!({"model": "gemini-helium", "output_config": {"effort": "medium"}}), "gemini-helium-medium"),
+            (json!({"model": "gemini-helium", "output_config": {"effort": "max"}}), "gemini-helium-xhigh"),
+            (json!({"model": "gemini-helium", "thinking": {"type": "disabled"}}), "gemini-helium-low"),
+            (json!({"model": "gemini-helium-xhigh", "reasoning_effort": "low"}), "gemini-helium-xhigh"),
+        ] {
+            let s = resolve_model_and_thought_level(&body);
+            assert_eq!(s.upstream_model, want, "{body}");
+            assert_eq!(s.thought_level, None, "{body}");
+        }
+
+        // 上下文上限按 Gemini 4 档(对外 450k / 拦截 500k)。
+        for m in ["gemini-helium", "gemini-helium-high", "gemini-helium-xhigh", " Gemini-Helium-Low "] {
+            assert_eq!(context_limit_for(m), 450_000, "{m}");
+            assert_eq!(upstream_context_limit_for(m), 500_000, "{m}");
+        }
+
+        // PRO / G1-PLUS 号的目录里也有 helium:绝不能算进 Ultra 专属(否则冷启动会把 Pro 号误判成不支持)。
+        for m in ["gemini-helium", "gemini-helium-high", "gemini-helium-xhigh"] {
+            assert!(!is_ultra_only_gemini_model(m), "{m}");
+        }
+
+        // 目录里有 helium 分档的号自动获得家族别名;目录里没有的号不接。
+        let cat = AgyModelCatalog::default();
+        cat.record_account_live_models(
+            "acc-helium",
+            &["gemini-3.8-flash-high".into(), "gemini-helium-high".into(), "gemini-helium-low".into()],
+        );
+        let acc = Account {
+            account_id: "acc-helium".into(),
+            provider: "agy".into(),
+            max_concurrency: 5,
+            disabled: false,
+            created_at: 0,
+            extra: BTreeMap::new(),
+        };
+        assert!(cat.account_supports_model(&acc, "gemini-helium"));
+        assert!(cat.account_supports_model(&acc, "gemini-helium-high"));
+        assert!(!cat.account_supports_model(&acc, "gemini-helium-medium"), "目录里没有的档位不接");
     }
 }

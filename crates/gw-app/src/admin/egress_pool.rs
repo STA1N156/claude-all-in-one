@@ -402,6 +402,7 @@ pub struct AcquiredLease {
     pub proxy_url: String,
     pub lease_id: String,
     pub proxy_id: String,
+    pub account_id: Option<String>,
     pub geo: AccountEgressGeo,
 }
 
@@ -410,6 +411,7 @@ impl std::fmt::Debug for AcquiredLease {
         f.debug_struct("AcquiredLease")
             .field("lease_id", &self.lease_id)
             .field("proxy_id", &self.proxy_id)
+            .field("account_id", &self.account_id)
             .field("proxy_url", &"[REDACTED]")
             .field("geo", &self.geo)
             .finish()
@@ -1352,10 +1354,18 @@ impl EgressPoolClient {
         };
 
         let geo = AccountEgressGeo::from_proxy_and_geo(&body.proxy, &body.geo);
+        let bound_account_id = body
+            .lease
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Ok(AcquiredLease {
             proxy_url: valid_url,
             lease_id: body.lease.id,
             proxy_id: body.proxy.id,
+            account_id: bound_account_id,
             geo,
         })
     }
@@ -1521,7 +1531,8 @@ pub(crate) async fn release_lease_durable(st: &AdminState, lease_id: &str, conte
 
 /// 单轮后台维护：清扫过期 OAuth/Cursor 待完成会话暂持的租约 + 重试持久化待释放队列（P1-05 / P1-06）。
 pub(crate) async fn run_maintenance_tick(st: &AdminState) {
-    let expired_leases = super::accounts::sweep_all_expired_pending_leases();
+    let mut expired_leases = super::accounts::sweep_all_expired_pending_leases();
+    expired_leases.extend(super::kilo::sweep_expired_pending_leases(st));
     for lid in expired_leases {
         release_lease_durable(st, &lid, "pending_session_expired_sweep").await;
     }

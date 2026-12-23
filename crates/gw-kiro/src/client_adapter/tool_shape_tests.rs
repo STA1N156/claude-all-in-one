@@ -5,7 +5,7 @@
 use super::*;
 use crate::anthropic_types::MessagesRequest;
 use gw_core::account::Account;
-use gw_core::clients::ClientSystemPolicy;
+use gw_core::clients::{ClientSystemPolicy, UnknownClientPolicy};
 use serde_json::{json, Value};
 
 /// 自定义英文提示词：现有前缀识别一律认不出。
@@ -554,6 +554,143 @@ fn 反例命中数不足或占比不足走通用适配() {
     );
 }
 
+/// 线上真实出现过的形态（2026-12-19）：OpenCode 2.x 装了多个插件，29 个工具里 19 个是插件带来的，
+/// 插件还给 webfetch 加了一个参数。工具名与参数名来自请求结构统计，不含任何正文。
+/// OpenCode 的插件工具与 MCP 工具都是普通名字（没有 `mcp__` 前缀），全部计入分母。
+fn opencode_2x_with_plugins() -> Vec<Value> {
+    vec![
+        tool(
+            "ast_grep_replace",
+            &["dryRun", "globs", "lang", "paths", "pattern", "rewrite"],
+        ),
+        tool("ast_grep_search", &["context", "globs", "lang", "paths", "pattern"]),
+        tool("compress", &["content", "topic"]),
+        tool("ctx_batch", &["commands", "queries"]),
+        tool("ctx_doctor", &[]),
+        tool(
+            "ctx_execute",
+            &["background", "code", "file", "intent", "language", "summary", "timeoutMs"],
+        ),
+        tool("ctx_index", &["content", "path", "source", "url"]),
+        tool("ctx_purge", &["project", "session", "source"]),
+        tool("ctx_resume", &["seq", "session"]),
+        tool(
+            "ctx_search",
+            &["after", "offset", "queries", "scope", "sort", "source"],
+        ),
+        tool("ctx_stats", &[]),
+        tool("ctx_upgrade", &["confirmDelete", "mode"]),
+        tool("edit", &["newString", "oldString", "path", "replaceAll"]),
+        tool("glob", &["hidden", "limit", "path", "pattern"]),
+        tool(
+            "grep",
+            &["caseSensitive", "include", "limit", "literal", "path", "pattern"],
+        ),
+        tool("interview_submit_state", &["state"]),
+        tool("marketplace_inspect", &["action", "target"]),
+        tool(
+            "marketplace_manage",
+            &["acknowledge_other_projects", "action", "scope", "target"],
+        ),
+        tool("question", &["questions"]),
+        tool("read", &["limit", "offset", "path"]),
+        tool("shell", &["background", "command", "timeout", "workdir"]),
+        tool("skill", &["id"]),
+        tool(
+            "subagent",
+            &["agent", "description", "model", "prompt", "sessionID"],
+        ),
+        tool("task_cancel", &["sessionID"]),
+        tool("task_reply", &["reply", "request_id", "sessionID"]),
+        tool("task_status", &["sessionID"]),
+        tool("webfetch", &["format", "save_binary", "timeout", "url"]),
+        tool("write", &["content", "path"]),
+        tool("execute", &["code"]),
+    ]
+}
+
+#[test]
+fn 内置工具被大量插件工具稀释时靠强签名命中仍认出() {
+    // 命中 10 个内置工具（其中强签名 6 个），占 29 个工具不到一半；第二名 0。
+    let tools = opencode_2x_with_plugins();
+    assert_eq!(tools.len(), 29);
+    let (body, req) = request_of(CUSTOM_SYSTEM, &tools);
+    assert_eq!(
+        recognize_client_with_source(&req),
+        (AdapterClient::OpenCode, RecognizedBy::ToolShape)
+    );
+    let context = AdapterContext::for_account(&account(), &body, &req)
+        .unwrap_or_else(|error| panic!("OpenCode 加插件应放行: {error}"));
+    assert_eq!(context.client, AdapterClient::OpenCode);
+}
+
+/// 凑数用的自定义工具：名字和参数都不在任何签名表里。
+fn custom_tools(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|index| tool(&format!("my_tool_{index}"), &["input", "mode"]))
+        .collect()
+}
+
+#[test]
+fn 反例占比不足且强签名命中不到四个走通用适配() {
+    // 强签名只命中 3 个（read / glob / grep），再加 3 个弱签名命中，共 6 个；另有 14 个自定义工具。
+    let mut tools = vec![
+        tool("read", &["limit", "offset", "path"]),
+        tool("glob", &["hidden", "limit", "path", "pattern"]),
+        tool(
+            "grep",
+            &["caseSensitive", "include", "limit", "literal", "path", "pattern"],
+        ),
+        tool("write", &["content", "path"]),
+        tool("question", &["questions"]),
+        tool("skill", &["id"]),
+    ];
+    tools.extend(custom_tools(14));
+    assert_generic_adapter(CUSTOM_SYSTEM, &tools, "强签名 3 个 + 弱签名 3 个，占比不足");
+
+    // 只命中弱签名（参数只有一两个，别家客户端也容易凑巧同名同参）：命中再多也不放宽占比。
+    let mut weak_only = vec![
+        tool("write", &["content", "path"]),
+        tool("question", &["questions"]),
+        tool("skill", &["id"]),
+        tool("execute", &["code"]),
+        tool("websearch", &["query"]),
+        tool("todowrite", &["todos"]),
+    ];
+    weak_only.extend(custom_tools(14));
+    assert_generic_adapter(CUSTOM_SYSTEM, &weak_only, "只命中 6 个弱签名，占比不足");
+}
+
+#[test]
+fn 反例强签名命中够但与第二名打平走通用适配() {
+    // OpenCode 1.x 与 DeepSeek Harness 各 4 个强签名命中（glob 不算强），总命中 5 : 5 打平。
+    let mut tools = vec![
+        tool("grep", &["include", "path", "pattern"]),
+        tool("glob", &["path", "pattern"]),
+        // OpenCode 1.x 独有
+        tool("bash", &["command", "timeout", "workdir"]),
+        tool("edit", &["filePath", "newString", "oldString", "replaceAll"]),
+        tool("webfetch", &["format", "timeout", "url"]),
+        // DeepSeek Harness 独有
+        tool(
+            "pwsh",
+            &[
+                "command",
+                "description",
+                "justification",
+                "run_in_background",
+                "sandbox_permissions",
+                "timeoutMs",
+                "workdir",
+            ],
+        ),
+        tool("job_output", &["job_id", "timeout_ms", "wait"]),
+        tool("workflow", &["args", "meta", "run_in_background", "script"]),
+    ];
+    tools.extend(custom_tools(14));
+    assert_generic_adapter(CUSTOM_SYSTEM, &tools, "两家强签名都够但打平");
+}
+
 #[test]
 fn 反例两家命中数打平走通用适配() {
     // glob / grep 是 OpenCode 1.x 与 DeepSeek 共有的形状，各再带一个独有工具 → 3 : 3 打平。
@@ -714,4 +851,154 @@ fn 审查补充_claude_code_主对话工具面配自定义system仍认出() {
     assert_eq!(recognize_client(&req), AdapterClient::ClaudeCode);
     let context = AdapterContext::for_account(&account(), &body, &req).expect("应按 Claude Code 放行");
     assert_eq!(context.client, AdapterClient::ClaudeCode);
+}
+
+// ---- 全局设定 `unknown_client_policy`(2026-12-19):认不出的客户端拒不拒 ----
+
+#[test]
+fn 认不出的客户端默认放行且可显式拒绝() {
+    let (body, req) = request_of(CUSTOM_SYSTEM, &[]);
+    assert_eq!(recognize_client(&req), AdapterClient::Unknown);
+    let context = AdapterContext::for_account(&account(), &body, &req).unwrap();
+    assert_eq!(context.client, AdapterClient::Unknown);
+    let error = AdapterContext::for_account_with_unknown_policy(
+        &account(),
+        &body,
+        &req,
+        UnknownClientPolicy::Reject,
+    )
+    .unwrap_err();
+    assert!(error.contains("无法识别"), "{error}");
+}
+
+/// allow:带 system、无工具的认不出客户端放行;`client_system_policy=drop_unknown` 时 system 一句都不上行。
+#[test]
+fn 放行时认不出客户端的system按全局设定丢弃() {
+    let (body, req) = request_of(CUSTOM_JAILBREAK_SYSTEM, &[]);
+    let account = account();
+    let context = AdapterContext::for_account_with_unknown_policy(
+        &account,
+        &body,
+        &req,
+        UnknownClientPolicy::Allow,
+    )
+    .expect("allow 应放行");
+    assert_eq!(context.client, AdapterClient::Unknown);
+    let upstream_text =
+        upstream_state_with(&req, &account, &context, ClientSystemPolicy::DropUnknown).to_string();
+    for sentence in CUSTOM_JAILBREAK_SYSTEM.lines() {
+        assert!(
+            !upstream_text.contains(sentence),
+            "drop_unknown 时认不出客户端的 system 不上行,不得出现「{sentence}」: {upstream_text}"
+        );
+    }
+}
+
+/// 识别链「认出但不支持、到此为止」的客户端(Copilot)在适配层就是认不出:
+/// allow 放行后它的 system 同样只看全局设定——drop_unknown 丢弃、keep 保留。
+/// (公共链把 Copilot 算作认得出;system 去留不采信那个口径。)
+#[test]
+fn 放行时认出但不支持的客户端的system同样按全局设定() {
+    const COPILOT_SYSTEM: &str = "You are an expert AI programming assistant, working with a user in the VS Code editor.\nFollow the workspace conventions strictly.";
+    let (body, req) = request_of(COPILOT_SYSTEM, &[]);
+    assert_eq!(recognize_client(&req), AdapterClient::Unknown, "Copilot 那一环到此为止");
+    let account = account();
+    let context = AdapterContext::for_account_with_unknown_policy(
+        &account,
+        &body,
+        &req,
+        UnknownClientPolicy::Allow,
+    )
+    .expect("allow 应放行");
+    let marker = "Follow the workspace conventions strictly.";
+    let dropped =
+        upstream_state_with(&req, &account, &context, ClientSystemPolicy::DropUnknown).to_string();
+    assert!(!dropped.contains(marker), "drop_unknown 时不得上行: {dropped}");
+    let kept =
+        upstream_state_with(&req, &account, &context, ClientSystemPolicy::KeepAll).to_string();
+    assert!(kept.contains(marker), "keep 时应保留: {kept}");
+}
+
+/// allow + `client_system_policy=keep`:system 经通用清理后进首条用户消息。
+#[test]
+fn 放行且keep时system经通用清理后上行() {
+    let (body, req) = request_of(CUSTOM_JAILBREAK_SYSTEM, &[]);
+    let account = account();
+    let context = AdapterContext::for_account_with_unknown_policy(
+        &account,
+        &body,
+        &req,
+        UnknownClientPolicy::Allow,
+    )
+    .expect("allow 应放行");
+    let upstream_text =
+        upstream_state_with(&req, &account, &context, ClientSystemPolicy::KeepAll).to_string();
+    for sentence in CUSTOM_JAILBREAK_SYSTEM.lines() {
+        assert!(
+            upstream_text.contains(sentence),
+            "keep 时 system 经通用清理后进首条用户消息,应保留「{sentence}」: {upstream_text}"
+        );
+    }
+}
+
+/// allow:带工具的认不出客户端放行;工具走现有 Unknown 路径(没有方言 → 延迟资源),
+/// 下行还原后客户端工具名与参数与原样一致。
+#[test]
+fn 放行时带工具的请求参数原样往返() {
+    let tools = vec![tool("my_custom_tool", &["query", "top_k"])];
+    let (body, req) = request_of(CUSTOM_SYSTEM, &tools);
+    let account = account();
+    let context = AdapterContext::for_account_with_unknown_policy(
+        &account,
+        &body,
+        &req,
+        UnknownClientPolicy::Allow,
+    )
+    .expect("allow 应放行");
+    assert_eq!(context.client, AdapterClient::Unknown);
+    let upstream = upstream_state(&req, &account, &context);
+    let names = upstream_tool_names(&upstream);
+    assert!(
+        !names.iter().any(|name| name == "my_custom_tool"),
+        "认不出的客户端没有方言,上行不应残留客户端原工具名: {names:?}"
+    );
+
+    let translator = ToolTranslator::new(
+        KiroSystemMode::KiroIde,
+        crate::converter::ConvertWire::KiroRuntime,
+        AdapterClient::Unknown,
+        req.tools.as_ref(),
+    );
+    let client_input = json!({"query": "kiro", "top_k": 5});
+    let message = crate::anthropic_types::Message {
+        role: "assistant".into(),
+        content: json!([{"type": "tool_use", "id": "call-1", "name": "my_custom_tool", "input": client_input}]),
+    };
+    let mapped = translator.translate_messages(&[message]).unwrap();
+    let native = &mapped[0].content[0];
+    let (restored_name, restored) = translator.restorer().restore(
+        native["name"].as_str().unwrap(),
+        &serde_json::to_string(&native["input"]).unwrap(),
+    );
+    assert_eq!(restored_name, "my_custom_tool", "还原回客户端原工具名");
+    assert_eq!(restored, client_input, "还原后的参数与客户端原样一致");
+}
+
+/// 认得出但不在账号白名单里的照旧拒:全局放行开关管不到账号白名单。
+#[test]
+fn 认得出但不在账号白名单的仍拒() {
+    let mut account = account();
+    account
+        .extra
+        .insert(CLIENT_ALLOWLIST_KEY.into(), json!(["opencode"]));
+    let (body, req) = request_of("You are Claude Code, Anthropic's official CLI for Claude.", &[]);
+    assert_ne!(recognize_client(&req), AdapterClient::Unknown);
+    let error = AdapterContext::for_account_with_unknown_policy(
+        &account,
+        &body,
+        &req,
+        UnknownClientPolicy::Allow,
+    )
+    .unwrap_err();
+    assert!(error.contains("不在账号白名单内"), "{error}");
 }

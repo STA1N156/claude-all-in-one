@@ -115,6 +115,31 @@ describe('渠道设置描述表', () => {
     draft.codex_max_active_threads = '-1'
     expect(buildSettingPatch(visible, draft, data).errors.codex_max_active_threads).toBeTruthy()
   })
+
+  it('Kilo 改写规则与最大输出 Token 上限归入已描述字段并严格校验范围', () => {
+    const data = settings({
+      kilo_prompt_rewrites: '',
+      kilo_max_output_tokens: 32000,
+    })
+    const visible = visibleSettingFields(data, PROVIDER_SETTING_FIELDS.kilo)
+    expect(visible.map((f) => f.key)).toEqual(['kilo_prompt_rewrites', 'kilo_max_output_tokens'])
+    expect(rawProviderFields(data, 'kilo_', PROVIDER_SETTING_FIELDS.kilo)).toEqual([])
+
+    const draft = createSettingDraft(data, visible)
+    draft.kilo_prompt_rewrites = 'off'
+    draft.kilo_max_output_tokens = '16384'
+    const ok = buildSettingPatch(visible, draft, data)
+    expect(ok.errors).toEqual({})
+    expect(ok.patch).toEqual({
+      kilo_prompt_rewrites: 'off',
+      kilo_max_output_tokens: 16384,
+    })
+
+    draft.kilo_max_output_tokens = '200000'
+    expect(buildSettingPatch(visible, draft, data).errors.kilo_max_output_tokens).toBeTruthy()
+    draft.kilo_prompt_rewrites = '[{"name":"bad","pattern":"a*","replace":"b"}]'
+    expect(buildSettingPatch(visible, draft, data).errors.kilo_prompt_rewrites).toContain('不能匹配空串')
+  })
 })
 
 describe('12-19 认不出的客户端的系统提示（全局设定）', () => {
@@ -131,6 +156,24 @@ describe('12-19 认不出的客户端的系统提示（全局设定）', () => {
     expect(untouched.patch).toEqual({})
     const changed = buildSettingPatch(fields, { ...createSettingDraft(original, fields), client_system_policy: 'keep' }, original)
     expect(changed.patch).toEqual({ client_system_policy: 'keep' })
+    expect(changed.errors).toEqual({})
+  })
+})
+
+describe('12-19 认不出的客户端拒不拒（全局设定）', () => {
+  it('后端返回才显示；改成 allow 进补丁；没改不进补丁', () => {
+    const oldBackend = { refusal_guard_mode: 'observe' } as unknown as SystemSettings
+    expect(visibleSettingFields(oldBackend, GUARD_SETTING_FIELDS).map((f) => f.key)).not.toContain('unknown_client_policy')
+
+    const original = { unknown_client_policy: 'reject' } as unknown as SystemSettings
+    const fields = visibleSettingFields(original, GUARD_SETTING_FIELDS)
+    expect(fields.map((f) => f.key)).toEqual(['unknown_client_policy'])
+    expect(fields[0].options).toEqual(['reject', 'allow'])
+
+    const untouched = buildSettingPatch(fields, createSettingDraft(original, fields), original)
+    expect(untouched.patch).toEqual({})
+    const changed = buildSettingPatch(fields, { ...createSettingDraft(original, fields), unknown_client_policy: 'allow' }, original)
+    expect(changed.patch).toEqual({ unknown_client_policy: 'allow' })
     expect(changed.errors).toEqual({})
   })
 })

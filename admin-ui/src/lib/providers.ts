@@ -1,5 +1,5 @@
 export interface ProviderDefinition {
-  id: 'kiro' | 'dario' | 'cursor' | 'agy' | 'codex' | 'google-plan'
+  id: 'kiro' | 'dario' | 'cursor' | 'agy' | 'codex' | 'kilo' | 'google-plan'
   name: string
   color: string
   accountFilter: string
@@ -16,6 +16,7 @@ export const PROVIDERS: readonly ProviderDefinition[] = [
   { id: 'cursor', name: 'Cursor', color: '#f59e0b', accountFilter: 'cursor', settingsPrefix: 'cursor_', onboarding: '官方登录 / Token' },
   { id: 'agy', name: 'Antigravity', color: '#3b82f6', accountFilter: 'agy', settingsPrefix: 'agy_', onboarding: 'Google OAuth' },
   { id: 'codex', name: 'Codex', color: '#ec4899', accountFilter: 'codex', settingsPrefix: 'codex_', onboarding: 'ChatGPT OAuth' },
+  { id: 'kilo', name: 'Kilo', color: '#f97316', accountFilter: 'kilo', settingsPrefix: 'kilo_', onboarding: 'Device Code (30d)' },
   { id: 'google-plan', name: 'Ultra 3P', color: '#06b6d4', accountFilter: 'google-plan', settingsPrefix: 'google_plan_', onboarding: 'Google OAuth (7d)', embedded: true },
 ] as const
 

@@ -293,6 +293,7 @@ describe('provider 筛选项', () => {
       { provider: 'cursor', count: 0 },
       { provider: 'agy', count: 0 },
       { provider: 'codex', count: 0 },
+      { provider: 'kilo', count: 0 },
     ])
   })
 
@@ -303,13 +304,14 @@ describe('provider 筛选项', () => {
       'cursor',
       'agy',
       'codex',
+      'kilo',
     ])
     expect(buildProviderTabs(undefined).every((t) => t.count === 0)).toBe(true)
   })
 
-  it('顺序固定 kiro→ccmax→cursor→agy→codex，与输入顺序无关', () => {
+  it('顺序固定 kiro→ccmax→cursor→agy→codex→kilo，与输入顺序无关', () => {
     const tabs = buildProviderTabs([pRow('a1', 'agy'), pRow('c1', 'cursor'), pRow('k1', 'kiro')])
-    expect(tabs.map((t) => t.provider)).toEqual(['kiro', 'claude-dario', 'cursor', 'agy', 'codex'])
+    expect(tabs.map((t) => t.provider)).toEqual(['kiro', 'claude-dario', 'cursor', 'agy', 'codex', 'kilo'])
   })
 
   it('计数正确累加', () => {
@@ -332,6 +334,7 @@ describe('provider 筛选项', () => {
       'cursor',
       'agy',
       'codex',
+      'kilo',
       'acme',
       'zeta',
     ])

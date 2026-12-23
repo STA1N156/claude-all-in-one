@@ -195,7 +195,7 @@ pub(crate) fn format_guard_blocked_notify(
 
 /// 观测 provider 协议守卫是否已锁存（含后台版本监控自行锁存场景，P2-05）；
 /// 若已锁存则走统一去重告警入口 `record_guard_blocked` 派发告警。
-pub(super) fn observe_tripped_protocol_guard(st: &WorkerState) -> bool {
+fn observe_tripped_protocol_guard(st: &WorkerState) -> bool {
     let Some(h) = st.provider.feature_config_health() else {
         return false;
     };
@@ -225,6 +225,13 @@ pub(super) fn observe_tripped_protocol_guard(st: &WorkerState) -> bool {
         .with_delivery(gw_core::error::RequestDelivery::NotSubmitted);
     record_guard_blocked(st, st.provider.family(), &err);
     true
+}
+
+/// 将 provider 内部在异步流或控制面静默记录的单号协议守卫拦截转发到统一告警管线（邮件/Qmsg/Webhook）。
+fn flush_provider_guard_block_notifications(st: &WorkerState) {
+    for (account_id, err) in st.provider.drain_guard_block_notifications() {
+        record_guard_blocked(st, &account_id, &err);
+    }
 }
 
 /// 记录账号级协议守卫拦截并按 60 分钟冷却去重发送通知(不禁用账号、不阻塞请求)。
@@ -475,7 +482,15 @@ static RT_KEEPALIVE_TRIED: std::sync::LazyLock<
 /// 停用号保活时上游明确判定 RT 已失效(TokenInvalid)后,在号的 extra 里记下这条 RT 的指纹。
 /// 之后**不再对这条 RT 刷新**(用户 12-12:「失败的就不再刷新了」);号重新导入换了新 RT 时指纹对不上,
 /// 自动恢复保活,不用手动清标记。网络抖动等临时失败不记,只按 [`RT_KEEPALIVE_SECS`] 退避。
-const RT_DEAD_FP_KEY: &str = "rt_dead_fp";
+const RT_DEAD_FP_KEY: &str = gw_core::account::RT_DEAD_FP_KEY;
+
+/// `reset_account?force=true` 持久化清理 Codex `rt_dead_fp` 的显式结果。
+pub(super) enum ClearDeadRtOutcome {
+    Cleared,
+    CredentialConflict,
+    NotFound,
+    PersistFailed(String),
+}
 
 /// refresh_token 的指纹(sha256 前 16 个十六进制字符),只用来比对是不是同一条 RT,不可逆推。
 fn rt_fingerprint(rt: &str) -> String {
@@ -485,9 +500,11 @@ fn rt_fingerprint(rt: &str) -> String {
 
 /// 这个号当前的 RT 是不是已被确认失效(标记的指纹与当前 RT 一致)。没有 RT 的号也不保活。
 fn rt_marked_dead(dead_fp: Option<&str>, rt: Option<&str>) -> bool {
-    match rt.filter(|r| !r.is_empty()) {
+    match rt.map(str::trim).filter(|r| !r.is_empty()) {
         None => true,
-        Some(rt) => dead_fp.is_some_and(|fp| fp == rt_fingerprint(rt)),
+        Some(rt) => dead_fp
+            .map(str::trim)
+            .is_some_and(|fp| !fp.is_empty() && fp == rt_fingerprint(rt)),
     }
 }
 
@@ -852,7 +869,7 @@ impl WorkerState {
                     .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
                     .as_collateral_failure());
                 };
-                st.do_refresh_and_persist(base, None).await
+                st.do_refresh_and_persist(base, None, true).await
             },
         );
         let _ = refresh_flight::wait_for(flight).await?;
@@ -982,26 +999,29 @@ impl WorkerState {
                 .as_collateral_failure());
             }
         };
-        const REJECTION_REFRESH_COOLDOWN: std::time::Duration =
-            std::time::Duration::from_secs(600);
+        let rejection_refresh_cooldown = self.provider.rejection_refresh_cooldown();
+        // 仅当账号当前 token 尚未进入过期/提前刷新窗且距上次被拒刷新仍在冷却期内，才跳过上游刷新；
+        // 若 JWT exp 已过期（如 Kilo 600s AT 到期），绝不因冷却阻断正常续期而误杀健康号。
         if base
             .extra_str("access_token")
             .map(str::trim)
             .is_some_and(|s| !s.is_empty())
+            && has_fresh_token(self.provider.as_ref(), &base)
         {
             let cooldown = self.rejection_refresh_at.lock();
             if let Some(t) = cooldown.get(&base.account_id) {
-                if t.elapsed() < REJECTION_REFRESH_COOLDOWN {
+                if t.elapsed() < rejection_refresh_cooldown {
                     tracing::warn!(
                         account = %base.account_id,
-                        "被拒刷新冷却中(10min 内已刷过),跳过上游、用最新 token 重试"
+                        cooldown_secs = rejection_refresh_cooldown.as_secs(),
+                        "被拒刷新冷却中,跳过打上游、用最新 token 重试"
                     );
                     return Ok(base);
                 }
             }
         }
         let account_id = base.account_id.clone();
-        let out = self.do_refresh_and_persist(base, expected_root_gen).await;
+        let out = self.do_refresh_and_persist(base, expected_root_gen, false).await;
         if out.is_ok() {
             self.rejection_refresh_at
                 .lock()
@@ -1048,7 +1068,7 @@ impl WorkerState {
                 .as_collateral_failure());
             }
         };
-        self.do_refresh_and_persist(base, expected_root_gen).await
+        self.do_refresh_and_persist(base, expected_root_gen, false).await
     }
 
     /// 刷新 + 回写 + 持久化的共享尾段(`refresh_locked_for_flight` / `force_refresh` / `refresh_after_rejection` 复用)。
@@ -1058,15 +1078,26 @@ impl WorkerState {
         &self,
         base: Arc<Account>,
         expected_root_gen: Option<u64>,
+        forced: bool,
     ) -> Result<Arc<Account>, gw_core::error::UpstreamError> {
-        if self.provider.family() == "codex" && base.disabled {
+        if matches!(self.provider.family(), "codex" | "kilo")
+            && (base.disabled
+                || self
+                    .scheduler
+                    .is_codex_invalid_refresh_token_latched(&base.account_id))
+        {
+            // Round 4 P0-1 / P1-2：归类为未提交的连带故障（而非 BadRequest），
+            // 确保并发同号用户请求安全切号而不是向客户端返回 HTTP 400 黑洞。
             return Err(UpstreamError::new(
-                UpstreamErrorKind::BadRequest,
+                UpstreamErrorKind::Other,
                 format!(
-                    "Codex 账号 `{}` 当前已禁用或因代理冲突隔离，禁止发起上游 token 刷新",
+                    "{} 账号 `{}` 当前已禁用、代理隔离或 refresh_token 处于永久失效锁存态，禁止发起上游 token 刷新",
+                    self.provider.family(),
                     base.account_id
                 ),
-            ));
+            )
+            .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+            .as_collateral_failure());
         }
         let cred_gen = self.scheduler.credential_gen(&base.account_id);
         let at_gen = self.scheduler.at_gen(&base.account_id);
@@ -1075,10 +1106,36 @@ impl WorkerState {
             .as_ref()
             .map(|breaker| breaker.refusal_generation())
             .transpose()?;
-        let refreshed = match self.provider.refresh_auth(&base).await {
+        let refreshed = match if forced {
+            self.provider.refresh_auth_forced(&base).await
+        } else {
+            self.provider.refresh_auth(&base).await
+        } {
             Ok(a) => Arc::new(a),
             Err(e) => {
                 self.note_account_issue_with_gens(&base.account_id, &e, generation, cred_gen, at_gen);
+                flush_provider_guard_block_notifications(self);
+                // P0-1 修复：Codex / Kilo 的 `400 invalid_grant` 会带 `account_issue = CredentialInvalid`，
+                // 必须在 `e.account_issue.is_some()` 早退之前先持久化 `rt_dead_fp` 锁存，
+                // 否则重启或翻开 disabled 后死 RT 会失锁重撞 UTS。
+                if matches!(self.provider.family(), "codex" | "kilo")
+                    && e.kind == gw_core::error::UpstreamErrorKind::TokenInvalid
+                {
+                    if let Some(rt) = base
+                        .extra_str("refresh_token")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.persist_codex_dead_rt_fp_locked(
+                            &base.account_id,
+                            rt,
+                            cred_gen,
+                            at_gen,
+                            "RT 永久失效锁存",
+                        );
+                    }
+                    return Err(e);
+                }
                 if e.account_issue.is_some() {
                     return Err(e);
                 }
@@ -1113,13 +1170,14 @@ impl WorkerState {
 
         let id = &base.account_id;
         let mut delta = refreshed_extra_delta(&base, &refreshed)?;
-        // Codex 刷新只增量回写 4 个 token 字段，绝不用旧快照覆盖 codex_client_version / codex_* 身份字段。
+        // Codex 刷新只增量回写 5 个 token/刷新时间字段，绝不用旧快照覆盖 codex_client_version / codex_* 身份字段。
         if self.provider.family() == "codex" {
-            const CODEX_TOKEN_KEYS: [&str; 4] = [
+            const CODEX_TOKEN_KEYS: [&str; 5] = [
                 "access_token",
                 "refresh_token",
                 "id_token",
                 "expires_at",
+                "last_refresh",
             ];
             delta.retain(|k, _| CODEX_TOKEN_KEYS.contains(&k.as_str()));
         }
@@ -1131,10 +1189,10 @@ impl WorkerState {
         let (local_conflict, root_drifted_before_write) = self
             .scheduler
             .queue_extra_for_credentials_checked(&base, delta, expected_root_gen);
-        let db_conflict = if local_conflict {
-            false
+        let db_outcome = if local_conflict {
+            scheduler::AckExtraOutcome::default()
         } else {
-            persist_pending_extra_with_prefix(
+            persist_pending_extra_with_prefix_outcome(
                 &self.scheduler,
                 self.store.as_deref(),
                 id,
@@ -1142,9 +1200,15 @@ impl WorkerState {
                 self.extra_write_prefix,
             )
         };
-        if local_conflict || db_conflict {
+        if db_outcome.root_cred_changed {
+            self.provider.clear_account_protocol_guard(id);
+        }
+        if local_conflict || db_outcome.conflict_or_rotated {
             self.quota_cache.lock().remove(id);
             self.rejection_refresh_at.lock().remove(id);
+            // Round2 P0-1：通过统一串行锁从 scheduler 权威快照回推 CodexProvider/KiloProvider，防止并发乱序回滚或误退役健康号。
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
             return Err(UpstreamError::new(
                 UpstreamErrorKind::Other,
                 "凭据在刷新期间已变更，中止旧租约重试",
@@ -1152,6 +1216,9 @@ impl WorkerState {
             .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
             .as_collateral_failure());
         }
+        // Round2 P0-1：刷新成功提交 scheduler 后立即串行同步 CodexProvider/KiloProvider，替代原 refresh_auth_with_mode 的抢跑修改。
+        self.sync_codex_provider_from_scheduler();
+        self.sync_kilo_provider_from_scheduler();
         // P2-H4：即使主凭据未冲突（新 RT/AT 已安全落盘），若刷新在途期间管理员改了出口代理/启停状态
         // 导致 `root_cred_gen` 在写入前就已偏离旧租约，仍必须中止旧租约，防止旧租约沿用新路由发请求。
         if root_drifted_before_write {
@@ -1262,7 +1329,7 @@ impl WorkerState {
         let epoch = account_ops::quota_epoch(account_id);
         let result = self.try_fetch_quota(account_id).await;
         if let Ok(Some(q)) = &result {
-            if self.provider.family() != "google-plan" && quota_has_headroom(q) {
+            if !matches!(self.provider.family(), "google-plan" | "kilo") && quota_has_headroom(q) {
                 self.scheduler.lift_quota_window(account_id, started);
             }
         }
@@ -1313,7 +1380,7 @@ impl WorkerState {
         snap: Option<gw_core::provider::QuotaSnapshot>,
     ) {
         if let Some(s) = &snap {
-            if self.provider.family() != "google-plan" && quota_has_headroom(&s.quota) {
+            if !matches!(self.provider.family(), "google-plan" | "kilo") && quota_has_headroom(&s.quota) {
                 if let Some(observed) = instant_from_system_time(s.observed_at) {
                     self.scheduler.lift_quota_window(account_id, observed);
                 }
@@ -1370,6 +1437,137 @@ impl WorkerState {
     }
 
     /// 单字段发现结果进入待写增量；成功只确认本次写出的版本。
+    /// 串行将 `scheduler` 当前权威账号快照推送给 `CodexProvider::sync_accounts`（过滤 `!disabled`）。
+    /// 解决 Round2 P0-1：全局序列化所有 `provider.sync_accounts` 调用，彻底消除并发刷新冲突回推与
+    /// `sync_accounts_from_db` 乱序执行导致新启用健康号被误写退役墓碑 30s 或正常 RT 轮换被回滚的竞态。
+    fn sync_codex_provider_from_scheduler(&self) {
+        if self.provider.family() != "codex" {
+            return;
+        }
+        self.scheduler.with_provider_sync_lock(|| {
+            let enabled: Vec<Arc<Account>> = self
+                .scheduler
+                .accounts_snapshot()
+                .into_iter()
+                .filter(|a| !a.disabled)
+                .collect();
+            self.provider.sync_accounts(&enabled);
+        });
+    }
+
+    /// 串行将 `scheduler` 当前权威账号快照推送给 `KiloProvider::sync_accounts`。
+    /// 复用 `with_provider_sync_lock` 全局序列化所有回推路径，杜绝并发刷新冲突回推与
+    /// `sync_accounts_from_db` 乱序执行导致新入池健康 Kilo 账号被误写退役墓碑或代理回滚 30s。
+    fn sync_kilo_provider_from_scheduler(&self) {
+        if self.provider.family() != "kilo" {
+            return;
+        }
+        self.scheduler.with_provider_sync_lock(|| {
+            let snap = self.scheduler.accounts_snapshot();
+            self.provider.sync_accounts(&snap);
+        });
+    }
+
+    /// 统一异步触发不可刷新 402/403（`deactivated_workspace` / `account_deactivated`）Codex 账号的 `rt_dead_fp`
+    /// 持久化：自动登记 `pending_writes` 供优雅停机排空，并携带失败时的 `(expected_root_gen, expected_at_gen)`
+    /// 防止迟到任务反写覆盖 `POST /accounts/{id}/reset?force=true` 或并发凭据轮换。
+    pub(super) fn spawn_persist_codex_dead_rt_fp(
+        st: &Arc<Self>,
+        account: &Account,
+        error: &UpstreamError,
+        expected_root_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+    ) {
+        if !matches!(st.provider.family(), "codex" | "kilo")
+            || error.kind != UpstreamErrorKind::TokenInvalid
+            || !error.non_refreshable
+        {
+            return;
+        }
+        let Some(rt) = account
+            .extra_str("refresh_token")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
+        let pw_guard = st.pending_writes.enter();
+        let st_persist = Arc::clone(st);
+        let id_persist = account.account_id.clone();
+        tokio::spawn(async move {
+            let _pw_guard = pw_guard;
+            st_persist
+                .persist_codex_dead_rt_fp_if_current(
+                    &id_persist,
+                    &rt,
+                    expected_root_gen,
+                    expected_at_gen,
+                )
+                .await;
+        });
+    }
+
+    /// 若当前账号的凭据世代未漂移且 `refresh_token` 仍与触发永久失效时的 `dead_rt` 一致，
+    /// 则在 per-account 刷新锁内经凭据链 CAS（`requires_credentials=true`）落盘 `rt_dead_fp`。
+    pub(super) async fn persist_codex_dead_rt_fp_if_current(
+        &self,
+        account_id: &str,
+        dead_rt: &str,
+        expected_root_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+    ) {
+        let lock = self.refresh_lock(account_id);
+        let _guard = lock.lock().await;
+        self.persist_codex_dead_rt_fp_locked(
+            account_id,
+            dead_rt,
+            expected_root_gen,
+            expected_at_gen,
+            "Codex 账号永久停用锁存",
+        );
+    }
+
+    /// 调用方**已持有** per-account `refresh_lock` 时，按世代 + RT 一致性 + 凭据链 CAS 落盘 `rt_dead_fp`：
+    /// - `expected_root_gen` / `expected_at_gen` 任一漂移（含 `reset?force=true` 或凭据换绑）即立即放弃；
+    /// - 通过 `queue_extra_for_credentials_checked_outcome`（`requires_credentials = true`）保证 SQLite
+    ///   事务级 CAS 绝不把旧 RT 指纹污染写入已并发换绑的新账号。
+    fn persist_codex_dead_rt_fp_locked(
+        &self,
+        account_id: &str,
+        dead_rt: &str,
+        expected_root_gen: Option<u64>,
+        expected_at_gen: Option<u64>,
+        what: &str,
+    ) {
+        let dead_fp = rt_fingerprint(dead_rt);
+        if !self.scheduler.queue_codex_dead_rt_fp_checked(
+            account_id,
+            dead_rt,
+            &dead_fp,
+            expected_root_gen,
+            expected_at_gen,
+        ) {
+            return;
+        }
+        let outcome = persist_pending_extra_with_prefix_outcome(
+            &self.scheduler,
+            self.store.as_deref(),
+            account_id,
+            what,
+            self.extra_write_prefix,
+        );
+        if outcome.root_cred_changed {
+            self.provider.clear_account_protocol_guard(account_id);
+        }
+        if outcome.conflict_or_rotated {
+            self.quota_cache.lock().remove(account_id);
+            self.rejection_refresh_at.lock().remove(account_id);
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
+        }
+    }
+
     async fn persist_extra_field(
         &self,
         account_id: &str,
@@ -1379,17 +1577,145 @@ impl WorkerState {
     ) {
         let lock = self.refresh_lock(account_id);
         let _guard = lock.lock().await;
+        self.persist_extra_field_locked(account_id, key, value, what);
+    }
+
+    /// Round 5 P1-1：`reset_account?force=true` 在持有 per-account `refresh_lock` 下按凭据 CAS 清理 `rt_dead_fp`
+    /// 并显式区分成功/并发换绑冲突/账号不存在/DB 落库失败（失败时回滚内存清除并保持死 RT 锁存）。
+    pub(super) fn clear_codex_dead_rt_fp_locked(&self, account_id: &str) -> ClearDeadRtOutcome {
+        let Some(base) = self.scheduler.account(account_id) else {
+            return ClearDeadRtOutcome::NotFound;
+        };
+        let Some(prev_dead_val) = base.extra.get(RT_DEAD_FP_KEY).cloned() else {
+            return ClearDeadRtOutcome::Cleared;
+        };
+        if self.scheduler.queue_extra_for_credentials(
+            &base,
+            [(RT_DEAD_FP_KEY.to_owned(), serde_json::Value::Null)].into(),
+        ) {
+            return ClearDeadRtOutcome::CredentialConflict;
+        }
+        let changes = self.scheduler.pending_extra(account_id);
+        if changes.is_empty() {
+            return if self
+                .scheduler
+                .account(account_id)
+                .is_some_and(|a| a.extra.contains_key(RT_DEAD_FP_KEY))
+            {
+                ClearDeadRtOutcome::CredentialConflict
+            } else {
+                ClearDeadRtOutcome::Cleared
+            };
+        }
+        let Some(store) = self.store.as_deref() else {
+            if let Some(account) = self.scheduler.account(account_id) {
+                let conflict = self
+                    .scheduler
+                    .acknowledge_extra(account_id, &changes, &account.extra);
+                if conflict
+                    || self
+                        .scheduler
+                        .account(account_id)
+                        .is_some_and(|a| a.extra.contains_key(RT_DEAD_FP_KEY))
+                {
+                    return ClearDeadRtOutcome::CredentialConflict;
+                }
+            }
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
+            return ClearDeadRtOutcome::Cleared;
+        };
+        let db_changes = match self.extra_write_prefix {
+            Some(pfx) => prefix_extra_changes(&changes, pfx),
+            None => filter_unmodified_google_plan_keys(&changes),
+        };
+        if db_changes.is_empty() {
+            if let Some(account) = self.scheduler.account(account_id) {
+                let conflict = self
+                    .scheduler
+                    .acknowledge_extra(account_id, &changes, &account.extra);
+                if conflict {
+                    return ClearDeadRtOutcome::CredentialConflict;
+                }
+            }
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
+            return ClearDeadRtOutcome::Cleared;
+        }
+        match store.apply_account_extra_changes(account_id, &db_changes) {
+            Ok(Some(actual)) => {
+                let ack = match self.extra_write_prefix {
+                    Some(pfx) => {
+                        let ack_actual = unprefix_extra_map(&actual, pfx);
+                        self.scheduler
+                            .acknowledge_extra_outcome(account_id, &changes, &ack_actual)
+                    }
+                    None => self
+                        .scheduler
+                        .acknowledge_extra_outcome(account_id, &db_changes, &actual),
+                };
+                if ack.root_cred_changed {
+                    self.provider.clear_account_protocol_guard(account_id);
+                }
+                if ack.conflict_or_rotated
+                    || self
+                        .scheduler
+                        .account(account_id)
+                        .is_some_and(|a| a.extra.contains_key(RT_DEAD_FP_KEY))
+                {
+                    self.quota_cache.lock().remove(account_id);
+                    self.rejection_refresh_at.lock().remove(account_id);
+                    self.sync_codex_provider_from_scheduler();
+                    self.sync_kilo_provider_from_scheduler();
+                    ClearDeadRtOutcome::CredentialConflict
+                } else {
+                    self.sync_codex_provider_from_scheduler();
+                    self.sync_kilo_provider_from_scheduler();
+                    ClearDeadRtOutcome::Cleared
+                }
+            }
+            Ok(None) => {
+                self.scheduler
+                    .rollback_codex_dead_rt_clear(account_id, &prev_dead_val, &changes);
+                ClearDeadRtOutcome::NotFound
+            }
+            Err(e) => {
+                tracing::warn!(
+                    account = %account_id,
+                    "强制重置清理 dead RT 锁存落库失败，已回滚内存清除: {e}"
+                );
+                self.scheduler
+                    .rollback_codex_dead_rt_clear(account_id, &prev_dead_val, &changes);
+                ClearDeadRtOutcome::PersistFailed(e.to_string())
+            }
+        }
+    }
+
+    /// 调用方**已持有** per-account `refresh_lock` 时写入并持久化单个 extra 字段（避免 Tokio `Mutex` 同任务重入死锁）。
+    pub(super) fn persist_extra_field_locked(
+        &self,
+        account_id: &str,
+        key: &str,
+        value: serde_json::Value,
+        what: &str,
+    ) {
         let Some(base) = self.scheduler.account(account_id) else { return };
         self.scheduler.queue_extra(&base, [(key.to_string(), value)].into());
-        if persist_pending_extra_with_prefix(
+        let outcome = persist_pending_extra_with_prefix_outcome(
             &self.scheduler,
             self.store.as_deref(),
             account_id,
             what,
             self.extra_write_prefix,
-        ) {
+        );
+        if outcome.root_cred_changed {
+            self.provider.clear_account_protocol_guard(account_id);
+        }
+        if outcome.conflict_or_rotated {
             self.quota_cache.lock().remove(account_id);
             self.rejection_refresh_at.lock().remove(account_id);
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
         }
     }
 
@@ -1522,8 +1848,9 @@ impl WorkerState {
                     }
                     continue;
                 }
-                // 其余停用号:不查额度,只做低频 RT 保活(被动额度的 provider 不保活)。
+                // 其余停用号:不查额度,只做低频 RT 保活(被动额度 provider 及禁用/隔离态 Kilo 号不保活，避免已停用/402 账号静默撞 UTS)。
                 if !passive
+                    && self.provider.family() != "kilo"
                     && keepalive.len() < RT_KEEPALIVE_PER_SWEEP
                     && rt_keepalive_backoff_over(RT_KEEPALIVE_TRIED.lock().get(&s.account_id).copied(), now)
                 {
@@ -1615,12 +1942,18 @@ impl WorkerState {
                 ),
             ));
         }
-        if cred_gen.is_none() {
-            *cred_gen = Some(initial_root_gen);
+        if cred_gen.is_some_and(|caller_root| caller_root != initial_root_gen) {
+            return Err(UpstreamError::new(
+                UpstreamErrorKind::Other,
+                format!("账号 `{account_id}` 根凭据在配额查询开始前已换代，中止旧代际查询"),
+            )
+            .with_delivery(gw_core::error::RequestDelivery::NotSubmitted)
+            .as_collateral_failure());
         }
-        if at_gen.is_none() {
-            *at_gen = Some(initial_at_gen);
-        }
+        // Round 5 P2-1：无条件把 (cred_gen, at_gen) 与本次实际采用的原子快照对齐，
+        // 避免期间发生同根滚动 AT 刷新（G1,A1 -> G1,A2）时新账号配旧 at_gen 导致后续 402/403 故障上报被静默丢弃。
+        *cred_gen = Some(initial_root_gen);
+        *at_gen = Some(initial_at_gen);
         if let Some(breaker) = &self.breaker {
             if breaker.blocking_message().is_some() {
                 return Err(pool_breaker::paused_error());
@@ -1738,15 +2071,20 @@ impl WorkerState {
             self.rejection_refresh_at.lock().remove(&base.account_id);
             return;
         }
-        if persist_pending_extra_with_prefix(
+        let outcome = persist_pending_extra_with_prefix_outcome(
             &self.scheduler,
             self.store.as_deref(),
             &base.account_id,
             context,
             self.extra_write_prefix,
-        ) {
+        );
+        if outcome.root_cred_changed {
+            self.provider.clear_account_protocol_guard(&base.account_id);
+        }
+        if outcome.conflict_or_rotated {
             self.quota_cache.lock().remove(&base.account_id);
             self.rejection_refresh_at.lock().remove(&base.account_id);
+            self.sync_kilo_provider_from_scheduler();
         }
     }
 
@@ -1783,7 +2121,7 @@ impl WorkerState {
             Err(e) => tracing::warn!("suspend 生命周期对账读库失败,本轮跳过: {e}"),
         }
         // 先重试上轮回写失败的 extra(脏账号),失败下轮再试。
-        let main_conflicts = flush_dirty_extras_with_prefix(
+        let main_flush = flush_dirty_extras_with_prefix_outcome(
             &self.scheduler,
             &store,
             &self.refresh_locks,
@@ -1791,19 +2129,27 @@ impl WorkerState {
             self.extra_write_prefix,
         )
         .await;
-        if !main_conflicts.is_empty() {
+        for id in &main_flush.root_rotated {
+            self.provider.clear_account_protocol_guard(id);
+        }
+        if !main_flush.conflicted.is_empty() {
             let mut cache = self.quota_cache.lock();
-            for id in &main_conflicts {
+            for id in &main_flush.conflicted {
                 cache.remove(id);
             }
             drop(cache);
             let mut cooldown = self.rejection_refresh_at.lock();
-            for id in main_conflicts {
+            for id in main_flush.conflicted {
                 cooldown.remove(&id);
             }
+            drop(cooldown);
+            // Round3 P1-3：DB 凭据冲突已通过 acknowledge_extra 立即吸收进 scheduler，
+            // 须立刻回推 CodexProvider/KiloProvider，避免后续读库瞬态失败或慢速刷新锁阻塞导致脱节 5-30s。
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
         }
         if let Some(tp) = self.third_party_state() {
-            let tp_conflicts = flush_dirty_extras_with_prefix(
+            let tp_flush = flush_dirty_extras_with_prefix_outcome(
                 &tp.scheduler,
                 &store,
                 &tp.refresh_locks,
@@ -1811,37 +2157,47 @@ impl WorkerState {
                 tp.extra_write_prefix,
             )
             .await;
-            if !tp_conflicts.is_empty() {
+            for id in &tp_flush.root_rotated {
+                tp.provider.clear_account_protocol_guard(id);
+            }
+            if !tp_flush.conflicted.is_empty() {
                 let mut cache = tp.quota_cache.lock();
-                for id in &tp_conflicts {
+                for id in &tp_flush.conflicted {
                     cache.remove(id);
                 }
                 drop(cache);
                 let mut cooldown = tp.rejection_refresh_at.lock();
-                for id in tp_conflicts {
+                for id in tp_flush.conflicted {
                     cooldown.remove(&id);
                 }
             }
         }
         // provider 侧捕获的外部 token 轮换(cursor CLI 自刷新)CAS 落库 —— 不做的话
         // 号库里是已作废的旧 rt,下次 OAuth 刷新 invalid_grant,号被误判死。
-        let adopted_conflicts = adopt_provider_token_updates(
+        let adopted = adopt_provider_token_updates_outcome(
             &self.provider,
             &self.scheduler,
             &store,
             &self.refresh_locks,
         )
         .await;
-        if !adopted_conflicts.is_empty() {
+        for id in &adopted.root_rotated {
+            self.provider.clear_account_protocol_guard(id);
+        }
+        if !adopted.conflicted.is_empty() {
             let mut cache = self.quota_cache.lock();
-            for id in &adopted_conflicts {
+            for id in &adopted.conflicted {
                 cache.remove(id);
             }
             drop(cache);
             let mut cooldown = self.rejection_refresh_at.lock();
-            for id in adopted_conflicts {
+            for id in adopted.conflicted {
                 cooldown.remove(&id);
             }
+            drop(cooldown);
+            // Round3 P1-3：同 main_flush，冲突吸收后立刻同步 CodexProvider/KiloProvider。
+            self.sync_codex_provider_from_scheduler();
+            self.sync_kilo_provider_from_scheduler();
         }
         // 成员边与账号集**先都读出来,两个都成功才发布**(对抗审查 Skeptic#3)。
         // 分别读、分别发布会留下无限期的撕裂态:membership 成功而账号读失败 → 新视图
@@ -1895,15 +2251,12 @@ impl WorkerState {
         } else {
             accounts
         };
-        // 同步权威账号快照给 provider（推进代理配置修订号、清扫过期空闲连接、退役已移除/禁用账号）。
-        // Codex 禁用或迁移隔离账号不纳入 provider 活跃代理集，立即触发连接退役与墓碑保护。
-        if self.provider.family() == "codex" {
-            let enabled: Vec<Arc<Account>> =
-                accounts.iter().filter(|a| !a.disabled).cloned().collect();
-            self.provider.sync_accounts(&enabled);
-        } else {
-            self.provider.sync_accounts(&accounts);
-        }
+        let account_rt_fp = |a: &Account| {
+            a.extra_str("refresh_token")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(gw_core::error::credential_refresh_token_fp)
+        };
         let tp_opt = self
             .third_party_state()
             .or_else(|| self.ensure_embedded_third_party(&accounts, true));
@@ -1911,10 +2264,30 @@ impl WorkerState {
             let tp_accounts = project_valid_google_plan_accounts(&accounts, tp.provider.as_ref());
             let tp_active_ids: std::collections::HashSet<String> =
                 tp_accounts.iter().map(|a| a.account_id.clone()).collect();
-            tp.provider.sync_accounts(&tp_accounts);
+            let tp_prev_rt_fps: std::collections::HashMap<String, Option<u64>> = tp
+                .scheduler
+                .status_snapshot()
+                .into_iter()
+                .map(|s| {
+                    let fp = tp.scheduler.account(&s.account_id).and_then(|a| account_rt_fp(&a));
+                    (s.account_id, fp)
+                })
+                .collect();
             let tp_out = tp
                 .scheduler
                 .sync_accounts_since(tp_accounts, &tp_revisions.unwrap_or_default());
+            let tp_reconciled = tp.scheduler.accounts_snapshot();
+            tp.provider.sync_accounts(&tp_reconciled);
+            let tp_next_rt_fps: std::collections::HashMap<String, Option<u64>> = tp_reconciled
+                .iter()
+                .map(|a| (a.account_id.clone(), account_rt_fp(a)))
+                .collect();
+            for (id, old_fp) in &tp_prev_rt_fps {
+                match tp_next_rt_fps.get(id) {
+                    Some(new_fp) if new_fp == old_fp => {}
+                    _ => account_ops::invalidate_worker_quota(&tp, id),
+                }
+            }
             if tp_out.removed > 0 {
                 tp.quota_cache
                     .lock()
@@ -1941,7 +2314,44 @@ impl WorkerState {
         }
         let active_ids: std::collections::HashSet<String> =
             accounts.iter().map(|a| a.account_id.clone()).collect();
+        // 记录同步前各账号的 RT 指纹：若本次 DB 同步发生凭据换代或账号移除，立即作废 worker 侧
+        // `quota_cache` 并递增 `quota_epoch`，防止旧身份在途额度查询覆盖新身份。
+        let prev_rt_fps: std::collections::HashMap<String, Option<u64>> = self
+            .scheduler
+            .status_snapshot()
+            .into_iter()
+            .map(|s| {
+                let fp = self
+                    .scheduler
+                    .account(&s.account_id)
+                    .and_then(|a| account_rt_fp(&a));
+                (s.account_id, fp)
+            })
+            .collect();
+        // Round1/Round2 P0-1：先由 scheduler 按 extra_revision 完成并发刷新对账，再经统一串行锁
+        // 将权威快照推送给 provider.sync_accounts，杜绝乱序回滚与并发错杀退役墓碑。
         let out = self.scheduler.sync_accounts_since(accounts, &revisions);
+        let reconciled_accounts = if self.provider.family() == "codex" {
+            self.sync_codex_provider_from_scheduler();
+            self.scheduler.accounts_snapshot()
+        } else if self.provider.family() == "kilo" {
+            self.sync_kilo_provider_from_scheduler();
+            self.scheduler.accounts_snapshot()
+        } else {
+            let snap = self.scheduler.accounts_snapshot();
+            self.provider.sync_accounts(&snap);
+            snap
+        };
+        let next_rt_fps: std::collections::HashMap<String, Option<u64>> = reconciled_accounts
+            .iter()
+            .map(|a| (a.account_id.clone(), account_rt_fp(a)))
+            .collect();
+        for (id, old_fp) in &prev_rt_fps {
+            match next_rt_fps.get(id) {
+                Some(new_fp) if new_fp == old_fp => {}
+                _ => account_ops::invalidate_worker_quota(self, id),
+            }
+        }
         if out.removed > 0 {
             self.quota_cache.lock().retain(|id, _| active_ids.contains(id));
         }
@@ -1955,6 +2365,11 @@ impl WorkerState {
             for id in &out.credentials_changed {
                 cooldown.remove(id);
             }
+        }
+        // 仅在根身份凭据实际更换（reauth/换 RT/换 DPoP 密钥）时清理 provider 单号协议守卫与目录缓存；
+        // 绝不对纯 AT 刷新触发，防止误解 Kilo/Codex 单号隔离或清空伴随态。
+        for id in &out.root_credentials_changed {
+            self.provider.clear_account_protocol_guard(id);
         }
         if out.added + out.removed > 0 {
             tracing::info!(added = out.added, removed = out.removed, "账号集已按 DB 同步");
@@ -2085,19 +2500,70 @@ fn has_fresh_token(provider: &dyn Provider, account: &Account) -> bool {
     let Some(tok) = account.extra_str("access_token") else {
         return false;
     };
+    let tok = tok.trim();
     if tok.is_empty() {
         return false;
     }
-    match account.extra.get("expires_at").and_then(parse_expires_at_unix) {
-        Some(exp) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            exp - now > provider.refresh_lead_secs_for(account) as i64
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let lead = provider.refresh_lead_secs_for(account) as i64;
+    // Codex / Kilo：优先解码当前 `access_token` JWT `exp`（防止 PATCH 换 token 未同步更新旧 `expires_at` 时误判），
+    // 无法解码 JWT 再回落 `extra.expires_at`；仅 Codex 保留 8 天 `last_refresh` 兜底（Kilo AT 仅 600s 绝不走 8 天兜底）。
+    if matches!(provider.family(), "codex" | "kilo") {
+        if let Some(exp) = parse_jwt_exp_unix(tok) {
+            return exp - now > lead;
         }
-        None => true, // 无过期信息 → 当作有效,靠 403 兜底
+        if let Some(exp) = account.extra.get("expires_at").and_then(parse_expires_at_unix) {
+            return exp - now > lead;
+        }
+        if provider.family() == "codex" {
+            if let Some(last_ref) = account
+                .extra
+                .get("last_refresh")
+                .and_then(parse_expires_at_unix)
+            {
+                return now.saturating_sub(last_ref) < 8 * 86_400;
+            }
+        }
+        return true;
     }
+    if let Some(exp) = account.extra.get("expires_at").and_then(parse_expires_at_unix) {
+        return exp - now > lead;
+    }
+    true // 无过期信息 → 当作有效,靠 401/403 兜底
+}
+
+fn decode_base64url_bytes(input: &str) -> Option<Vec<u8>> {
+    let raw = input.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in raw {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn parse_jwt_exp_unix(jwt: &str) -> Option<i64> {
+    let payload_b64 = jwt.trim().split('.').nth(1)?;
+    let decoded = decode_base64url_bytes(payload_b64)?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    val.get("exp").and_then(serde_json::Value::as_i64)
 }
 
 /// 解析 JSON 值形式的 `expires_at`（支持 RFC3339 字符串、Unix 秒整数或纯数字字符串）为 Unix 秒。
@@ -2241,6 +2707,12 @@ fn lock_for(locks: &RefreshLocks, account_id: &str) -> Arc<tokio::sync::Mutex<()
         .clone()
 }
 
+#[derive(Default)]
+struct FlushDirtyOutcome {
+    conflicted: Vec<String>,
+    root_rotated: Vec<String>,
+}
+
 /// 持账号锁重读并重试待写字段；不使用入口时的完整账号快照。
 /// 周期同步和停机共用，失败保留待写项供下次重试。
 async fn flush_dirty_extras(
@@ -2252,6 +2724,7 @@ async fn flush_dirty_extras(
     flush_dirty_extras_with_prefix(scheduler, store, refresh_locks, context, None).await;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn flush_dirty_extras_with_prefix(
     scheduler: &AccountScheduler,
     store: &SqliteStore,
@@ -2259,12 +2732,24 @@ async fn flush_dirty_extras_with_prefix(
     context: &str,
     prefix: Option<&str>,
 ) -> Vec<String> {
+    flush_dirty_extras_with_prefix_outcome(scheduler, store, refresh_locks, context, prefix)
+        .await
+        .conflicted
+}
+
+async fn flush_dirty_extras_with_prefix_outcome(
+    scheduler: &AccountScheduler,
+    store: &SqliteStore,
+    refresh_locks: &RefreshLocks,
+    context: &str,
+    prefix: Option<&str>,
+) -> FlushDirtyOutcome {
     let dirty_ids: Vec<String> = scheduler
         .dirty_accounts()
         .iter()
         .map(|a| a.account_id.clone())
         .collect();
-    let mut conflicted = Vec::new();
+    let mut out = FlushDirtyOutcome::default();
     for id in dirty_ids {
         let lock = lock_for(refresh_locks, &id);
         let _guard = lock.lock().await;
@@ -2272,11 +2757,21 @@ async fn flush_dirty_extras_with_prefix(
         if !scheduler.is_extra_dirty(&id) {
             continue;
         }
-        if persist_pending_extra_with_prefix(scheduler, Some(store), &id, context, prefix) {
-            conflicted.push(id);
+        let ack = persist_pending_extra_with_prefix_outcome(
+            scheduler,
+            Some(store),
+            &id,
+            context,
+            prefix,
+        );
+        if ack.root_cred_changed {
+            out.root_rotated.push(id.clone());
+        }
+        if ack.conflict_or_rotated {
+            out.conflicted.push(id);
         }
     }
-    conflicted
+    out
 }
 
 /// 将嵌入式 3P 通道的待写增量映射到 SQLite 的 `google_plan_*` 命名空间，
@@ -2374,6 +2869,7 @@ fn has_valid_unprefixed_3p_binding(
 
 /// 调用者持账号刷新锁。确认整批实际结果，失败保留待写项；删除不是写入成功。
 /// 返回 `true` 表示 DB 凭据与在途刷新发生冲突（或 3P 凭据已并发解绑并移除）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn persist_pending_extra(
     scheduler: &AccountScheduler,
     store: Option<&SqliteStore>,
@@ -2383,6 +2879,7 @@ fn persist_pending_extra(
     persist_pending_extra_with_prefix(scheduler, store, id, context, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn persist_pending_extra_with_prefix(
     scheduler: &AccountScheduler,
     store: Option<&SqliteStore>,
@@ -2390,15 +2887,26 @@ fn persist_pending_extra_with_prefix(
     context: &str,
     prefix: Option<&str>,
 ) -> bool {
+    persist_pending_extra_with_prefix_outcome(scheduler, store, id, context, prefix)
+        .conflict_or_rotated
+}
+
+fn persist_pending_extra_with_prefix_outcome(
+    scheduler: &AccountScheduler,
+    store: Option<&SqliteStore>,
+    id: &str,
+    context: &str,
+    prefix: Option<&str>,
+) -> scheduler::AckExtraOutcome {
     let changes = scheduler.pending_extra(id);
     if changes.is_empty() {
-        return false;
+        return scheduler::AckExtraOutcome::default();
     }
     let Some(store) = store else {
         if let Some(account) = scheduler.account(id) {
-            return scheduler.acknowledge_extra(id, &changes, &account.extra);
+            return scheduler.acknowledge_extra_outcome(id, &changes, &account.extra);
         }
-        return false;
+        return scheduler::AckExtraOutcome::default();
     };
     let db_changes = match prefix {
         Some(pfx) => prefix_extra_changes(&changes, pfx),
@@ -2406,15 +2914,15 @@ fn persist_pending_extra_with_prefix(
     };
     if db_changes.is_empty() {
         if let Some(account) = scheduler.account(id) {
-            return scheduler.acknowledge_extra(id, &changes, &account.extra);
+            return scheduler.acknowledge_extra_outcome(id, &changes, &account.extra);
         }
-        return false;
+        return scheduler::AckExtraOutcome::default();
     }
     match store.apply_account_extra_changes(id, &db_changes) {
         Ok(Some(actual)) => match prefix {
             Some(pfx) => {
                 let ack_actual = unprefix_extra_map(&actual, pfx);
-                let conflict = scheduler.acknowledge_extra(id, &changes, &ack_actual);
+                let mut outcome = scheduler.acknowledge_extra_outcome(id, &changes, &ack_actual);
                 if pfx == gw_core::account::GOOGLE_PLAN_EXTRA_PREFIX
                     && !has_valid_unprefixed_3p_binding(&ack_actual)
                 {
@@ -2423,25 +2931,28 @@ fn persist_pending_extra_with_prefix(
                         "{context}: 检测到 3P 凭据在 DB 中已并发解绑，立即从 3P 调度池移除"
                     );
                     scheduler.remove_account(id);
-                    return true;
+                    outcome.conflict_or_rotated = true;
                 }
-                conflict
+                outcome
             }
-            None => scheduler.acknowledge_extra(id, &db_changes, &actual),
+            None => scheduler.acknowledge_extra_outcome(id, &db_changes, &actual),
         },
         Ok(None) => {
             if prefix == Some(gw_core::account::GOOGLE_PLAN_EXTRA_PREFIX) {
                 tracing::warn!(account = %id, "{context}: 账号已在 DB 中删除，立即从 3P 调度池移除");
                 scheduler.remove_account(id);
-                true
+                scheduler::AckExtraOutcome {
+                    conflict_or_rotated: true,
+                    root_cred_changed: false,
+                }
             } else {
                 tracing::warn!(account = %id, "{context}: 账号在 DB 中不存在，保留待写项待下轮 sync 清理");
-                false
+                scheduler::AckExtraOutcome::default()
             }
         }
         Err(e) => {
             tracing::warn!(account = %id, "{context}: 增量落库失败，保留待写项: {e}");
-            false
+            scheduler::AckExtraOutcome::default()
         }
     }
 }
@@ -2458,7 +2969,8 @@ fn is_agy_channel_disabled_for_3p(account: &Account) -> bool {
             && gw_core::account::is_agy_channel_disabled(account))
 }
 
-/// 解析 `major.minor.patch` 语义版本号（供 `codex_client_version` 单调比较用）。
+/// 解析 `major.minor.patch` 语义版本号（供无 `codex` feature 时的兜底 `codex_client_version` 单调比较用）。
+#[cfg(not(feature = "codex"))]
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches('v');
     let core = trimmed.split(['-', '+']).next()?;
@@ -2470,63 +2982,138 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// 在账号刷新锁内对 `provider` 推上来的 Codex 身份增量做对账，防止旧快照覆写新快照：
-/// - `codex_client_version`：仅允许语义版本单调递增（`incoming > current`），绝不回退；
-/// - 其余冻结身份字段（`codex_installation_id` 等）：仅当当前快照缺失或为空时补填，绝不覆写已有值。
+/// 启用 `codex` feature 时直接复用 `gw_codex::reconcile_codex_identity_delta`（单一事实源，零双端分叉）。
 fn reconcile_codex_identity_delta(
     base: &Account,
     delta: &mut std::collections::BTreeMap<String, serde_json::Value>,
 ) {
-    const CODEX_FROZEN_IDENTITY_KEYS: [&str; 9] = [
-        "codex_installation_id",
-        "codex_os_type",
-        "codex_os_version",
-        "codex_arch",
-        "codex_terminal",
-        "codex_home_dir",
-        "codex_timezone",
-        "codex_project_slug",
-        "codex_originator",
-    ];
-    if let Some(inc_ver) = delta
-        .get("codex_client_version")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    #[cfg(feature = "codex")]
     {
-        if let Some(cur_ver) = base
-            .extra_str("codex_client_version")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let should_advance = match (parse_semver_tuple(inc_ver), parse_semver_tuple(cur_ver)) {
-                (Some(inc), Some(cur)) => inc > cur,
-                _ => false,
-            };
-            if !should_advance {
+        *delta = gw_codex::provider::reconcile_codex_identity_delta(&base.extra, delta);
+    }
+    #[cfg(not(feature = "codex"))]
+    {
+        if let Some(val) = delta.get("codex_client_version") {
+            let inc_ver = val.as_str().map(str::trim).unwrap_or_default();
+            if inc_ver.is_empty() {
                 delta.remove("codex_client_version");
+            } else if let Some(cur_ver) = base
+                .extra_str("codex_client_version")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let should_advance = match (parse_semver_tuple(inc_ver), parse_semver_tuple(cur_ver)) {
+                    (Some(inc), Some(cur)) => inc > cur,
+                    _ => false,
+                };
+                if !should_advance {
+                    delta.remove("codex_client_version");
+                }
             }
         }
-    }
-    for key in CODEX_FROZEN_IDENTITY_KEYS {
-        if delta.contains_key(key)
-            && base
-                .extra_str(key)
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            delta.remove(key);
+        const CODEX_FROZEN_IDENTITY_KEYS: [&str; 9] = [
+            "codex_installation_id",
+            "codex_os_type",
+            "codex_os_version",
+            "codex_arch",
+            "codex_terminal",
+            "codex_home_dir",
+            "codex_timezone",
+            "codex_project_slug",
+            "codex_originator",
+        ];
+        let is_valid_tz = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.contains('/')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+        };
+        let explicit_geo_tz = [
+            base.extra_str("timezone"),
+            base.extra
+                .get("egress_geo")
+                .and_then(|g| g.get("iana_timezone"))
+                .and_then(|v| v.as_str()),
+            base.extra
+                .get("geo")
+                .and_then(|g| g.get("timezone"))
+                .and_then(|v| v.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| is_valid_tz(s));
+        let is_watermark_home = |s: &str| {
+            let norm = s.replace('\\', "/");
+            let t = norm.trim_end_matches('/');
+            t.eq_ignore_ascii_case("/home/codex")
+                || t.eq_ignore_ascii_case("/users/codex")
+                || t.eq_ignore_ascii_case("c:/users/codex")
+        };
+        for key in CODEX_FROZEN_IDENTITY_KEYS {
+            if let Some(inc_val) = delta.get(key) {
+                let incoming = inc_val.as_str().map(str::trim).unwrap_or_default();
+                if key == "codex_home_dir" && (incoming.is_empty() || is_watermark_home(incoming)) {
+                    delta.remove(key);
+                    continue;
+                }
+                if let Some(cur) = base
+                    .extra_str(key)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let allow_canonical_migration = match key {
+                        "codex_home_dir" => is_watermark_home(cur),
+                        "codex_terminal" => {
+                            cur.eq_ignore_ascii_case("windows_terminal") && incoming == "WindowsTerminal"
+                        }
+                        "codex_arch" => {
+                            cur.eq_ignore_ascii_case("aarch64")
+                                && incoming == "arm64"
+                                && base.extra_str("codex_os_type").is_some_and(|os| {
+                                    let lower = os.to_ascii_lowercase();
+                                    lower.contains("mac") || lower.contains("darwin")
+                                })
+                        }
+                        "codex_originator" => {
+                            cur.eq_ignore_ascii_case("codex_desktop") && incoming == "Codex Desktop"
+                        }
+                        "codex_timezone" => {
+                            !incoming.is_empty() && explicit_geo_tz == Some(incoming) && cur != incoming
+                        }
+                        _ => false,
+                    };
+                    if !allow_canonical_migration {
+                        delta.remove(key);
+                    }
+                }
+            }
         }
     }
 }
 
 /// 接收 provider 的凭据与普通字段增量。凭据先按 access_token / expires_at 筛旧，
 /// Codex 身份字段在刷新锁内按最新快照单调对账，再经同一待写入口进行 SQLite 条件合并。
+#[cfg_attr(not(test), allow(dead_code))]
 async fn adopt_provider_token_updates(
     provider: &Arc<dyn Provider>,
     scheduler: &AccountScheduler,
     store: &SqliteStore,
     refresh_locks: &RefreshLocks,
 ) -> Vec<String> {
-    let mut conflicted = Vec::new();
+    adopt_provider_token_updates_outcome(provider, scheduler, store, refresh_locks)
+        .await
+        .conflicted
+}
+
+async fn adopt_provider_token_updates_outcome(
+    provider: &Arc<dyn Provider>,
+    scheduler: &AccountScheduler,
+    store: &SqliteStore,
+    refresh_locks: &RefreshLocks,
+) -> FlushDirtyOutcome {
+    let mut out = FlushDirtyOutcome::default();
     for (account_id, mut delta) in provider.poll_token_updates() {
         let lock = lock_for(refresh_locks, &account_id);
         let _guard = lock.lock().await;
@@ -2545,11 +3132,21 @@ async fn adopt_provider_token_updates(
             continue;
         }
         scheduler.queue_extra(&base, delta);
-        if persist_pending_extra(scheduler, Some(store), &account_id, "provider 增量") {
-            conflicted.push(account_id);
+        let ack = persist_pending_extra_with_prefix_outcome(
+            scheduler,
+            Some(store),
+            &account_id,
+            "provider 增量",
+            None,
+        );
+        if ack.root_cred_changed {
+            out.root_rotated.push(account_id.clone());
+        }
+        if ack.conflict_or_rotated {
+            out.conflicted.push(account_id);
         }
     }
-    conflicted
+    out
 }
 
 static QUOTA_WARM_BACKOFF: std::sync::LazyLock<
@@ -2691,6 +3288,8 @@ mod error_shape_tests;
 #[cfg(test)]
 mod refresh_detach_tests;
 
+#[cfg(test)]
+mod kilo_integration_tests;
 #[cfg(test)]
 mod tests;
 

@@ -10,6 +10,7 @@ import { AppShell } from './AppShell'
 
 vi.mock('./Sidebar', () => ({ Sidebar: () => <div data-testid="sidebar" /> }))
 vi.mock('@/features/poolBreaker/components/PoolBreakerBanner', () => ({ PoolBreakerBanner: () => null }))
+vi.mock('@/features/poolBreaker/components/KiloGuardBanner', () => ({ KiloGuardBanner: () => null }))
 
 let root: Root | null = null
 let container: HTMLDivElement | null = null

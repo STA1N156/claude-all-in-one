@@ -1,0 +1,410 @@
+[
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "read"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "async": {
+          "type": "boolean"
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "i": {
+          "type": "string"
+        },
+        "name": {
+          "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$",
+          "type": "string"
+        },
+        "notify": {
+          "type": "string"
+        },
+        "pty": {
+          "type": "boolean"
+        },
+        "ready": {
+          "additionalProperties": false,
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "log": {
+              "type": "string"
+            },
+            "port": {
+              "type": "number"
+            },
+            "timeout": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "timeout": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "command",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "bash"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "type": "string"
+        },
+        "input": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "edit"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "html": {
+          "type": "string"
+        },
+        "i": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "html",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "ask"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "language": {
+          "enum": [
+            "py",
+            "js"
+          ],
+          "type": "string"
+        },
+        "reset": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "language",
+        "code"
+      ],
+      "type": "object"
+    },
+    "name": "eval"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "gitignore": {
+          "type": "boolean"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "i": {
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "glob"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "case": {
+          "type": "boolean"
+        },
+        "gitignore": {
+          "type": "boolean"
+        },
+        "i": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "skip": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pattern",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "grep"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "type": "string"
+        },
+        "i": {
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "solutionSpace": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "tools": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "task",
+              "solutionSpace"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "context",
+        "tasks",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "task"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "type": "string"
+        }
+      },
+      "required": null,
+      "type": "object"
+    },
+    "name": "wait"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "list": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "phase": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "phase",
+              "items"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "op": {
+          "enum": [
+            "init",
+            "start",
+            "done",
+            "rm",
+            "drop",
+            "append",
+            "view"
+          ],
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "todo"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "i": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "number"
+        },
+        "max_tokens": {
+          "type": "number"
+        },
+        "num_search_results": {
+          "type": "number"
+        },
+        "query": {
+          "type": "string"
+        },
+        "recency": {
+          "enum": [
+            "day",
+            "week",
+            "month",
+            "year"
+          ],
+          "type": "string"
+        },
+        "temperature": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "query",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "web_search"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "i": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "i"
+      ],
+      "type": "object"
+    },
+    "name": "write"
+  }
+]

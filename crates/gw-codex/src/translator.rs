@@ -25,33 +25,41 @@ use uuid::Uuid;
 use crate::identity::{CodexClientMode, CodexIdentity};
 use crate::native_body::{normalize_native_body, NativeBodyFixes};
 use crate::raw_json::{raw_array, RawObject};
-use crate::rewrite::expected_turn_trigger;
+use crate::rewrite::{
+    expected_turn_trigger, is_valid_official_turn_trigger, is_valid_turn_trigger_for_originator,
+};
 use crate::vendor::headers::{
-    filter_beta_features, ALLOWED_INBOUND_CODEX_HEADERS, CLIENT_REQUEST_ID_HEADER,
+    normalize_beta_features, ALLOWED_INBOUND_CODEX_HEADERS, CLIENT_REQUEST_ID_HEADER,
     DEFAULT_BETA_FEATURES, DEFAULT_EXCLUDE, DEFAULT_EXCLUDE_STREAM_FIELDS, ORIGINATOR_HEADER,
     SESSION_ID_HEADER, THREAD_ID_HEADER, USER_AGENT_HEADER, VERSION_HEADER,
     X_CODEX_BETA_FEATURES_HEADER, X_CODEX_EXCLUDE_HEADER, X_CODEX_EXCLUDE_STREAM_FIELDS_HEADER,
-    X_CODEX_INSTALLATION_ID_HEADER, X_CODEX_PARENT_THREAD_ID_HEADER, X_CODEX_ROUTING_HINT_HEADER,
-    X_CODEX_TURN_METADATA_HEADER, X_CODEX_TURN_STATE_HEADER, X_CODEX_WINDOW_ID_HEADER,
-    X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER, X_OPENAI_SUBAGENT_HEADER,
+    X_CODEX_GUARDIAN_HEADER, X_CODEX_INSTALLATION_ID_HEADER, X_CODEX_PARENT_THREAD_ID_HEADER,
+    X_CODEX_ROUTING_HINT_HEADER, X_CODEX_TURN_METADATA_HEADER, X_CODEX_TURN_STATE_HEADER,
+    X_CODEX_WINDOW_ID_HEADER, X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
+    X_OPENAI_MEMGEN_REQUEST_HEADER, X_OPENAI_SUBAGENT_HEADER,
 };
 use crate::vendor::responses_metadata::{
     to_ascii_json_string, AGENT_NAME_KEY, ALLOWED_CLIENT_METADATA_KEYS,
     ALLOWED_COMPACTION_METADATA_KEYS, ALLOWED_TURN_METADATA_KEYS, ALLOWED_WORKSPACE_ENTRY_KEYS,
     ANALYTICS_ENABLED_KEY, ASSOCIATED_REMOTE_URLS_KEY, AUTO_REVIEW_ENABLED_KEY, COMPACTION_KEY,
-    CONTEXT_WINDOW_ID_KEY, GUARDIAN_CREDITS_REQUESTED_KEY, HAS_CHANGES_KEY,
-    HISTORY_INITIALIZATION_KEY, INSTALLATION_ID_KEY, LATEST_GIT_COMMIT_HASH_KEY,
-    MCP_ATTRIBUTION_KEY, MODEL_KEY, NODE_REPL_AUTO_REVIEW_REQUIRED_KEY, NODE_REPL_DISABLED_KEY,
+    CONTEXT_WINDOW_ID_KEY, FORKED_FROM_ORDINAL_EXCLUSIVE_KEY, FORKED_FROM_THREAD_ID_KEY,
+    GUARDIAN_CLASSIFIER_SOURCE_THREAD_ID_KEY, GUARDIAN_CREDITS_REQUESTED_KEY,
+    GUARDIAN_RECORDED_ITEMS_KEY, HAS_CHANGES_KEY,
+    HISTORY_INGEST_REQUESTED_KEY, HISTORY_INITIALIZATION_KEY, HTTP_ALLOWED_CLIENT_METADATA_KEYS,
+    INSTALLATION_ID_KEY, LATEST_GIT_COMMIT_HASH_KEY, MODEL_KEY, NODE_REPL_AUTO_REVIEW_REQUIRED_KEY,
+    NODE_REPL_DISABLED_KEY, PARENT_RESPONSE_ID_KEY, PARENT_THREAD_ID_KEY, PARENT_TURN_ID_KEY,
     REASONING_EFFORT_KEY, REQUEST_KIND_KEY, ROOT_TURN_ID_KEY, SANDBOX_KEY, SANDBOX_MODE_KEY,
-    SESSION_ID_KEY, THREAD_ID_KEY, THREAD_SOURCE_KEY, TURN_ID_KEY, TURN_STARTED_AT_UNIX_MS_KEY,
-    TURN_TRIGGER_KEY, WINDOW_ID_KEY, WINDOW_NUMBER_KEY, WORKSPACES_KEY, WS_LITE_HEADER_KEY,
+    SESSION_ID_KEY, SUBAGENT_KIND_KEY, THREAD_ID_KEY, THREAD_SOURCE_KEY, TOOL_NAMESPACES_INFO_KEY,
+    TURN_ID_KEY, TURN_STARTED_AT_UNIX_MS_KEY, TURN_TRIGGER_KEY, WINDOW_ID_KEY, WINDOW_NUMBER_KEY,
+    WORKSPACES_KEY, WORKSPACE_KIND_KEY, WS_CLIENT_SESSION_KEY, WS_LITE_HEADER_KEY,
+    WS_TRACEPARENT_KEY, WS_TRACESTATE_KEY, X_CODEX_PARENT_THREAD_ID_KEY, X_OPENAI_SUBAGENT_KEY,
 };
 
-/// Codex `0.178.0` Responses 合法顶层键白名单（与官方 `.rodata` 结构体序一致，其余第三方字段一律剥离）。
+/// Codex `0.178.0` Responses 合法顶层键白名单（与官方 `codex-api/src/common.rs:410-505` 对齐；
+/// `instructions` 已在 A/B 线统一下沉为 `input` 首条 `developer` 消息，`truncation` / `max_output_tokens` 已删除）。
 pub const CODEX_ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
     "type",
     "model",
-    "instructions",
     "stream",
     "service_tier",
     "previous_response_id",
@@ -66,8 +74,6 @@ pub const CODEX_ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "text",
-    "truncation",
-    "max_output_tokens",
     "generate",
     "client_metadata",
     "access_programs",
@@ -97,9 +103,10 @@ const ALLOWED_INPUT_ITEM_TYPES: &[&str] = &[
     "item_reference",
 ];
 
-/// Codex `0.177.3` 允许的 `include` 项白名单。
+/// Codex `0.178.0` 允许的 `include` 项白名单（含 `core/src/client.rs:1414-1423` 的 `output.encrypted_content`）。
 const ALLOWED_INCLUDE_TOKENS: &[&str] = &[
     "reasoning.encrypted_content",
+    "output.encrypted_content",
     "message.input_image.image_url",
     "file_search_call.results",
     "web_search_call.action.sources",
@@ -888,7 +895,13 @@ pub enum TranslateError {
 
 struct ModelCatalogEntry {
     use_responses_lite: bool,
+    default_reasoning_level: Option<String>,
+    multi_agent_reasoning_effort: Option<String>,
+    supported_reasoning_levels: Vec<String>,
     default_verbosity: Option<String>,
+    support_verbosity: bool,
+    supports_reasoning_effort_updates: bool,
+    supports_image_detail_original: bool,
     default_cyber_access_program: Option<String>,
     supports_reasoning_summaries: bool,
     service_tiers: Vec<String>,
@@ -905,11 +918,208 @@ pub(crate) struct VendoredModelBaseline {
     pub listed: bool,
 }
 
-/// 官方 `0.178.0` `access_programs.cyber` 允许值白名单。
-pub(crate) const ALLOWED_CYBER_ACCESS_PROGRAMS: &[&str] = &["standard", "trusted_access"];
+/// 官方 `0.178.0` `access_programs.cyber` 允许值白名单（对齐 `codex-api/src/common.rs:125`）。
+pub(crate) const ALLOWED_CYBER_ACCESS_PROGRAMS: &[&str] =
+    &["standard", "daybreak_blue", "daybreak_red"];
 
+/// 官方 `0.178.0` `ContentItemProvenance` 允许值白名单（对齐 `protocol/src/models/item_metadata.rs:56-114`）。
+const ALLOWED_CONTENT_PROVENANCE_TYPES: &[&str] = &[
+    "unknown",
+    "developer_instructions",
+    "skills",
+    "agents_md",
+    "harness",
+    "tool",
+    "user",
+];
+
+/// 官方 `0.178.0` Guardian 子代理类型：
+/// - `Reviewer`（`ext/guardian-reviewer`）：`x-codex-guardian: reviewer` / `prompt_cache_key: guardian:<uuid>`
+/// - `Classifier`（`ext/guardian-v2`）：`x-codex-guardian: classifier` / `prompt_cache_key: guardian-v2:<uuid>`
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuardianKind {
+    Reviewer,
+    Classifier,
+}
+
+/// 官方 `0.178.0` Guardian 子代理标签（`ext/guardian-reviewer/src/session.rs:8` 与
+/// `ext/guardian-v2/src/async_scorer/sampler/execution.rs:293` 均为 `"guardian"`；
+/// 向下兼容历史别名 `"guardian_reviewer"`）。
+pub(crate) fn is_guardian_subagent_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("guardian") || trimmed.eq_ignore_ascii_case("guardian_reviewer")
+}
+
+fn guardian_kind_from_turn_metadata_str(raw: &str) -> Option<GuardianKind> {
+    let Value::Object(obj) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    if obj
+        .get(GUARDIAN_CLASSIFIER_SOURCE_THREAD_ID_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get(THREAD_SOURCE_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "guardian_classifier")
+        || obj
+            .get(TURN_TRIGGER_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "guardian_classifier")
+    {
+        return Some(GuardianKind::Classifier);
+    }
+    if obj
+        .get(THREAD_SOURCE_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "guardian_review")
+        || obj
+            .get(TURN_TRIGGER_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "guardian_review")
+    {
+        return Some(GuardianKind::Reviewer);
+    }
+    None
+}
+
+fn merge_guardian_kind(
+    a: Option<GuardianKind>,
+    b: Option<GuardianKind>,
+) -> Option<GuardianKind> {
+    match (a, b) {
+        (Some(GuardianKind::Classifier), _) | (_, Some(GuardianKind::Classifier)) => {
+            Some(GuardianKind::Classifier)
+        }
+        (left, right) => left.or(right),
+    }
+}
+
+/// 仅凭请求头识别 Guardian 类型（`Classifier` 优先于通用 `x-openai-subagent: guardian`）。
+pub(crate) fn guardian_kind_from_headers(
+    client_headers: &[(String, String)],
+) -> Option<GuardianKind> {
+    let mut detected = header_value(client_headers, X_CODEX_GUARDIAN_HEADER)
+        .map(str::trim)
+        .and_then(|v| {
+            if v.eq_ignore_ascii_case("classifier") {
+                Some(GuardianKind::Classifier)
+            } else if v.eq_ignore_ascii_case("reviewer") {
+                Some(GuardianKind::Reviewer)
+            } else {
+                None
+            }
+        });
+    if let Some(raw_turn) = header_value(client_headers, X_CODEX_TURN_METADATA_HEADER) {
+        detected = merge_guardian_kind(detected, guardian_kind_from_turn_metadata_str(raw_turn));
+    }
+    if detected.is_none()
+        && header_value(client_headers, X_OPENAI_SUBAGENT_HEADER)
+            .is_some_and(is_guardian_subagent_value)
+    {
+        detected = Some(GuardianKind::Reviewer);
+    }
+    detected
+}
+
+/// 仅凭逻辑请求体 JSON 识别 Guardian 类型（`Classifier` 信号优先于通用 `x-openai-subagent: guardian` / `parent_response_id`）。
+pub(crate) fn guardian_kind_from_json(body: &Value) -> Option<GuardianKind> {
+    let pck_kind = body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .and_then(|k| {
+            if k.starts_with("guardian-v2:") {
+                Some(GuardianKind::Classifier)
+            } else if k.starts_with("guardian:") {
+                Some(GuardianKind::Reviewer)
+            } else {
+                None
+            }
+        });
+    let mut detected = pck_kind;
+    if let Some(cm) = body.get("client_metadata").and_then(Value::as_object) {
+        if let Some(raw_turn) = cm
+            .get(X_CODEX_TURN_METADATA_HEADER)
+            .and_then(Value::as_str)
+        {
+            detected =
+                merge_guardian_kind(detected, guardian_kind_from_turn_metadata_str(raw_turn));
+        }
+        if detected.is_none()
+            && (cm
+                .get(X_OPENAI_SUBAGENT_KEY)
+                .and_then(Value::as_str)
+                .is_some_and(is_guardian_subagent_value)
+                || cm
+                    .get(PARENT_RESPONSE_ID_KEY)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty()))
+        {
+            detected = Some(GuardianKind::Reviewer);
+        }
+    }
+    detected
+}
+
+/// 仅凭请求头判断是否属于官方 Guardian（Reviewer 或 Classifier）请求。
+pub(crate) fn is_guardian_headers(client_headers: &[(String, String)]) -> bool {
+    guardian_kind_from_headers(client_headers).is_some()
+}
+
+/// 仅凭逻辑请求体 JSON 判断是否属于官方 Guardian（Reviewer 或 Classifier）请求。
+pub(crate) fn is_guardian_json(body: &Value) -> bool {
+    guardian_kind_from_json(body).is_some()
+}
+
+/// 仅凭原始 `RawObject` 判断是否属于官方 Guardian v2 Classifier 请求（与 `guardian_kind_from_json` 判据一致）。
+pub(crate) fn is_guardian_classifier_raw(object: &RawObject) -> bool {
+    guardian_kind_for_request(object, &[]) == Some(GuardianKind::Classifier)
+}
+
+/// 判断是否属于官方 Guardian（Reviewer / Classifier）子代理请求
+/// （对齐 `core/src/client.rs:1634-1666`、`ext/guardian-reviewer/src/session.rs:8-30` 与
+/// `ext/guardian-v2/src/async_scorer/sampler/{execution.rs:273-308,connection_pool.rs:432-454}`）。
+fn guardian_kind_for_request(
+    input_obj: &RawObject,
+    client_headers: &[(String, String)],
+) -> Option<GuardianKind> {
+    let mut detected = guardian_kind_from_headers(client_headers);
+    if let Some(pck) = input_obj.get_str("prompt_cache_key") {
+        let pck_kind = if pck.starts_with("guardian-v2:") {
+            Some(GuardianKind::Classifier)
+        } else if pck.starts_with("guardian:") {
+            Some(GuardianKind::Reviewer)
+        } else {
+            None
+        };
+        detected = merge_guardian_kind(detected, pck_kind);
+    }
+    if let Some(cm) = input_obj
+        .get("client_metadata")
+        .and_then(|raw| RawObject::parse(raw.get()).ok())
+    {
+        if let Some(raw_turn) = cm.get_str(X_CODEX_TURN_METADATA_HEADER) {
+            detected =
+                merge_guardian_kind(detected, guardian_kind_from_turn_metadata_str(&raw_turn));
+        }
+        if detected.is_none()
+            && (cm
+                .get_str(X_OPENAI_SUBAGENT_KEY)
+                .is_some_and(|v| is_guardian_subagent_value(&v))
+                || cm
+                    .get_str(PARENT_RESPONSE_ID_KEY)
+                    .is_some_and(|v| !v.trim().is_empty()))
+        {
+            detected = Some(GuardianKind::Reviewer);
+        }
+    }
+    detected
+}
+
+/// 对齐官方 `codex-rs/protocol/src/request_country.rs:27-37`：
+/// 2 位大写 ASCII ISO 国家码（特殊值 `"XX"` 表示未知，线协议序列化为 `null`）。
 fn is_valid_request_country(value: &str) -> bool {
-    value.len() == 2 && value.bytes().all(|b| b.is_ascii_uppercase())
+    value.len() == 2 && value.bytes().all(|b| b.is_ascii_uppercase()) && value != "XX"
 }
 
 /// 对齐官方 `codex-rs/protocol/src/openai_models.rs:478-480`：
@@ -941,10 +1151,46 @@ fn model_catalog() -> &'static HashMap<String, ModelCatalogEntry> {
                             .get("use_responses_lite")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        let default_reasoning_level = entry
+                            .get("default_reasoning_level")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        let multi_agent_reasoning_effort = entry
+                            .get("multi_agent_reasoning_effort")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        let supported_reasoning_levels = entry
+                            .get("supported_reasoning_levels")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        item.get("effort")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.trim().to_ascii_lowercase())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
                         let default_verbosity = entry
                             .get("default_verbosity")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        let support_verbosity = entry
+                            .get("support_verbosity")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let supports_reasoning_effort_updates = entry
+                            .get("supports_reasoning_effort_updates")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let supports_image_detail_original = entry
+                            .get("supports_image_detail_original")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let default_cyber_access_program = entry
                             .pointer("/available_access_programs/cyber")
                             .and_then(Value::as_array)
@@ -983,7 +1229,13 @@ fn model_catalog() -> &'static HashMap<String, ModelCatalogEntry> {
                             slug.to_ascii_lowercase(),
                             ModelCatalogEntry {
                                 use_responses_lite,
+                                default_reasoning_level,
+                                multi_agent_reasoning_effort,
+                                supported_reasoning_levels,
                                 default_verbosity,
+                                support_verbosity,
+                                supports_reasoning_effort_updates,
+                                supports_image_detail_original,
                                 default_cyber_access_program,
                                 supports_reasoning_summaries,
                                 service_tiers,
@@ -1017,7 +1269,82 @@ pub fn model_uses_responses_lite(model: &str) -> bool {
     if let Some(entry) = model_catalog().get(&key) {
         return entry.use_responses_lite;
     }
-    key.starts_with("gpt-6.") || key.starts_with("gpt-5.6") || key.starts_with("gpt-daybreak")
+    key.starts_with("gpt-6.")
+        || key.starts_with("gpt-6-")
+        || key.starts_with("gpt-5.6")
+        || key.starts_with("gpt-daybreak")
+}
+
+/// 查询该模型是否明确为非 Responses Lite（vendored `models.json` 声明 `use_responses_lite: false` 如 `gpt-5.5`，
+/// 或历史非 Lite 标准系列 `gpt-5.4` / `gpt-5.3*` / `gpt-5.2*` / `gpt-5.1*` / `gpt-5-codex*`）。
+/// 对齐官方 `0.178.0` `core/src/client.rs:1355-1376`：非 Lite 模型在携带 `guardian_replay_tool` 的 `additional_tools`
+/// 或遇到脏客户端伪造 `x-openai-internal-codex-responses-lite: true` 时，绝不得误判为 Responses Lite。
+pub(crate) fn model_is_known_non_lite(model: &str) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    if let Some(entry) = model_catalog().get(&key) {
+        return !entry.use_responses_lite;
+    }
+    key == "gpt-5"
+        || key.starts_with("gpt-5-")
+        || key.starts_with("gpt-5.1")
+        || key.starts_with("gpt-5.2")
+        || key.starts_with("gpt-5.3")
+        || key.starts_with("gpt-5.4")
+        || key.starts_with("o3")
+        || key.starts_with("o4")
+}
+
+/// 查询 vendored `models.json` 中该模型是否支持 `text.verbosity`（对齐 `core/src/client.rs:1424-1434`）。
+pub fn model_supports_verbosity(model: &str) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    model_catalog()
+        .get(&key)
+        .map_or(true, |entry| entry.support_verbosity)
+}
+
+/// 查询 vendored `models.json` 中该模型是否支持 `configuration_update` 动态推理档位更新
+/// （对齐 `core/src/client.rs:1329-1333`；目录未列出的未知模型保守放行）。
+pub fn model_supports_reasoning_effort_updates(model: &str) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    model_catalog()
+        .get(&key)
+        .map_or(true, |entry| entry.supports_reasoning_effort_updates)
+}
+
+/// 查询 vendored `models.json` 中该模型是否支持 `input_image.detail = "original"`
+/// （对齐 `core/src/client_common.rs:130-136`；对于静态目录未收录的新/非 Lite 模型如 `gpt-5.4`，
+/// `model_supports_image_detail_original_for_flavor` 在 A 线保守保留 `"original"`，避免静默降级）。
+pub fn model_supports_image_detail_original(model: &str) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    model_catalog()
+        .get(&key)
+        .map_or(false, |entry| entry.supports_image_detail_original)
+}
+
+fn model_supports_image_detail_original_for_flavor(model: &str, flavor: ClientFlavor) -> bool {
+    let key = model.trim().to_ascii_lowercase();
+    match model_catalog().get(&key) {
+        Some(entry) => entry.supports_image_detail_original,
+        None => flavor.is_native_codex(),
+    }
+}
+
+/// 查询 vendored `models.json` 中该模型的 `default_reasoning_level`（若已声明）。
+pub fn model_default_reasoning_level(model: &str) -> Option<&'static str> {
+    let key = model.trim().to_ascii_lowercase();
+    let entry = model_catalog().get(&key)?;
+    match entry.default_reasoning_level.as_deref()? {
+        "none" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "ultra" => Some("ultra"),
+        "disabled" => Some("disabled"),
+        _ => None,
+    }
 }
 
 /// 查询 vendored `models.json` 中该模型是否支持指定的线协议 `service_tier`
@@ -1076,7 +1403,8 @@ pub fn model_default_cyber_access_program(model: &str) -> Option<&'static str> {
     let entry = model_catalog().get(&key)?;
     match entry.default_cyber_access_program.as_deref() {
         Some("standard") => Some("standard"),
-        Some("trusted_access") => Some("trusted_access"),
+        Some("daybreak_blue") => Some("daybreak_blue"),
+        Some("daybreak_red") => Some("daybreak_red"),
         _ => None,
     }
 }
@@ -1096,7 +1424,13 @@ fn turn_metadata_indicates_desktop(turn_obj: &Map<String, Value>) -> bool {
     turn_obj
         .get(TURN_TRIGGER_KEY)
         .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("composer"))
+        .is_some_and(|t| {
+            let lower = t.trim().to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "composer" | "composer_queue" | "composer_predictions"
+            ) || lower.starts_with("automation")
+        })
         || turn_obj
             .get(SANDBOX_KEY)
             .and_then(Value::as_str)
@@ -1126,6 +1460,7 @@ pub fn detect_client_flavor(body: &str, client_headers: &[(String, String)]) -> 
             || lower.starts_with("codex-desktop/")
             || lower.starts_with("codex desktop/")
             || lower.contains("(codex_desktop;")
+            || lower.contains("(codex desktop;")
         {
             return ClientFlavor::CodexDesktop;
         }
@@ -1142,7 +1477,12 @@ pub fn detect_client_flavor(body: &str, client_headers: &[(String, String)]) -> 
             if turn_metadata_indicates_desktop(&obj) {
                 return ClientFlavor::CodexDesktop;
             }
-            if obj.get(INSTALLATION_ID_KEY).and_then(Value::as_str).is_some() {
+            if obj.get(INSTALLATION_ID_KEY).and_then(Value::as_str).is_some()
+                || obj
+                    .get(GUARDIAN_CLASSIFIER_SOURCE_THREAD_ID_KEY)
+                    .and_then(Value::as_str)
+                    .is_some()
+            {
                 return ClientFlavor::CodexCli;
             }
         }
@@ -1305,7 +1645,7 @@ pub fn strip_cross_account_state(body: &str) -> (String, usize, bool) {
                     let _ = rebuilt.set("client_metadata", &clean_cm);
                 }
             }
-            other if CODEX_ALLOWED_TOP_LEVEL_KEYS.contains(&other) => {
+            other if other == "instructions" || CODEX_ALLOWED_TOP_LEVEL_KEYS.contains(&other) => {
                 rebuilt.set_raw(other, raw_val.to_owned());
             }
             _ => {}
@@ -1391,7 +1731,7 @@ fn strip_foreign_account_state(
                     rebuilt.set_raw("input", raw_val.to_owned());
                 }
             }
-            other if CODEX_ALLOWED_TOP_LEVEL_KEYS.contains(&other) => {
+            other if other == "instructions" || CODEX_ALLOWED_TOP_LEVEL_KEYS.contains(&other) => {
                 rebuilt.set_raw(other, raw_val.to_owned());
             }
             _ => {}
@@ -1415,17 +1755,47 @@ pub fn validate_outbound_frame(
     is_lite: bool,
     analytics_enabled: bool,
 ) -> Result<(), String> {
-    validate_outbound_frame_inner(frame_json, is_prewarm, is_lite, analytics_enabled, true, true)
+    validate_outbound_frame_inner(
+        frame_json,
+        is_prewarm,
+        is_lite,
+        analytics_enabled,
+        true,
+        true,
+        false,
+        None,
+        false,
+    )
 }
 
-/// 带 `allow_fast_tier` 策略守卫的外发报文白名单校验：关闭 Fast 档时拒绝任何携带
-/// `service_tier: "priority"` 的出站报文，做到传输层 fail-closed 兜底。
+/// 带 `allow_fast_tier` 策略守卫的外发报文白名单校验（用于翻译中性体与 WS 帧）：
+/// 关闭 Fast 档时拒绝任何携带 `service_tier: "priority"` 的出站报文，做到传输层 fail-closed 兜底。
 pub fn validate_outbound_frame_with_options(
     frame_json: &str,
     is_prewarm: bool,
     is_lite: bool,
     analytics_enabled: bool,
     allow_fast_tier: bool,
+) -> Result<(), String> {
+    validate_outbound_frame_with_options_and_guardian(
+        frame_json,
+        is_prewarm,
+        is_lite,
+        analytics_enabled,
+        allow_fast_tier,
+        false,
+    )
+}
+
+/// 带 Guardian Reviewer 提示的外发 WS/中性帧白名单校验：
+/// 当请求头或请求体标识为 Guardian Reviewer 时禁止出现 `guardian_credits_requested`，其余 WS 帧强制要求 `"true"`。
+pub(crate) fn validate_outbound_frame_with_options_and_guardian(
+    frame_json: &str,
+    is_prewarm: bool,
+    is_lite: bool,
+    analytics_enabled: bool,
+    allow_fast_tier: bool,
+    is_guardian_reviewer_hint: bool,
 ) -> Result<(), String> {
     validate_outbound_frame_inner(
         frame_json,
@@ -1434,6 +1804,47 @@ pub fn validate_outbound_frame_with_options(
         analytics_enabled,
         allow_fast_tier,
         true,
+        false,
+        None,
+        is_guardian_reviewer_hint,
+    )
+}
+
+/// 专用于最终 HTTP 出站请求体的 fail-closed 白名单校验：
+/// 在常规校验之上额外强制禁止顶层 `type`/`previous_response_id`，并将 `client_metadata`
+/// 严格收紧到 `HTTP_ALLOWED_CLIENT_METADATA_KEYS`（禁止 `x-codex-turn-state` 及 `ws_request_header_*`）。
+pub fn validate_outbound_http_frame_with_options(
+    frame_json: &str,
+    is_lite: bool,
+    analytics_enabled: bool,
+    allow_fast_tier: bool,
+) -> Result<(), String> {
+    validate_outbound_http_frame_with_options_and_guardian(
+        frame_json,
+        is_lite,
+        analytics_enabled,
+        allow_fast_tier,
+        false,
+    )
+}
+
+pub(crate) fn validate_outbound_http_frame_with_options_and_guardian(
+    frame_json: &str,
+    is_lite: bool,
+    analytics_enabled: bool,
+    allow_fast_tier: bool,
+    is_guardian_reviewer_hint: bool,
+) -> Result<(), String> {
+    validate_outbound_frame_inner(
+        frame_json,
+        false,
+        is_lite,
+        analytics_enabled,
+        allow_fast_tier,
+        true,
+        true,
+        None,
+        is_guardian_reviewer_hint,
     )
 }
 
@@ -1466,26 +1877,26 @@ fn validate_tool_object(tool: &Value, path: &str) -> Result<(), String> {
         return Err(format!("{path} 缺少 type 字段"));
     };
     let allowed: &[&str] = match kind {
-        "function" => &["type", "name", "description", "strict", "parameters"],
-        "custom" => &["type", "name", "description", "format"],
+        "function" => &[
+            "type",
+            "name",
+            "description",
+            "strict",
+            "defer_loading",
+            "parameters",
+        ],
+        "custom" => &["type", "name", "description", "defer_loading", "format"],
         "namespace" => &["type", "name", "description", "tools"],
         "tool_search" => &["type", "execution", "description", "parameters"],
-        "web_search" | "web_search_preview" => &[
+        "web_search" => &[
             "type",
             "external_web_access",
+            "indexed_web_access",
+            "filters",
+            "user_location",
             "search_context_size",
             "search_content_types",
-            "user_location",
         ],
-        "local_shell"
-        | "shell"
-        | "apply_patch"
-        | "view_image"
-        | "computer_use_preview"
-        | "file_search"
-        | "code_interpreter"
-        | "image_generation"
-        | "mcp" => &["type", "name", "description", "parameters", "format"],
         _ => return Err(format!("{path} 包含未授权工具类型: {kind}")),
     };
     for k in tool_obj.keys() {
@@ -1510,6 +1921,11 @@ fn validate_tool_object(tool: &Value, path: &str) -> Result<(), String> {
                 return Err(format!("{path}.strict 必须是布尔值"));
             }
         }
+        if let Some(defer) = tool_obj.get("defer_loading") {
+            if !defer.is_boolean() {
+                return Err(format!("{path}.defer_loading 必须是布尔值"));
+            }
+        }
         if let Some(params) = tool_obj.get("parameters") {
             validate_json_schema_value(params, &format!("{path}.parameters"), 0)?;
         }
@@ -1520,6 +1936,11 @@ fn validate_tool_object(tool: &Value, path: &str) -> Result<(), String> {
         };
         if !is_safe_token(name, 128, true) {
             return Err(format!("{path}.name 不是合法工具名: {name}"));
+        }
+        if let Some(defer) = tool_obj.get("defer_loading") {
+            if !defer.is_boolean() {
+                return Err(format!("{path}.defer_loading 必须是布尔值"));
+            }
         }
         if let Some(fmt) = tool_obj.get("format") {
             let Some(fmt_obj) = fmt.as_object() else {
@@ -1582,6 +2003,33 @@ fn validate_tool_object(tool: &Value, path: &str) -> Result<(), String> {
         if let Some(ext) = tool_obj.get("external_web_access") {
             if !ext.is_boolean() {
                 return Err(format!("{path}.external_web_access 必须是布尔值"));
+            }
+        }
+        if let Some(indexed) = tool_obj.get("indexed_web_access") {
+            if !indexed.is_boolean() {
+                return Err(format!("{path}.indexed_web_access 必须是布尔值"));
+            }
+        }
+        if let Some(filters) = tool_obj.get("filters") {
+            let Some(filters_obj) = filters.as_object() else {
+                return Err(format!("{path}.filters 必须是 JSON object"));
+            };
+            for (fk, fv) in filters_obj {
+                match fk.as_str() {
+                    "allowed_domains" => {
+                        let Some(domains) = fv.as_array() else {
+                            return Err(format!("{path}.filters.allowed_domains 必须是字符串数组"));
+                        };
+                        for (di, d) in domains.iter().enumerate() {
+                            if d.as_str().is_none_or(|s| s.trim().is_empty()) {
+                                return Err(format!(
+                                    "{path}.filters.allowed_domains[{di}] 必须是非空字符串"
+                                ));
+                            }
+                        }
+                    }
+                    _ => return Err(format!("{path}.filters 包含未授权键: {fk}")),
+                }
             }
         }
         if let Some(size) = tool_obj.get("search_context_size") {
@@ -2042,7 +2490,7 @@ fn validate_content_part_object(
     let allowed: &[&str] = match kind {
         "input_text" => &["type", "text"],
         "output_text" => &["type", "text", "annotations", "logprobs"],
-        "input_image" => &["type", "image_url", "detail"],
+        "input_image" => &["type", "image_url", "file_id", "detail"],
         "input_audio" => &["type", "audio_url", "file_id"],
         "input_file" => &["type", "file_id", "file_data", "filename"],
         "refusal" => &["type", "refusal"],
@@ -2061,12 +2509,20 @@ fn validate_content_part_object(
             }
         }
         "input_image" => {
-            if part_obj
-                .get("image_url")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(format!("{path}.image_url 必须是非空字符串"));
+            let mut has_source = false;
+            for ik in ["image_url", "file_id"] {
+                if let Some(v) = part_obj.get(ik) {
+                    let Some(s) = v.as_str() else {
+                        return Err(format!("{path}.{ik} 必须是字符串"));
+                    };
+                    if s.trim().is_empty() {
+                        return Err(format!("{path}.{ik} 必须是非空字符串"));
+                    }
+                    has_source = true;
+                }
+            }
+            if !has_source {
+                return Err(format!("{path} 必须包含非空 image_url 或 file_id"));
             }
             if let Some(detail) = part_obj.get("detail") {
                 if !detail
@@ -2239,9 +2695,9 @@ fn validate_web_search_action(action: &Value, path: &str) -> Result<(), String> 
         return Err(format!("{path} 缺少字符串 type"));
     };
     let allowed: &[&str] = match kind {
-        "search" => &["type", "query", "queries", "sources"],
+        "search" => &["type", "query", "queries"],
         "open_page" => &["type", "url"],
-        "find_in_page" | "find" => &["type", "url", "pattern"],
+        "find_in_page" => &["type", "url", "pattern"],
         _ => return Err(format!("{path} 包含未授权 action type: {kind}")),
     };
     for k in obj.keys() {
@@ -2261,21 +2717,6 @@ fn validate_web_search_action(action: &Value, path: &str) -> Result<(), String> 
         for (i, item) in arr.iter().enumerate() {
             if !item.is_string() {
                 return Err(format!("{path}.queries[{i}] 必须是字符串"));
-            }
-        }
-    }
-    if let Some(sources) = obj.get("sources") {
-        let Some(arr) = sources.as_array() else {
-            return Err(format!("{path}.sources 必须是数组"));
-        };
-        for (i, src) in arr.iter().enumerate() {
-            let Some(sobj) = src.as_object() else {
-                return Err(format!("{path}.sources[{i}] 必须是 JSON object"));
-            };
-            for (k, v) in sobj {
-                if !matches!(k.as_str(), "type" | "url") || !v.is_string() {
-                    return Err(format!("{path}.sources[{i}].{k} 无效"));
-                }
             }
         }
     }
@@ -2361,38 +2802,82 @@ fn validate_passthrough_metadata(val: &Value, path: &str) -> Result<(), String> 
                     let Some(eobj) = entry.as_object() else {
                         return Err(format!("{path}.content_item_metadata[{i}] 必须是 JSON object"));
                     };
-                    for (ek, ev) in eobj {
-                        if ek != "provenance" {
-                            return Err(format!(
-                                "{path}.content_item_metadata[{i}] 包含未授权键: {ek}"
-                            ));
-                        }
-                        let Some(pobj) = ev.as_object() else {
-                            return Err(format!(
-                                "{path}.content_item_metadata[{i}].provenance 必须是 JSON object"
-                            ));
-                        };
-                        for (pk, pv) in pobj {
-                            match pk.as_str() {
-                                "type" | "namespace" => {
-                                    if !pv.is_string() {
-                                        return Err(format!(
-                                            "{path}.content_item_metadata[{i}].provenance.{pk} 必须是字符串"
-                                        ));
-                                    }
-                                }
-                                "hook" => {
-                                    if !pv.is_boolean() {
-                                        return Err(format!(
-                                            "{path}.content_item_metadata[{i}].provenance.hook 必须是布尔值"
-                                        ));
-                                    }
-                                }
-                                _ => {
+                    if eobj.len() != 1 || !eobj.contains_key("provenance") {
+                        return Err(format!(
+                            "{path}.content_item_metadata[{i}] 必须仅包含 provenance 键"
+                        ));
+                    }
+                    let Some(pobj) = eobj.get("provenance").and_then(Value::as_object) else {
+                        return Err(format!(
+                            "{path}.content_item_metadata[{i}].provenance 必须是 JSON object"
+                        ));
+                    };
+                    let Some(ptype) = pobj.get("type").and_then(Value::as_str) else {
+                        return Err(format!(
+                            "{path}.content_item_metadata[{i}].provenance 缺少合法字符串 type"
+                        ));
+                    };
+                    if !ALLOWED_CONTENT_PROVENANCE_TYPES.contains(&ptype) {
+                        return Err(format!(
+                            "{path}.content_item_metadata[{i}].provenance.type 不在允许枚举内: {ptype}"
+                        ));
+                    }
+                    match ptype {
+                        "developer_instructions" => {
+                            if !pobj
+                                .get("from_additional_requirements")
+                                .is_some_and(Value::is_boolean)
+                            {
+                                return Err(format!(
+                                    "{path}.content_item_metadata[{i}].provenance.from_additional_requirements 必须是布尔值"
+                                ));
+                            }
+                            for pk in pobj.keys() {
+                                if !matches!(pk.as_str(), "type" | "from_additional_requirements") {
                                     return Err(format!(
-                                        "{path}.content_item_metadata[{i}].provenance 包含未授权键: {pk}"
+                                        "{path}.content_item_metadata[{i}].provenance(developer_instructions) 包含未授权键: {pk}"
                                     ));
                                 }
+                            }
+                        }
+                        "harness" => {
+                            if !pobj.get("hook").is_some_and(Value::is_boolean) {
+                                return Err(format!(
+                                    "{path}.content_item_metadata[{i}].provenance.hook 必须是布尔值"
+                                ));
+                            }
+                            for pk in pobj.keys() {
+                                if !matches!(pk.as_str(), "type" | "hook") {
+                                    return Err(format!(
+                                        "{path}.content_item_metadata[{i}].provenance(harness) 包含未授权键: {pk}"
+                                    ));
+                                }
+                            }
+                        }
+                        "tool" => {
+                            for (pk, pv) in pobj {
+                                match pk.as_str() {
+                                    "type" => {}
+                                    "namespace" => {
+                                        if !pv.is_string() {
+                                            return Err(format!(
+                                                "{path}.content_item_metadata[{i}].provenance.namespace 必须是字符串"
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "{path}.content_item_metadata[{i}].provenance(tool) 包含未授权键: {pk}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            if pobj.len() != 1 {
+                                return Err(format!(
+                                    "{path}.content_item_metadata[{i}].provenance({ptype}) 不得包含额外字段"
+                                ));
                             }
                         }
                     }
@@ -2403,9 +2888,109 @@ fn validate_passthrough_metadata(val: &Value, path: &str) -> Result<(), String> 
                     return Err(format!("{path}.cell_id 必须是字符串"));
                 }
             }
-            "executed_tool_calls" | "content_token_count" => {
-                if v.as_u64().is_none() {
-                    return Err(format!("{path}.{k} 必须是非负整数"));
+            "executed_tool_calls" => {
+                let Some(calls) = v.as_array() else {
+                    return Err(format!("{path}.executed_tool_calls 必须是对象数组"));
+                };
+                for (ci, call) in calls.iter().enumerate() {
+                    let Some(cobj) = call.as_object() else {
+                        return Err(format!(
+                            "{path}.executed_tool_calls[{ci}] 必须是 JSON object"
+                        ));
+                    };
+                    if cobj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(format!(
+                            "{path}.executed_tool_calls[{ci}].name 必须是非空字符串"
+                        ));
+                    }
+                    if !cobj.contains_key("arguments") {
+                        return Err(format!(
+                            "{path}.executed_tool_calls[{ci}] 缺少 arguments 字段"
+                        ));
+                    }
+                    for (ck, cv) in cobj {
+                        match ck.as_str() {
+                            "name" | "arguments" | "tool_result_metadata" => {}
+                            "tool_result_call_id" => {
+                                if !cv.is_string() {
+                                    return Err(format!(
+                                        "{path}.executed_tool_calls[{ci}].tool_result_call_id 必须是字符串"
+                                    ));
+                                }
+                            }
+                            "tool_result" => {
+                                let Some(tr) = cv.as_object() else {
+                                    return Err(format!(
+                                        "{path}.executed_tool_calls[{ci}].tool_result 必须是对象"
+                                    ));
+                                };
+                                for (trk, trv) in tr {
+                                    match trk.as_str() {
+                                        "content" => {
+                                            let Some(arr) = trv.as_array() else {
+                                                return Err(format!(
+                                                    "{path}.executed_tool_calls[{ci}].tool_result.content 必须是数组"
+                                                ));
+                                            };
+                                            for item in arr {
+                                                let Some(io) = item.as_object() else {
+                                                    return Err(format!(
+                                                        "{path}.executed_tool_calls[{ci}].tool_result.content 元素必须是对象"
+                                                    ));
+                                                };
+                                                if !io.get("type").is_some_and(Value::is_string) {
+                                                    return Err(format!(
+                                                        "{path}.executed_tool_calls[{ci}].tool_result.content 元素缺少字符串 type"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        "structuredContent" => {}
+                                        _ => {
+                                            return Err(format!(
+                                                "{path}.executed_tool_calls[{ci}].tool_result 包含未授权键: {trk}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            "tool_result_sources" => {
+                                let Some(arr) = cv.as_array() else {
+                                    return Err(format!(
+                                        "{path}.executed_tool_calls[{ci}].tool_result_sources 必须是数组"
+                                    ));
+                                };
+                                for (si, src) in arr.iter().enumerate() {
+                                    let Some(so) = src.as_object() else {
+                                        return Err(format!(
+                                            "{path}.executed_tool_calls[{ci}].tool_result_sources[{si}] 必须是对象"
+                                        ));
+                                    };
+                                    for (sk, sv) in so {
+                                        if !matches!(sk.as_str(), "type" | "id") || !sv.is_string() {
+                                            return Err(format!(
+                                                "{path}.executed_tool_calls[{ci}].tool_result_sources[{si}] 非法字段: {sk}"
+                                            ));
+                                        }
+                                    }
+                                    if !so.contains_key("type") || !so.contains_key("id") {
+                                        return Err(format!(
+                                            "{path}.executed_tool_calls[{ci}].tool_result_sources[{si}] 缺少 type 或 id"
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{path}.executed_tool_calls[{ci}] 包含未授权键: {ck}"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             "tool_calls_complete" => {
@@ -2413,6 +2998,7 @@ fn validate_passthrough_metadata(val: &Value, path: &str) -> Result<(), String> 
                     return Err(format!("{path}.tool_calls_complete 必须是布尔值"));
                 }
             }
+            // 对齐官方 `protocol/src/models.rs:1090-1096`：`content_token_count` 为 `skip_serializing`，严禁出站回放。
             _ => return Err(format!("{path} 包含未授权键: {k}")),
         }
     }
@@ -2423,10 +3009,13 @@ fn validate_reasoning_object(reasoning: &Map<String, Value>, path: &str) -> Resu
     for (k, v) in reasoning {
         match k.as_str() {
             "effort" => {
-                if !v
-                    .as_str()
-                    .is_some_and(|s| ALLOWED_REASONING_EFFORTS.contains(&s))
-                {
+                // 对齐官方 `codex-api/src/common.rs:303-307` 与 `reasoning_effort.rs:10-40`：
+                // 线协议 `effort` 允许合法枚举字符串（不含本地别名 `"persistent"` / `"ultra"`）或正整数 `u64`。
+                let valid_str = v.as_str().is_some_and(|s| {
+                    !matches!(s, "persistent" | "ultra") && ALLOWED_REASONING_EFFORTS.contains(&s)
+                });
+                let valid_u64 = v.as_u64().is_some();
+                if !valid_str && !valid_u64 {
                     return Err(format!("{path}.effort 无效"));
                 }
             }
@@ -2441,7 +3030,7 @@ fn validate_reasoning_object(reasoning: &Map<String, Value>, path: &str) -> Resu
             "context" => {
                 if !v
                     .as_str()
-                    .is_some_and(|s| matches!(s, "all_turns" | "current_turn"))
+                    .is_some_and(|s| matches!(s, "auto" | "all_turns" | "current_turn"))
                 {
                     return Err(format!("{path}.context 无效"));
                 }
@@ -2452,6 +3041,7 @@ fn validate_reasoning_object(reasoning: &Map<String, Value>, path: &str) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_outbound_frame_inner(
     frame_json: &str,
     is_prewarm: bool,
@@ -2459,6 +3049,9 @@ fn validate_outbound_frame_inner(
     analytics_enabled: bool,
     allow_fast_tier: bool,
     check_watermarks: bool,
+    is_http_wire: bool,
+    originator: Option<&str>,
+    is_guardian_reviewer_hint: bool,
 ) -> Result<(), String> {
     let parsed: Value =
         serde_json::from_str(frame_json).map_err(|e| format!("外发报文 JSON 无效: {e}"))?;
@@ -2473,6 +3066,9 @@ fn validate_outbound_frame_inner(
     }
 
     if let Some(kind) = obj.get("type") {
+        if is_http_wire {
+            return Err("HTTP 外发报文不得包含顶层 type".to_owned());
+        }
         if kind.as_str() != Some("response.create") {
             return Err("外发报文 type 必须是 \"response.create\"".to_owned());
         }
@@ -2501,25 +3097,20 @@ fn validate_outbound_frame_inner(
         }
     }
     if let Some(prev) = obj.get("previous_response_id") {
+        if is_http_wire {
+            return Err("HTTP 外发报文不得包含 previous_response_id".to_owned());
+        }
         if prev.as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err("外发报文 previous_response_id 必须是非空字符串".to_owned());
         }
     }
-    if let Some(trunc) = obj.get("truncation") {
-        if !trunc
-            .as_str()
-            .is_some_and(|s| matches!(s, "auto" | "disabled"))
-        {
-            return Err("外发报文 truncation 必须是 \"auto\" 或 \"disabled\"".to_owned());
-        }
-    }
-    if let Some(max_tok) = obj.get("max_output_tokens") {
-        if !max_tok.as_u64().is_some_and(|n| n >= 1) {
-            return Err("外发报文 max_output_tokens 必须是正整数".to_owned());
-        }
-    }
+
+    let is_guardian_frame = is_guardian_reviewer_hint || is_guardian_json(&parsed);
 
     if let Some(tier) = obj.get("service_tier") {
+        if is_guardian_frame {
+            return Err("Guardian 子代理外发报文不得包含 service_tier".to_owned());
+        }
         let Some(s) = tier.as_str() else {
             return Err("service_tier 必须是字符串".to_owned());
         };
@@ -2556,17 +3147,15 @@ fn validate_outbound_frame_inner(
     }
 
     if let Some(country) = obj.get("request_country") {
-        let Some(s) = country.as_str() else {
-            return Err("request_country 必须是字符串".to_owned());
-        };
-        if !is_valid_request_country(s) {
-            return Err(format!("request_country 必须是 2 位大写 ISO 国家码: {s}"));
-        }
-    }
-
-    if let Some(instr) = obj.get("instructions") {
-        if !instr.is_string() {
-            return Err("instructions 必须是字符串".to_owned());
+        // 对齐官方 `protocol/src/request_country.rs:24, 53`：
+        // `RequestCountry::UNKNOWN` 序列化为 JSON `null`，已知国家为 2 位大写 ISO 码（非 `"XX"`）。
+        if !country.is_null() {
+            let Some(s) = country.as_str() else {
+                return Err("request_country 必须是 2 位大写 ISO 字符串或 null".to_owned());
+            };
+            if !is_valid_request_country(s) {
+                return Err(format!("request_country 必须是 2 位大写 ISO 国家码: {s}"));
+            }
         }
     }
 
@@ -2574,7 +3163,16 @@ fn validate_outbound_frame_inner(
         let Some(pck_str) = pck.as_str() else {
             return Err("prompt_cache_key 必须是字符串".to_owned());
         };
-        if !is_valid_wire_uuid(pck_str) {
+        let valid_prefixed_pck = pck_str
+            .strip_prefix("guardian:")
+            .is_some_and(is_valid_wire_uuid)
+            || pck_str
+                .strip_prefix("guardian-v2:")
+                .is_some_and(is_valid_wire_uuid)
+            || pck_str
+                .strip_prefix("memory_consolidation:")
+                .is_some_and(is_valid_wire_uuid);
+        if !is_valid_wire_uuid(pck_str) && !valid_prefixed_pck {
             return Err(format!("prompt_cache_key 不是合法 UUID: {pck_str}"));
         }
     }
@@ -2611,6 +3209,7 @@ fn validate_outbound_frame_inner(
             let allowed_item_keys: &[&str] = match kind {
                 "message" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "status",
                     "role",
@@ -2626,24 +3225,34 @@ fn validate_outbound_frame_inner(
                     "content",
                     "internal_chat_message_metadata_passthrough",
                 ],
-                "reasoning" => &["type", "id", "summary", "encrypted_content", "status", "content"],
-                "function_call" => &[
+                "reasoning" => &[
                     "type",
                     "id",
+                    "summary",
+                    "encrypted_content",
+                    "content",
+                    "internal_chat_message_metadata_passthrough",
+                ],
+                "function_call" => &[
+                    "type",
+                    "encrypted_content",
                     "status",
-                    "call_id",
-                    "namespace",
+                    "id",
                     "name",
+                    "namespace",
                     "arguments",
                     "encrypted_function_args",
+                    "call_id",
                     "internal_chat_message_metadata_passthrough",
                 ],
                 "custom_tool_call" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "status",
                     "call_id",
                     "name",
+                    "namespace",
                     "input",
                     "internal_chat_message_metadata_passthrough",
                 ],
@@ -2654,19 +3263,19 @@ fn validate_outbound_frame_inner(
                     "name",
                     "namespace",
                     "output",
-                    "status",
                     "internal_chat_message_metadata_passthrough",
                 ],
                 "custom_tool_call_output" => &[
                     "type",
                     "id",
                     "call_id",
+                    "name",
                     "output",
-                    "status",
                     "internal_chat_message_metadata_passthrough",
                 ],
                 "local_shell_call" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "call_id",
                     "status",
@@ -2683,6 +3292,7 @@ fn validate_outbound_frame_inner(
                 ],
                 "web_search_call" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "status",
                     "action",
@@ -2690,6 +3300,7 @@ fn validate_outbound_frame_inner(
                 ],
                 "image_generation_call" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "status",
                     "revised_prompt",
@@ -2698,6 +3309,7 @@ fn validate_outbound_frame_inner(
                 ],
                 "tool_search_call" => &[
                     "type",
+                    "encrypted_content",
                     "id",
                     "status",
                     "call_id",
@@ -2716,9 +3328,13 @@ fn validate_outbound_frame_inner(
                 ],
                 "additional_tools" => &["type", "id", "role", "tools"],
                 "configuration_update" => &["type", "reasoning"],
-                "compaction" | "compaction_trigger" | "context_compaction" => {
-                    &["type", "id", "encrypted_content"]
-                }
+                "compaction_trigger" => &["type"],
+                "compaction" | "context_compaction" => &[
+                    "type",
+                    "id",
+                    "encrypted_content",
+                    "internal_chat_message_metadata_passthrough",
+                ],
                 "item_reference" => &["type", "id"],
                 _ => &[],
             };
@@ -2732,6 +3348,22 @@ fn validate_outbound_frame_inner(
                     pt,
                     &format!("input[{idx}].internal_chat_message_metadata_passthrough"),
                 )?;
+            }
+            if matches!(
+                kind,
+                "message"
+                    | "local_shell_call"
+                    | "function_call"
+                    | "tool_search_call"
+                    | "custom_tool_call"
+                    | "web_search_call"
+                    | "image_generation_call"
+            ) {
+                if let Some(enc) = item_obj.get("encrypted_content") {
+                    if enc.as_str().is_none_or(|s| s.is_empty()) {
+                        return Err(format!("input[{idx}].encrypted_content 必须是非空字符串"));
+                    }
+                }
             }
             if kind == "function_call" {
                 if item_obj
@@ -2763,10 +3395,17 @@ fn validate_outbound_frame_inner(
                     }
                 }
                 if let Some(efa) = item_obj.get("encrypted_function_args") {
-                    if efa.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    let Some(arr) = efa.as_array() else {
                         return Err(format!(
-                            "input[{idx}].encrypted_function_args 必须是非空字符串"
+                            "input[{idx}].encrypted_function_args 必须是字符串数组"
                         ));
+                    };
+                    for (ei, entry) in arr.iter().enumerate() {
+                        if !entry.is_string() {
+                            return Err(format!(
+                                "input[{idx}].encrypted_function_args[{ei}] 必须是字符串"
+                            ));
+                        }
                     }
                 }
             }
@@ -2785,8 +3424,26 @@ fn validate_outbound_frame_inner(
                 {
                     return Err(format!("input[{idx}].name 必须是非空合法工具名"));
                 }
+                if let Some(ns) = item_obj.get("namespace") {
+                    let Some(ns_str) = ns.as_str() else {
+                        return Err(format!("input[{idx}].namespace 必须是字符串"));
+                    };
+                    if !is_safe_token(ns_str, 128, true) {
+                        return Err(format!("input[{idx}].namespace 包含非法字符: {ns_str}"));
+                    }
+                }
                 if !item_obj.get("input").is_some_and(Value::is_string) {
                     return Err(format!("input[{idx}].input 必须是字符串"));
+                }
+            }
+            if kind == "custom_tool_call_output" {
+                if let Some(name) = item_obj.get("name") {
+                    let Some(name_str) = name.as_str() else {
+                        return Err(format!("input[{idx}].name 必须是字符串"));
+                    };
+                    if !is_safe_token(name_str, 128, true) {
+                        return Err(format!("input[{idx}].name 包含非法字符: {name_str}"));
+                    }
                 }
             }
             if kind == "web_search_call" {
@@ -2957,20 +3614,17 @@ fn validate_outbound_frame_inner(
                 } else {
                     false
                 };
-                let has_namespace = if let Some(ns_val) = item_obj.get("namespace") {
+                if let Some(ns_val) = item_obj.get("namespace") {
                     let Some(s) = ns_val.as_str() else {
                         return Err(format!("input[{idx}].namespace 必须是字符串"));
                     };
                     if !is_safe_token(s, 128, true) {
                         return Err(format!("input[{idx}].namespace 包含非法字符: {s}"));
                     }
-                    true
-                } else {
-                    false
-                };
-                if !has_call_id && !(has_name && has_namespace) {
+                }
+                if !has_call_id && !has_name {
                     return Err(format!(
-                        "input[{idx}] function_call_output 必须提供非空 call_id 或合法 name + namespace"
+                        "input[{idx}] function_call_output 必须提供非空 call_id 或合法 name"
                     ));
                 }
                 let Some(out_val) = item_obj.get("output") else {
@@ -3026,10 +3680,22 @@ fn validate_outbound_frame_inner(
                 else {
                     return Err(format!("input[{idx}].reasoning 必须是 JSON object"));
                 };
-                if reasoning_obj.is_empty() {
-                    return Err(format!("input[{idx}].reasoning 不得为空对象"));
+                // 对齐官方 `protocol/src/models/configuration_update.rs:11-13`：仅含字符串 effort。
+                if reasoning_obj.len() != 1 || !reasoning_obj.contains_key("effort") {
+                    return Err(format!(
+                        "input[{idx}].reasoning 仅允许包含合法字符串 effort"
+                    ));
                 }
-                validate_reasoning_object(reasoning_obj, &format!("input[{idx}].reasoning"))?;
+                let valid_effort = reasoning_obj
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        !matches!(s, "persistent" | "ultra")
+                            && ALLOWED_REASONING_EFFORTS.contains(&s)
+                    });
+                if !valid_effort {
+                    return Err(format!("input[{idx}].reasoning.effort 无效"));
+                }
             }
             if kind == "agent_message" {
                 if let Some(id) = item_obj.get("id") {
@@ -3087,7 +3753,7 @@ fn validate_outbound_frame_inner(
                     }
                 }
             }
-            if matches!(kind, "compaction_trigger" | "context_compaction") {
+            if kind == "context_compaction" {
                 if let Some(id) = item_obj.get("id") {
                     if id.as_str().is_none_or(|s| s.trim().is_empty()) {
                         return Err(format!("input[{idx}].id 必须是非空字符串"));
@@ -3224,8 +3890,11 @@ fn validate_outbound_frame_inner(
         let Some(so) = so_val.as_object() else {
             return Err("stream_options 必须是 JSON object".to_owned());
         };
+        if so.is_empty() {
+            return Err("stream_options 不得为空对象".to_owned());
+        }
         for (k, v) in so {
-            if k != "include_obfuscation" || !v.is_boolean() {
+            if k != "reasoning_summary_delivery" || v.as_str() != Some("sequential_cutoff") {
                 return Err(format!("stream_options.{k} 无效"));
             }
         }
@@ -3240,14 +3909,6 @@ fn validate_outbound_frame_inner(
                 "ttl" => {
                     if !v.as_str().is_some_and(|s| matches!(s, "30m" | "12h")) {
                         return Err("prompt_cache_options.ttl 无效".to_owned());
-                    }
-                }
-                "retention" => {
-                    if !v
-                        .as_str()
-                        .is_some_and(|s| matches!(s, "in_memory" | "24h"))
-                    {
-                        return Err("prompt_cache_options.retention 无效".to_owned());
                     }
                 }
                 _ => return Err(format!("prompt_cache_options.{k} 无效")),
@@ -3302,7 +3963,7 @@ fn validate_outbound_frame_inner(
                             }
                             for (sk, sv) in fmt {
                                 match sk.as_str() {
-                                    "type" | "name" | "description" => {
+                                    "type" | "name" => {
                                         if !sv.is_string() {
                                             return Err(format!("text.format.{sk} 必须是字符串"));
                                         }
@@ -3354,19 +4015,9 @@ fn validate_outbound_frame_inner(
                     .as_object()
                     .and_then(|o| o.get("type"))
                     .and_then(Value::as_str);
-                let lite_ok = match kind {
-                    Some("function" | "custom") => true,
-                    Some("tool_search") => matches!(
-                        tool.as_object()
-                            .and_then(|o| o.get("execution"))
-                            .and_then(Value::as_str),
-                        None | Some("client")
-                    ),
-                    _ => false,
-                };
-                if !lite_ok {
+                if !is_deferred_namespace_tool(tool) {
                     return Err(format!(
-                        "lite 帧顶层 tools[{idx}] 不允许工具类型: {}",
+                        "lite 帧顶层 tools[{idx}] 仅允许 Guardian deferred namespace，不允许工具类型: {}",
                         kind.unwrap_or("missing")
                     ));
                 }
@@ -3391,7 +4042,14 @@ fn validate_outbound_frame_inner(
             {
                 return Err("WS client_metadata 必须包含 x-codex-turn-metadata".to_owned());
             }
-            if cm_obj
+            if is_guardian_frame {
+                if cm_obj.contains_key(GUARDIAN_CREDITS_REQUESTED_KEY) {
+                    return Err(
+                        "Guardian WS client_metadata 不得包含 guardian_credits_requested"
+                            .to_owned(),
+                    );
+                }
+            } else if cm_obj
                 .get(GUARDIAN_CREDITS_REQUESTED_KEY)
                 .and_then(Value::as_str)
                 != Some("true")
@@ -3400,9 +4058,18 @@ fn validate_outbound_frame_inner(
                     "WS client_metadata 必须包含 guardian_credits_requested=\"true\"".to_owned(),
                 );
             }
+        } else if is_guardian_frame && cm_obj.contains_key(GUARDIAN_CREDITS_REQUESTED_KEY) {
+            return Err(
+                "Guardian client_metadata 不得包含 guardian_credits_requested".to_owned(),
+            );
         }
+        let allowed_cm_keys = if is_http_wire {
+            HTTP_ALLOWED_CLIENT_METADATA_KEYS
+        } else {
+            ALLOWED_CLIENT_METADATA_KEYS
+        };
         for (k, v) in cm_obj {
-            if !ALLOWED_CLIENT_METADATA_KEYS.contains(&k.as_str()) {
+            if !allowed_cm_keys.contains(&k.as_str()) {
                 return Err(format!("client_metadata 包含未授权键: {k}"));
             }
             let Some(s) = v.as_str() else {
@@ -3411,17 +4078,16 @@ fn validate_outbound_frame_inner(
             if matches!(k.as_str(), "session_id" | "thread_id") && !is_valid_wire_uuid(s) {
                 return Err(format!("client_metadata.{k} 不是合法 UUID: {s}"));
             }
-            if matches!(k.as_str(), "turn_id" | "root_turn_id")
-                && !s.is_empty()
+            if matches!(
+                k.as_str(),
+                "turn_id" | "root_turn_id" | "parent_turn_id" | "x-codex-parent-thread-id"
+            ) && !s.is_empty()
                 && !is_valid_wire_uuid(s)
             {
                 return Err(format!("client_metadata.{k} 不是合法 UUID: {s}"));
             }
             if k == X_CODEX_WINDOW_ID_HEADER && !is_valid_wire_window_id(s) {
                 return Err(format!("client_metadata.{k} 不是合法 window_id: {s}"));
-            }
-            if k == MCP_ATTRIBUTION_KEY && !is_valid_mcp_attribution(s) {
-                return Err("client_metadata.mcp_attribution 包含非法或未授权内容".to_owned());
             }
         }
         if let Some(turn_raw) = cm_obj
@@ -3452,6 +4118,20 @@ fn validate_outbound_frame_inner(
                 if !ALLOWED_TURN_METADATA_KEYS.contains(&k.as_str()) {
                     return Err(format!("x-codex-turn-metadata 包含未授权键: {k}"));
                 }
+            }
+            if let Some(trigger) = turn_obj.get(TURN_TRIGGER_KEY) {
+                let valid = trigger.as_str().is_some_and(|t| match originator {
+                    Some(orig) => is_valid_turn_trigger_for_originator(t, orig),
+                    None => is_valid_official_turn_trigger(t),
+                });
+                if !valid {
+                    return Err(format!(
+                        "x-codex-turn-metadata.turn_trigger 不在官方 0.178.0 枚举中: {trigger}"
+                    ));
+                }
+            }
+            if let Some(ns_val) = turn_obj.get(TOOL_NAMESPACES_INFO_KEY) {
+                validate_tool_namespaces_info(ns_val)?;
             }
             if let Some(ws_val) = turn_obj.get(WORKSPACES_KEY) {
                 let Some(ws_obj) = ws_val.as_object() else {
@@ -3527,6 +4207,7 @@ fn validate_outbound_frame_inner(
             for id_key in [
                 SESSION_ID_KEY,
                 THREAD_ID_KEY,
+                GUARDIAN_CLASSIFIER_SOURCE_THREAD_ID_KEY,
                 CONTEXT_WINDOW_ID_KEY,
                 TURN_ID_KEY,
                 ROOT_TURN_ID_KEY,
@@ -3649,8 +4330,27 @@ fn translate_request_inner(
         .get_str("model")
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| model.to_owned());
-    let is_lite =
-        body_has_additional_tools(&input_obj) || model_uses_responses_lite(&effective_model);
+    let guardian_kind = guardian_kind_for_request(&input_obj, client_headers);
+    let is_guardian = guardian_kind.is_some();
+    let is_lite = if model_uses_responses_lite(&effective_model) {
+        true
+    } else if model_is_known_non_lite(&effective_model) {
+        false
+    } else {
+        let explicit_lite_signal = header_value(
+            client_headers,
+            X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
+        )
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            || input_obj
+                .get("client_metadata")
+                .and_then(|raw| RawObject::parse(raw.get()).ok())
+                .and_then(|cm| cm.get_str(WS_LITE_HEADER_KEY))
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        explicit_lite_signal
+            || guardian_kind == Some(GuardianKind::Classifier)
+            || body_has_additional_tools(&input_obj)
+    };
     let trimmed_turn = turn_id.trim();
     let effective_turn_id = if is_valid_wire_uuid(trimmed_turn) {
         trimmed_turn.to_owned()
@@ -3677,32 +4377,32 @@ fn translate_request_inner(
     }
     outbound.set("model", &effective_model)?;
 
-    // 1) instructions（B 线下沉并清洗；A 线校验必须为字符串并清洗第三方身份行）
-    let (demoted_instructions, cleaned_identity_lines, demoted_instructions_text) = match flavor {
-        ClientFlavor::GenericResponses => demote_and_clean_instructions(&input_obj),
-        ClientFlavor::CodexCli | ClientFlavor::CodexDesktop => {
-            let (demoted, cleaned) = sanitize_a_line_instructions(&input_obj, &mut outbound)?;
-            (demoted, cleaned, None)
-        }
-    };
+    // 1) instructions：A/B 线统一按官方 0.178.0（core/src/client.rs:1377-1386）下沉为 input 首条 developer 消息并清洗第三方身份行
+    let (demoted_instructions, cleaned_identity_lines, demoted_instructions_text) =
+        demote_and_clean_instructions(&input_obj);
 
-    // 2) tools[] 严格按官方工具类型与白名单字段保序重建；B 线 Lite 将顶层 function 工具包装进 input[0] additional_tools
+    // 2) tools[] 严格按官方工具类型与白名单字段保序重建；A/B 线 Lite 在入站缺 additional_tools 时统一按 0.178.0 包装进 input[0] additional_tools
     let input_has_additional_tools = body_has_additional_tools(&input_obj);
-    let wrap_b_line_lite_tools =
-        flavor == ClientFlavor::GenericResponses && is_lite && !input_has_additional_tools;
+    let wrap_lite_tools = is_lite && !input_has_additional_tools;
     let rebuilt_tools =
-        rebuild_tools_field(&input_obj, is_lite, wrap_b_line_lite_tools, session_ids)?;
+        rebuild_tools_field(&input_obj, is_lite, wrap_lite_tools, session_ids)?;
 
     let allow_reasoning_summary = model_supports_reasoning_summaries(&effective_model);
+    let allow_reasoning_effort_updates = model_supports_reasoning_effort_updates(&effective_model);
+    let supports_image_detail_original =
+        model_supports_image_detail_original_for_flavor(&effective_model, flavor);
+    let supports_verbosity = model_supports_verbosity(&effective_model);
 
     // 3) input[] 严格按官方条目类型与白名单字段保序重建（含补全缺失的 "type": "message"、B 线 Lite 合成 id 与 passthrough；
     //    非白名单 input[*].type 与 content[*].type 记 warn 并剥离，绝不因新客户端类型硬回 400）
     let (stripped_unknown_input_items, stripped_unknown_content_parts) = rebuild_input_field(
         &input_obj,
         &mut outbound,
+        &effective_model,
         flavor,
         is_lite,
-        allow_reasoning_summary,
+        allow_reasoning_effort_updates,
+        supports_image_detail_original,
         &effective_turn_id,
         session_ids,
         rebuilt_tools.prepend_additional_tools,
@@ -3722,24 +4422,61 @@ fn translate_request_inner(
         is_lite,
         &effective_model,
         options.allow_fast_tier,
+        is_guardian,
     )?;
 
     // 5) reasoning / text / include 严格保序白名单重建
     let default_verbosity = model_default_verbosity(&effective_model);
+    let model_default_effort = model_default_reasoning_level(&effective_model);
     let effective_effort = rebuild_reasoning_field(
         &input_obj,
         &mut outbound,
+        &effective_model,
         &options.default_reasoning_effort,
+        model_default_effort,
         is_lite,
         flavor == ClientFlavor::GenericResponses,
         allow_reasoning_summary,
     )?;
     outbound.set("store", &false)?;
     outbound.set("stream", &true)?;
+    // 对齐官方 0.178.0 `core/src/client.rs:1414-1419` 及真机抓包：`stream_options` 仅在出站
+    // `reasoning.summary` 存在时按白名单重建，缺失 `reasoning.summary`（如 `gpt-5.5` / `gpt-5.6-sol`）省略。
+    let outbound_has_reasoning_summary = outbound
+        .get("reasoning")
+        .and_then(|raw| RawObject::parse(raw.get()).ok())
+        .is_some_and(|r| r.get_str("summary").is_some());
+    if outbound_has_reasoning_summary {
+        let mut wrote_stream_options = false;
+        if let Some(raw) = input_obj.get("stream_options") {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw.get()) {
+                let mut clean = RawObject::new();
+                if map
+                    .get("reasoning_summary_delivery")
+                    .and_then(Value::as_str)
+                    == Some("sequential_cutoff")
+                {
+                    clean.set("reasoning_summary_delivery", "sequential_cutoff")?;
+                }
+                if !clean.is_empty() {
+                    outbound.set("stream_options", &clean)?;
+                    wrote_stream_options = true;
+                }
+            }
+        }
+        // B 线（通用 `/v1/responses`）客户端不发私有 `stream_options` 字段；
+        // 对齐官方 `0.178.0` `core/src/client.rs:1414-1419` 及全量抓包，携带 `reasoning.summary` 时自动补齐。
+        if !wrote_stream_options && flavor == ClientFlavor::GenericResponses {
+            let mut clean = RawObject::new();
+            clean.set("reasoning_summary_delivery", "sequential_cutoff")?;
+            outbound.set("stream_options", &clean)?;
+        }
+    }
     rebuild_text_field(
         &input_obj,
         &mut outbound,
         default_verbosity,
+        supports_verbosity,
         flavor == ClientFlavor::GenericResponses,
     )?;
     rebuild_include_field(
@@ -3748,15 +4485,63 @@ fn translate_request_inner(
         flavor == ClientFlavor::GenericResponses,
     )?;
 
-    // 6) prompt_cache_key 强制标准 UUID
+    // 6) prompt_cache_key 强制标准 UUID（Guardian Reviewer 保留 `guardian:<uuid>`，Guardian v2 Classifier 保留 `guardian-v2:<uuid>`）
     let remap_ids = session_ids.should_remap_ids();
-    let effective_cache_key = if remap_ids {
-        session_ids.prompt_cache_key.clone()
-    } else {
-        input_obj
+    let is_memory_consolidation = input_obj
+        .get_str("prompt_cache_key")
+        .is_some_and(|k| k.starts_with("memory_consolidation:"))
+        || header_value(client_headers, X_OPENAI_MEMGEN_REQUEST_HEADER)
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let effective_cache_key = match guardian_kind {
+        Some(GuardianKind::Classifier) => {
+            if remap_ids {
+                format!("guardian-v2:{}", session_ids.prompt_cache_key)
+            } else {
+                input_obj
+                    .get_str("prompt_cache_key")
+                    .filter(|k| {
+                        k.strip_prefix("guardian-v2:")
+                            .is_some_and(is_valid_wire_uuid)
+                            || is_valid_wire_uuid(k)
+                    })
+                    .unwrap_or_else(|| format!("guardian-v2:{}", session_ids.prompt_cache_key))
+            }
+        }
+        Some(GuardianKind::Reviewer) => {
+            if remap_ids {
+                format!("guardian:{}", session_ids.prompt_cache_key)
+            } else {
+                input_obj
+                    .get_str("prompt_cache_key")
+                    .filter(|k| {
+                        k.strip_prefix("guardian:").is_some_and(is_valid_wire_uuid)
+                            || is_valid_wire_uuid(k)
+                    })
+                    .unwrap_or_else(|| format!("guardian:{}", session_ids.prompt_cache_key))
+            }
+        }
+        None if is_memory_consolidation => {
+            if remap_ids {
+                format!("memory_consolidation:{}", session_ids.prompt_cache_key)
+            } else {
+                input_obj
+                    .get_str("prompt_cache_key")
+                    .filter(|k| {
+                        k.strip_prefix("memory_consolidation:")
+                            .is_some_and(is_valid_wire_uuid)
+                            || is_valid_wire_uuid(k)
+                    })
+                    .unwrap_or_else(|| {
+                        format!("memory_consolidation:{}", session_ids.prompt_cache_key)
+                    })
+            }
+        }
+        None if remap_ids => session_ids.prompt_cache_key.clone(),
+        None => input_obj
             .get_str("prompt_cache_key")
             .filter(|k| is_valid_wire_uuid(k))
-            .unwrap_or_else(|| session_ids.prompt_cache_key.clone())
+            .unwrap_or_else(|| session_ids.prompt_cache_key.clone()),
     };
     outbound.set("prompt_cache_key", &effective_cache_key)?;
 
@@ -3769,19 +4554,23 @@ fn translate_request_inner(
             &effective_model,
             effective_service_tier,
             &effective_turn_id,
-            &effective_effort,
+            effective_effort.as_deref(),
             is_lite,
+            guardian_kind,
             &effective_identity,
             session_ids,
             options,
         )?,
         ClientFlavor::GenericResponses => synthesize_codex_envelope(
+            &input_obj,
             &mut outbound,
+            client_headers,
             &effective_model,
             effective_service_tier,
             &effective_turn_id,
-            &effective_effort,
+            effective_effort.as_deref().unwrap_or("medium"),
             is_lite,
+            guardian_kind,
             &effective_identity,
             session_ids,
             options,
@@ -3789,17 +4578,17 @@ fn translate_request_inner(
     };
 
     let raw_final_body = outbound.to_json();
-    let (final_body, rewritten_turn_json) = crate::rewrite::rewrite_body_environment(
+    let (final_body, rewritten_header_turn_json) = crate::rewrite::rewrite_body_environment(
         &raw_final_body,
         original_source_installation.as_deref(),
         &effective_identity,
         options.analytics_enabled,
     )
     .map_err(|e| TranslateError::SchemaGuard(e.to_string()))?;
-    if let Some(ref patched_turn) = rewritten_turn_json {
+    if let Some(ref patched_turn) = rewritten_header_turn_json {
         upsert_header(&mut headers, X_CODEX_TURN_METADATA_HEADER, patched_turn);
     }
-    // 翻译与环境路径脱敏全部完成后，立即执行含水印在内的完整 fail-closed 出站守卫校验。
+    // 翻译与环境路径脱敏全部完成后，立即执行含水印与产品线 originator 在内的完整 fail-closed 出站守卫校验。
     validate_outbound_frame_inner(
         &final_body,
         false,
@@ -3807,6 +4596,9 @@ fn translate_request_inner(
         options.analytics_enabled,
         options.allow_fast_tier,
         true,
+        false,
+        Some(&effective_identity.originator),
+        is_guardian,
     )
     .map_err(TranslateError::SchemaGuard)?;
 
@@ -3833,9 +4625,11 @@ fn translate_request_inner(
 fn rebuild_input_field(
     input_obj: &RawObject,
     outbound: &mut RawObject,
+    model: &str,
     flavor: ClientFlavor,
     is_lite: bool,
-    allow_reasoning_summary: bool,
+    allow_reasoning_effort_updates: bool,
+    supports_image_detail_original: bool,
     effective_turn_id: &str,
     session_ids: &DerivedSessionIds,
     prepend_additional_tools: Option<RawObject>,
@@ -3956,7 +4750,9 @@ fn rebuild_input_field(
                         let (maybe_msg, stripped_parts) = rebuild_message_item(
                             obj,
                             flavor,
+                            is_lite,
                             b_line_lite,
+                            supports_image_detail_original,
                             effective_turn_id,
                             session_ids,
                             prefix_index,
@@ -3973,9 +4769,11 @@ fn rebuild_input_field(
                             }
                         }
                     }
-                    "reasoning" => rebuild_reasoning_item(obj)?,
+                    "reasoning" => {
+                        rebuild_reasoning_item(obj, flavor, is_lite, effective_turn_id)?
+                    }
                     "function_call" => {
-                        rebuild_function_call_item(obj, flavor, effective_turn_id, raw_idx)?
+                        rebuild_function_call_item(obj, flavor, is_lite, effective_turn_id, raw_idx)?
                     }
                     "function_call_output" => {
                         let (item, stripped_parts) = rebuild_tool_output_item(
@@ -3983,7 +4781,9 @@ fn rebuild_input_field(
                             "fco",
                             obj,
                             flavor,
+                            is_lite,
                             b_line_lite,
+                            supports_image_detail_original,
                             effective_turn_id,
                             session_ids,
                             prefix_index,
@@ -3995,7 +4795,7 @@ fn rebuild_input_field(
                         item
                     }
                     "custom_tool_call" => {
-                        rebuild_custom_tool_call_item(obj, flavor, effective_turn_id, raw_idx)?
+                        rebuild_custom_tool_call_item(obj, flavor, is_lite, effective_turn_id, raw_idx)?
                     }
                     "custom_tool_call_output" => {
                         let (item, stripped_parts) = rebuild_tool_output_item(
@@ -4003,7 +4803,9 @@ fn rebuild_input_field(
                             "ctco",
                             obj,
                             flavor,
+                            is_lite,
                             b_line_lite,
+                            supports_image_detail_original,
                             effective_turn_id,
                             session_ids,
                             prefix_index,
@@ -4015,24 +4817,27 @@ fn rebuild_input_field(
                         item
                     }
                     "local_shell_call" => {
-                        rebuild_local_shell_call_item(obj, flavor, effective_turn_id, raw_idx)?
+                        rebuild_local_shell_call_item(obj, flavor, is_lite, effective_turn_id, raw_idx)?
                     }
                     "local_shell_call_output" => rebuild_local_shell_call_output_item(
                         obj,
                         flavor,
+                        is_lite,
                         effective_turn_id,
                         raw_idx,
                     )?,
                     "web_search_call" => {
-                        rebuild_web_search_call_item(obj, flavor, effective_turn_id)?
+                        rebuild_web_search_call_item(obj, flavor, is_lite, effective_turn_id)?
                     }
                     "image_generation_call" => {
-                        rebuild_image_generation_call_item(obj, flavor, effective_turn_id)?
+                        rebuild_image_generation_call_item(obj, flavor, is_lite, effective_turn_id)?
                     }
                     "agent_message" => {
                         let (maybe_msg, stripped_parts) = rebuild_agent_message_item(
                             obj,
                             flavor,
+                            is_lite,
+                            supports_image_detail_original,
                             effective_turn_id,
                             raw_idx,
                         )?;
@@ -4046,14 +4851,36 @@ fn rebuild_input_field(
                         }
                     }
                     "configuration_update" => {
-                        rebuild_configuration_update_item(obj, allow_reasoning_summary, raw_idx)?
+                        if !allow_reasoning_effort_updates {
+                            // 对齐官方 `core/src/client.rs:1329-1333`：模型不支持动态 effort 切换时过滤历史中的 configuration_update。
+                            continue;
+                        }
+                        let cu = rebuild_configuration_update_item(obj, model, raw_idx)?;
+                        // 对齐官方 `core/src/client.rs:1334-1344`：连续 configuration_update 去重，仅保留最新一条。
+                        if rebuilt
+                            .last()
+                            .and_then(|prev| prev.get_str("type"))
+                            .as_deref()
+                            == Some("configuration_update")
+                        {
+                            rebuilt.pop();
+                        }
+                        cu
                     }
                     "tool_search_call" => {
-                        rebuild_tool_search_call_item(obj, flavor, effective_turn_id)?
+                        rebuild_tool_search_call_item(obj, flavor, is_lite, effective_turn_id)?
                     }
-                    "compaction" => rebuild_compaction_item(obj)?,
-                    "compaction_trigger" => rebuild_compaction_marker_item("compaction_trigger", obj)?,
-                    "context_compaction" => rebuild_compaction_marker_item("context_compaction", obj)?,
+                    "compaction" => {
+                        rebuild_compaction_item(obj, flavor, is_lite, effective_turn_id)?
+                    }
+                    "compaction_trigger" => rebuild_compaction_trigger_item()?,
+                    "context_compaction" => rebuild_compaction_marker_item(
+                        "context_compaction",
+                        obj,
+                        flavor,
+                        is_lite,
+                        effective_turn_id,
+                    )?,
                     "item_reference" => rebuild_item_reference_item(obj)?,
                     unknown => {
                         stripped_unknown_input_items += 1;
@@ -4079,7 +4906,9 @@ fn rebuild_input_field(
 fn rebuild_message_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     b_line_lite: bool,
+    supports_image_detail_original: bool,
     effective_turn_id: &str,
     session_ids: &DerivedSessionIds,
     prefix_index: usize,
@@ -4124,7 +4953,14 @@ fn rebuild_message_item(
         Some(Value::Array(parts)) => {
             original_parts_len = Some(parts.len());
             for (part_idx, part) in parts.iter().enumerate() {
-                match rebuild_content_part(part, raw_index, part_idx, false)? {
+                match rebuild_content_part(
+                    part,
+                    raw_index,
+                    part_idx,
+                    false,
+                    is_lite,
+                    supports_image_detail_original,
+                )? {
                     Some((rebuilt_part, kind_str)) => {
                         clean_parts.push(rebuilt_part);
                         part_kinds.push(kind_str);
@@ -4156,6 +4992,13 @@ fn rebuild_message_item(
 
     let mut out = RawObject::new();
     out.set("type", "message")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(status) = obj
         .get("status")
         .and_then(Value::as_str)
@@ -4203,7 +5046,8 @@ fn rebuild_message_item(
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
             .and_then(|v| {
-                sanitize_passthrough_metadata_aligned(v, effective_turn_id, kept_alignment)
+                // 对齐官方 `core/src/client.rs:1387-1392`：非 Responses Lite 模型必须剥离 `content_item_metadata`。
+                sanitize_passthrough_metadata_aligned(v, effective_turn_id, kept_alignment, is_lite)
                     .ok()
                     .flatten()
             })
@@ -4228,6 +5072,8 @@ fn rebuild_content_part(
     item_index: usize,
     part_index: usize,
     allow_encrypted_content: bool,
+    is_lite: bool,
+    supports_image_detail_original: bool,
 ) -> Result<Option<(RawObject, &'static str)>, TranslateError> {
     let Some(obj) = part.as_object() else {
         tracing::warn!(
@@ -4284,23 +5130,39 @@ fn rebuild_content_part(
             "output_text"
         }
         "input_image" => {
-            let Some(url) = obj
-                .get("image_url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return Err(TranslateError::SchemaGuard(
-                    "input_image.image_url 必须是非空字符串".to_owned(),
-                ));
-            };
             out.set("type", "input_image")?;
-            out.set("image_url", url)?;
-            if let Some(detail) = obj
-                .get("detail")
-                .and_then(Value::as_str)
-                .filter(|d| matches!(*d, "auto" | "low" | "high" | "original"))
-            {
-                out.set("detail", detail)?;
+            let mut has_source = false;
+            for k in ["image_url", "file_id"] {
+                if let Some(raw_v) = obj.get(k) {
+                    let Some(v) = raw_v.as_str().filter(|s| !s.trim().is_empty()) else {
+                        return Err(TranslateError::SchemaGuard(format!(
+                            "input_image.{k} 必须是非空字符串"
+                        )));
+                    };
+                    has_source = true;
+                    out.set(k, v)?;
+                }
+            }
+            if !has_source {
+                return Err(TranslateError::SchemaGuard(
+                    "input_image 必须包含非空 image_url 或 file_id".to_owned(),
+                ));
+            }
+            // B17：对齐官方 `core/src/client_common.rs:130-136` + `models.rs:1055`：
+            // Responses Lite 一律剥离 `input_image.detail`；非 Lite 若模型不支持 `original`，降级为 `"high"`。
+            if !is_lite {
+                if let Some(detail) = obj
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .filter(|d| matches!(*d, "auto" | "low" | "high" | "original"))
+                {
+                    let normalized = if detail == "original" && !supports_image_detail_original {
+                        "high"
+                    } else {
+                        detail
+                    };
+                    out.set("detail", normalized)?;
+                }
             }
             "input_image"
         }
@@ -4385,7 +5247,12 @@ fn rebuild_content_part(
     Ok(Some((out, static_kind)))
 }
 
-fn rebuild_reasoning_item(obj: &Map<String, Value>) -> Result<RawObject, TranslateError> {
+fn rebuild_reasoning_item(
+    obj: &Map<String, Value>,
+    flavor: ClientFlavor,
+    is_lite: bool,
+    effective_turn_id: &str,
+) -> Result<RawObject, TranslateError> {
     let mut out = RawObject::new();
     out.set("type", "reasoning")?;
     if let Some(id) = obj
@@ -4418,12 +5285,18 @@ fn rebuild_reasoning_item(obj: &Map<String, Value>) -> Result<RawObject, Transla
     {
         out.set("encrypted_content", enc)?;
     }
-    if let Some(status) = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "in_progress" | "completed" | "incomplete"))
-    {
-        out.set("status", status)?;
+    // 对齐官方 `protocol/src/models.rs:1193-1206`：reasoning 无 status 字段，保留 internal_chat_message_metadata_passthrough。
+    if flavor.is_native_codex() {
+        if let Some(pt) = obj
+            .get("internal_chat_message_metadata_passthrough")
+            .and_then(|v| {
+                sanitize_passthrough_metadata(v, effective_turn_id, is_lite)
+                    .ok()
+                    .flatten()
+            })
+        {
+            out.set("internal_chat_message_metadata_passthrough", &pt)?;
+        }
     }
     Ok(out)
 }
@@ -4431,6 +5304,7 @@ fn rebuild_reasoning_item(obj: &Map<String, Value>) -> Result<RawObject, Transla
 fn rebuild_function_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
     raw_index: usize,
 ) -> Result<RawObject, TranslateError> {
@@ -4461,14 +5335,16 @@ fn rebuild_function_call_item(
         });
     };
 
+    // 对齐官方 `protocol/src/models.rs:1224-1250` 精确字段声明序：
+    // type -> encrypted_content -> status -> id -> name -> namespace -> arguments -> encrypted_function_args -> call_id -> passthrough
     let mut out = RawObject::new();
     out.set("type", "function_call")?;
-    if let Some(id) = obj
-        .get("id")
+    if let Some(enc) = obj
+        .get("encrypted_content")
         .and_then(Value::as_str)
-        .filter(|id| id.starts_with("fc_"))
+        .filter(|s| !s.is_empty())
     {
-        out.set("id", id)?;
+        out.set("encrypted_content", enc)?;
     }
     if let Some(status) = obj
         .get("status")
@@ -4477,7 +5353,14 @@ fn rebuild_function_call_item(
     {
         out.set("status", status)?;
     }
-    out.set("call_id", call_id)?;
+    if let Some(id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("fc_"))
+    {
+        out.set("id", id)?;
+    }
+    out.set("name", name)?;
     if let Some(ns) = obj
         .get("namespace")
         .and_then(Value::as_str)
@@ -4485,19 +5368,18 @@ fn rebuild_function_call_item(
     {
         out.set("namespace", ns)?;
     }
-    out.set("name", name)?;
     out.set("arguments", arguments)?;
-    if let Some(efa) = obj
-        .get("encrypted_function_args")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        out.set("encrypted_function_args", efa)?;
+    if let Some(efa_arr) = obj.get("encrypted_function_args").and_then(Value::as_array) {
+        let kept: Vec<&str> = efa_arr.iter().filter_map(Value::as_str).collect();
+        if kept.len() == efa_arr.len() {
+            out.set("encrypted_function_args", &kept)?;
+        }
     }
+    out.set("call_id", call_id)?;
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4508,6 +5390,7 @@ fn rebuild_function_call_item(
 fn rebuild_custom_tool_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
     raw_index: usize,
 ) -> Result<RawObject, TranslateError> {
@@ -4540,6 +5423,13 @@ fn rebuild_custom_tool_call_item(
 
     let mut out = RawObject::new();
     out.set("type", "custom_tool_call")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(id) = obj
         .get("id")
         .and_then(Value::as_str)
@@ -4556,11 +5446,18 @@ fn rebuild_custom_tool_call_item(
     }
     out.set("call_id", call_id)?;
     out.set("name", name)?;
+    if let Some(ns) = obj
+        .get("namespace")
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_token(s, 128, true))
+    {
+        out.set("namespace", ns)?;
+    }
     out.set("input", input)?;
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4569,12 +5466,15 @@ fn rebuild_custom_tool_call_item(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn rebuild_tool_output_item(
     kind: &'static str,
     id_prefix: &'static str,
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     b_line_lite: bool,
+    supports_image_detail_original: bool,
     effective_turn_id: &str,
     session_ids: &DerivedSessionIds,
     prefix_index: usize,
@@ -4596,21 +5496,35 @@ fn rebuild_tool_output_item(
             .and_then(Value::as_str)
             .filter(|s| is_safe_token(s, 128, true));
         (n, ns)
+    } else if kind == "custom_tool_call_output" {
+        let n = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_token(s, 128, true));
+        (n, None)
     } else {
         (None, None)
     };
+    // 对齐官方 `protocol/src/models.rs:1275-1295` 与 `turn_processor.rs:748-759`：
+    // ambient `function_call_output`（如 Desktop `browser_tabs`）允许无 `call_id` 且 `namespace` 可选，仅要求合法 `name`。
     let identity_key = if let Some(cid) = call_id {
         cid.to_owned()
-    } else if let (Some(n), Some(ns)) = (name, namespace) {
-        format!("{ns}.{n}")
+    } else if kind == "function_call_output" {
+        if let Some(n) = name {
+            match namespace {
+                Some(ns) => format!("{ns}.{n}"),
+                None => n.to_owned(),
+            }
+        } else {
+            return Err(TranslateError::InvalidInputItem {
+                index: raw_index,
+                reason: "function_call_output 缺少非空 call_id 或合法 name".to_owned(),
+            });
+        }
     } else {
         return Err(TranslateError::InvalidInputItem {
             index: raw_index,
-            reason: if kind == "function_call_output" {
-                "function_call_output 缺少非空 call_id 或合法 name + namespace".to_owned()
-            } else {
-                format!("{kind} 缺少非空 call_id")
-            },
+            reason: format!("{kind} 缺少非空 call_id"),
         });
     };
 
@@ -4623,7 +5537,14 @@ fn rebuild_tool_output_item(
         Some(Value::Array(parts)) => {
             let mut clean = Vec::with_capacity(parts.len());
             for (part_idx, part) in parts.iter().enumerate() {
-                match rebuild_content_part(part, raw_index, part_idx, true)? {
+                match rebuild_content_part(
+                    part,
+                    raw_index,
+                    part_idx,
+                    true,
+                    is_lite,
+                    supports_image_detail_original,
+                )? {
                     Some((rebuilt_part, _)) => clean.push(rebuilt_part),
                     None => stripped_parts += 1,
                 }
@@ -4677,17 +5598,10 @@ fn rebuild_tool_output_item(
         out.set("namespace", ns)?;
     }
     out.set_raw("output", output_raw);
-    if let Some(status) = obj
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "in_progress" | "completed" | "incomplete"))
-    {
-        out.set("status", status)?;
-    }
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4701,6 +5615,7 @@ fn rebuild_tool_output_item(
 fn rebuild_local_shell_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
     raw_index: usize,
 ) -> Result<RawObject, TranslateError> {
@@ -4754,6 +5669,13 @@ fn rebuild_local_shell_call_item(
 
     let mut out = RawObject::new();
     out.set("type", "local_shell_call")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(id) = obj
         .get("id")
         .and_then(Value::as_str)
@@ -4779,7 +5701,7 @@ fn rebuild_local_shell_call_item(
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4790,6 +5712,7 @@ fn rebuild_local_shell_call_item(
 fn rebuild_local_shell_call_output_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
     raw_index: usize,
 ) -> Result<RawObject, TranslateError> {
@@ -4830,7 +5753,7 @@ fn rebuild_local_shell_call_output_item(
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4841,10 +5764,18 @@ fn rebuild_local_shell_call_output_item(
 fn rebuild_web_search_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
 ) -> Result<RawObject, TranslateError> {
     let mut out = RawObject::new();
     out.set("type", "web_search_call")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         out.set("id", id)?;
     }
@@ -4865,7 +5796,7 @@ fn rebuild_web_search_call_item(
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -4893,26 +5824,6 @@ fn sanitize_web_search_action(val: &Value) -> Result<Option<RawObject>, Translat
                     out.set("queries", &kept)?;
                 }
             }
-            if let Some(sources) = obj.get("sources").and_then(Value::as_array) {
-                let mut clean_sources = Vec::new();
-                for src in sources {
-                    if let Some(sobj) = src.as_object() {
-                        let mut s = RawObject::new();
-                        if let Some(st) = sobj.get("type").and_then(Value::as_str) {
-                            s.set("type", st)?;
-                        }
-                        if let Some(url) = sobj.get("url").and_then(Value::as_str) {
-                            s.set("url", url)?;
-                        }
-                        if !s.is_empty() {
-                            clean_sources.push(s);
-                        }
-                    }
-                }
-                if !clean_sources.is_empty() {
-                    out.set("sources", &clean_sources)?;
-                }
-            }
         }
         "open_page" => {
             out.set("type", "open_page")?;
@@ -4921,7 +5832,7 @@ fn sanitize_web_search_action(val: &Value) -> Result<Option<RawObject>, Translat
             }
         }
         "find_in_page" | "find" => {
-            out.set("type", kind)?;
+            out.set("type", "find_in_page")?;
             if let Some(url) = obj.get("url").and_then(Value::as_str) {
                 out.set("url", url)?;
             }
@@ -4937,20 +5848,28 @@ fn sanitize_web_search_action(val: &Value) -> Result<Option<RawObject>, Translat
 fn rebuild_tool_search_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
 ) -> Result<RawObject, TranslateError> {
     let mut out = RawObject::new();
     out.set("type", "tool_search_call")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         out.set("id", id)?;
+    }
+    if let Some(call_id) = obj.get("call_id").and_then(Value::as_str) {
+        out.set("call_id", call_id)?;
     }
     if let Some(status) = obj.get("status").and_then(Value::as_str).filter(|s| {
         matches!(*s, "in_progress" | "completed" | "incomplete" | "failed")
     }) {
         out.set("status", status)?;
-    }
-    if let Some(call_id) = obj.get("call_id").and_then(Value::as_str) {
-        out.set("call_id", call_id)?;
     }
     if let Some(exec) = obj
         .get("execution")
@@ -4988,7 +5907,7 @@ fn rebuild_tool_search_call_item(
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -5008,14 +5927,14 @@ fn rebuild_tool_search_output_item(
     if let Some(id) = raw_obj.get_str("id").filter(|s| !s.is_empty()) {
         out.set("id", &id)?;
     }
+    if let Some(call_id) = raw_obj.get_str("call_id") {
+        out.set("call_id", &call_id)?;
+    }
     if let Some(status) = raw_obj
         .get_str("status")
         .filter(|s| matches!(s.as_str(), "in_progress" | "completed" | "incomplete" | "failed"))
     {
         out.set("status", &status)?;
-    }
-    if let Some(call_id) = raw_obj.get_str("call_id") {
-        out.set("call_id", &call_id)?;
     }
     if let Some(exec) = raw_obj
         .get_str("execution")
@@ -5037,7 +5956,7 @@ fn rebuild_tool_search_output_item(
     if flavor.is_native_codex() {
         if let Some(raw_pt) = raw_obj.get("internal_chat_message_metadata_passthrough") {
             if let Ok(v) = serde_json::from_str::<Value>(raw_pt.get()) {
-                if let Some(pt) = sanitize_passthrough_metadata(&v, effective_turn_id)
+                if let Some(pt) = sanitize_passthrough_metadata(&v, effective_turn_id, is_lite)
                     .ok()
                     .flatten()
                 {
@@ -5091,13 +6010,28 @@ fn rebuild_additional_tools_item(
     Ok(out)
 }
 
-fn rebuild_compaction_item(obj: &Map<String, Value>) -> Result<RawObject, TranslateError> {
-    rebuild_compaction_marker_item("compaction", obj)
+fn rebuild_compaction_trigger_item() -> Result<RawObject, TranslateError> {
+    // 对齐官方 `protocol/src/models.rs:3913`：`ResponseItem::CompactionTrigger {}` 绝不携带额外字段。
+    let mut out = RawObject::new();
+    out.set("type", "compaction_trigger")?;
+    Ok(out)
+}
+
+fn rebuild_compaction_item(
+    obj: &Map<String, Value>,
+    flavor: ClientFlavor,
+    is_lite: bool,
+    effective_turn_id: &str,
+) -> Result<RawObject, TranslateError> {
+    rebuild_compaction_marker_item("compaction", obj, flavor, is_lite, effective_turn_id)
 }
 
 fn rebuild_compaction_marker_item(
     kind: &'static str,
     obj: &Map<String, Value>,
+    flavor: ClientFlavor,
+    is_lite: bool,
+    effective_turn_id: &str,
 ) -> Result<RawObject, TranslateError> {
     let mut out = RawObject::new();
     out.set("type", kind)?;
@@ -5115,12 +6049,24 @@ fn rebuild_compaction_marker_item(
     {
         out.set("encrypted_content", enc)?;
     }
+    if flavor.is_native_codex() {
+        if let Some(pt) = obj
+            .get("internal_chat_message_metadata_passthrough")
+            .and_then(|v| {
+                sanitize_passthrough_metadata(v, effective_turn_id, is_lite)
+                    .ok()
+                    .flatten()
+            })
+        {
+            out.set("internal_chat_message_metadata_passthrough", &pt)?;
+        }
+    }
     Ok(out)
 }
 
 fn rebuild_configuration_update_item(
     obj: &Map<String, Value>,
-    allow_reasoning_summary: bool,
+    model: &str,
     raw_index: usize,
 ) -> Result<RawObject, TranslateError> {
     let Some(reasoning_map) = obj.get("reasoning").and_then(Value::as_object) else {
@@ -5129,35 +6075,20 @@ fn rebuild_configuration_update_item(
             reason: "configuration_update 缺少对象 reasoning".to_owned(),
         });
     };
+    // 对齐官方 `protocol/src/models/configuration_update.rs:11-13` 与 `reasoning_effort.rs:10-40`：
+    // 仅含字符串 effort，并按模型元数据把 `"persistent"` / `"ultra"` 解析为线协议合法值。
     let mut clean_reasoning = RawObject::new();
-    if let Some(effort) = reasoning_map
-        .get("effort")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| ALLOWED_REASONING_EFFORTS.contains(&s.as_str()))
-    {
-        clean_reasoning.set("effort", &effort)?;
-    }
-    if allow_reasoning_summary {
-        if let Some(summary) = reasoning_map
-            .get("summary")
-            .and_then(Value::as_str)
-            .filter(|s| *s != "none" && ALLOWED_REASONING_SUMMARIES.contains(s))
-        {
-            clean_reasoning.set("summary", summary)?;
+    if let Some(s) = reasoning_map.get("effort").and_then(Value::as_str) {
+        let trimmed = s.trim().to_ascii_lowercase();
+        if ALLOWED_REASONING_EFFORTS.contains(&trimmed.as_str()) {
+            let wire_effort = resolve_wire_reasoning_effort(model, &trimmed);
+            clean_reasoning.set("effort", &wire_effort)?;
         }
-    }
-    if let Some(ctx) = reasoning_map
-        .get("context")
-        .and_then(Value::as_str)
-        .filter(|c| matches!(*c, "all_turns" | "current_turn"))
-    {
-        clean_reasoning.set("context", ctx)?;
     }
     if clean_reasoning.is_empty() {
         return Err(TranslateError::InvalidInputItem {
             index: raw_index,
-            reason: "configuration_update.reasoning 缺少合法白名单字段".to_owned(),
+            reason: "configuration_update.reasoning 缺少合法字符串 effort".to_owned(),
         });
     }
     let mut out = RawObject::new();
@@ -5169,6 +6100,8 @@ fn rebuild_configuration_update_item(
 fn rebuild_agent_message_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
+    supports_image_detail_original: bool,
     effective_turn_id: &str,
     raw_index: usize,
 ) -> Result<(Option<RawObject>, usize), TranslateError> {
@@ -5202,7 +6135,14 @@ fn rebuild_agent_message_item(
     let mut kept_indices: Vec<usize> = Vec::with_capacity(parts.len());
     let mut stripped_parts = 0usize;
     for (part_idx, part) in parts.iter().enumerate() {
-        match rebuild_content_part(part, raw_index, part_idx, true)? {
+        match rebuild_content_part(
+            part,
+            raw_index,
+            part_idx,
+            true,
+            is_lite,
+            supports_image_detail_original,
+        )? {
             Some((rebuilt, _)) => {
                 clean_parts.push(rebuilt);
                 kept_indices.push(part_idx);
@@ -5239,7 +6179,7 @@ fn rebuild_agent_message_item(
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
             .and_then(|v| {
-                sanitize_passthrough_metadata_aligned(v, effective_turn_id, kept_alignment)
+                sanitize_passthrough_metadata_aligned(v, effective_turn_id, kept_alignment, is_lite)
                     .ok()
                     .flatten()
             })
@@ -5253,10 +6193,18 @@ fn rebuild_agent_message_item(
 fn rebuild_image_generation_call_item(
     obj: &Map<String, Value>,
     flavor: ClientFlavor,
+    is_lite: bool,
     effective_turn_id: &str,
 ) -> Result<RawObject, TranslateError> {
     let mut out = RawObject::new();
     out.set("type", "image_generation_call")?;
+    if let Some(enc) = obj
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.set("encrypted_content", enc)?;
+    }
     if let Some(id) = obj
         .get("id")
         .and_then(Value::as_str)
@@ -5281,7 +6229,7 @@ fn rebuild_image_generation_call_item(
     if flavor.is_native_codex() {
         if let Some(pt) = obj
             .get("internal_chat_message_metadata_passthrough")
-            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id).ok().flatten())
+            .and_then(|v| sanitize_passthrough_metadata(v, effective_turn_id, is_lite).ok().flatten())
         {
             out.set("internal_chat_message_metadata_passthrough", &pt)?;
         }
@@ -5393,16 +6341,19 @@ fn synthesize_tool_output_passthrough(
 fn sanitize_passthrough_metadata(
     value: &Value,
     effective_turn_id: &str,
+    keep_content_item_metadata: bool,
 ) -> Result<Option<RawObject>, TranslateError> {
-    sanitize_passthrough_metadata_aligned(value, effective_turn_id, None)
+    sanitize_passthrough_metadata_aligned(value, effective_turn_id, None, keep_content_item_metadata)
 }
 
 /// 当消息中的部分内容块被未知类型剥离时，同步按保留索引裁剪与原 `content` 等长的
-/// `content_item_kinds` / `content_item_metadata`，确保两者与出站 `content` 严格 1:1 对齐。
+/// `content_item_kinds` / `content_item_metadata`，确保两者与出站 `content` 严格 1:1 对齐；
+/// 当 `keep_content_item_metadata == false`（非 Responses Lite）时，按官方 `core/src/client.rs:1387-1392` 剥离 `content_item_metadata`。
 fn sanitize_passthrough_metadata_aligned(
     value: &Value,
     effective_turn_id: &str,
     kept_alignment: Option<(usize, &[usize])>,
+    keep_content_item_metadata: bool,
 ) -> Result<Option<RawObject>, TranslateError> {
     let Some(obj) = value.as_object() else {
         return Ok(None);
@@ -5429,46 +6380,133 @@ fn sanitize_passthrough_metadata_aligned(
         };
         out.set("content_item_kinds", &kept)?;
     }
-    if let Some(metas) = obj.get("content_item_metadata").and_then(Value::as_array) {
-        let selected: Vec<&Value> = match kept_alignment {
-            Some((orig_len, indices)) if metas.len() == orig_len => {
-                indices.iter().filter_map(|&idx| metas.get(idx)).collect()
-            }
-            _ => metas.iter().collect(),
-        };
-        let mut kept = Vec::new();
-        for entry in selected {
-            let Some(prov) = entry.get("provenance").and_then(Value::as_object) else {
-                continue;
+    if keep_content_item_metadata {
+        if let Some(metas) = obj.get("content_item_metadata").and_then(Value::as_array) {
+            let selected: Vec<&Value> = match kept_alignment {
+                Some((orig_len, indices)) if metas.len() == orig_len => {
+                    indices.iter().filter_map(|&idx| metas.get(idx)).collect()
+                }
+                _ => metas.iter().collect(),
             };
-            let mut clean_prov = RawObject::new();
-            if let Some(t) = prov.get("type").and_then(Value::as_str) {
-                clean_prov.set("type", t)?;
+            let mut kept = Vec::with_capacity(selected.len());
+            for entry in selected {
+                let mut clean_prov = RawObject::new();
+                if let Some(prov) = entry.get("provenance").and_then(Value::as_object) {
+                    let kind = prov
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|t| ALLOWED_CONTENT_PROVENANCE_TYPES.contains(t))
+                        .unwrap_or("unknown");
+                    clean_prov.set("type", kind)?;
+                    // 对齐官方 `protocol/src/models/item_metadata.rs:56-81`：严格按变体白名单隔离专属字段。
+                    match kind {
+                        "developer_instructions" => {
+                            let from_add = prov
+                                .get("from_additional_requirements")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            clean_prov.set("from_additional_requirements", &from_add)?;
+                        }
+                        "harness" => {
+                            let hook = prov.get("hook").and_then(Value::as_bool).unwrap_or(false);
+                            clean_prov.set("hook", &hook)?;
+                        }
+                        "tool" => {
+                            if let Some(ns) = prov
+                                .get("namespace")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                clean_prov.set("namespace", ns)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // 对齐官方 `protocol/src/models/item_metadata.rs:56-114`：维持与 `content[]` 1:1 位置对齐，缺省回填 unknown。
+                    clean_prov.set("type", "unknown")?;
+                }
+                let mut wrap = RawObject::new();
+                wrap.set("provenance", &clean_prov)?;
+                kept.push(wrap);
             }
-            if let Some(h) = prov.get("hook").and_then(Value::as_bool) {
-                clean_prov.set("hook", &h)?;
-            }
-            if let Some(ns) = prov.get("namespace").and_then(Value::as_str) {
-                clean_prov.set("namespace", ns)?;
-            }
-            let mut wrap = RawObject::new();
-            wrap.set("provenance", &clean_prov)?;
-            kept.push(wrap);
+            out.set("content_item_metadata", &kept)?;
         }
-        out.set("content_item_metadata", &kept)?;
     }
     if let Some(cell_id) = obj.get("cell_id").and_then(Value::as_str) {
         out.set("cell_id", cell_id)?;
     }
-    if let Some(n) = obj.get("executed_tool_calls").and_then(Value::as_u64) {
-        out.set("executed_tool_calls", &n)?;
+    if let Some(calls) = obj.get("executed_tool_calls").and_then(Value::as_array) {
+        let mut clean_calls = Vec::with_capacity(calls.len());
+        for call in calls {
+            let Some(cobj) = call.as_object() else {
+                continue;
+            };
+            let Some(name) = cobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(arguments) = cobj.get("arguments") else {
+                continue;
+            };
+            let mut clean_call = RawObject::new();
+            clean_call.set("name", name)?;
+            clean_call.set("arguments", arguments)?;
+            if let Some(tr_obj) = cobj.get("tool_result").and_then(Value::as_object) {
+                let mut clean_tr = RawObject::new();
+                if let Some(content) = tr_obj.get("content").and_then(Value::as_array) {
+                    let kept_content: Vec<&Value> = content
+                        .iter()
+                        .filter(|item| {
+                            item.as_object()
+                                .and_then(|o| o.get("type"))
+                                .is_some_and(Value::is_string)
+                        })
+                        .collect();
+                    clean_tr.set("content", &kept_content)?;
+                }
+                if let Some(sc) = tr_obj.get("structuredContent") {
+                    clean_tr.set("structuredContent", sc)?;
+                }
+                if !clean_tr.is_empty() {
+                    clean_call.set("tool_result", &clean_tr)?;
+                }
+            }
+            if let Some(cid) = cobj.get("tool_result_call_id").and_then(Value::as_str) {
+                clean_call.set("tool_result_call_id", cid)?;
+            }
+            if let Some(sources) = cobj.get("tool_result_sources").and_then(Value::as_array) {
+                let mut clean_sources = Vec::with_capacity(sources.len());
+                for src in sources {
+                    if let Some(so) = src.as_object() {
+                        if let (Some(st), Some(sid)) = (
+                            so.get("type").and_then(Value::as_str),
+                            so.get("id").and_then(Value::as_str),
+                        ) {
+                            let mut cs = RawObject::new();
+                            cs.set("type", st)?;
+                            cs.set("id", sid)?;
+                            clean_sources.push(cs);
+                        }
+                    }
+                }
+                clean_call.set("tool_result_sources", &clean_sources)?;
+            }
+            if let Some(meta) = cobj.get("tool_result_metadata") {
+                clean_call.set("tool_result_metadata", meta)?;
+            }
+            clean_calls.push(clean_call);
+        }
+        out.set("executed_tool_calls", &clean_calls)?;
     }
     if let Some(b) = obj.get("tool_calls_complete").and_then(Value::as_bool) {
         out.set("tool_calls_complete", &b)?;
     }
-    if let Some(n) = obj.get("content_token_count").and_then(Value::as_u64) {
-        out.set("content_token_count", &n)?;
-    }
+    // 对齐官方 `protocol/src/models.rs:1090-1096`：`content_token_count` 为 `skip_serializing`，剥离不回放。
     Ok((!out.is_empty()).then_some(out))
 }
 
@@ -5550,12 +6588,46 @@ struct RebuiltTools {
     outbound_tools: Option<Vec<RawObject>>,
 }
 
-/// B 线 Lite 下将 `type == "function"` 工具下沉为 `input[0]` `additional_tools`（`namespace: "functions"`），
-/// 绝不原地改删 `input_obj`。
+/// 判断一个工具 JSON 是否为官方 `0.178.0` Guardian replay 使用的 deferred namespace
+///（`type == "namespace"` 且 `tools` 非空，所有子工具均带 `defer_loading: true`）。
+fn is_deferred_namespace_tool(tool: &Value) -> bool {
+    let Some(obj) = tool.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("namespace") {
+        return false;
+    }
+    let Some(inner) = obj.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.iter().all(|entry| {
+            entry
+                .as_object()
+                .and_then(|o| o.get("defer_loading"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+}
+
+fn is_deferred_namespace_raw_object(tool: &RawObject) -> bool {
+    serde_json::from_str::<Value>(&tool.to_json())
+        .ok()
+        .is_some_and(|v| is_deferred_namespace_tool(&v))
+}
+
+/// A/B 线统一按官方 `0.178.0` `create_tools_json_for_responses_lite`（`tools/src/tool_spec.rs:94-139`）
+/// 重建工具：
+/// - `wrap_lite_tools == true`（Lite 模型且入站未自带 `additional_tools`）：将全部 `function` / `custom`
+///   以及同名 `"functions"` namespace 合并进 `additional_tools.tools` 中的 `"functions"` namespace，
+///   其他 `namespace` 与 `tool_search`（含 `client`/`server`）原样放进 `additional_tools.tools`，
+///   剥离 hosted 工具（`web_search` 等），并彻底移除顶层 `tools`（`outbound_tools = None`）；
+/// - `is_lite && !wrap_lite_tools`（入站已自带 `additional_tools`）：顶层 `tools` 仅放行 Guardian replay
+///   的 deferred namespace，其余一律移除。
 fn rebuild_tools_field(
     input_obj: &RawObject,
     is_lite: bool,
-    wrap_b_line_lite_functions: bool,
+    wrap_lite_tools: bool,
     session_ids: &DerivedSessionIds,
 ) -> Result<RebuiltTools, TranslateError> {
     let Some(raw_tools) = input_obj.get("tools") else {
@@ -5575,43 +6647,79 @@ fn rebuild_tools_field(
     let raw_arr = raw_array(raw_tools)
         .map_err(|_| TranslateError::SchemaGuard("tools 必须是数组".to_owned()))?;
 
-    if wrap_b_line_lite_functions {
-        let mut wrapped_fns: Vec<RawObject> = Vec::new();
+    if wrap_lite_tools {
+        let mut functions_members: Vec<RawObject> = Vec::new();
+        let mut functions_desc: Option<String> = None;
+        let mut functions_index: Option<usize> = None;
         let mut wrapped_names: Vec<String> = Vec::new();
-        let mut remaining: Vec<RawObject> = Vec::new();
+        let mut at_tools: Vec<RawObject> = Vec::new();
+
         for (idx, raw_tool) in raw_arr.iter().enumerate() {
             let path = format!("tools[{idx}]");
-            let is_fn = RawObject::parse(raw_tool.get())
-                .ok()
-                .and_then(|o| o.get_str("type"))
-                .as_deref()
-                == Some("function");
             let mut single = rebuild_tools_raw_slice(std::slice::from_ref(raw_tool), is_lite, &path)?;
-            if let Some(clean_tool) = single.pop() {
-                if is_fn {
+            let Some(clean_tool) = single.pop() else {
+                continue;
+            };
+            let kind = clean_tool.get_str("type").unwrap_or_default();
+            match kind.as_str() {
+                "function" | "custom" => {
                     if let Some(name) = clean_tool.get_str("name") {
                         if !wrapped_names.contains(&name) {
                             wrapped_names.push(name);
                         }
                     }
-                    wrapped_fns.push(clean_tool);
-                } else {
-                    remaining.push(clean_tool);
+                    functions_index.get_or_insert(at_tools.len());
+                    functions_members.push(clean_tool);
+                }
+                "namespace" if clean_tool.get_str("name").as_deref() == Some("functions") => {
+                    if let Some(desc) = clean_tool
+                        .get_str("description")
+                        .filter(|d| !d.trim().is_empty())
+                    {
+                        functions_desc = Some(desc);
+                    }
+                    if let Some(raw_inner) = clean_tool.get("tools") {
+                        if let Ok(inner_arr) = raw_array(raw_inner) {
+                            for inner_raw in inner_arr {
+                                if let Ok(inner_obj) = RawObject::parse(inner_raw.get()) {
+                                    functions_members.push(inner_obj);
+                                }
+                            }
+                        }
+                    }
+                    functions_index.get_or_insert(at_tools.len());
+                }
+                _ => {
+                    at_tools.push(clean_tool);
                 }
             }
         }
-        let outbound_tools = (!remaining.is_empty()).then_some(remaining);
-        if !wrapped_fns.is_empty() {
-            let mut ns_obj = RawObject::new();
-            ns_obj.set("type", "namespace")?;
-            ns_obj.set("name", "functions")?;
-            ns_obj.set("description", "")?;
-            ns_obj.set("tools", &wrapped_fns)?;
 
+        if let Some(insert_at) = functions_index {
+            if !functions_members.is_empty() {
+                let mut ns_obj = RawObject::new();
+                ns_obj.set("type", "namespace")?;
+                ns_obj.set("name", "functions")?;
+                ns_obj.set("description", functions_desc.as_deref().unwrap_or(""))?;
+                ns_obj.set("tools", &functions_members)?;
+                at_tools.insert(insert_at, ns_obj);
+            }
+        }
+
+        if !at_tools.is_empty() {
+            // 对齐官方 `0.178.0` `core/src/client.rs:1366`：`at_<uuid>` 按序列化后的 tools 内容哈希生成，
+            // 会话中途工具集增删改时稳定产生新 ID，工具不变时保持幂等。
+            let tools_bytes = serde_json::to_vec(&at_tools).unwrap_or_default();
+            let digest = Sha256::digest(&tools_bytes);
+            let tools_hash = format!(
+                "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                digest[0], digest[1], digest[2], digest[3],
+                digest[4], digest[5], digest[6], digest[7]
+            );
             let at_id = format!(
                 "at_{}",
                 deterministic_uuid_v7(
-                    &format!("at:{}:0", session_ids.thread_id),
+                    &format!("at:{}:{tools_hash}", session_ids.thread_id),
                     session_ids.session_created_at_ms,
                 )
             );
@@ -5619,23 +6727,27 @@ fn rebuild_tools_field(
             at_item.set("type", "additional_tools")?;
             at_item.set("id", &at_id)?;
             at_item.set("role", "developer")?;
-            at_item.set("tools", &[ns_obj])?;
+            at_item.set("tools", &at_tools)?;
             return Ok(RebuiltTools {
                 prepend_additional_tools: Some(at_item),
                 wrapped_lite_function_names: wrapped_names,
-                outbound_tools,
+                outbound_tools: None,
             });
         }
         return Ok(RebuiltTools {
             prepend_additional_tools: None,
             wrapped_lite_function_names: Vec::new(),
-            outbound_tools,
+            outbound_tools: None,
         });
     }
 
     let clean = rebuild_tools_raw_slice(&raw_arr, is_lite, "tools")?;
-    let outbound_tools = if clean.is_empty() && is_lite {
-        None
+    let outbound_tools = if is_lite {
+        let deferred_only: Vec<RawObject> = clean
+            .into_iter()
+            .filter(is_deferred_namespace_raw_object)
+            .collect();
+        (!deferred_only.is_empty()).then_some(deferred_only)
     } else {
         Some(clean)
     };
@@ -5695,6 +6807,16 @@ fn rebuild_tools_raw_slice(
                         })?,
                 };
                 clean.set("strict", &strict)?;
+                if let Some(raw_defer) = raw_obj.get("defer_loading") {
+                    if raw_defer.get().trim() != "null" {
+                        let defer = serde_json::from_str::<bool>(raw_defer.get()).map_err(|_| {
+                            TranslateError::SchemaGuard(format!(
+                                "{path}.defer_loading 必须是布尔值"
+                            ))
+                        })?;
+                        clean.set("defer_loading", &defer)?;
+                    }
+                }
                 if let Some(raw_params) = raw_obj.get("parameters") {
                     let clean_params =
                         rebuild_json_schema_object(raw_params, &format!("{path}.parameters"), 0)?;
@@ -5722,6 +6844,16 @@ fn rebuild_tools_raw_slice(
                             )));
                         };
                         clean.set("description", &desc)?;
+                    }
+                }
+                if let Some(raw_defer) = raw_obj.get("defer_loading") {
+                    if raw_defer.get().trim() != "null" {
+                        let defer = serde_json::from_str::<bool>(raw_defer.get()).map_err(|_| {
+                            TranslateError::SchemaGuard(format!(
+                                "{path}.defer_loading 必须是布尔值"
+                            ))
+                        })?;
+                        clean.set("defer_loading", &defer)?;
                     }
                 }
                 if let Some(raw_fmt) = raw_obj.get("format") {
@@ -5777,9 +6909,6 @@ fn rebuild_tools_raw_slice(
                             "{path}.execution 无效"
                         )));
                     };
-                    if is_lite && exec == "server" {
-                        continue;
-                    }
                     let mut clean = RawObject::new();
                     clean.set("type", "tool_search")?;
                     clean.set("execution", &exec)?;
@@ -5826,18 +6955,39 @@ fn rebuild_tools_raw_slice(
                     out.push(clean);
                 }
             }
-            "local_shell" if !is_lite => {
-                let mut clean = RawObject::new();
-                clean.set("type", "local_shell")?;
-                out.push(clean);
-            }
             "web_search" | "web_search_preview" if !is_lite => {
                 let parsed_ws: Value = serde_json::from_str(raw_tool.get())?;
                 let obj = parsed_ws.as_object().expect("raw_tool is object");
                 let mut clean = RawObject::new();
-                clean.set("type", kind.as_str())?;
+                // 对齐官方 `0.178.0` `codex-tools/src/tool_spec.rs:21-55`：统一规范为 `"web_search"`。
+                clean.set("type", "web_search")?;
                 if let Some(ext) = obj.get("external_web_access").and_then(Value::as_bool) {
                     clean.set("external_web_access", &ext)?;
+                }
+                if let Some(indexed) = obj.get("indexed_web_access").and_then(Value::as_bool) {
+                    clean.set("indexed_web_access", &indexed)?;
+                }
+                if let Some(filters) = obj.get("filters").and_then(Value::as_object) {
+                    let mut clean_filters = RawObject::new();
+                    if let Some(domains) =
+                        filters.get("allowed_domains").and_then(Value::as_array)
+                    {
+                        let kept: Vec<&str> = domains
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
+                        clean_filters.set("allowed_domains", &kept)?;
+                    }
+                    if !clean_filters.is_empty() {
+                        clean.set("filters", &clean_filters)?;
+                    }
+                }
+                if let Some(clean_loc) = obj
+                    .get("user_location")
+                    .and_then(|v| sanitize_user_location(v).ok().flatten())
+                {
+                    clean.set("user_location", &clean_loc)?;
                 }
                 if let Some(size) = obj
                     .get("search_context_size")
@@ -5855,12 +7005,6 @@ fn rebuild_tools_raw_slice(
                     if !kept.is_empty() {
                         clean.set("search_content_types", &kept)?;
                     }
-                }
-                if let Some(clean_loc) = obj
-                    .get("user_location")
-                    .and_then(|v| sanitize_user_location(v).ok().flatten())
-                {
-                    clean.set("user_location", &clean_loc)?;
                 }
                 out.push(clean);
             }
@@ -6129,6 +7273,7 @@ fn rebuild_auxiliary_fields(
     is_lite: bool,
     model: &str,
     allow_fast_tier: bool,
+    is_guardian_reviewer: bool,
 ) -> Result<Option<&'static str>, TranslateError> {
     if let Some(raw) = input_obj.get("previous_response_id") {
         if let Some(prev) = serde_json::from_str::<Value>(raw.get())
@@ -6148,30 +7293,25 @@ fn rebuild_auxiliary_fields(
         }
     }
 
-    if let Some(raw) = input_obj.get("max_output_tokens") {
-        if let Some(n) = serde_json::from_str::<Value>(raw.get())
-            .ok()
-            .and_then(|v| v.as_u64())
-            .filter(|n| *n >= 1)
-        {
-            outbound.set("max_output_tokens", &n)?;
-        }
-    }
-
-    let effective_service_tier = input_obj
-        .get("service_tier")
-        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-        .and_then(|v| {
-            v.as_str()
-                .and_then(|s| normalize_outbound_service_tier(s, model, allow_fast_tier))
-        });
+    // 对齐官方 `0.178.0` `core/src/client.rs:1634-1666`：Guardian Reviewer 子代理省略 `service_tier`。
+    let effective_service_tier = if is_guardian_reviewer {
+        None
+    } else {
+        input_obj
+            .get("service_tier")
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| normalize_outbound_service_tier(s, model, allow_fast_tier))
+            })
+    };
     if let Some(tier) = effective_service_tier {
         outbound.set("service_tier", tier)?;
     }
 
-    // 官方 `codex-cli 0.178.0` 实包：`access_programs` 为 JSON object（如 `{"cyber":"standard"}`），
-    // 按严格白名单重建；未显式携带且模型在 `models.json` 声明 `available_access_programs.cyber` 时自动补齐，
-    // 确保 A/B 线与官方 0.178.0 出站完全对齐。
+    // 官方 `codex-cli 0.178.0` 实包：`access_programs` 为 JSON object（如 `{"cyber":"standard"}`）；
+    // A 线严格尊重真实 Codex 客户端是否携带，绝不在客户端省略时凭空伪造；
+    // B 线（通用 `/v1/responses` 客户端）仅对 `models.json` 声明了 `available_access_programs.cyber` 的正式轮补齐。
     let mut clean_access_programs = RawObject::new();
     if flavor.is_native_codex() {
         if let Some(raw) = input_obj.get("access_programs") {
@@ -6185,22 +7325,25 @@ fn rebuild_auxiliary_fields(
                 }
             }
         }
-    }
-    if clean_access_programs.is_empty() {
-        if let Some(default_cyber) = model_default_cyber_access_program(model) {
-            clean_access_programs.set("cyber", default_cyber)?;
-        }
+    } else if let Some(default_cyber) = model_default_cyber_access_program(model) {
+        clean_access_programs.set("cyber", default_cyber)?;
     }
     if !clean_access_programs.is_empty() {
         outbound.set("access_programs", &clean_access_programs)?;
     }
 
     if flavor.is_native_codex() {
-        if let Some(country) = input_obj
-            .get_str("request_country")
-            .filter(|s| is_valid_request_country(s))
-        {
-            outbound.set("request_country", &country)?;
+        if let Some(raw_country) = input_obj.get("request_country") {
+            let trimmed = raw_country.get().trim();
+            if trimmed == "null" {
+                outbound.set("request_country", &Value::Null)?;
+            } else if let Some(country) = input_obj.get_str("request_country") {
+                if country == "XX" {
+                    outbound.set("request_country", &Value::Null)?;
+                } else if is_valid_request_country(&country) {
+                    outbound.set("request_country", &country)?;
+                }
+            }
         }
     }
 
@@ -6278,30 +7421,6 @@ fn rebuild_auxiliary_fields(
         None => {}
     }
 
-    if let Some(trunc) = input_obj
-        .get("truncation")
-        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-        .and_then(|v| {
-            v.as_str()
-                .filter(|s| matches!(*s, "auto" | "disabled"))
-                .map(str::to_owned)
-        })
-    {
-        outbound.set("truncation", &trunc)?;
-    }
-
-    if let Some(raw) = input_obj.get("stream_options") {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw.get()) {
-            let mut clean = RawObject::new();
-            if let Some(v) = map.get("include_obfuscation").and_then(Value::as_bool) {
-                clean.set("include_obfuscation", &v)?;
-            }
-            if !clean.is_empty() {
-                outbound.set("stream_options", &clean)?;
-            }
-        }
-    }
-
     if let Some(raw) = input_obj.get("prompt_cache_options") {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw.get()) {
             let mut clean = RawObject::new();
@@ -6311,13 +7430,6 @@ fn rebuild_auxiliary_fields(
                 .filter(|s| matches!(*s, "30m" | "12h"))
             {
                 clean.set("ttl", v)?;
-            }
-            if let Some(v) = map
-                .get("retention")
-                .and_then(Value::as_str)
-                .filter(|s| matches!(*s, "in_memory" | "24h"))
-            {
-                clean.set("retention", v)?;
             }
             if !clean.is_empty() {
                 outbound.set("prompt_cache_options", &clean)?;
@@ -6332,20 +7444,64 @@ fn rebuild_auxiliary_fields(
 /// 对显式声明 `supports_reasoning_summary_parameter = false` 的模型剥离 `summary`；
 /// 支持摘要的模型（含 `gpt-6.3-astra` / `gpt-6.2-sol` 等）保留客户端显式请求的合法 `auto` / `concise` / `detailed`，
 /// `"summary": "none"` 或未传时按官方 `0.178.0` 口径省略 `summary` 字段。
+/// 对齐官方 `protocol/src/openai_models/reasoning_effort.rs:10-40`：
+/// 将本地枚举 `"persistent"` 解析为 `"disabled"`，将 `"ultra"` 按模型元数据
+/// `multi_agent_reasoning_effort` -> `"max"` -> 最高非 `"ultra"` 档 -> `"medium"` 解析为线协议合法档位。
+pub(crate) fn resolve_wire_reasoning_effort(model: &str, effort: &str) -> String {
+    let lower = effort.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "persistent" => "disabled".to_owned(),
+        "ultra" => {
+            if let Some(entry) = model_catalog().get(&model.trim().to_ascii_lowercase()) {
+                if let Some(ma) = entry.multi_agent_reasoning_effort.as_deref() {
+                    if ma != "ultra"
+                        && entry
+                            .supported_reasoning_levels
+                            .iter()
+                            .any(|lvl| lvl == ma)
+                    {
+                        return resolve_wire_reasoning_effort(model, ma);
+                    }
+                }
+                if entry
+                    .supported_reasoning_levels
+                    .iter()
+                    .any(|lvl| lvl == "max")
+                {
+                    return "max".to_owned();
+                }
+                if let Some(last) = entry
+                    .supported_reasoning_levels
+                    .iter()
+                    .rev()
+                    .find(|lvl| lvl.as_str() != "ultra")
+                {
+                    return resolve_wire_reasoning_effort(model, last);
+                }
+            }
+            "medium".to_owned()
+        }
+        _ => lower,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rebuild_reasoning_field(
     input_obj: &RawObject,
     outbound: &mut RawObject,
+    model: &str,
     default_effort: &str,
+    model_default_effort: Option<&'static str>,
     is_lite: bool,
     enforce_floor: bool,
     allow_summary: bool,
-) -> Result<String, TranslateError> {
+) -> Result<Option<String>, TranslateError> {
     let floor = {
         let trimmed = default_effort.trim().to_ascii_lowercase();
         if ALLOWED_REASONING_EFFORTS.contains(&trimmed.as_str()) {
             trimmed
         } else {
-            "medium".to_owned()
+            model_default_effort.unwrap_or("medium").to_owned()
         }
     };
 
@@ -6355,33 +7511,40 @@ fn rebuild_reasoning_field(
         .and_then(|v| v.as_object().cloned());
 
     let mut clean = RawObject::new();
-    let existing_effort = existing
+    let existing_numeric_effort: Option<u64> = existing.as_ref().and_then(|m| match m.get("effort") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    });
+    let existing_str_effort: Option<String> = existing
         .as_ref()
         .and_then(|m| m.get("effort"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| ALLOWED_REASONING_EFFORTS.contains(&s.as_str()));
 
-    let effective_effort = if enforce_floor {
-        match existing_effort {
+    let effective_effort: Option<String> = if let Some(u) = existing_numeric_effort {
+        Some(u.to_string())
+    } else if enforce_floor {
+        Some(match existing_str_effort {
             Some(cur) => match (effort_rank(&cur), effort_rank(&floor)) {
                 (Some(c), Some(min_r)) if c < min_r => floor.clone(),
                 _ => cur,
             },
             None => floor.clone(),
-        }
+        })
     } else {
-        existing_effort.unwrap_or_else(|| floor.clone())
+        existing_str_effort
     };
 
     if enforce_floor || existing.is_some() || is_lite {
-        if enforce_floor
-            || existing
-                .as_ref()
-                .and_then(|m| m.get("effort"))
-                .is_some()
-        {
-            clean.set("effort", &effective_effort)?;
+        if let Some(u) = existing_numeric_effort {
+            clean.set("effort", &u)?;
+        } else if let Some(ref eff) = effective_effort {
+            // 对齐官方 `reasoning_effort.rs:10-40`：本地设置 `"persistent"` -> `"disabled"`、
+            // `"ultra"` -> 按模型元数据解析的线协议档位；`effective_effort` 保留原值供 `turn_metadata.reasoning_effort`。
+            let wire_effort = resolve_wire_reasoning_effort(model, eff);
+            clean.set("effort", &wire_effort)?;
         }
         if allow_summary {
             if let Some(summary) = existing
@@ -6393,13 +7556,18 @@ fn rebuild_reasoning_field(
                 clean.set("summary", summary)?;
             }
         }
-        let context = existing
-            .as_ref()
-            .and_then(|m| m.get("context"))
-            .and_then(Value::as_str)
-            .filter(|c| matches!(*c, "all_turns" | "current_turn"))
-            .map(str::to_owned)
-            .or_else(|| is_lite.then(|| "all_turns".to_owned()));
+        // 对齐官方 `core/src/client.rs:1311-1313`：Responses Lite 恒强制 `context = "all_turns"`；
+        // 非 Lite 允许客户端透传 `"auto" | "current_turn" | "all_turns"`。
+        let context = if is_lite {
+            Some("all_turns".to_owned())
+        } else {
+            existing
+                .as_ref()
+                .and_then(|m| m.get("context"))
+                .and_then(Value::as_str)
+                .filter(|c| matches!(*c, "auto" | "all_turns" | "current_turn"))
+                .map(str::to_owned)
+        };
         if let Some(ctx) = context {
             clean.set("context", &ctx)?;
         }
@@ -6412,10 +7580,12 @@ fn rebuild_reasoning_field(
 }
 
 /// 严格按白名单保序重建 `text` 对象（`verbosity` → `format`；仅非空时写入 `outbound`）。
+/// 对齐官方 `core/src/client.rs:1424-1434`：`support_verbosity == false` 时省略 `verbosity`。
 fn rebuild_text_field(
     input_obj: &RawObject,
     outbound: &mut RawObject,
     default_verbosity: &'static str,
+    supports_verbosity: bool,
     fill_default_verbosity: bool,
 ) -> Result<(), TranslateError> {
     let existing = input_obj
@@ -6423,13 +7593,15 @@ fn rebuild_text_field(
         .and_then(|raw| RawObject::parse(raw.get()).ok());
 
     let mut clean = RawObject::new();
-    let verbosity = existing
-        .as_ref()
-        .and_then(|m| m.get_str("verbosity"))
-        .filter(|v| ALLOWED_TEXT_VERBOSITIES.contains(&v.as_str()))
-        .or_else(|| fill_default_verbosity.then(|| default_verbosity.to_owned()));
-    if let Some(v) = verbosity {
-        clean.set("verbosity", &v)?;
+    if supports_verbosity {
+        let verbosity = existing
+            .as_ref()
+            .and_then(|m| m.get_str("verbosity"))
+            .filter(|v| ALLOWED_TEXT_VERBOSITIES.contains(&v.as_str()))
+            .or_else(|| fill_default_verbosity.then(|| default_verbosity.to_owned()));
+        if let Some(v) = verbosity {
+            clean.set("verbosity", &v)?;
+        }
     }
     if let Some(raw_fmt) = existing.as_ref().and_then(|m| m.get("format")) {
         if raw_fmt.get().trim() != "null" {
@@ -6469,12 +7641,8 @@ fn rebuild_text_format_raw(fmt: &RawObject) -> Result<Option<RawObject>, Transla
                 ));
             };
             let clean_schema = rebuild_json_schema_object(raw_schema, "text.format.schema", 0)?;
+            // 对齐官方 `codex-api/src/common.rs:322-339` 字段序：type -> strict -> schema -> name（不含 description）。
             out.set("type", "json_schema")?;
-            out.set("name", &name)?;
-            if let Some(desc) = fmt.get_str("description") {
-                out.set("description", &desc)?;
-            }
-            out.set("schema", &clean_schema)?;
             if let Some(raw_strict) = fmt.get("strict") {
                 if raw_strict.get().trim() != "null" {
                     let strict = serde_json::from_str::<bool>(raw_strict.get()).map_err(|_| {
@@ -6483,6 +7651,8 @@ fn rebuild_text_format_raw(fmt: &RawObject) -> Result<Option<RawObject>, Transla
                     out.set("strict", &strict)?;
                 }
             }
+            out.set("schema", &clean_schema)?;
+            out.set("name", &name)?;
         }
         _ => return Ok(None),
     }
@@ -6531,8 +7701,9 @@ fn sanitize_codex_cli(
     model: &str,
     service_tier: Option<&str>,
     effective_turn_id: &str,
-    reasoning_effort: &str,
+    reasoning_effort: Option<&str>,
     is_lite: bool,
+    guardian_kind: Option<GuardianKind>,
     identity: &CodexIdentity,
     session_ids: &DerivedSessionIds,
     options: &TranslateOptions,
@@ -6556,11 +7727,6 @@ fn sanitize_codex_cli(
         }
         match k.as_str() {
             X_CODEX_TURN_STATE_HEADER => continue,
-            MCP_ATTRIBUTION_KEY => {
-                if let Some(s) = v.as_str().and_then(sanitize_mcp_attribution) {
-                    clean_cm.insert(k.clone(), Value::String(s));
-                }
-            }
             X_CODEX_TURN_METADATA_HEADER => {
                 if let Some(raw_turn) = v.as_str() {
                     if let Ok(patched) = rebuild_turn_metadata_json(
@@ -6613,6 +7779,24 @@ fn sanitize_codex_cli(
                     .unwrap_or(effective_turn_id);
                 clean_cm.insert(k.clone(), Value::String(s.to_owned()));
             }
+            X_CODEX_PARENT_THREAD_ID_KEY | PARENT_TURN_ID_KEY => {
+                if let Some(s) = v.as_str().filter(|s| is_valid_wire_uuid(s)) {
+                    clean_cm.insert(k.clone(), Value::String(s.to_owned()));
+                }
+            }
+            X_OPENAI_SUBAGENT_KEY
+            | PARENT_RESPONSE_ID_KEY
+            | WS_CLIENT_SESSION_KEY
+            | WS_TRACEPARENT_KEY
+            | WS_TRACESTATE_KEY => {
+                if let Some(s) = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256 && s.is_ascii())
+                {
+                    clean_cm.insert(k.clone(), Value::String(s.to_owned()));
+                }
+            }
             X_CODEX_INSTALLATION_ID_HEADER | GUARDIAN_CREDITS_REQUESTED_KEY | WS_LITE_HEADER_KEY => {}
             _ => {
                 if let Some(s) = v.as_str() {
@@ -6644,12 +7828,14 @@ fn sanitize_codex_cli(
             model,
             effective_turn_id,
             reasoning_effort,
+            guardian_kind,
             identity,
             session_ids,
             options,
         )?,
     };
 
+    let is_guardian = guardian_kind.is_some();
     clean_cm.insert(
         X_CODEX_INSTALLATION_ID_HEADER.to_owned(),
         Value::String(identity.installation_id.clone()),
@@ -6658,10 +7844,19 @@ fn sanitize_codex_cli(
         X_CODEX_TURN_METADATA_HEADER.to_owned(),
         Value::String(effective_turn_json.clone()),
     );
-    clean_cm.insert(
-        GUARDIAN_CREDITS_REQUESTED_KEY.to_owned(),
-        Value::String("true".to_owned()),
-    );
+    if !is_guardian {
+        clean_cm.insert(
+            GUARDIAN_CREDITS_REQUESTED_KEY.to_owned(),
+            Value::String("true".to_owned()),
+        );
+    } else if guardian_kind == Some(GuardianKind::Classifier)
+        && !clean_cm.contains_key(X_OPENAI_SUBAGENT_KEY)
+    {
+        clean_cm.insert(
+            X_OPENAI_SUBAGENT_KEY.to_owned(),
+            Value::String("guardian".to_owned()),
+        );
+    }
     if remap_ids || !clean_cm.contains_key(SESSION_ID_KEY) {
         clean_cm.insert(
             SESSION_ID_KEY.to_owned(),
@@ -6714,9 +7909,8 @@ fn sanitize_codex_cli(
         }
         match lower.as_str() {
             "x-codex-beta-features" => {
-                if let Some(filtered) = filter_beta_features(value) {
-                    upsert_header(&mut headers, X_CODEX_BETA_FEATURES_HEADER, &filtered);
-                }
+                let normalized = normalize_beta_features(Some(value));
+                upsert_header(&mut headers, X_CODEX_BETA_FEATURES_HEADER, &normalized);
             }
             "x-codex-turn-metadata" => {
                 upsert_header(&mut headers, X_CODEX_TURN_METADATA_HEADER, &effective_turn_json);
@@ -6770,6 +7964,11 @@ fn sanitize_codex_cli(
                     upsert_header(&mut headers, X_OPENAI_SUBAGENT_HEADER, trimmed);
                 }
             }
+            "x-openai-memgen-request" => {
+                if value.trim().eq_ignore_ascii_case("true") {
+                    upsert_header(&mut headers, X_OPENAI_MEMGEN_REQUEST_HEADER, "true");
+                }
+            }
             // 这些协议控制头一律由网关强制写入权威值，绝不信任客户端伪造值。
             "version"
             | "originator"
@@ -6777,6 +7976,7 @@ fn sanitize_codex_cli(
             | "x-codex-installation-id"
             | "x-codex-exclude-stream-fields"
             | "x-codex-exclude"
+            | "x-codex-guardian"
             | "x-codex-routing-hint"
             | "x-openai-internal-codex-responses-lite" => {}
             _ => {}
@@ -6797,6 +7997,11 @@ fn sanitize_codex_cli(
         DEFAULT_EXCLUDE_STREAM_FIELDS,
     );
     upsert_header(&mut headers, X_CODEX_EXCLUDE_HEADER, DEFAULT_EXCLUDE);
+    ensure_header(
+        &mut headers,
+        X_CODEX_BETA_FEATURES_HEADER,
+        DEFAULT_BETA_FEATURES,
+    );
     upsert_header(
         &mut headers,
         X_CODEX_TURN_METADATA_HEADER,
@@ -6821,12 +8026,193 @@ fn sanitize_codex_cli(
             "true",
         );
     }
-    upsert_header(
-        &mut headers,
-        X_CODEX_ROUTING_HINT_HEADER,
-        &format_routing_hint(model, service_tier),
-    );
+    match guardian_kind {
+        Some(GuardianKind::Classifier) => {
+            upsert_header(&mut headers, X_CODEX_GUARDIAN_HEADER, "classifier");
+            ensure_header(&mut headers, X_OPENAI_SUBAGENT_HEADER, "guardian");
+        }
+        Some(GuardianKind::Reviewer) => {
+            if header_value(client_headers, X_CODEX_GUARDIAN_HEADER)
+                .map(str::trim)
+                .is_some_and(|v| v.eq_ignore_ascii_case("reviewer"))
+            {
+                upsert_header(&mut headers, X_CODEX_GUARDIAN_HEADER, "reviewer");
+            }
+        }
+        None => {
+            upsert_header(
+                &mut headers,
+                X_CODEX_ROUTING_HINT_HEADER,
+                &format_routing_hint(model, service_tier),
+            );
+        }
+    }
     Ok(headers)
+}
+
+/// 严格按官方 `0.178.0` `TurnToolNamespacesInfo`（`core/src/responses_metadata.rs:205-230`）白名单重建 `tool_namespaces_info`。
+pub(crate) fn sanitize_tool_namespaces_info_value(val: &Value) -> Option<RawObject> {
+    let ns_map = val.as_object()?;
+    let mut clean_namespaces = RawObject::new();
+    for (ns_key, ns_val) in ns_map {
+        if !is_safe_token(ns_key, 128, true) {
+            continue;
+        }
+        let Some(ns_obj) = ns_val.as_object() else {
+            continue;
+        };
+        let Some(ns_name) = ns_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_token(s, 128, true))
+        else {
+            continue;
+        };
+        let Some(fn_map) = ns_obj.get("functions").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut clean_fns = RawObject::new();
+        for (fn_key, fn_val) in fn_map {
+            if !is_safe_token(fn_key, 128, true) {
+                continue;
+            }
+            let Some(fn_obj) = fn_val.as_object() else {
+                continue;
+            };
+            let Some(fn_name) = fn_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_token(s, 128, true))
+            else {
+                continue;
+            };
+            let Some(direct) = fn_obj.get("direct").and_then(Value::as_bool) else {
+                continue;
+            };
+            let Some(deferred) = fn_obj.get("deferred").and_then(Value::as_bool) else {
+                continue;
+            };
+            let Some(source_obj) = fn_obj.get("source").and_then(Value::as_object) else {
+                continue;
+            };
+            let mut clean_source = RawObject::new();
+            match source_obj.get("kind").and_then(Value::as_str) {
+                Some("harness") => {
+                    let _ = clean_source.set("kind", "harness");
+                }
+                Some("mcp") => {
+                    let Some(server_name) = source_obj
+                        .get("server_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_token(s, 128, true))
+                    else {
+                        continue;
+                    };
+                    let _ = clean_source.set("kind", "mcp");
+                    let _ = clean_source.set("server_name", server_name);
+                }
+                _ => continue,
+            }
+            let mut clean_fn = RawObject::new();
+            let _ = clean_fn.set("name", fn_name);
+            let _ = clean_fn.set("direct", &direct);
+            match fn_obj.get("code_mode_name") {
+                Some(Value::String(cmn)) if is_safe_token(cmn, 128, true) => {
+                    let _ = clean_fn.set("code_mode_name", cmn.as_str());
+                }
+                _ => {
+                    let _ = clean_fn.set("code_mode_name", &Value::Null);
+                }
+            }
+            let _ = clean_fn.set("deferred", &deferred);
+            let _ = clean_fn.set("source", &clean_source);
+            let _ = clean_fns.set(fn_key, &clean_fn);
+        }
+        let mut clean_ns = RawObject::new();
+        let _ = clean_ns.set("name", ns_name);
+        let _ = clean_ns.set("functions", &clean_fns);
+        let _ = clean_namespaces.set(ns_key, &clean_ns);
+    }
+    (!clean_namespaces.is_empty()).then_some(clean_namespaces)
+}
+
+fn validate_tool_namespaces_info(val: &Value) -> Result<(), String> {
+    let Some(ns_map) = val.as_object() else {
+        return Err("x-codex-turn-metadata.tool_namespaces_info 必须是 JSON object".to_owned());
+    };
+    for (ns_key, ns_val) in ns_map {
+        let Some(ns_obj) = ns_val.as_object() else {
+            return Err(format!(
+                "x-codex-turn-metadata.tool_namespaces_info[{ns_key}] 必须是对象"
+            ));
+        };
+        for k in ns_obj.keys() {
+            if !matches!(k.as_str(), "name" | "functions") {
+                return Err(format!(
+                    "x-codex-turn-metadata.tool_namespaces_info[{ns_key}] 包含未授权键: {k}"
+                ));
+            }
+        }
+        if !ns_obj.get("name").is_some_and(Value::is_string) {
+            return Err(format!(
+                "x-codex-turn-metadata.tool_namespaces_info[{ns_key}].name 必须是字符串"
+            ));
+        }
+        let Some(fn_map) = ns_obj.get("functions").and_then(Value::as_object) else {
+            return Err(format!(
+                "x-codex-turn-metadata.tool_namespaces_info[{ns_key}].functions 必须是对象"
+            ));
+        };
+        for (fn_key, fn_val) in fn_map {
+            let Some(fn_obj) = fn_val.as_object() else {
+                return Err(format!(
+                    "tool_namespaces_info[{ns_key}].functions[{fn_key}] 必须是对象"
+                ));
+            };
+            for fk in fn_obj.keys() {
+                if !matches!(
+                    fk.as_str(),
+                    "name" | "direct" | "code_mode_name" | "deferred" | "source"
+                ) {
+                    return Err(format!(
+                        "tool_namespaces_info[{ns_key}].functions[{fn_key}] 包含未授权键: {fk}"
+                    ));
+                }
+            }
+            if !fn_obj.get("name").is_some_and(Value::is_string)
+                || !fn_obj.get("direct").is_some_and(Value::is_boolean)
+                || !fn_obj.get("deferred").is_some_and(Value::is_boolean)
+            {
+                return Err(format!(
+                    "tool_namespaces_info[{ns_key}].functions[{fn_key}] 缺少合法 name/direct/deferred"
+                ));
+            }
+            if let Some(cmn) = fn_obj.get("code_mode_name") {
+                if !cmn.is_null() && !cmn.is_string() {
+                    return Err(format!(
+                        "tool_namespaces_info[{ns_key}].functions[{fn_key}].code_mode_name 必须是字符串或 null"
+                    ));
+                }
+            }
+            let Some(src) = fn_obj.get("source").and_then(Value::as_object) else {
+                return Err(format!(
+                    "tool_namespaces_info[{ns_key}].functions[{fn_key}].source 必须是对象"
+                ));
+            };
+            match src.get("kind").and_then(Value::as_str) {
+                Some("harness") if src.len() == 1 => {}
+                Some("mcp")
+                    if src.len() == 2
+                        && src.get("server_name").is_some_and(Value::is_string) => {}
+                _ => {
+                    return Err(format!(
+                        "tool_namespaces_info[{ns_key}].functions[{fn_key}].source 非法"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 严格按 `ALLOWED_TURN_METADATA_KEYS` 官方结构体顺序与逐字段类型白名单重建 `x-codex-turn-metadata` JSON。
@@ -6834,7 +8220,7 @@ fn rebuild_turn_metadata_json(
     raw: &str,
     model: &str,
     effective_turn_id: &str,
-    reasoning_effort: &str,
+    reasoning_effort: Option<&str>,
     identity: &CodexIdentity,
     session_ids: &DerivedSessionIds,
     options: &TranslateOptions,
@@ -6876,6 +8262,19 @@ fn rebuild_turn_metadata_json(
                     .unwrap_or(&session_ids.thread_id);
                 clean.set(key, s)?;
             }
+            GUARDIAN_CLASSIFIER_SOURCE_THREAD_ID_KEY => {
+                if let Some(s) = val.and_then(Value::as_str).filter(|s| is_valid_wire_uuid(s)) {
+                    if remap_ids {
+                        let mapped = deterministic_uuid_v7(
+                            &format!("guardian_src:{s}"),
+                            session_ids.session_created_at_ms,
+                        );
+                        clean.set(key, &mapped)?;
+                    } else {
+                        clean.set(key, s)?;
+                    }
+                }
+            }
             AGENT_NAME_KEY => {
                 if let Some(v) = val {
                     let s = v
@@ -6916,13 +8315,60 @@ fn rebuild_turn_metadata_json(
                     clean.set(key, s)?;
                 }
             }
+            GUARDIAN_RECORDED_ITEMS_KEY => {
+                if let Some(b) = val.and_then(Value::as_bool) {
+                    clean.set(key, &b)?;
+                }
+            }
             REQUEST_KIND_KEY => {
                 if let Some(v) = val {
+                    // B16：对齐官方 `CodexResponsesRequestKind`（`responses_metadata.rs:172-186`），合法枚举为 turn/prewarm/compaction/memory。
                     let s = v
                         .as_str()
-                        .filter(|s| matches!(*s, "turn" | "prewarm" | "compaction" | "subagent"))
+                        .filter(|s| matches!(*s, "turn" | "prewarm" | "compaction" | "memory"))
                         .unwrap_or("turn");
                     clean.set(key, s)?;
+                }
+            }
+            FORKED_FROM_THREAD_ID_KEY | PARENT_THREAD_ID_KEY | PARENT_TURN_ID_KEY => {
+                if let Some(s) = val.and_then(Value::as_str).filter(|s| is_valid_wire_uuid(s)) {
+                    clean.set(key, s)?;
+                }
+            }
+            FORKED_FROM_ORDINAL_EXCLUSIVE_KEY => {
+                if let Some(n) = val.and_then(Value::as_u64) {
+                    clean.set(key, &n)?;
+                }
+            }
+            SUBAGENT_KIND_KEY => {
+                if let Some(s) = val
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_token(s, 64, false))
+                {
+                    clean.set(key, s)?;
+                }
+            }
+            WORKSPACE_KIND_KEY => {
+                // 对齐官方 `turn_processor.rs:531-547`：CLI (`codex-tui`) 仅允许 `"project" | "projectless"`，
+                // 避免 Desktop 专属 `workspace_kind` 穿透 SingleCli 账号。
+                if let Some(s) = val.and_then(Value::as_str).filter(|s| {
+                    if identity.is_desktop_mode() {
+                        is_safe_token(s, 64, false)
+                    } else {
+                        matches!(*s, "project" | "projectless")
+                    }
+                }) {
+                    clean.set(key, s)?;
+                }
+            }
+            HISTORY_INGEST_REQUESTED_KEY => {
+                if let Some(b) = val.and_then(Value::as_bool) {
+                    clean.set(key, &b)?;
+                }
+            }
+            TOOL_NAMESPACES_INFO_KEY => {
+                if let Some(clean_ns) = val.and_then(sanitize_tool_namespaces_info_value) {
+                    clean.set(key, &clean_ns)?;
                 }
             }
             HISTORY_INITIALIZATION_KEY => {
@@ -6952,28 +8398,76 @@ fn rebuild_turn_metadata_json(
                 }
             }
             THREAD_SOURCE_KEY => {
-                if let Some(s) = val
-                    .and_then(Value::as_str)
-                    .filter(|s| is_safe_token(s, 64, false))
-                {
-                    clean.set(key, s)?;
+                // 对齐官方 `protocol.rs:3335-3355` 与实包：Desktop 模式省略 `thread_source`；
+                // CLI 模式下仅保留官方 CLI 枚举，未知 Desktop feature 标签归一为 `"user"`。
+                if !identity.is_desktop_mode() {
+                    if let Some(s) = val.and_then(Value::as_str) {
+                        let normalized = if matches!(
+                            s,
+                            "user"
+                                | "subagent"
+                                | "guardian_review"
+                                | "guardian_classifier"
+                                | "memory_consolidation"
+                                | "tui_side_chat"
+                                | "thread_title"
+                                | "thread_sample"
+                                | "automated_review"
+                        ) {
+                            s
+                        } else {
+                            "user"
+                        };
+                        clean.set(key, normalized)?;
+                    }
                 }
             }
             TURN_TRIGGER_KEY => {
-                if val.is_some() {
-                    clean.set(key, expected_turn_trigger(&identity.originator))?;
+                if let Some(v) = val {
+                    if let Some(raw_trigger) = v.as_str() {
+                        if identity.is_desktop_mode() {
+                            // Desktop 模式下不将 CLI 的 `"user"` / `"exec"` 改写成伪造值，仅保留合法 Desktop 触发器。
+                            if raw_trigger != "user"
+                                && is_valid_turn_trigger_for_originator(
+                                    raw_trigger,
+                                    &identity.originator,
+                                )
+                            {
+                                clean.set(key, raw_trigger)?;
+                            }
+                        } else {
+                            let trigger = if is_valid_turn_trigger_for_originator(
+                                raw_trigger,
+                                &identity.originator,
+                            ) {
+                                raw_trigger
+                            } else {
+                                expected_turn_trigger(&identity.originator)
+                            };
+                            clean.set(key, trigger)?;
+                        }
+                    }
                 }
             }
             SANDBOX_KEY => {
-                if val.is_some() {
-                    clean.set(
-                        key,
-                        if danger_sandbox {
-                            "none"
-                        } else {
-                            identity.sandbox_name()
-                        },
-                    )?;
+                if let Some(raw_sb) = val {
+                    let sb_str = raw_sb.as_str().unwrap_or("");
+                    let target_sb = if danger_sandbox {
+                        "none"
+                    } else if sb_str == "external"
+                        || in_obj.get(SANDBOX_MODE_KEY).and_then(Value::as_str)
+                            == Some("external-sandbox")
+                    {
+                        "external"
+                    } else if identity.runtime_os() == "windows"
+                        && (matches!(sb_str, "windows_sandbox" | "windows_elevated" | "none")
+                            || (identity.is_desktop_mode() && sb_str == "windows_mxc"))
+                    {
+                        sb_str
+                    } else {
+                        identity.sandbox_name()
+                    };
+                    clean.set(key, target_sb)?;
                 }
             }
             SANDBOX_MODE_KEY => {
@@ -7045,20 +8539,22 @@ fn rebuild_turn_metadata_json(
                 }
             }
             REASONING_EFFORT_KEY => {
-                // Codex 0.177.4+ 开启持久模式/动态 effort 更新时，顶层 `reasoning.effort` 为 `"disabled"`，
-                // 真实生效档位记录在 `x-codex-turn-metadata.reasoning_effort`（如 `"persistent"` / `"high"`），不得覆写成 `"disabled"`；
-                // `request_kind == "compaction"` 压缩轮若源对象未携带该字段，也不强塞。
+                // 对齐官方 `core/src/turn_metadata.rs:94-104` 及实包（`gpt-5.4` 等）：
+                // 若入站 `reasoning.effort` 与 `turn_metadata.reasoning_effort` 均省略，绝不凭空伪造 `"medium"`；
+                // 持久模式下顶层 `reasoning.effort` 为 `"disabled"` 时保留入站合法档位（如 `"persistent"`）。
                 if !is_compaction || val.is_some() {
                     let preserved = val
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| ALLOWED_REASONING_EFFORTS.contains(&s.as_str()));
-                    let tm_effort = if reasoning_effort == "disabled" {
-                        preserved.as_deref().unwrap_or(reasoning_effort)
-                    } else {
-                        reasoning_effort
+                    let tm_effort = match reasoning_effort {
+                        Some("disabled") => preserved.as_deref().or(Some("disabled")),
+                        Some(eff) => Some(eff),
+                        None => preserved.as_deref(),
                     };
-                    clean.set(key, tm_effort)?;
+                    if let Some(eff) = tm_effort {
+                        clean.set(key, eff)?;
+                    }
                 }
             }
             COMPACTION_KEY => {
@@ -7088,83 +8584,11 @@ fn rebuild_turn_metadata_json(
     Ok(to_ascii_json_string(&clean)?)
 }
 
-/// 外发守卫校验 `mcp_attribution`：仅允许合法 JSON 对象且键严格位于 `status`/`servers`/`count` 白名单内。
-fn is_valid_mcp_attribution(raw: &str) -> bool {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim()) else {
-        return false;
-    };
-    if obj.is_empty() {
-        return false;
-    }
-    for (k, v) in &obj {
-        match k.as_str() {
-            "status" => {
-                if !v.as_str().is_some_and(|s| is_safe_token(s, 32, false)) {
-                    return false;
-                }
-            }
-            "servers" => {
-                if !v.as_array().is_some_and(|arr| {
-                    arr.iter()
-                        .all(|item| item.as_str().is_some_and(|s| is_safe_token(s, 64, true)))
-                }) {
-                    return false;
-                }
-            }
-            "count" => {
-                if v.as_u64().is_none() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// 严格白名单脱敏 `client_metadata.mcp_attribution`：丢弃无活跃 MCP 的空占位值、非对象值与所有未知子键。
-fn sanitize_mcp_attribution(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(trimmed).ok()?;
-    let obj = parsed.as_object()?;
-    let mut clean = Map::new();
-    if let Some(status) = obj.get("status").and_then(Value::as_str) {
-        if status.eq_ignore_ascii_case("none") {
-            return None;
-        }
-        if is_safe_token(status, 32, false) {
-            clean.insert("status".to_owned(), Value::String(status.to_owned()));
-        }
-    }
-    if let Some(servers) = obj.get("servers").and_then(Value::as_array) {
-        let kept: Vec<Value> = servers
-            .iter()
-            .filter_map(|v| {
-                v.as_str()
-                    .filter(|s| is_safe_token(s, 64, true))
-                    .map(|s| Value::String(s.to_owned()))
-            })
-            .collect();
-        if !kept.is_empty() {
-            clean.insert("servers".to_owned(), Value::Array(kept));
-        }
-    }
-    if let Some(count) = obj.get("count").and_then(Value::as_u64) {
-        clean.insert("count".to_owned(), Value::from(count));
-    }
-    if clean.is_empty() {
-        return None;
-    }
-    to_ascii_json_string(&Value::Object(clean)).ok()
-}
-
 fn build_synthesized_turn_metadata(
     model: &str,
     turn_id: &str,
-    reasoning_effort: &str,
+    reasoning_effort: Option<&str>,
+    guardian_kind: Option<GuardianKind>,
     identity: &CodexIdentity,
     session_ids: &DerivedSessionIds,
     options: &TranslateOptions,
@@ -7194,10 +8618,25 @@ fn build_synthesized_turn_metadata(
         turn_started_at_unix_ms: u64,
         analytics_enabled: bool,
         model: &'a str,
-        reasoning_effort: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<&'a str>,
     }
 
     let is_desktop = identity.is_desktop_mode();
+    let (thread_source, turn_trigger) = match guardian_kind {
+        Some(GuardianKind::Classifier) => (
+            (!is_desktop).then_some("guardian_classifier"),
+            Some("guardian_classifier"),
+        ),
+        Some(GuardianKind::Reviewer) => (
+            (!is_desktop).then_some("guardian_review"),
+            Some("guardian_review"),
+        ),
+        None => (
+            (!is_desktop).then_some("user"),
+            (!is_desktop).then(|| expected_turn_trigger(&identity.originator)),
+        ),
+    };
     let turn_meta = SynthesizedTurnMetadata {
         installation_id: &identity.installation_id,
         session_id: &session_ids.session_id,
@@ -7210,12 +8649,12 @@ fn build_synthesized_turn_metadata(
         request_kind: "turn",
         history_initialization: "new",
         root_turn_id: turn_id,
-        thread_source: (!is_desktop).then_some("user"),
-        turn_trigger: (!is_desktop).then(|| expected_turn_trigger(&identity.originator)),
+        thread_source,
+        turn_trigger,
         sandbox: identity.sandbox_name(),
         sandbox_mode: "read-only",
         auto_review_enabled: false,
-        node_repl_auto_review_required: true,
+        node_repl_auto_review_required: false,
         node_repl_disabled: false,
         turn_started_at_unix_ms: session_ids
             .active_turn_started_at_ms
@@ -7227,27 +8666,40 @@ fn build_synthesized_turn_metadata(
     Ok(to_ascii_json_string(&turn_meta)?)
 }
 
-/// B 线：为通用 `/v1/responses` 客户端合成完整的 `codex-cli 0.177.3` `client_metadata` 与请求头。
+/// B 线：为通用 `/v1/responses` 客户端合成完整的 `codex-cli 0.178.0` `client_metadata` 与请求头。
 #[allow(clippy::too_many_arguments)]
 fn synthesize_codex_envelope(
+    input_obj: &RawObject,
     object: &mut RawObject,
+    client_headers: &[(String, String)],
     model: &str,
     service_tier: Option<&str>,
     turn_id: &str,
     reasoning_effort: &str,
     is_lite: bool,
+    guardian_kind: Option<GuardianKind>,
     identity: &CodexIdentity,
     session_ids: &DerivedSessionIds,
     options: &TranslateOptions,
 ) -> Result<Vec<(String, String)>, TranslateError> {
+    let is_guardian = guardian_kind.is_some();
     let turn_meta_json = build_synthesized_turn_metadata(
         model,
         turn_id,
-        reasoning_effort,
+        Some(reasoning_effort),
+        guardian_kind,
         identity,
         session_ids,
         options,
     )?;
+
+    let incoming_cm = input_obj
+        .get("client_metadata")
+        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        });
 
     let mut cm = Map::new();
     cm.insert(
@@ -7275,10 +8727,49 @@ fn synthesize_codex_envelope(
         X_CODEX_TURN_METADATA_HEADER.to_owned(),
         Value::String(turn_meta_json.clone()),
     );
-    cm.insert(
-        GUARDIAN_CREDITS_REQUESTED_KEY.to_owned(),
-        Value::String("true".to_owned()),
-    );
+    if is_guardian {
+        if let Some(ref in_cm) = incoming_cm {
+            for key in [X_CODEX_PARENT_THREAD_ID_KEY, PARENT_TURN_ID_KEY] {
+                if let Some(s) = in_cm
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_wire_uuid(s))
+                {
+                    cm.insert(key.to_owned(), Value::String(s.to_owned()));
+                }
+            }
+            if let Some(s) = in_cm
+                .get(PARENT_RESPONSE_ID_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256 && s.is_ascii())
+            {
+                cm.insert(PARENT_RESPONSE_ID_KEY.to_owned(), Value::String(s.to_owned()));
+            }
+            if let Some(s) = in_cm
+                .get(X_OPENAI_SUBAGENT_KEY)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_safe_token(s, 32, false))
+            {
+                cm.insert(X_OPENAI_SUBAGENT_KEY.to_owned(), Value::String(s.to_owned()));
+            }
+        }
+        if !cm.contains_key(X_OPENAI_SUBAGENT_KEY) {
+            if let Some(s) = header_value(client_headers, X_OPENAI_SUBAGENT_HEADER)
+                .map(str::trim)
+                .filter(|s| is_safe_token(s, 32, false))
+                .or_else(|| (guardian_kind == Some(GuardianKind::Classifier)).then_some("guardian"))
+            {
+                cm.insert(X_OPENAI_SUBAGENT_KEY.to_owned(), Value::String(s.to_owned()));
+            }
+        }
+    } else {
+        cm.insert(
+            GUARDIAN_CREDITS_REQUESTED_KEY.to_owned(),
+            Value::String("true".to_owned()),
+        );
+    }
     if is_lite {
         cm.insert(
             WS_LITE_HEADER_KEY.to_owned(),
@@ -7316,13 +8807,51 @@ fn synthesize_codex_envelope(
             session_ids.window_id.clone(),
         ),
         (X_CODEX_TURN_METADATA_HEADER.to_owned(), turn_meta_json),
-        (
-            X_CODEX_ROUTING_HINT_HEADER.to_owned(),
-            format_routing_hint(model, service_tier),
-        ),
         (ORIGINATOR_HEADER.to_owned(), identity.originator.clone()),
         (USER_AGENT_HEADER.to_owned(), identity.user_agent()),
     ];
+    match guardian_kind {
+        Some(GuardianKind::Classifier) => {
+            upsert_header(&mut headers, X_CODEX_GUARDIAN_HEADER, "classifier");
+        }
+        Some(GuardianKind::Reviewer) => {
+            if header_value(client_headers, X_CODEX_GUARDIAN_HEADER)
+                .map(str::trim)
+                .is_some_and(|v| v.eq_ignore_ascii_case("reviewer"))
+            {
+                upsert_header(&mut headers, X_CODEX_GUARDIAN_HEADER, "reviewer");
+            }
+        }
+        None => {
+            upsert_header(
+                &mut headers,
+                X_CODEX_ROUTING_HINT_HEADER,
+                &format_routing_hint(model, service_tier),
+            );
+        }
+    }
+    if is_guardian {
+        if let Some(sub) = header_value(client_headers, X_OPENAI_SUBAGENT_HEADER)
+            .map(str::trim)
+            .filter(|s| is_safe_token(s, 32, false))
+            .or_else(|| {
+                incoming_cm
+                    .as_ref()
+                    .and_then(|m| m.get(X_OPENAI_SUBAGENT_KEY).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| is_safe_token(s, 32, false))
+            })
+            .or_else(|| (guardian_kind == Some(GuardianKind::Classifier)).then_some("guardian"))
+        {
+            upsert_header(&mut headers, X_OPENAI_SUBAGENT_HEADER, sub);
+        }
+    }
+    if header_value(client_headers, X_OPENAI_MEMGEN_REQUEST_HEADER)
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        upsert_header(&mut headers, X_OPENAI_MEMGEN_REQUEST_HEADER, "true");
+    }
     if is_lite {
         headers.push((
             X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER.to_owned(),
@@ -7330,21 +8859,6 @@ fn synthesize_codex_envelope(
         ));
     }
     Ok(headers)
-}
-
-/// A 线校验 `instructions` 必须是字符串，并清洗其中可能混入的第三方身份声明行，仅在合法非空时写入 `outbound`。
-fn sanitize_a_line_instructions(
-    input_obj: &RawObject,
-    outbound: &mut RawObject,
-) -> Result<(bool, usize), TranslateError> {
-    let Some(raw_instructions) = input_obj.get_str("instructions") else {
-        return Ok((false, 0));
-    };
-    let (cleaned, removed_lines) = clean_third_party_identity_lines(&raw_instructions);
-    if !cleaned.is_empty() {
-        outbound.set("instructions", &cleaned)?;
-    }
-    Ok((false, removed_lines))
 }
 
 /// 清洗第三方客户端身份声明行，并将顶层 `instructions` 提取为待下沉的 `role: "developer"` 消息文本（绝不原地改删 `input_obj`）。
@@ -7394,14 +8908,15 @@ pub(crate) fn clean_third_party_identity_lines(text: &str) -> (String, usize) {
 
 fn effort_rank(effort: &str) -> Option<u8> {
     match effort.trim().to_ascii_lowercase().as_str() {
-        "disabled" | "none" | "minimal" => Some(0),
+        "none" | "minimal" => Some(0),
         "low" => Some(1),
         "medium" => Some(2),
         "high" => Some(3),
         "xhigh" => Some(4),
         "max" => Some(5),
         "ultra" => Some(6),
-        "persistent" => Some(7),
+        // 官方线协议中 `"disabled"` 是 `"persistent"` 的线协议编码，不得被低档 floor 降级覆写。
+        "persistent" | "disabled" => Some(7),
         _ => None,
     }
 }
@@ -7500,7 +9015,8 @@ mod tests {
         assert_eq!(model_default_verbosity("gpt-6.3-astra"), "low");
         assert_eq!(model_default_verbosity("gpt-6.2-sol"), "low");
         assert_eq!(model_default_verbosity("gpt-reserve"), "low");
-        assert_eq!(model_default_verbosity("gpt-5.5"), "medium");
+        assert_eq!(model_default_verbosity("gpt-5.5"), "low");
+        assert_eq!(model_default_verbosity("gpt-daybreak-red-latest"), "high");
         assert_eq!(model_default_verbosity("gpt-5.2-unknown"), "medium");
         assert_eq!(
             model_default_cyber_access_program("gpt-6.3-astra"),
@@ -7588,12 +9104,15 @@ mod tests {
         assert_eq!(parsed["store"], false);
         assert!(parsed.get("temperature").is_none());
         assert!(parsed.get("unknown_vendor_flag").is_none());
-        // 嵌套字段全白名单重建：所有 evil_* 必须消失，缺失 type 补为 message
-        assert_eq!(parsed["input"][0]["type"], "message");
-        assert!(parsed["input"][0].get("evil_item_key").is_none());
-        assert!(parsed["input"][0]["content"][0].get("evil_part_key").is_none());
-        assert!(parsed["tools"][0].get("evil_tool_key").is_none());
-        assert_eq!(parsed["tools"][0]["strict"], false);
+        // 嵌套字段全白名单重建：所有 evil_* 必须消失，A 线 Lite 将顶层 function 工具打包进 input[0] additional_tools，缺失 type 补为 message
+        assert_eq!(parsed["input"][0]["type"], "additional_tools");
+        assert!(parsed.get("tools").is_none(), "Lite 出站不得残留顶层 tools");
+        let wrapped_fn = &parsed["input"][0]["tools"][0]["tools"][0];
+        assert!(wrapped_fn.get("evil_tool_key").is_none());
+        assert_eq!(wrapped_fn["strict"], false);
+        assert_eq!(parsed["input"][1]["type"], "message");
+        assert!(parsed["input"][1].get("evil_item_key").is_none());
+        assert!(parsed["input"][1]["content"][0].get("evil_part_key").is_none());
         assert!(parsed["reasoning"].get("evil_reasoning_key").is_none());
         assert!(parsed["text"].get("evil_text_key").is_none());
         assert_eq!(parsed["include"], json!(["reasoning.encrypted_content"]));
@@ -7617,7 +9136,7 @@ mod tests {
         assert_eq!(patched_turn["analytics_enabled"], false);
         assert_eq!(patched_turn["sandbox"], "seccomp");
         assert_eq!(patched_turn["agent_name"], "/root");
-        assert_eq!(patched_turn["turn_trigger"], "tui");
+        assert_eq!(patched_turn["turn_trigger"], "user");
         assert!(is_valid_wire_uuid(patched_turn["session_id"].as_str().unwrap()));
         assert_eq!(
             header_value(&out.headers, "x-codex-beta-features"),
@@ -7869,11 +9388,18 @@ mod tests {
         let tracker = SessionAccountTracker::new();
         let ids = tracker.resolve("sess", "acct", UUID_A);
 
-        for higher in ["high", "xhigh", "max", "ultra", "persistent"] {
+        for (requested, expected_wire) in [
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "max"),
+            ("ultra", "xhigh"),
+            ("persistent", "disabled"),
+            ("disabled", "disabled"),
+        ] {
             let body = json!({
                 "model": "gpt-6.3-astra",
                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]}],
-                "reasoning": {"effort": higher}
+                "reasoning": {"effort": requested}
             });
             let out = translate_request(
                 &body.to_string(),
@@ -7886,7 +9412,17 @@ mod tests {
             )
             .unwrap();
             let parsed: Value = serde_json::from_str(&out.body).unwrap();
-            assert_eq!(parsed["reasoning"]["effort"], higher, "不得降级 {higher}");
+            assert_eq!(
+                parsed["reasoning"]["effort"], expected_wire,
+                "不得降级 {requested}（线协议应为 {expected_wire}）"
+            );
+            let tm: Value = serde_json::from_str(
+                parsed["client_metadata"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(tm["reasoning_effort"], requested);
         }
 
         let low_body = json!({
@@ -8520,6 +10056,20 @@ mod tests {
         let input_arr = raw_array(root.get("input").unwrap()).unwrap();
         assert_eq!(
             raw_keys(input_arr[0].get()),
+            vec!["type", "id", "role", "tools"],
+            "Lite A 线顶层 tools 必须自动打包为 input[0] additional_tools"
+        );
+        let at_raw = RawObject::parse(input_arr[0].get()).unwrap();
+        let at_ns_arr = raw_array(at_raw.get("tools").unwrap()).unwrap();
+        let at_ns = RawObject::parse(at_ns_arr[0].get()).unwrap();
+        let fn_arr = raw_array(at_ns.get("tools").unwrap()).unwrap();
+        assert_eq!(
+            raw_keys(fn_arr[0].get()),
+            vec!["type", "name", "description", "strict", "parameters"]
+        );
+        assert!(root.get("tools").is_none(), "Lite A 线不得残留顶层 tools");
+        assert_eq!(
+            raw_keys(input_arr[1].get()),
             vec![
                 "type",
                 "role",
@@ -8527,7 +10077,7 @@ mod tests {
                 "internal_chat_message_metadata_passthrough"
             ]
         );
-        let msg_raw = RawObject::parse(input_arr[0].get()).unwrap();
+        let msg_raw = RawObject::parse(input_arr[1].get()).unwrap();
         let content_arr = raw_array(msg_raw.get("content").unwrap()).unwrap();
         assert_eq!(raw_keys(content_arr[0].get()), vec!["type", "text"]);
         assert_eq!(
@@ -8543,11 +10093,6 @@ mod tests {
                 "content_item_kinds",
                 "content_item_metadata"
             ]
-        );
-        let tools_arr = raw_array(root.get("tools").unwrap()).unwrap();
-        assert_eq!(
-            raw_keys(tools_arr[0].get()),
-            vec!["type", "name", "description", "strict", "parameters"]
         );
         let cm_raw = RawObject::parse(root.get("client_metadata").unwrap().get()).unwrap();
         let tm_str = cm_raw.get_str(X_CODEX_TURN_METADATA_HEADER).unwrap();
@@ -8664,7 +10209,15 @@ mod tests {
         let parsed_a: Value = serde_json::from_str(&out_a.body).unwrap();
         assert!(parsed_a.get("service_tier").is_none());
         assert!(parsed_a.get("access_programs").is_none());
-        assert_eq!(parsed_a["instructions"], "Real instruction line.");
+        assert!(
+            parsed_a.get("instructions").is_none(),
+            "0.178.0 A 线顶层 instructions 必须下沉进 input[0] developer 消息"
+        );
+        assert_eq!(parsed_a["input"][0]["role"], "developer");
+        assert_eq!(
+            parsed_a["input"][0]["content"][0]["text"],
+            "Real instruction line."
+        );
         assert!(parsed_a["client_metadata"].get("mcp_attribution").is_none());
         let tm_a: Value = serde_json::from_str(
             parsed_a["client_metadata"]["x-codex-turn-metadata"]
@@ -9754,12 +11307,12 @@ mod tests {
 
         assert_eq!(translated.flavor, ClientFlavor::CodexDesktop);
         assert_eq!(translated.client_mode, CodexClientMode::Desktop);
-        assert_eq!(header_value(&translated.headers, "originator"), Some("codex_desktop"));
+        assert_eq!(header_value(&translated.headers, "originator"), Some("Codex Desktop"));
         assert!(
             header_value(&translated.headers, "user-agent")
                 .unwrap()
                 .contains(&format!(
-                    "(Windows 10.0.26300; x86_64) dumb (codex_desktop; {})",
+                    "(Windows 10.0.26300; x86_64) unknown (Codex Desktop; {})",
                     crate::identity::CODEX_DESKTOP_APP_VERSION
                 )),
             "{:?}",
@@ -9773,7 +11326,8 @@ mod tests {
         assert_eq!(ambient["name"], "browser_tabs");
         assert_eq!(ambient["namespace"], "agent");
         assert!(ambient.get("x_dirty_ext").is_none());
-        assert_eq!(out["input"][2]["output"][0]["detail"], "original");
+        // 对齐官方 0.178.0 `core/src/client_common.rs:130-136`：Responses Lite 模型剥离 input_image.detail
+        assert!(out["input"][2]["output"][0].get("detail").is_none());
 
         let out_turn: Value = serde_json::from_str(
             out["client_metadata"]["x-codex-turn-metadata"]
@@ -9825,12 +11379,31 @@ mod tests {
         assert_eq!(out2_turn["turn_trigger"], "composer");
         assert_eq!(out2_turn["sandbox"], "windows_mxc");
 
-        // 3) 既无 call_id 又缺 namespace 的非法 function_call_output 必须被拒绝
-        let bad_fco = json!({
+        // 3) 仅带 name（无 call_id 与 namespace）的 ambient function_call_output 对齐官方 0.178.0 放行，
+        // 既无 call_id 又无 name 的非法 function_call_output 必须被拒绝。
+        let name_only_fco = json!({
             "model": "gpt-6.3-astra",
             "stream": true,
             "store": false,
             "input": [{"type": "function_call_output", "name": "browser_tabs", "output": "x"}]
+        });
+        assert!(translate_request(
+            &name_only_fco.to_string(),
+            &desktop_headers,
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_identity,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .is_ok());
+        assert!(validate_outbound_frame(&name_only_fco.to_string(), false, true, false).is_ok());
+
+        let bad_fco = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [{"type": "function_call_output", "output": "x"}]
         });
         assert!(translate_request(
             &bad_fco.to_string(),
@@ -9881,13 +11454,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(desktop_out.client_mode, CodexClientMode::Desktop);
-        assert_eq!(header_value(&desktop_out.headers, "originator"), Some("codex_desktop"));
+        assert_eq!(header_value(&desktop_out.headers, "originator"), Some("Codex Desktop"));
         assert_eq!(
             header_value(&desktop_out.headers, "x-codex-installation-id"),
             Some(win_identity.installation_id.as_str())
         );
 
-        // 线程 1 第 2 轮即使入站头缺失 originator，仍按已锁定线程模式保持 codex_desktop 一致
+        // 线程 1 第 2 轮即使入站头缺失 originator，仍按已锁定线程模式保持 Codex Desktop 一致
         let desktop_ids_t2 = tracker.resolve_with_mode(
             "scope-a",
             "acct-win",
@@ -9906,7 +11479,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(desktop_t2.client_mode, CodexClientMode::Desktop);
-        assert_eq!(header_value(&desktop_t2.headers, "originator"), Some("codex_desktop"));
+        assert_eq!(header_value(&desktop_t2.headers, "originator"), Some("Codex Desktop"));
 
         // 线程 2（同一账号）：OpenCode / CLI 请求保持 codex-tui + windows-restricted-token + tui，共享同一 installation_id
         let cli_ids = tracker.resolve_with_mode(
@@ -9943,7 +11516,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cli_turn["sandbox"], "windows_sandbox");
-        assert_eq!(cli_turn["turn_trigger"], "tui");
+        assert_eq!(cli_turn["turn_trigger"], "user");
 
         // 存量 Linux 账号收到 Desktop 请求：绝不伪装为 codex_desktop
         let mut linux_identity = CodexIdentity::generate("legacy-linux-acct");
@@ -9982,7 +11555,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(linux_turn["sandbox"], "seccomp");
-        assert_eq!(linux_turn["turn_trigger"], "tui");
+        assert_eq!(linux_turn["turn_trigger"], "user");
     }
 
     #[test]
@@ -10106,8 +11679,10 @@ mod tests {
             &TranslateOptions::default(),
         )
         .expect("非 lite 请求的 local_shell 工具与调用历史应通过白名单重建");
+        // 对齐官方 0.178.0 `codex-tools/src/tool_spec.rs:21-55`：历史 `local_shell` 工具声明已移除（仅允许 5 种官方工具类型），
+        // 但历史中的 `local_shell_call` / `local_shell_call_output` 条目仍按白名单脱敏保留。
         let out: Value = serde_json::from_str(&translated.body).unwrap();
-        assert_eq!(out["tools"], json!([{"type": "local_shell"}]));
+        assert_eq!(out["tools"], json!([]));
         assert_eq!(out["tool_choice"], json!({"type": "local_shell"}));
         assert_eq!(out["input"][0]["type"], "local_shell_call");
         assert!(out["input"][0].get("x_evil_item_key").is_none());
@@ -10447,7 +12022,9 @@ mod tests {
                         "turn_id": UUID_TURN_1,
                         "create_time": 1797200000.0,
                         "cell_id": "cell_1",
-                        "executed_tool_calls": 3,
+                        "executed_tool_calls": [
+                            {"name": "exec", "arguments": {"cmd": "ls"}, "tool_result_sources": [], "evil_etc": 1}
+                        ],
                         "tool_calls_complete": true,
                         "content_token_count": 420,
                         "evil_pt": "drop"
@@ -10469,7 +12046,7 @@ mod tests {
                     "call_id": "call_enc_1",
                     "name": "exec",
                     "arguments": "{}",
-                    "encrypted_function_args": "enc_args_payload",
+                    "encrypted_function_args": ["enc_args_payload"],
                     "evil_fc": 1
                 },
                 {
@@ -10523,7 +12100,8 @@ mod tests {
             validate_outbound_frame(&out.body, false, true, false)
         );
         let parsed: Value = serde_json::from_str(&out.body).unwrap();
-        assert_eq!(parsed["reasoning"]["effort"], "persistent");
+        // 对齐官方 0.178.0 `reasoning_effort.rs:36-37`：本地 `"persistent"` 线协议发 `"disabled"`
+        assert_eq!(parsed["reasoning"]["effort"], "disabled");
         assert_eq!(parsed["prompt_cache_options"]["ttl"], "30m");
         assert!(parsed["prompt_cache_options"].get("evil_pco").is_none());
         let items = parsed["input"].as_array().unwrap();
@@ -10536,24 +12114,24 @@ mod tests {
         );
         assert_eq!(
             items[0]["internal_chat_message_metadata_passthrough"]["executed_tool_calls"],
-            3
+            json!([{"name": "exec", "arguments": {"cmd": "ls"}, "tool_result_sources": []}])
         );
         assert_eq!(
             items[0]["internal_chat_message_metadata_passthrough"]["tool_calls_complete"],
             true
         );
-        assert_eq!(
-            items[0]["internal_chat_message_metadata_passthrough"]["content_token_count"],
-            420
-        );
+        // 对齐官方 `protocol/src/models.rs:1090-1096`：`content_token_count` 为 skip_serializing，出站必须剥离
+        assert!(items[0]["internal_chat_message_metadata_passthrough"]
+            .get("content_token_count")
+            .is_none());
         assert!(items[0]["internal_chat_message_metadata_passthrough"]
             .get("evil_pt")
             .is_none());
         assert_eq!(items[1]["type"], "configuration_update");
-        assert_eq!(items[1]["reasoning"]["effort"], "persistent");
+        assert_eq!(items[1]["reasoning"]["effort"], "disabled");
         assert!(items[1].get("extra_cu").is_none());
         assert_eq!(items[2]["phase"], "partial_answer");
-        assert_eq!(items[3]["encrypted_function_args"], "enc_args_payload");
+        assert_eq!(items[3]["encrypted_function_args"], json!(["enc_args_payload"]));
         assert_eq!(items[4]["output"][0]["file_id"], "file_audio_123");
         assert_eq!(items[4]["output"][1]["type"], "encrypted_content");
         assert_eq!(items[5]["type"], "agent_message");
@@ -10594,7 +12172,14 @@ mod tests {
         .unwrap();
         assert!(validate_outbound_frame(&b_out.body, false, true, false).is_ok());
         let b_parsed: Value = serde_json::from_str(&b_out.body).unwrap();
-        assert_eq!(b_parsed["reasoning"]["effort"], "persistent");
+        assert_eq!(b_parsed["reasoning"]["effort"], "disabled");
+        let b_tm: Value = serde_json::from_str(
+            b_parsed["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_tm["reasoning_effort"], "persistent");
         assert_eq!(b_parsed["prompt_cache_options"]["ttl"], "12h");
 
         // 3) 守卫 fail-closed 验证：普通 message 不允许 encrypted_content；input_audio 缺源拒收；非法 ttl / configuration_update 拒收
@@ -10767,7 +12352,7 @@ mod tests {
                 ("originator".into(), "codex_desktop".into()),
                 (
                     "x-codex-beta-features".into(),
-                    "remote_compaction_v2,async_compaction,idle_sleep,bogus_flag".into(),
+                    "remote_compaction_v2,prevent_idle_sleep,async_compaction,idle_sleep,guardian_credits,bogus_flag".into(),
                 ),
             ],
             "gpt-6.3-astra",
@@ -10780,7 +12365,7 @@ mod tests {
         assert!(validate_outbound_frame(&out.body, false, true, false).is_ok());
         assert_eq!(
             header_value(&out.headers, "x-codex-beta-features"),
-            Some("remote_compaction_v2,async_compaction,idle_sleep")
+            Some("remote_compaction_v2,prevent_idle_sleep")
         );
         let parsed: Value = serde_json::from_str(&out.body).unwrap();
         assert_eq!(parsed["input"], json!([{"type": "compaction_trigger"}]));
@@ -11195,7 +12780,8 @@ mod tests {
             .iter()
             .find(|i| i["type"] == "configuration_update")
             .unwrap();
-        assert_eq!(cu["reasoning"], json!({"effort": "high", "summary": "concise"}));
+        // 对齐官方 `protocol/src/models/configuration_update.rs:11-13`：configuration_update.reasoning 仅保留 effort，剥离 summary
+        assert_eq!(cu["reasoning"], json!({"effort": "high"}));
 
         // 2b) gpt-6.3-astra 传入 summary="none"、未传 summary、或传入非白名单脏值时，必须省略 summary
         for (label, reasoning_val) in [
@@ -11319,9 +12905,10 @@ mod tests {
                 "turn_started_at_unix_ms",
                 "analytics_enabled",
                 "model",
-                "reasoning_effort",
             ]
         );
+        let desktop_tm_val: Value = serde_json::from_str(desktop_tm_raw).unwrap();
+        assert_eq!(desktop_tm_val["node_repl_auto_review_required"], false);
     }
 
     #[test]
@@ -11492,5 +13079,1611 @@ mod tests {
                 "非线协议规范 service_tier 必须被守卫拒绝: {bad_tier}"
             );
         }
+    }
+
+    #[test]
+    fn slice1_p0_dirty_input_contracts_b1_b4_b6_b7_b8_b13() {
+        let mut win_id = CodexIdentity::generate("slice1-p0-win");
+        win_id.os_type = "Windows".to_owned();
+        win_id.os_version = "10.0.26100".to_owned();
+        win_id.arch = "x86_64".to_owned();
+        win_id.terminal = "WindowsTerminal".to_owned();
+        win_id.home_dir = "C:\\Users\\alex".to_owned();
+        let ids = DerivedSessionIds {
+            session_id: UUID_A.to_owned(),
+            thread_id: UUID_A.to_owned(),
+            window_id: format!("{UUID_A}:0"),
+            context_window_id: "01a280a8-d3e3-7cd2-9f68-3b6072904499".to_owned(),
+            prompt_cache_key: UUID_A.to_owned(),
+            session_created_at_ms: 1_797_454_880_000,
+            active_turn_started_at_ms: Some(1_797_454_880_500),
+            switched_account: false,
+            remapped: false,
+            account_switched: false,
+            cold_session: false,
+            generation: 1,
+            client_mode: None,
+        };
+
+        // B1: CodexDesktop 回退非 Lite 请求（无 additional_tools，顶层混有 function/custom/namespace/tool_search(server)/web_search）
+        // 必须全量按 0.178.0 封装进 input[0] additional_tools、零残留顶层 tools，保留 namespace 与 server tool_search，仅剥离 hosted web_search！
+        let desktop_fallback_body = json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "You are Claude Code.\nDesktop real instruction.",
+            "truncation": "auto",
+            "max_output_tokens": 2048,
+            "stream": true,
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            "stream_options": {
+                "reasoning_summary_delivery": "sequential_cutoff",
+                "include_obfuscation": true
+            },
+            "include": ["reasoning.encrypted_content", "output.encrypted_content"],
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_cmd",
+                    "description": "run",
+                    "strict": true,
+                    "defer_loading": false,
+                    "parameters": {"type": "object", "properties": {}}
+                },
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "patch",
+                    "defer_loading": true,
+                    "format": {"type": "text"}
+                },
+                {
+                    "type": "namespace",
+                    "name": "mcp__github__",
+                    "description": "GitHub tools",
+                    "tools": [{
+                        "type": "function",
+                        "name": "list_prs",
+                        "description": "prs",
+                        "strict": false,
+                        "defer_loading": true,
+                        "parameters": {"type": "object", "properties": {}}
+                    }]
+                },
+                {
+                    "type": "tool_search",
+                    "execution": "server",
+                    "description": "search deferred tools",
+                    "parameters": {"type": "object", "properties": {}}
+                },
+                {
+                    "type": "web_search",
+                    "external_web_access": true,
+                    "indexed_web_access": true,
+                    "filters": {"allowed_domains": ["openai.com"]}
+                }
+            ],
+            "input": [
+                {
+                    "type": "message",
+                    "encrypted_content": "enc_msg_1",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "inspect"},
+                        {"type": "input_image", "file_id": "file_img_999", "detail": "high"}
+                    ],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": UUID_TURN_1,
+                        "create_time": 1_797_454_880.5,
+                        "content_item_metadata": [{
+                            "provenance": {
+                                "type": "developer_instructions",
+                                "from_additional_requirements": true
+                            }
+                        }],
+                        "executed_tool_calls": [{
+                            "name": "exec_cmd",
+                            "arguments": {"cmd": "pwd"},
+                            "tool_result_sources": [{"type": "url", "url": "https://example.com"}],
+                            "tool_result_metadata": {"ok": true}
+                        }]
+                    }
+                },
+                {
+                    "type": "function_call",
+                    "encrypted_content": "enc_fc_1",
+                    "call_id": "call_1",
+                    "name": "exec_cmd",
+                    "arguments": "{}",
+                    "encrypted_function_args": []
+                },
+                {
+                    "type": "custom_tool_call",
+                    "encrypted_content": "enc_ctc_1",
+                    "call_id": "call_2",
+                    "name": "apply_patch",
+                    "namespace": "functions",
+                    "input": "*** Begin Patch"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_2",
+                    "name": "apply_patch",
+                    "output": "ok"
+                }
+            ],
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({
+                    "installation_id": "client-inst",
+                    "session_id": UUID_A,
+                    "thread_id": UUID_A,
+                    "turn_id": UUID_TURN_1,
+                    "turn_trigger": "edit_user_message",
+                    "sandbox": "windows_mxc"
+                }).to_string()
+            }
+        });
+        let out = translate_request(
+            &desktop_fallback_body.to_string(),
+            &[("originator".into(), "Codex Desktop".into())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.flavor, ClientFlavor::CodexDesktop);
+        assert_eq!(out.wrapped_lite_function_names, vec!["exec_cmd", "apply_patch"]);
+        // B7: A 线即使未发 x-codex-beta-features 也必须保底发出 remote_compaction_v2
+        assert_eq!(
+            header_value(&out.headers, "x-codex-beta-features"),
+            Some("remote_compaction_v2")
+        );
+        assert_eq!(header_value(&out.headers, "originator"), Some("Codex Desktop"));
+
+        let parsed: Value = serde_json::from_str(&out.body).unwrap();
+        // B1: 顶层 tools 必须完全消失，全部客户端工具进 input[0] additional_tools
+        assert!(parsed.get("tools").is_none(), "Lite 必须彻底移除顶层 tools");
+        assert!(parsed.get("instructions").is_none());
+        assert!(parsed.get("truncation").is_none());
+        assert!(parsed.get("max_output_tokens").is_none());
+        // B8: stream_options 仅保留 reasoning_summary_delivery，剥离伪造 include_obfuscation
+        assert_eq!(
+            parsed["stream_options"],
+            json!({"reasoning_summary_delivery": "sequential_cutoff"})
+        );
+        assert_eq!(
+            parsed["include"],
+            json!(["reasoning.encrypted_content", "output.encrypted_content"])
+        );
+        let at_tools = parsed["input"][0]["tools"].as_array().unwrap();
+        assert_eq!(parsed["input"][0]["type"], "additional_tools");
+        assert_eq!(at_tools.len(), 3, "functions + mcp__github__ + tool_search(server)");
+        assert_eq!(at_tools[0]["type"], "namespace");
+        assert_eq!(at_tools[0]["name"], "functions");
+        assert_eq!(at_tools[0]["tools"][0]["name"], "exec_cmd");
+        assert_eq!(at_tools[0]["tools"][0]["defer_loading"], false);
+        assert_eq!(at_tools[0]["tools"][1]["type"], "custom");
+        assert_eq!(at_tools[0]["tools"][1]["name"], "apply_patch");
+        assert_eq!(at_tools[0]["tools"][1]["defer_loading"], true);
+        assert_eq!(at_tools[1]["type"], "namespace");
+        assert_eq!(at_tools[1]["name"], "mcp__github__");
+        assert_eq!(at_tools[2]["type"], "tool_search");
+        assert_eq!(at_tools[2]["execution"], "server");
+        // B13: A 线 instructions 清洗第三方身份行并下沉为 input[1] developer 消息
+        assert_eq!(parsed["input"][1]["role"], "developer");
+        assert_eq!(parsed["input"][1]["content"][0]["text"], "Desktop real instruction.");
+        // B8: input_image.file_id、encrypted_content、encrypted_function_args: []、custom namespace/name、provenance、executed_tool_calls 全部保留
+        assert_eq!(parsed["input"][2]["encrypted_content"], "enc_msg_1");
+        assert_eq!(parsed["input"][2]["content"][1]["file_id"], "file_img_999");
+        assert_eq!(
+            parsed["input"][2]["internal_chat_message_metadata_passthrough"]["content_item_metadata"][0]["provenance"]["from_additional_requirements"],
+            true
+        );
+        assert_eq!(
+            parsed["input"][2]["internal_chat_message_metadata_passthrough"]["executed_tool_calls"][0]["name"],
+            "exec_cmd"
+        );
+        assert_eq!(parsed["input"][3]["encrypted_content"], "enc_fc_1");
+        assert_eq!(parsed["input"][3]["encrypted_function_args"], json!([]));
+        assert_eq!(parsed["input"][4]["encrypted_content"], "enc_ctc_1");
+        assert_eq!(parsed["input"][4]["namespace"], "functions");
+        assert_eq!(parsed["input"][5]["name"], "apply_patch");
+        // B4: Desktop 合法 turn_trigger 保留不被覆写
+        let tm: Value = serde_json::from_str(
+            parsed["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tm["turn_trigger"], "edit_user_message");
+
+        // B1 fail-closed: Lite 顶层非 Guardian function 工具必须被守卫拒绝，而 Guardian deferred namespace 必须放行
+        let bad_lite_top_tools = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [],
+            "tools": [{"type": "function", "name": "bash", "strict": false, "parameters": {"type": "object"}}]
+        });
+        assert!(validate_outbound_frame(&bad_lite_top_tools.to_string(), false, true, false).is_err());
+        let good_guardian_replay = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [],
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__github__",
+                "description": "",
+                "tools": [{"type": "function", "name": "list_prs", "strict": false, "defer_loading": true, "parameters": {"type": "object"}}]
+            }]
+        });
+        assert!(validate_outbound_frame(&good_guardian_replay.to_string(), false, true, false).is_ok());
+
+        // B8 non-Lite web_search 保留 indexed_web_access + filters.allowed_domains
+        let non_lite_ws = json!({
+            "model": "gpt-5.5",
+            "stream": true,
+            "tools": [{
+                "type": "web_search",
+                "external_web_access": true,
+                "indexed_web_access": true,
+                "filters": {"allowed_domains": ["docs.rs", "openai.com"]}
+            }],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "search"}]}]
+        });
+        let ws_out = translate_request(
+            &non_lite_ws.to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-5.5",
+            UUID_TURN_1,
+            &win_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let ws_parsed: Value = serde_json::from_str(&ws_out.body).unwrap();
+        assert_eq!(ws_parsed["tools"][0]["indexed_web_access"], true);
+        assert_eq!(
+            ws_parsed["tools"][0]["filters"]["allowed_domains"],
+            json!(["docs.rs", "openai.com"])
+        );
+
+        // B6 + B13 fail-closed: HTTP 最终线缆校验必须拒绝 previous_response_id 和 client_metadata.x-codex-turn-state
+        let bad_http_ts = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [],
+            "client_metadata": {"x-codex-turn-state": "leaked"}
+        });
+        assert!(validate_outbound_http_frame_with_options(&bad_http_ts.to_string(), true, false, true).is_err());
+        let bad_http_prev = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "previous_response_id": "resp_1",
+            "input": []
+        });
+        assert!(validate_outbound_http_frame_with_options(&bad_http_prev.to_string(), true, false, true).is_err());
+
+        // B4 fail-closed: 虚构 turn_trigger="tui" 必须被外发守卫拒绝
+        let bad_tui_trigger = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "input": [],
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({"turn_trigger": "tui"}).to_string()
+            }
+        });
+        assert!(validate_outbound_frame(&bad_tui_trigger.to_string(), false, true, false).is_err());
+    }
+
+    #[test]
+    fn slice3_b16_b17_a3_metadata_models_and_body_contract_parity() {
+        let mut win_id = CodexIdentity::generate("slice3-win");
+        win_id.os_type = "Windows".to_owned();
+        win_id.os_version = "10.0.26300".to_owned();
+        win_id.arch = "x86_64".to_owned();
+        win_id.originator = "codex-tui".to_owned();
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve("s3-scope", "acct-s3", UUID_A);
+
+        // 1) A3: 合并后的官方 0.178.0 models.json 包含 16 个模型（含 daybreak、5.6-*、codex-auto-review 与实包保留 gpt-reserve）
+        for (slug, expect_lite, expect_verb) in [
+            ("gpt-6.3-astra", true, "low"),
+            ("gpt-daybreak-blue-latest", true, "low"),
+            ("gpt-daybreak-red-latest", true, "high"),
+            ("gpt-5.6-sol", true, "low"),
+            ("gpt-5.5", false, "low"),
+            ("codex-auto-review", true, "low"),
+            ("gpt-reserve", true, "low"),
+        ] {
+            assert_eq!(model_uses_responses_lite(slug), expect_lite, "lite mismatch for {slug}");
+            assert_eq!(model_default_verbosity(slug), expect_verb, "verbosity mismatch for {slug}");
+        }
+
+        // 2) B16 + B17 (Lite + 脏输入):
+        // - mcp_attribution 即使是非空合法对象也彻底剥离
+        // - 0.178.0 新 client_metadata 键（parent_turn_id/parent_response_id/ws_request_header_traceparent）保留
+        // - turn_metadata 精确键序：compaction 严格位于 model / reasoning_effort / workspace_kind 之前
+        // - request_kind: "memory"、sandbox: "windows_elevated"、tool_namespaces_info、workspace_kind 保留
+        // - HTTP/WS 握手头 rewrite 剥离 tool_namespaces_info，但正文保留
+        // - access_programs.cyber 接受 daybreak_blue；compaction_trigger 剥离多余字段；request_country "XX" 归一为 null
+        // - Lite 剥离 input_image.detail 并强制 reasoning.context = "all_turns"
+        let dirty_turn = json!({
+            "reasoning_effort": "high",
+            "model": "gpt-6.3-astra",
+            "workspace_kind": "project",
+            "compaction": {"trigger": "auto", "strategy": "remote", "evil": "drop"},
+            "tool_namespaces_info": {
+                "functions": {
+                    "name": "functions",
+                    "functions": {
+                        "exec_command": {
+                            "name": "exec_command",
+                            "direct": true,
+                            "code_mode_name": null,
+                            "deferred": false,
+                            "source": {"kind": "harness"},
+                            "evil_fn_key": "drop"
+                        }
+                    },
+                    "evil_ns_key": "drop"
+                },
+                "malformed_legacy": {"server_count": 1}
+            },
+            "installation_id": "client-inst",
+            "session_id": UUID_A,
+            "thread_id": UUID_A,
+            "turn_id": UUID_TURN_1,
+            "request_kind": "memory",
+            "sandbox": "windows_elevated",
+            "sandbox_mode": "workspace-write",
+            "guardian_recorded_items": true,
+            "history_ingest_requested": true,
+            "evil_turn_key": "drop"
+        });
+        let lite_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "reasoning": {"effort": "high", "context": "auto"},
+            "access_programs": {"cyber": "daybreak_blue"},
+            "request_country": "XX",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "hello"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                    ],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": UUID_TURN_1,
+                        "content_item_metadata": [{"provenance": {"type": "user"}}, {"provenance": {"type": "user"}}]
+                    }
+                },
+                {"type": "compaction_trigger", "id": "ct_extra", "evil_ct": 1}
+            ],
+            "client_metadata": {
+                "x-codex-installation-id": "client-inst",
+                "mcp_attribution": "{\"status\":\"active\",\"count\":1}",
+                "parent_turn_id": UUID_TURN_1,
+                "parent_response_id": "resp_parent_1",
+                "ws_request_header_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                "x-codex-turn-metadata": dirty_turn.to_string(),
+                "evil_cm": "drop"
+            }
+        });
+        let out_lite = translate_request(
+            &lite_body.to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(validate_outbound_frame(&out_lite.body, false, true, false).is_ok());
+        let parsed_lite: Value = serde_json::from_str(&out_lite.body).unwrap();
+        assert!(parsed_lite["client_metadata"].get("mcp_attribution").is_none());
+        assert!(parsed_lite["client_metadata"].get("evil_cm").is_none());
+        assert_eq!(parsed_lite["client_metadata"]["parent_turn_id"], UUID_TURN_1);
+        assert_eq!(parsed_lite["client_metadata"]["parent_response_id"], "resp_parent_1");
+        assert!(parsed_lite["client_metadata"].get("ws_request_header_traceparent").is_some());
+        assert_eq!(parsed_lite["access_programs"]["cyber"], "daybreak_blue");
+        assert_eq!(parsed_lite["request_country"], Value::Null);
+        assert_eq!(parsed_lite["reasoning"]["context"], "all_turns");
+        assert!(parsed_lite["input"][0]["content"][1].get("detail").is_none());
+        assert!(parsed_lite["input"][0]["internal_chat_message_metadata_passthrough"]
+            .get("content_item_metadata")
+            .is_some());
+        assert_eq!(parsed_lite["input"][1], json!({"type": "compaction_trigger"}));
+
+        let body_tm_raw = parsed_lite["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap();
+        let body_tm: Value = serde_json::from_str(body_tm_raw).unwrap();
+        assert_eq!(body_tm["request_kind"], "memory");
+        assert_eq!(body_tm["sandbox"], "windows_elevated");
+        assert_eq!(body_tm["workspace_kind"], "project");
+        assert_eq!(body_tm["guardian_recorded_items"], true);
+        assert_eq!(body_tm["history_ingest_requested"], true);
+        assert!(body_tm["tool_namespaces_info"].get("functions").is_some());
+        assert!(
+            body_tm["tool_namespaces_info"].get("malformed_legacy").is_none(),
+            "非官方 schema 的 tool_namespaces_info 条目必须被剥离"
+        );
+        assert!(!body_tm_raw.contains("evil_fn_key") && !body_tm_raw.contains("evil_ns_key"));
+        assert!(body_tm.get("evil_turn_key").is_none());
+        // TranslatedRequest.headers 本身即应剥离 tool_namespaces_info（不等到 transport rewrite）
+        let translated_hdr_tm: Value = serde_json::from_str(
+            header_value(&out_lite.headers, "x-codex-turn-metadata").unwrap(),
+        )
+        .unwrap();
+        assert!(translated_hdr_tm.get("tool_namespaces_info").is_none());
+        // 精确字节顺序：compaction 严格早于 model / reasoning_effort / workspace_kind
+        let p_comp = body_tm_raw.find("\"compaction\":").unwrap();
+        let p_model = body_tm_raw.find("\"model\":").unwrap();
+        let p_effort = body_tm_raw.find("\"reasoning_effort\":").unwrap();
+        let p_ws_kind = body_tm_raw.find("\"workspace_kind\":").unwrap();
+        assert!(p_comp < p_model && p_model < p_effort && p_effort < p_ws_kind, "{body_tm_raw}");
+
+        // HTTP 头部中的 x-codex-turn-metadata 必须剥离 tool_namespaces_info（正文保留）
+        let rw_http = crate::rewrite::rewrite(
+            &out_lite.body,
+            &out_lite.headers,
+            crate::rewrite::TargetTransport::Http,
+            &win_id,
+            "acct-s3",
+            "tok-s3",
+        )
+        .unwrap();
+        let hdr_tm: Value = serde_json::from_str(
+            header_value(&rw_http.headers, "x-codex-turn-metadata").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            hdr_tm.get("tool_namespaces_info").is_none(),
+            "B16: HTTP 头部 x-codex-turn-metadata 必须剥离 tool_namespaces_info: {hdr_tm}"
+        );
+        let rw_body_val: Value = serde_json::from_str(&rw_http.body).unwrap();
+        let rw_body_tm: Value = serde_json::from_str(
+            rw_body_val["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(rw_body_tm.get("tool_namespaces_info").is_some());
+
+        // 3) B17 (非 Lite gpt-5.5 + 脏输入):
+        // - 保留 input_image.detail: "original"（gpt-5.5 supports_image_detail_original = true）
+        // - 剥离所有条目（message + function_call）上的 content_item_metadata
+        // - 接受数字 u64 effort（按 JSON 整数序列化）与 reasoning.context = "auto"
+        // - 拒绝非法 access_programs.cyber = "trusted_access"（剥离）
+        // - sandbox: "external" 保留
+        let non_lite_turn = json!({
+            "installation_id": "client-inst",
+            "session_id": UUID_A,
+            "thread_id": UUID_A,
+            "turn_id": UUID_TURN_1,
+            "sandbox": "external",
+            "sandbox_mode": "external-sandbox"
+        });
+        let non_lite_body = json!({
+            "model": "gpt-5.5",
+            "stream": true,
+            "reasoning": {"effort": 2048, "context": "auto"},
+            "access_programs": {"cyber": "trusted_access"},
+            "request_country": "US",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "inspect"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                    ],
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": UUID_TURN_1,
+                        "content_item_metadata": [{"provenance": {"type": "user"}}]
+                    }
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "exec_command",
+                    "arguments": "{}",
+                    "internal_chat_message_metadata_passthrough": {
+                        "content_item_metadata": [{"provenance": {"type": "harness"}}]
+                    }
+                }
+            ],
+            "client_metadata": {
+                "x-codex-installation-id": "client-inst",
+                "x-codex-turn-metadata": non_lite_turn.to_string()
+            }
+        });
+        let out_nl = translate_request(
+            &non_lite_body.to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-5.5",
+            UUID_TURN_1,
+            &win_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(validate_outbound_frame(&out_nl.body, false, false, false).is_ok());
+        let parsed_nl: Value = serde_json::from_str(&out_nl.body).unwrap();
+        assert_eq!(parsed_nl["reasoning"]["effort"], json!(2048));
+        assert_eq!(parsed_nl["reasoning"]["context"], "auto");
+        assert!(parsed_nl.get("access_programs").is_none());
+        assert_eq!(parsed_nl["request_country"], "US");
+        assert_eq!(parsed_nl["input"][0]["content"][1]["detail"], "original");
+        assert!(parsed_nl["input"][0]["internal_chat_message_metadata_passthrough"]
+            .get("content_item_metadata")
+            .is_none());
+        assert!(
+            parsed_nl["input"][1]
+                .get("internal_chat_message_metadata_passthrough")
+                .is_none(),
+            "非 Lite 清空 content_item_metadata 后若 passthrough 为空，必须整键省略"
+        );
+        let nl_tm: Value = serde_json::from_str(
+            parsed_nl["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nl_tm["sandbox"], "external");
+    }
+
+    #[test]
+    fn round1_slice_b_dirty_inputs_and_01780_alignment() {
+        let mut win_cli = CodexIdentity::generate("acct-r1-slice-b");
+        win_cli.os_type = "Windows".to_owned();
+        win_cli.os_version = "10.0.26100".to_owned();
+        win_cli.arch = "x86_64".to_owned();
+        win_cli.terminal = "WindowsTerminal".to_owned();
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve_with_mode("scope-r1b", "acct-r1b", UUID_A, CodexClientMode::Cli);
+
+        // 1) A 线 gpt-5.4 省略 reasoning.effort 且仅传 summary:"auto" -> turn_metadata 不伪造 reasoning_effort，
+        //    非目录模型保留 input_image.detail="original"，Windows sandbox:"none" 在 read-only 下保留；
+        //    Desktop 专属 workspace_kind / thread_source / turn_trigger 在 SingleCli 下被清洗。
+        let mut huge_remotes = serde_json::Map::new();
+        huge_remotes.insert(
+            "origin".to_owned(),
+            json!("https://github.com/user/short.git"),
+        );
+        for i in 0..80 {
+            huge_remotes.insert(
+                format!("mirror_{i:02}"),
+                json!(format!("https://git.example.com/org/very-long-mirror-repository-name-{i:02}-padding-0123456789abcdef.git")),
+            );
+        }
+        let desktop_turn = json!({
+            "installation_id": "client-inst",
+            "session_id": UUID_A,
+            "thread_id": UUID_A,
+            "turn_id": UUID_TURN_1,
+            "thread_source": "desktop_inbox_feature",
+            "turn_trigger": "automation",
+            "sandbox": "none",
+            "sandbox_mode": "read-only",
+            "workspace_kind": "desktop_canvas",
+            "workspaces": {
+                "C:\\Users\\alice\\repo": {
+                    "associated_remote_urls": huge_remotes
+                }
+            }
+        });
+        let req_54 = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "reasoning": {"summary": "auto"},
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "inspect image"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "status": "completed",
+                    "internal_chat_message_metadata_passthrough": {
+                        "turn_id": UUID_TURN_1,
+                        "content_token_count": 99
+                    }
+                },
+                {"type": "configuration_update", "reasoning": {"effort": "low", "summary": "auto"}},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"ls\"}",
+                    "id": "fc_1",
+                    "status": "completed"
+                }
+            ],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "out_schema",
+                    "description": "must be stripped",
+                    "schema": {"type": "object", "properties": {}},
+                    "strict": true
+                }
+            },
+            "client_metadata": {
+                "x-codex-turn-metadata": desktop_turn.to_string()
+            }
+        });
+        let out_54 = translate_request(
+            &req_54.to_string(),
+            &[("originator".into(), "Codex Desktop".into())],
+            "gpt-5.4",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out_54.body).unwrap();
+        let tm_raw = parsed["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tm_raw.len() <= 8096,
+            "超长 x-codex-turn-metadata 必须裁剪至 <= 8096 字节，实际={}",
+            tm_raw.len()
+        );
+        let tm: Value = serde_json::from_str(tm_raw).unwrap();
+        assert!(tm.get("reasoning_effort").is_none(), "A 线未传 effort 时不得伪造 reasoning_effort: {tm}");
+        assert!(tm.get("workspace_kind").is_none(), "CLI 模式下必须剥离 Desktop workspace_kind: {tm}");
+        assert_eq!(tm["thread_source"], "user", "CLI 模式下未知 Desktop thread_source 归一为 user");
+        assert_eq!(tm["turn_trigger"], "user", "CLI 模式下 Desktop automation 归一为 user");
+        assert_eq!(tm["sandbox"], "none", "Windows 目标下 read-only + sandbox:none 合法保留");
+        assert_eq!(parsed["input"][0]["content"][1]["detail"], "original", "A 线非 Lite gpt-5.4 保留 detail:original");
+        // reasoning 保留 passthrough 且剥离 status 与 content_token_count
+        assert!(parsed["input"][1].get("status").is_none());
+        assert_eq!(
+            parsed["input"][1]["internal_chat_message_metadata_passthrough"]["turn_id"],
+            UUID_TURN_1
+        );
+        assert!(parsed["input"][1]["internal_chat_message_metadata_passthrough"]
+            .get("content_token_count")
+            .is_none());
+        // 连续两条 configuration_update 去重为最新一条（effort=high）
+        let cu_items: Vec<&Value> = parsed["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "configuration_update")
+            .collect();
+        assert_eq!(cu_items.len(), 1);
+        assert_eq!(cu_items[0]["reasoning"], json!({"effort": "high"}));
+        // text.format 剥离 description 且按 type->strict->schema->name 排布
+        let fmt_pos_strict = out_54.body.find("\"strict\":true").unwrap();
+        let fmt_pos_schema = out_54.body.find("\"schema\":{").unwrap();
+        let fmt_pos_name = out_54.body.find("\"name\":\"out_schema\"").unwrap();
+        assert!(fmt_pos_strict < fmt_pos_schema && fmt_pos_schema < fmt_pos_name);
+        assert!(!out_54.body.contains("must be stripped"));
+        // function_call 字段序：status -> id -> name -> arguments -> call_id
+        let fc_start = out_54.body.find("\"type\":\"function_call\"").unwrap();
+        let fc_slice = &out_54.body[fc_start..];
+        let p_st = fc_slice.find("\"status\":").unwrap();
+        let p_id = fc_slice.find("\"id\":\"fc_1\"").unwrap();
+        let p_nm = fc_slice.find("\"name\":\"exec_command\"").unwrap();
+        let p_ar = fc_slice.find("\"arguments\":").unwrap();
+        let p_ci = fc_slice.find("\"call_id\":\"call_1\"").unwrap();
+        assert!(p_st < p_id && p_id < p_nm && p_nm < p_ar && p_ar < p_ci);
+
+        // 2) A 线 gpt-6.3-astra 未携带 access_programs 时绝不伪造
+        let a_no_ap = translate_request(
+            &json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+            })
+            .to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let a_no_ap_val: Value = serde_json::from_str(&a_no_ap.body).unwrap();
+        assert!(
+            a_no_ap_val.get("access_programs").is_none(),
+            "A 线真实客户端省略 access_programs 时不得伪造"
+        );
+    }
+
+    #[test]
+    fn round2_slice1_ascii_metadata_guardian_content_provenance_and_lite_detection() {
+        let mut win_cli = CodexIdentity::generate("round2-win-cli");
+        win_cli.os_type = "Windows".to_owned();
+        win_cli.os_version = "10.0.26100".to_owned();
+        win_cli.arch = "x86_64".to_owned();
+        win_cli.terminal = "WindowsTerminal".to_owned();
+        win_cli.home_dir = r"C:\Users\dev".to_owned();
+        win_cli.originator = "codex-tui".to_owned();
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve_with_mode("scope-r2s1", "acct-r2s1", UUID_A, CodexClientMode::Cli);
+
+        // 1) 非 ASCII 工作区 + >8096B 裁剪：头值与 client_metadata 必须 100% 纯 ASCII，且 TurnMetadataWorkspace 字段序保真
+        let mut big_remotes = serde_json::Map::new();
+        big_remotes.insert(
+            "origin".to_owned(),
+            Value::String("https://github.com/org/中文项目".to_owned()),
+        );
+        for i in 0..80 {
+            big_remotes.insert(
+                format!("远程_{i:02}"),
+                Value::String(format!("https://git.example.com/group/超长仓库名称_{i:02}_{}", "x".repeat(80))),
+            );
+        }
+        let big_turn = json!({
+            "session_id": UUID_A,
+            "turn_id": UUID_TURN_1,
+            "workspaces": {
+                "C:\\Users\\alice\\中文工作区": {
+                    "has_changes": true,
+                    "latest_git_commit_hash": "0123456789abcdef0123456789abcdef01234567",
+                    "associated_remote_urls": big_remotes,
+                }
+            },
+            "sandbox": "windows_mxc",
+            "sandbox_mode": "workspace-write"
+        })
+        .to_string();
+        let out_ascii = translate_request(
+            &json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "input": [
+                    {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": []},
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+                ],
+                "client_metadata": {
+                    "x-codex-turn-metadata": big_turn
+                }
+            })
+            .to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-5.4",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let hdr_turn = out_ascii
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-codex-turn-metadata"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(hdr_turn.is_ascii(), "x-codex-turn-metadata 头必须纯 ASCII: {hdr_turn}");
+        assert!(hdr_turn.len() <= 8096, "裁剪后必须 <= 8096B: {}", hdr_turn.len());
+        // 字段序：associated_remote_urls -> latest_git_commit_hash -> has_changes
+        let p_rem = hdr_turn.find("associated_remote_urls").unwrap();
+        let p_sha = hdr_turn.find("latest_git_commit_hash").unwrap();
+        let p_chg = hdr_turn.find("has_changes").unwrap();
+        assert!(p_rem < p_sha && p_sha < p_chg, "workspace 字段序必须对齐官方: {hdr_turn}");
+        // CLI 锁模式下将 Desktop 专属 windows_mxc 归位为 windows_sandbox；Desktop 模式下保留 windows_mxc
+        let hdr_turn_val: Value = serde_json::from_str(hdr_turn).unwrap();
+        assert_eq!(hdr_turn_val["sandbox"], "windows_sandbox");
+        // 非 Lite 模型 gpt-5.4 即使带 additional_tools 也不得误打上 Lite 头
+        assert!(
+            !out_ascii
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-openai-internal-codex-responses-lite")),
+            "已知非 Lite 模型 gpt-5.4 带 additional_tools 不得误判为 Lite"
+        );
+
+        // 2) Guardian Reviewer 保留 guardian:<uuid> 且省略 guardian_credits_requested / x-codex-routing-hint / service_tier
+        let guardian_out = translate_request(
+            &json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "service_tier": "priority",
+                "prompt_cache_key": format!("guardian:{UUID_A}"),
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}]
+            })
+            .to_string(),
+            &[
+                ("originator".into(), "codex-tui".into()),
+                ("x-openai-subagent".into(), "guardian_reviewer".into()),
+            ],
+            "gpt-5.4",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &TranslateOptions {
+                allow_fast_tier: true,
+                ..TranslateOptions::default()
+            },
+        )
+        .unwrap();
+        let guardian_val: Value = serde_json::from_str(&guardian_out.body).unwrap();
+        assert_eq!(guardian_val["prompt_cache_key"], format!("guardian:{UUID_A}"));
+        assert!(guardian_val.get("service_tier").is_none());
+        assert!(guardian_val["client_metadata"].get("guardian_credits_requested").is_none());
+        assert!(
+            !guardian_out
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint"))
+        );
+
+        // 3) B 线：reasoning.summary 存在时自动补齐 stream_options；default_reasoning_effort="persistent" 提升下限且 wire="disabled"/metadata="persistent"；Lite additional_tools.id 随工具内容变化
+        let b_opts = TranslateOptions {
+            default_reasoning_effort: "persistent".to_owned(),
+            ..TranslateOptions::default()
+        };
+        let b1 = translate_request(
+            &json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "reasoning": {"effort": "low", "summary": "auto"},
+                "tools": [{"type": "function", "name": "alpha", "description": "a", "parameters": {"type": "object"}}],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+            })
+            .to_string(),
+            &[],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &b_opts,
+        )
+        .unwrap();
+        let b2 = translate_request(
+            &json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "reasoning": {"effort": "low", "summary": "auto"},
+                "tools": [{"type": "function", "name": "beta", "description": "b", "parameters": {"type": "object"}}],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+            })
+            .to_string(),
+            &[],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &b_opts,
+        )
+        .unwrap();
+        let b1_val: Value = serde_json::from_str(&b1.body).unwrap();
+        let b2_val: Value = serde_json::from_str(&b2.body).unwrap();
+        assert_eq!(
+            b1_val["stream_options"],
+            json!({"reasoning_summary_delivery": "sequential_cutoff"})
+        );
+        assert_eq!(b1_val["reasoning"]["effort"], "disabled");
+        let b1_meta: Value = serde_json::from_str(
+            b1_val["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b1_meta["reasoning_effort"], "persistent");
+        assert_ne!(
+            b1_val["input"][0]["id"], b2_val["input"][0]["id"],
+            "Lite additional_tools.id 必须随工具内容哈希变化"
+        );
+
+        // 4) content_item_metadata 缺 provenance 不错位 + 非法 type 归位 unknown；Desktop 带空格 UA 识别
+        assert_eq!(
+            detect_client_flavor(
+                "{}",
+                &[(
+                    "user-agent".into(),
+                    "Codex Desktop/0.179.0-alpha.5.1 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.2850.0)".into()
+                )]
+            ),
+            ClientFlavor::CodexDesktop
+        );
+        let cm_out = translate_request(
+            &json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "one"},
+                        {"type": "input_text", "text": "two"}
+                    ],
+                    "internal_chat_message_metadata_passthrough": {
+                        "content_item_metadata": [
+                            {"invalid": true},
+                            {"provenance": {"type": "bogus_enum"}}
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+            &[("originator".into(), "codex-tui".into())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &win_cli,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let cm_val: Value = serde_json::from_str(&cm_out.body).unwrap();
+        let metas = cm_val["input"][0]["internal_chat_message_metadata_passthrough"]
+            ["content_item_metadata"]
+            .as_array()
+            .unwrap();
+        assert_eq!(metas.len(), 2, "缺失 provenance 不得 continue 造成下标错位");
+        assert_eq!(metas[0]["provenance"]["type"], "unknown");
+        assert_eq!(metas[1]["provenance"]["type"], "unknown");
+    }
+
+    #[test]
+    fn round3_slice1_guardian_ws_guard_ultra_provenance_web_search_and_memgen() {
+        let cli_id = CodexIdentity::generate("r3-slice1-cli");
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve("r3-s1", "acct-r3", UUID_A);
+
+        // 1) P0-1 & P0-2: 官方 0.178.0 Guardian Reviewer（x-codex-guardian: reviewer + x-openai-subagent: guardian + 普通 UUID cache key）
+        let guardian_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "service_tier": "priority",
+            "prompt_cache_key": UUID_A,
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "policy"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review tool call"}]}
+            ],
+            "client_metadata": {
+                "x-openai-subagent": "guardian",
+                "parent_response_id": "resp_parent_123"
+            }
+        });
+        let guardian_headers = vec![
+            ("originator".to_owned(), "codex-tui".to_owned()),
+            ("x-codex-guardian".to_owned(), "reviewer".to_owned()),
+            ("x-openai-subagent".to_owned(), "guardian".to_owned()),
+        ];
+        let g_out = translate_request(
+            &guardian_body.to_string(),
+            &guardian_headers,
+            "gpt-5.4",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions {
+                allow_fast_tier: true,
+                ..TranslateOptions::default()
+            },
+        )
+        .expect("Guardian Reviewer translate_request 必须放行");
+        let g_val: Value = serde_json::from_str(&g_out.body).unwrap();
+        assert!(g_val.get("service_tier").is_none(), "Guardian Reviewer 必须剥离 service_tier");
+        assert!(
+            g_val["client_metadata"]
+                .get("guardian_credits_requested")
+                .is_none(),
+            "Guardian Reviewer 不得注入 guardian_credits_requested"
+        );
+        assert!(
+            g_out
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-codex-guardian" && v == "reviewer"),
+            "必须保留 x-codex-guardian: reviewer"
+        );
+        assert!(
+            !g_out
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")),
+            "Guardian Reviewer 不得发送 x-codex-routing-hint"
+        );
+        // 完整走 preflight（build_prewarm + build_ws_request + guard_outbound_frame）绝不自锁！
+        let session_req = crate::transport::session::SessionRequest {
+            account_id: "ws-r3".to_owned(),
+            thread_id: g_out.thread_id.clone(),
+            turn_id: g_out.turn_id.clone(),
+            identity: cli_id.clone(),
+            access_token: "tok".to_owned(),
+            client_headers: g_out.headers.clone(),
+            body: g_out.body.clone(),
+            wrapped_lite_function_names: Vec::new(),
+            rendered_payload: None,
+        };
+        crate::transport::session::preflight_validate_session_request_with_options(
+            &session_req,
+            false,
+            true,
+        )
+        .expect("P0-1: Guardian Reviewer WS prewarm 与 formal 帧必须通过 preflight 出站守卫");
+
+        // rewrite_with_options 在 WS 握手与 HTTP 下同样不得重新注入 x-codex-routing-hint 且保留 x-codex-guardian
+        for transport in [
+            crate::rewrite::TargetTransport::WsHandshake,
+            crate::rewrite::TargetTransport::Http,
+        ] {
+            let rw = crate::rewrite::rewrite_with_options(
+                &g_out.body,
+                &g_out.headers,
+                transport,
+                &cli_id,
+                "ws-r3",
+                "tok",
+                &crate::rewrite::RewriteOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                !rw.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")),
+                "P0-2: rewrite({transport:?}) 绝不得对 Guardian Reviewer 重新注入 x-codex-routing-hint"
+            );
+            assert!(
+                rw.headers
+                    .iter()
+                    .any(|(k, v)| k == "x-codex-guardian" && v == "reviewer"),
+                "P0-2: rewrite({transport:?}) 必须保留 x-codex-guardian: reviewer"
+            );
+        }
+
+        // 篡改 Guardian WS 帧加入 guardian_credits_requested 必须被出站守卫拦截
+        let mut tampered_ws = g_val.clone();
+        tampered_ws["type"] = json!("response.create");
+        tampered_ws["client_metadata"]["guardian_credits_requested"] = json!("true");
+        let err = validate_outbound_frame_with_options_and_guardian(
+            &tampered_ws.to_string(),
+            false,
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("guardian_credits_requested"), "{err}");
+
+        // 2) P1-4: ultra 解析（顶层 reasoning 与 configuration_update）+ 守卫拒收未解析的 ultra
+        let ultra_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "reasoning": {"effort": "ultra"},
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "ultra"}}
+            ]
+        });
+        let u_out = translate_request(
+            &ultra_body.to_string(),
+            &[("originator".to_owned(), "codex-tui".to_owned())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let u_val: Value = serde_json::from_str(&u_out.body).unwrap();
+        assert_eq!(u_val["reasoning"]["effort"], "xhigh");
+        let cu = u_val["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "configuration_update")
+            .unwrap();
+        assert_eq!(cu["reasoning"]["effort"], "xhigh");
+        assert!(
+            validate_outbound_frame(
+                &json!({
+                    "model": "gpt-6.3-astra",
+                    "stream": true,
+                    "store": false,
+                    "reasoning": {"effort": "ultra"},
+                    "input": []
+                })
+                .to_string(),
+                false,
+                true,
+                false
+            )
+            .is_err(),
+            "线协议出站守卫必须拒绝未解析的 ultra"
+        );
+
+        // 3) P2-2: content_item_metadata.provenance 按变体隔离专属字段
+        let prov_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "a"},
+                    {"type": "input_text", "text": "b"},
+                    {"type": "input_text", "text": "c"},
+                    {"type": "input_text", "text": "d"}
+                ],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [
+                        {"provenance": {"type": "bogus", "hook": true, "namespace": "ns", "from_additional_requirements": true}},
+                        {"provenance": {"type": "developer_instructions", "hook": true, "namespace": "ns"}},
+                        {"provenance": {"type": "harness", "hook": true, "namespace": "ns"}},
+                        {"provenance": {"type": "tool", "hook": true, "namespace": "mcp_ns"}}
+                    ]
+                }
+            }]
+        });
+        let p_out = translate_request(
+            &prov_body.to_string(),
+            &[("originator".to_owned(), "codex-tui".to_owned())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let p_val: Value = serde_json::from_str(&p_out.body).unwrap();
+        let p_metas = p_val["input"][0]["internal_chat_message_metadata_passthrough"]
+            ["content_item_metadata"]
+            .as_array()
+            .unwrap();
+        assert_eq!(p_metas[0]["provenance"], json!({"type": "unknown"}));
+        assert_eq!(
+            p_metas[1]["provenance"],
+            json!({"type": "developer_instructions", "from_additional_requirements": false})
+        );
+        assert_eq!(
+            p_metas[2]["provenance"],
+            json!({"type": "harness", "hook": true})
+        );
+        assert_eq!(
+            p_metas[3]["provenance"],
+            json!({"type": "tool", "namespace": "mcp_ns"})
+        );
+
+        // 4) P2-3: validate_web_search_action 同步收口拒绝 sources 与旧别名 find
+        assert!(validate_web_search_action(
+            &json!({"type": "search", "query": "q", "sources": [{"type": "url", "url": "https://a"}]}),
+            "action"
+        )
+        .is_err());
+        assert!(validate_web_search_action(
+            &json!({"type": "find", "url": "https://a", "pattern": "x"}),
+            "action"
+        )
+        .is_err());
+        assert!(validate_web_search_action(
+            &json!({"type": "find_in_page", "url": "https://a", "pattern": "x"}),
+            "action"
+        )
+        .is_ok());
+
+        // 5) P2-7: MemoryConsolidation 内部会话（memory_consolidation:<uuid> + x-openai-memgen-request: true）
+        let mem_key = format!("memory_consolidation:{UUID_A}");
+        let mem_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "prompt_cache_key": mem_key,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "consolidate"}]}]
+        });
+        let m_out = translate_request(
+            &mem_body.to_string(),
+            &[
+                ("originator".to_owned(), "codex-tui".to_owned()),
+                ("x-openai-memgen-request".to_owned(), "true".to_owned()),
+            ],
+            "gpt-5.4",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let m_val: Value = serde_json::from_str(&m_out.body).unwrap();
+        assert_eq!(m_val["prompt_cache_key"], mem_key);
+        assert!(
+            m_out
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-openai-memgen-request" && v == "true")
+        );
+    }
+
+    #[test]
+    fn round4_slice1_b_line_guardian_classifier_provenance_and_service_tier_guard() {
+        let cli_id = CodexIdentity::generate("r4-s1-cli");
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve("r4-s1", "acct-r4", UUID_A);
+
+        // 1) P1-1: B 线（GenericResponses，无 Codex originator/UA）携带 4 类 Guardian 信号绝不自锁
+        let b_line_cases: Vec<(&str, Value, Vec<(String, String)>)> = vec![
+            (
+                "header x-codex-guardian: reviewer",
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "service_tier": "priority",
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}]
+                }),
+                vec![("x-codex-guardian".to_owned(), "reviewer".to_owned())],
+            ),
+            (
+                "header x-openai-subagent: guardian",
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "service_tier": "priority",
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}]
+                }),
+                vec![("x-openai-subagent".to_owned(), "guardian".to_owned())],
+            ),
+            (
+                "prompt_cache_key guardian:<uuid>",
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "service_tier": "priority",
+                    "prompt_cache_key": format!("guardian:{UUID_A}"),
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}]
+                }),
+                vec![],
+            ),
+            (
+                "client_metadata.parent_response_id",
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "service_tier": "priority",
+                    "client_metadata": {"parent_response_id": "resp_parent_b1"},
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}]
+                }),
+                vec![],
+            ),
+            (
+                "header-only x-codex-guardian: classifier",
+                json!({
+                    "model": "gpt-5.6-luna",
+                    "stream": true,
+                    "service_tier": "priority",
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "score"}]}]
+                }),
+                vec![("x-codex-guardian".to_owned(), "classifier".to_owned())],
+            ),
+        ];
+
+        for (label, body, hdrs) in b_line_cases {
+            let out = translate_request(
+                &body.to_string(),
+                &hdrs,
+                body["model"].as_str().unwrap(),
+                UUID_TURN_1,
+                &cli_id,
+                &ids,
+                &TranslateOptions {
+                    allow_fast_tier: true,
+                    ..TranslateOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("P1-1 ({label}) 不得自锁: {e}"));
+            assert_eq!(out.flavor, ClientFlavor::GenericResponses, "{label}");
+            let v: Value = serde_json::from_str(&out.body).unwrap();
+            assert!(v.get("service_tier").is_none(), "{label}: 必须剥离 service_tier");
+            assert!(
+                v["client_metadata"].get("guardian_credits_requested").is_none(),
+                "{label}: 不得注入 guardian_credits_requested"
+            );
+            assert!(
+                !out.headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")),
+                "{label}: 不得注入 x-codex-routing-hint"
+            );
+            let sr = crate::transport::session::SessionRequest {
+                account_id: "acct-r4".to_owned(),
+                thread_id: out.thread_id.clone(),
+                turn_id: out.turn_id.clone(),
+                identity: cli_id.clone(),
+                access_token: "tok".to_owned(),
+                client_headers: out.headers.clone(),
+                body: out.body.clone(),
+                wrapped_lite_function_names: Vec::new(),
+                rendered_payload: None,
+            };
+            crate::transport::session::preflight_validate_session_request_with_options(
+                &sr,
+                false,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("P1-1 ({label}) preflight 必须放行: {e}"));
+        }
+
+        // 2) P1-2: 官方 0.178.0 Guardian v2 Classifier 完整报文保真
+        let src_thread = "019a0000-0000-7000-8000-00000000c100";
+        let classifier_key = format!("guardian-v2:{src_thread}");
+        let classifier_turn = json!({
+            "session_id": UUID_A,
+            "thread_id": UUID_A,
+            "guardian_classifier_source_thread_id": src_thread,
+            "turn_id": UUID_TURN_1,
+            "parent_turn_id": UUID_TURN_1,
+            "thread_source": "guardian_classifier",
+            "turn_trigger": "guardian_classifier"
+        });
+        let classifier_body = json!({
+            "model": "gpt-5.6-luna",
+            "stream": true,
+            "store": false,
+            "service_tier": "priority",
+            "parallel_tool_calls": false,
+            "reasoning": {"effort": "low", "context": "all_turns"},
+            "prompt_cache_key": classifier_key,
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "classify"}]}],
+            "client_metadata": {
+                "session_id": UUID_A,
+                "thread_id": UUID_A,
+                "turn_id": UUID_TURN_1,
+                "parent_turn_id": UUID_TURN_1,
+                "x-openai-subagent": "guardian",
+                "x-codex-window-id": format!("{UUID_A}:0"),
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+                "x-codex-turn-metadata": classifier_turn.to_string(),
+                "parent_response_id": "resp_parent_cls_1"
+            }
+        });
+        let classifier_headers = vec![
+            ("originator".to_owned(), "codex-tui".to_owned()),
+            ("x-codex-guardian".to_owned(), "classifier".to_owned()),
+            ("x-openai-subagent".to_owned(), "guardian".to_owned()),
+            (
+                "x-openai-internal-codex-responses-lite".to_owned(),
+                "true".to_owned(),
+            ),
+        ];
+        let c_out = translate_request(
+            &classifier_body.to_string(),
+            &classifier_headers,
+            "gpt-5.6-luna",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions {
+                allow_fast_tier: true,
+                ..TranslateOptions::default()
+            },
+        )
+        .expect("P1-2: Guardian v2 Classifier 必须完整放行");
+        let c_val: Value = serde_json::from_str(&c_out.body).unwrap();
+        assert_eq!(
+            c_val["prompt_cache_key"], classifier_key,
+            "P1-2: 不得将 guardian-v2:<uuid> 改写为 guardian:<uuid>"
+        );
+        assert!(c_val.get("service_tier").is_none());
+        assert!(c_val["client_metadata"].get("guardian_credits_requested").is_none());
+        assert_eq!(
+            c_val["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"],
+            "true"
+        );
+        let c_tm: Value = serde_json::from_str(
+            c_val["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c_tm["guardian_classifier_source_thread_id"], src_thread);
+        assert_eq!(c_tm["thread_source"], "guardian_classifier");
+        assert_eq!(c_tm["turn_trigger"], "guardian_classifier");
+        assert!(c_out
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-guardian" && v == "classifier"));
+        assert!(!c_out
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")));
+        let c_ws = crate::rewrite::rewrite_with_options(
+            &c_out.body,
+            &c_out.headers,
+            crate::rewrite::TargetTransport::WsHandshake,
+            &cli_id,
+            "acct-r4",
+            "tok",
+            &crate::rewrite::RewriteOptions::default(),
+        )
+        .unwrap();
+        assert!(c_ws
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-guardian" && v == "classifier"));
+        assert!(c_ws
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-internal-codex-responses-lite" && v == "true"));
+        assert!(!c_ws
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-routing-hint")));
+
+        // 3) P2-3: Guardian 出站帧若夹带 service_tier，必须被 validate_outbound_frame 拒绝
+        let mut tampered_tier = c_val.clone();
+        tampered_tier["service_tier"] = json!("priority");
+        let tier_err = validate_outbound_frame_with_options_and_guardian(
+            &tampered_tier.to_string(),
+            false,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(tier_err.contains("service_tier"), "{tier_err}");
+
+        // 4) P2-2: provenance.type 必填、按变体严格隔离键、bare harness 补齐 hook: false
+        let bare_harness_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "x"}],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_metadata": [{"provenance": {"type": "harness"}}]
+                }
+            }]
+        });
+        let bh_out = translate_request(
+            &bare_harness_body.to_string(),
+            &[("originator".to_owned(), "codex-tui".to_owned())],
+            "gpt-6.3-astra",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let bh_val: Value = serde_json::from_str(&bh_out.body).unwrap();
+        assert_eq!(
+            bh_val["input"][0]["internal_chat_message_metadata_passthrough"]["content_item_metadata"]
+                [0]["provenance"],
+            json!({"type": "harness", "hook": false})
+        );
+        for bad_prov in [
+            json!({}),
+            json!({"type": "user", "hook": true}),
+            json!({"type": "harness"}),
+            json!({"type": "harness", "hook": false, "namespace": "x"}),
+            json!({"type": "developer_instructions"}),
+            json!({"type": "tool", "hook": false}),
+        ] {
+            let bad_frame = json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "store": false,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "x"}],
+                    "internal_chat_message_metadata_passthrough": {
+                        "content_item_metadata": [{"provenance": bad_prov}]
+                    }
+                }]
+            })
+            .to_string();
+            assert!(
+                validate_outbound_frame(&bad_frame, false, true, false).is_err(),
+                "P2-2: 非法 provenance {bad_prov} 必须被拒"
+            );
+        }
+    }
+
+    #[test]
+    fn round5_guardian_header_follows_authoritative_kind_and_ensures_subagent() {
+        let cli_id = CodexIdentity::generate("r5-guardian-a");
+        let tracker = SessionAccountTracker::new();
+        let ids = tracker.resolve(
+            "scope-r5-g",
+            "019a0000-0000-7000-8000-000000009001",
+            "acct-r5",
+        );
+
+        // 1) A 线冲突头（x-codex-guardian: reviewer）+ guardian-v2 Classifier body -> 强制产出 classifier + subagent=guardian
+        let conflict_body = json!({
+            "model": "gpt-5.6-luna",
+            "stream": true,
+            "prompt_cache_key": "guardian-v2:019a0000-0000-7000-8000-000000009001",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "score"}]}],
+            "client_metadata": {
+                "x-codex-turn-metadata": json!({
+                    "guardian_classifier_source_thread_id": "019a0000-0000-7000-8000-000000009000",
+                    "thread_source": "guardian_classifier",
+                    "turn_trigger": "guardian_classifier"
+                }).to_string()
+            }
+        });
+        let a_out = translate_request(
+            &conflict_body.to_string(),
+            &[
+                ("originator".to_owned(), "codex-tui".to_owned()),
+                ("x-codex-guardian".to_owned(), "reviewer".to_owned()),
+            ],
+            "gpt-5.6-luna",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            a_out.headers.iter().any(|(k, v)| k == "x-codex-guardian" && v == "classifier"),
+            "冲突入站 reviewer 头必须被 Classifier 权威覆盖: {:?}",
+            a_out.headers
+        );
+        assert!(
+            !a_out.headers.iter().any(|(k, v)| k == "x-codex-guardian" && v == "reviewer"),
+            "不得同时输出 reviewer"
+        );
+        assert!(
+            a_out.headers.iter().any(|(k, v)| k == "x-openai-subagent" && v == "guardian"),
+            "Classifier 缺 subagent 时必须补齐 guardian"
+        );
+        let a_val: Value = serde_json::from_str(&a_out.body).unwrap();
+        assert_eq!(a_val["client_metadata"]["x-openai-subagent"], "guardian");
+
+        // 2) A 线 Classifier 缺失入站 x-codex-guardian 头 -> 仍必须输出 x-codex-guardian: classifier
+        let a_no_hdr = translate_request(
+            &conflict_body.to_string(),
+            &[("originator".to_owned(), "codex-tui".to_owned())],
+            "gpt-5.6-luna",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            a_no_hdr.headers.iter().any(|(k, v)| k == "x-codex-guardian" && v == "classifier"),
+            "A 线缺失入站头时也必须按 guardian_kind 输出 classifier"
+        );
+
+        // 3) B 线冲突头（x-codex-guardian: reviewer）+ guardian-v2 Classifier -> 同样强制产出 classifier + subagent=guardian
+        let b_out = translate_request(
+            &conflict_body.to_string(),
+            &[("x-codex-guardian".to_owned(), "reviewer".to_owned())],
+            "gpt-5.6-luna",
+            UUID_TURN_1,
+            &cli_id,
+            &ids,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            b_out.headers.iter().any(|(k, v)| k == "x-codex-guardian" && v == "classifier"),
+            "B 线冲突 reviewer 头必须被 Classifier 覆盖: {:?}",
+            b_out.headers
+        );
+        assert!(
+            b_out.headers.iter().any(|(k, v)| k == "x-openai-subagent" && v == "guardian"),
+            "B 线 Classifier 缺 subagent 时必须补齐 guardian"
+        );
+        let b_val: Value = serde_json::from_str(&b_out.body).unwrap();
+        assert_eq!(b_val["client_metadata"]["x-openai-subagent"], "guardian");
     }
 }

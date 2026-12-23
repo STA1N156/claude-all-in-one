@@ -11,6 +11,8 @@
 use serde_json::value::RawValue;
 use serde_json::Value;
 
+use super::request_has_deferred_tools;
+#[cfg(test)]
 use super::request_is_lite;
 use crate::raw_json::{raw_array, RawObject};
 use crate::transport::TransportError;
@@ -31,7 +33,6 @@ enum FrameMode {
 const WS_PREWARM_TOP_LEVEL_KEYS: &[&str] = &[
     "type",
     "model",
-    "instructions",
     "stream",
     "service_tier",
     "input",
@@ -45,11 +46,8 @@ const WS_PREWARM_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "text",
-    "truncation",
-    "max_output_tokens",
     "generate",
     "client_metadata",
-    "access_programs",
     "request_country",
 ];
 
@@ -57,7 +55,6 @@ const WS_PREWARM_TOP_LEVEL_KEYS: &[&str] = &[
 const WS_PREWARM_LITE_TOP_LEVEL_KEYS: &[&str] = &[
     "type",
     "model",
-    "instructions",
     "stream",
     "service_tier",
     "input",
@@ -70,11 +67,8 @@ const WS_PREWARM_LITE_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "text",
-    "truncation",
-    "max_output_tokens",
     "generate",
     "client_metadata",
-    "access_programs",
     "request_country",
 ];
 
@@ -82,7 +76,6 @@ const WS_PREWARM_LITE_TOP_LEVEL_KEYS: &[&str] = &[
 const WS_FORMAL_TOP_LEVEL_KEYS: &[&str] = &[
     "type",
     "model",
-    "instructions",
     "stream",
     "service_tier",
     "previous_response_id",
@@ -97,20 +90,16 @@ const WS_FORMAL_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "text",
-    "truncation",
-    "max_output_tokens",
     "client_metadata",
     "access_programs",
     "request_country",
 ];
 
-/// HTTP `ResponsesApiRequest` 顶层严格键白名单及字段顺序（不含 `type` / `generate`）。
+/// HTTP `ResponsesApiRequest` 顶层严格键白名单及字段顺序（不含 `type` / `generate` / `previous_response_id`）。
 const HTTP_BODY_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
-    "instructions",
     "stream",
     "service_tier",
-    "previous_response_id",
     "input",
     "tools",
     "tool_choice",
@@ -122,34 +111,49 @@ const HTTP_BODY_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "text",
-    "truncation",
-    "max_output_tokens",
     "client_metadata",
     "access_programs",
     "request_country",
 ];
-
-/// 上游接受的 `max_output_tokens` 下限。2026-11-21 线上:yapi 有用户走 chat/completions 发 `max_tokens: 8`
-/// (连通性测试类小请求),上游回 400 "Invalid 'max_output_tokens': … Expected a value >= 16, but got 8"。
-/// 低于下限的按下限发,多出的几个 token 不影响这类请求。
-const MIN_MAX_OUTPUT_TOKENS: u64 = 16;
 
 /// 预热帧:`generate:false`，对齐官方 `0.178.0` CLI / Desktop 实包：
 /// - lite 模型 `input` 恒为空数组 `[]`（不含顶层 `tools`，所有 `additional_tools` 与消息留在正式首轮）；
 /// - 非 lite 模型仅当存在 2+ 条目且首条为 `developer`/`system` 消息时带首条；
 /// 绝不把 `user` 消息塞进 prewarm，也绝不吞掉唯一条目导致正式轮发空 `input: []`。
+#[cfg(test)]
 pub(super) fn build_prewarm(raw_body: &str, body: &Value) -> Result<String, TransportError> {
+    build_prewarm_with_guardian(raw_body, body, request_is_lite(body), false)
+}
+
+pub(super) fn build_prewarm_with_guardian(
+    raw_body: &str,
+    body: &Value,
+    is_lite: bool,
+    guardian_hint: bool,
+) -> Result<String, TransportError> {
     let src = RawObject::parse(raw_body)?;
-    let is_lite = request_is_lite(body);
+    let is_guardian = guardian_hint || is_guardian_frame(&src);
+    let has_deferred_tools = request_has_deferred_tools(body);
     let allowed = if is_lite {
         WS_PREWARM_LITE_TOP_LEVEL_KEYS
     } else {
         WS_PREWARM_TOP_LEVEL_KEYS
     };
-    let mut frame = src.rebuild_whitelisted(allowed);
+    let mut frame = RawObject::new();
+    for &key in allowed {
+        if is_guardian && key == "service_tier" {
+            continue;
+        }
+        if has_deferred_tools && key == "tools" {
+            continue;
+        }
+        if let Some(raw_val) = src.get(key) {
+            frame.set_raw(key, raw_val.to_owned());
+        }
+    }
     frame.set("type", "response.create")?;
     frame.set("generate", &false)?;
-    let take_first = prewarm_takes_first_item(&src, is_lite);
+    let take_first = !has_deferred_tools && prewarm_takes_first_item(&src, is_lite);
     let input: Vec<Box<RawValue>> = if take_first {
         input_items(&src).into_iter().take(1).collect()
     } else {
@@ -160,11 +164,19 @@ pub(super) fn build_prewarm(raw_body: &str, body: &Value) -> Result<String, Tran
         normalize_lite_frame(&mut frame)?;
     }
     update_turn_metadata(&mut frame, true)?;
-    stamp_ws_metadata(&mut frame, is_lite, true, None)?;
-    Ok(finish(frame, allowed, FrameMode::WsPrewarm, false, Some(body)))
+    stamp_ws_metadata(&mut frame, is_lite, true, None, is_guardian)?;
+    Ok(finish(
+        frame,
+        allowed,
+        FrameMode::WsPrewarm,
+        false,
+        Some(body),
+        is_lite,
+    ))
 }
 
 /// 正式 WS 帧。`incremental` 是 [`super::incremental_input`] 算出的本轮新增条目(当前 input 的后缀)。
+#[cfg(test)]
 pub(super) fn build_ws_request(
     raw_body: &str,
     body: &Value,
@@ -173,10 +185,37 @@ pub(super) fn build_ws_request(
     after_prewarm: bool,
     turn_state: Option<&str>,
 ) -> Result<String, TransportError> {
+    build_ws_request_with_guardian(
+        raw_body,
+        body,
+        previous_response_id,
+        incremental,
+        after_prewarm,
+        turn_state,
+        request_is_lite(body),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ws_request_with_guardian(
+    raw_body: &str,
+    body: &Value,
+    previous_response_id: Option<String>,
+    incremental: Option<Vec<Value>>,
+    after_prewarm: bool,
+    turn_state: Option<&str>,
+    is_lite: bool,
+    guardian_hint: bool,
+) -> Result<String, TransportError> {
     let src = RawObject::parse(raw_body)?;
+    let is_guardian = guardian_hint || is_guardian_frame(&src);
     let mut frame = RawObject::new();
     for &key in WS_FORMAL_TOP_LEVEL_KEYS {
         if key == "previous_response_id" {
+            continue;
+        }
+        if is_guardian && key == "service_tier" {
             continue;
         }
         if let Some(raw_val) = src.get(key) {
@@ -187,7 +226,6 @@ pub(super) fn build_ws_request(
     if let Some(id) = previous_response_id {
         frame.set("previous_response_id", &id)?;
     }
-    let is_lite = request_is_lite(body);
     let is_incremental = incremental.is_some();
     if is_lite {
         normalize_lite_frame(&mut frame)?;
@@ -199,8 +237,15 @@ pub(super) fn build_ws_request(
         let items: Vec<Box<RawValue>> = input_items(&src).into_iter().skip(1).collect();
         frame.set("input", &items)?;
     }
-    stamp_ws_metadata(&mut frame, is_lite, false, turn_state)?;
-    Ok(finish(frame, WS_FORMAL_TOP_LEVEL_KEYS, FrameMode::WsFormal, is_incremental, Some(body)))
+    stamp_ws_metadata(&mut frame, is_lite, false, turn_state, is_guardian)?;
+    Ok(finish(
+        frame,
+        WS_FORMAL_TOP_LEVEL_KEYS,
+        FrameMode::WsFormal,
+        is_incremental,
+        Some(body),
+        is_lite,
+    ))
 }
 
 /// 在 WS 101 握手完成后、真正发送帧之前刷新 `client_metadata["x-codex-ws-stream-request-start-ms"]`，
@@ -219,15 +264,88 @@ pub(super) fn refresh_ws_stream_start_ms(raw_frame: &str) -> Result<String, Tran
     Ok(frame.to_json())
 }
 
+fn is_guardian_frame(frame: &RawObject) -> bool {
+    if frame
+        .get_str("prompt_cache_key")
+        .is_some_and(|k| k.starts_with("guardian:") || k.starts_with("guardian-v2:"))
+    {
+        return true;
+    }
+    client_metadata(frame).is_some_and(|m| {
+        m.get_str("x-openai-subagent")
+            .is_some_and(|s| crate::translator::is_guardian_subagent_value(&s))
+            || m.get_str("parent_response_id")
+                .is_some_and(|s| !s.trim().is_empty())
+            || m.get_str("x-codex-turn-metadata")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|tm| {
+                    tm.get("guardian_classifier_source_thread_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || tm
+                            .get("thread_source")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| matches!(s, "guardian_review" | "guardian_classifier"))
+                        || tm
+                            .get("turn_trigger")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| matches!(s, "guardian_review" | "guardian_classifier"))
+                })
+    })
+}
+
 /// HTTP 请求体:严格按 `HTTP_BODY_TOP_LEVEL_KEYS` 与 `HTTP_ALLOWED_CLIENT_METADATA_KEYS` 白名单全新重建
-/// （绝不夹带 WS 专属的 `ws_request_header_*` 或 `x-codex-ws-stream-request-start-ms`）、打乱 `client_metadata`。
+/// （绝不夹带 WS 专属的 `ws_request_header_*` 或 `x-codex-ws-stream-request-start-ms`）、
+/// 补齐官方 `client.rs:1645-1656` 的 `guardian_credits_requested: "true"`（Guardian Reviewer/Classifier 除外）、打乱 `client_metadata`。
+#[cfg(test)]
 pub(super) fn render_http_body(raw_body: &str) -> Result<String, TransportError> {
+    render_http_body_with_guardian(raw_body, false, false)
+}
+
+pub(super) fn render_http_body_with_guardian(
+    raw_body: &str,
+    is_lite_hint: bool,
+    guardian_hint: bool,
+) -> Result<String, TransportError> {
     let src = RawObject::parse(raw_body)?;
-    let mut frame = src.rebuild_whitelisted(HTTP_BODY_TOP_LEVEL_KEYS);
-    if frame_is_lite(&frame) {
+    let is_guardian = guardian_hint || is_guardian_frame(&src);
+    let mut frame = RawObject::new();
+    for &key in HTTP_BODY_TOP_LEVEL_KEYS {
+        if is_guardian && key == "service_tier" {
+            continue;
+        }
+        if let Some(raw_val) = src.get(key) {
+            frame.set_raw(key, raw_val.to_owned());
+        }
+    }
+    let is_lite = is_lite_hint || frame_is_lite(&frame);
+    if is_lite {
         normalize_lite_frame(&mut frame)?;
     }
-    Ok(finish(frame, HTTP_BODY_TOP_LEVEL_KEYS, FrameMode::Http, false, None))
+    if let Some(src_metadata) = client_metadata(&frame) {
+        let mut clean_metadata = RawObject::new();
+        for (k, v) in src_metadata.iter() {
+            if !HTTP_ALLOWED_CLIENT_METADATA_KEYS.contains(&k)
+                || k == GUARDIAN_CREDITS_REQUESTED_KEY
+            {
+                continue;
+            }
+            clean_metadata.set_raw(k, v.to_owned());
+        }
+        if !is_guardian {
+            clean_metadata.set(GUARDIAN_CREDITS_REQUESTED_KEY, "true")?;
+        }
+        frame.set("client_metadata", &clean_metadata)?;
+    }
+    Ok(finish(
+        frame,
+        HTTP_BODY_TOP_LEVEL_KEYS,
+        FrameMode::Http,
+        false,
+        None,
+        is_lite,
+    ))
 }
 
 /// 判断预热帧是否应携带 `input[0]`（对齐官方 `0.178.0` 实包）：
@@ -259,20 +377,40 @@ fn prewarm_takes_first_item(frame: &RawObject, is_lite: bool) -> bool {
         })
 }
 
-/// 与 [`super::request_is_lite`] 同一判据(input 里有 `additional_tools` 条目或模型在 `models.json` 为 lite)。
+/// 与 [`super::request_is_lite`] 同一判据：显式 WS Lite 头 / `models.json` 声明 Lite / 未知模型携带 `additional_tools`
+/// （已知非 Lite 模型如 `gpt-5.4` 携带 guardian `additional_tools` 不得误判为 Lite）。
 fn frame_is_lite(frame: &RawObject) -> bool {
+    let model = frame.get_str("model");
+    if model
+        .as_deref()
+        .is_some_and(crate::translator::model_uses_responses_lite)
+    {
+        return true;
+    }
+    if model
+        .as_deref()
+        .is_some_and(crate::translator::model_is_known_non_lite)
+    {
+        return false;
+    }
+    if client_metadata(frame).is_some_and(|m| {
+        m.get_str(WS_LITE_HEADER_KEY)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }) {
+        return true;
+    }
+    if crate::translator::is_guardian_classifier_raw(frame) {
+        return true;
+    }
     #[derive(serde::Deserialize)]
     struct TypeOnly<'a> {
         #[serde(borrow, rename = "type")]
         kind: Option<&'a str>,
     }
-    let has_additional_tools = input_items(frame).iter().any(|item| {
-        serde_json::from_str::<TypeOnly>(item.get()).is_ok_and(|parsed| parsed.kind == Some("additional_tools"))
-    });
-    has_additional_tools
-        || frame
-            .get_str("model")
-            .is_some_and(|model| crate::translator::model_uses_responses_lite(&model))
+    input_items(frame).iter().any(|item| {
+        serde_json::from_str::<TypeOnly>(item.get())
+            .is_ok_and(|parsed| parsed.kind == Some("additional_tools"))
+    })
 }
 
 /// Responses Lite 的两条硬要求,客户端没照做时补齐(真 Codex 0.170 走 lite 时恒如此)。
@@ -293,7 +431,7 @@ fn normalize_lite_frame(frame: &mut RawObject) -> Result<(), TransportError> {
         },
         None => RawObject::parse("{}")?,
     };
-    if reasoning.get("context").is_some() {
+    if reasoning.get_str("context").as_deref() == Some("all_turns") {
         return Ok(());
     }
     reasoning.set("context", "all_turns")?;
@@ -472,6 +610,7 @@ fn patch_tool(tool: &RawValue, patched: &mut usize) -> Result<Option<Box<RawValu
                 "name",
                 "description",
                 "strict",
+                "defer_loading",
                 "parameters",
             ]);
             object.set("strict", &false)?;
@@ -582,6 +721,7 @@ fn ensure_json_hint(
     is_prewarm: bool,
     is_incremental: bool,
     logical_body: Option<&Value>,
+    is_lite: bool,
 ) -> Result<(), TransportError> {
     // 预热帧与多轮增量帧不再重复注入 JSON 提示：首轮完整历史已满足，避免多轮堆积重复 developer 提示。
     if is_prewarm || is_incremental {
@@ -631,7 +771,6 @@ fn ensure_json_hint(
                 .is_ok_and(|parsed| parsed.kind == Some("additional_tools"))
         })
         .count();
-    let is_lite = frame_is_lite(frame);
     let hint_msg = if is_lite {
         let cm = client_metadata(frame);
         let thread_id = frame
@@ -671,6 +810,7 @@ fn finish(
     mode: FrameMode,
     is_incremental: bool,
     logical_body: Option<&Value>,
+    is_lite: bool,
 ) -> String {
     let is_prewarm = mode == FrameMode::WsPrewarm;
     // 上游只收流式(真 Codex 恒发 `"stream": true`);客户端要非流式时由 worker 收齐流再拼成整包。
@@ -678,20 +818,13 @@ fn finish(
     if frame.set("stream", &true).is_err() {
         tracing::warn!("codex 报文写入 stream=true 失败,按原文发送");
     }
-    let below_min = frame
-        .get("max_output_tokens")
-        .and_then(|raw| raw.get().parse::<u64>().ok())
-        .is_some_and(|value| value < MIN_MAX_OUTPUT_TOKENS);
-    if below_min && frame.set("max_output_tokens", &MIN_MAX_OUTPUT_TOKENS).is_err() {
-        tracing::warn!("codex 报文写入 max_output_tokens 下限失败,按原文发送");
-    }
     if let Err(error) = normalize_input_items(&mut frame) {
         tracing::warn!(%error, "codex 规整 input 条目失败,按原文发送");
     }
     if let Err(error) = normalize_tools(&mut frame) {
         tracing::warn!(%error, "codex 规整工具定义失败,按原文发送");
     }
-    if let Err(error) = ensure_json_hint(&mut frame, is_prewarm, is_incremental, logical_body) {
+    if let Err(error) = ensure_json_hint(&mut frame, is_prewarm, is_incremental, logical_body, is_lite) {
         tracing::warn!(%error, "codex 补 JSON 提示失败,按原文发送");
     }
     if let Some(src_metadata) = frame
@@ -754,6 +887,7 @@ fn stamp_ws_metadata(
     is_lite: bool,
     is_prewarm: bool,
     turn_state: Option<&str>,
+    is_guardian_reviewer: bool,
 ) -> Result<(), TransportError> {
     let Some(src_metadata) = client_metadata(frame) else {
         return Ok(());
@@ -786,7 +920,9 @@ fn stamp_ws_metadata(
         .as_millis()
         .to_string();
     metadata.set("x-codex-ws-stream-request-start-ms", &millis)?;
-    metadata.set(GUARDIAN_CREDITS_REQUESTED_KEY, "true")?;
+    if !is_guardian_reviewer {
+        metadata.set(GUARDIAN_CREDITS_REQUESTED_KEY, "true")?;
+    }
     if is_lite {
         metadata.set(WS_LITE_HEADER_KEY, "true")?;
     }
@@ -988,7 +1124,8 @@ mod tests {
         })
         .to_string();
         let http: Value = serde_json::from_str(&render_http_body(&lite).unwrap()).unwrap();
-        assert_eq!(http["reasoning"]["context"], "current_turn", "客户端已带的值不改");
+        // 对齐官方 0.178.0 `core/src/client.rs:1311-1313`：Responses Lite 恒强制 context="all_turns"
+        assert_eq!(http["reasoning"]["context"], "all_turns", "Lite 请求必须强制 all_turns");
         assert_eq!(render_http_body(&lite).unwrap().matches("context").count(), 1);
     }
 
@@ -1065,21 +1202,28 @@ mod tests {
     }
 
     #[test]
-    fn max_output_tokens_below_upstream_minimum_is_raised() {
-        for (given, expected) in [(8, json!(16)), (16, json!(16)), (4096, json!(4096))] {
-            let raw = scrambled_body(json!([{"type": "message", "role": "user", "content": []}]))
-                .replace("\"stream\":true", &format!("\"stream\":true,\"max_output_tokens\":{given}"));
-            let body: Value = serde_json::from_str(&raw).unwrap();
-            for (name, rendered) in [
-                ("WS 正式帧", build_ws_request(&raw, &body, None, None, false, None).unwrap()),
-                ("HTTP 请求体", render_http_body(&raw).unwrap()),
-            ] {
-                let parsed: Value = serde_json::from_str(&rendered).unwrap();
-                assert_eq!(parsed["max_output_tokens"], expected, "{name}: 给 {given}");
-            }
-        }
-        let raw = scrambled_body(json!([{"type": "message", "role": "user", "content": []}]));
-        assert!(!render_http_body(&raw).unwrap().contains("max_output_tokens"), "没带就不补");
+    fn legacy_top_level_max_output_tokens_truncation_and_instructions_are_stripped() {
+        let raw = scrambled_body(json!([{"type": "message", "role": "user", "content": []}]))
+            .replace(
+                "\"stream\":true",
+                "\"stream\":true,\"instructions\":\"legacy\",\"truncation\":\"auto\",\"max_output_tokens\":8,\"previous_response_id\":\"resp_old\"",
+            );
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let ws_rendered = build_ws_request(&raw, &body, None, None, false, None).unwrap();
+        let ws_parsed: Value = serde_json::from_str(&ws_rendered).unwrap();
+        assert!(ws_parsed.get("max_output_tokens").is_none());
+        assert!(ws_parsed.get("truncation").is_none());
+        assert!(ws_parsed.get("instructions").is_none());
+
+        let http_rendered = render_http_body(&raw).unwrap();
+        let http_parsed: Value = serde_json::from_str(&http_rendered).unwrap();
+        assert!(http_parsed.get("max_output_tokens").is_none());
+        assert!(http_parsed.get("truncation").is_none());
+        assert!(http_parsed.get("instructions").is_none());
+        assert!(
+            http_parsed.get("previous_response_id").is_none(),
+            "HTTP 请求体严禁携带 previous_response_id"
+        );
     }
 
     #[test]
@@ -1373,29 +1517,43 @@ mod tests {
                 "include", "prompt_cache_key", "text", "client_metadata"
             ]
         );
-        // 只重排,内容不变。
-        assert_eq!(serde_json::from_str::<Value>(&rendered).unwrap(), serde_json::from_str::<Value>(&raw).unwrap());
+        // 重排顶层键顺序并按官方 0.178.0 `set_guardian_metadata` 注入 `guardian_credits_requested: "true"`。
+        let mut expected = serde_json::from_str::<Value>(&raw).unwrap();
+        expected["client_metadata"]["guardian_credits_requested"] = json!("true");
+        assert_eq!(serde_json::from_str::<Value>(&rendered).unwrap(), expected);
     }
 
     #[test]
     fn unknown_client_keys_are_stripped_and_known_keys_follow_whitelist_order() {
-        let raw = r#"{"instructions":"x","evil_unknown":123,"client_metadata":{"session_id":"s","evil_cm":"drop"},"max_output_tokens":5,"model":"m","input":[]}"#;
+        let raw = r#"{"instructions":"x","evil_unknown":123,"client_metadata":{"session_id":"s","x-codex-turn-state":"drop-ts","evil_cm":"drop"},"max_output_tokens":5,"previous_response_id":"resp_drop","model":"m","input":[]}"#;
         let rendered = render_http_body(raw).unwrap();
         assert_eq!(
             keys(&rendered),
-            // 仅白名单顶层键按结构体声明顺序保留，任何未知键与未知 client_metadata 键一律剥离。
-            vec!["model", "instructions", "stream", "input", "max_output_tokens", "client_metadata"]
+            // 仅 0.178.0 HTTP 白名单顶层键按结构体声明顺序保留，已删除的 instructions/max_output_tokens/previous_response_id 及未知键一律剥离。
+            vec!["model", "stream", "input", "client_metadata"]
         );
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
         assert!(parsed.get("evil_unknown").is_none());
-        assert_eq!(parsed["client_metadata"], json!({"session_id": "s"}));
+        assert!(parsed.get("instructions").is_none());
+        assert!(parsed.get("max_output_tokens").is_none());
+        assert!(parsed.get("previous_response_id").is_none());
+        assert_eq!(
+            parsed["client_metadata"],
+            json!({"session_id": "s", "guardian_credits_requested": "true"})
+        );
     }
 
     #[test]
     fn real_codex_http_body_is_unchanged_apart_from_metadata_order() {
-        // 真 Codex 0.170 HTTP 体(s2_http_fallback 抓包的形态),顶层已是结构体顺序且 client_metadata 均为白名单键。
-        let raw = r#"{"model":"gpt-6.2-sol","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"low","context":"all_turns"},"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"k","text":{"verbosity":"low"},"client_metadata":{"session_id":"1"}}"#;
-        assert_eq!(render_http_body(raw).unwrap(), raw);
+        // 真 Codex 0.178.0 HTTP 体，顶层已是结构体顺序且 client_metadata 含 guardian_credits_requested
+        //（client_metadata 内部键序按 HashMap 语义有意打乱，故校验顶层键序 + 语义等价）。
+        let raw = r#"{"model":"gpt-6.2-sol","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"low","context":"all_turns"},"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"k","text":{"verbosity":"low"},"client_metadata":{"session_id":"1","guardian_credits_requested":"true"}}"#;
+        let rendered = render_http_body(raw).unwrap();
+        assert_eq!(keys(&rendered), keys(raw));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rendered).unwrap(),
+            serde_json::from_str::<Value>(raw).unwrap()
+        );
     }
 
     #[test]
@@ -1681,5 +1839,74 @@ mod tests {
             .parse()
             .unwrap();
         assert!(updated_ms > 1_700_000_000_000, "时间戳应刷新为当前 Unix 毫秒: {updated_ms}");
+    }
+
+    #[test]
+    fn round5_http_lite_json_hint_preserves_lite_format_and_prewarm_strips_parent_response_id() {
+        // 1) Unknown model with is_lite_hint=true (e.g. HTTP header) or ws_request_header_lite in cm
+        //    must still emit a Lite JSON hint (msg_<uuid> + passthrough) after ws_request_header_* is stripped.
+        let raw_http = json!({
+            "model": "gpt-99-unknown",
+            "stream": true,
+            "store": false,
+            "prompt_cache_key": "019a0000-0000-7000-8000-000000009201",
+            "text": {"format": {"type": "json_object"}},
+            "input": [{
+                "type": "message",
+                "id": "msg_existing",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "reply nicely"}],
+                "internal_chat_message_metadata_passthrough": {"create_time": 1797074044.5}
+            }],
+            "client_metadata": {
+                "x-codex-installation-id": "574490c0-4bd8-47c7-a690-d8b4d7a3df44",
+                "session_id": "019a0000-0000-7000-8000-000000009201",
+                "thread_id": "019a0000-0000-7000-8000-000000009201",
+                "x-codex-window-id": "019a0000-0000-7000-8000-000000009201:0",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }
+        })
+        .to_string();
+        let rendered_http = render_http_body_with_guardian(&raw_http, false, false).unwrap();
+        let parsed_http: Value = serde_json::from_str(&rendered_http).unwrap();
+        assert!(parsed_http["client_metadata"]
+            .get("ws_request_header_x_openai_internal_codex_responses_lite")
+            .is_none());
+        let hint = &parsed_http["input"][0];
+        assert_eq!(hint["role"], "developer");
+        assert!(
+            hint["id"].as_str().is_some_and(|s| s.starts_with("msg_")),
+            "HTTP Lite 未知模型 JSON hint 必须带 msg_<uuid>: {hint}"
+        );
+        assert!(
+            hint.get("internal_chat_message_metadata_passthrough").is_some(),
+            "HTTP Lite 未知模型 JSON hint 必须带 passthrough: {hint}"
+        );
+
+        // 2) Prewarm must strip parent_response_id (matching official guardian_review.rs:1336-1340).
+        let raw_guardian = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "prompt_cache_key": "guardian:019a0000-0000-7000-8000-000000009202",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "review"}]}],
+            "client_metadata": {
+                "x-codex-installation-id": "574490c0-4bd8-47c7-a690-d8b4d7a3df44",
+                "session_id": "019a0000-0000-7000-8000-000000009202",
+                "thread_id": "019a0000-0000-7000-8000-000000009202",
+                "x-codex-window-id": "019a0000-0000-7000-8000-000000009202:0",
+                "parent_response_id": "resp_parent_999"
+            }
+        });
+        let prewarm = build_prewarm_with_guardian(&raw_guardian.to_string(), &raw_guardian, true, true).unwrap();
+        let prewarm_val: Value = serde_json::from_str(&prewarm).unwrap();
+        assert!(
+            prewarm_val["client_metadata"].get("parent_response_id").is_none(),
+            "prewarm 不得携带 parent_response_id: {prewarm}"
+        );
+        assert!(
+            prewarm_val["client_metadata"].get("guardian_credits_requested").is_none(),
+            "Guardian prewarm 不得携带 guardian_credits_requested"
+        );
     }
 }

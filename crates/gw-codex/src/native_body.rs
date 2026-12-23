@@ -52,16 +52,21 @@ struct InputText {
     text: String,
 }
 
-/// lite 请求顶层 `tools` 严格正向白名单校验（fail-closed：解析失败或非白名单类型一律拒绝）。
+/// lite 请求工具严格正向白名单校验（fail-closed：解析失败或非白名单类型一律拒绝）。
+/// 对齐官方 `0.178.0` `tools/src/tool_spec.rs:94-139` + `core/src/tools/spec_plan.rs:938-940`：
+/// 保留 `function` / `custom` / `namespace` / `tool_search`（随后由 `translator.rs` 统一打包进 `input[0]` `additional_tools`），
+/// 仅剥离 Responses Lite 不支持的托管工具（如 `web_search` / `web_search_preview` / `image_generation` 等）。
 fn lite_accepts(tool: &RawValue) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(tool.get()) else {
         return false;
     };
     match value.get("type").and_then(Value::as_str) {
-        Some("function" | "custom") => true,
+        Some("function" | "custom" | "namespace") => true,
+        // 对齐官方 `0.178.0` `tools/src/tool_spec.rs:115-118` + `spec_plan.rs:937-940`：
+        // Responses Lite 仅剥离 hosted web_search，保留 tool_search（含 client/server）。
         Some("tool_search") => matches!(
             value.get("execution").and_then(Value::as_str),
-            None | Some("client")
+            None | Some("client" | "server")
         ),
         _ => false,
     }
@@ -137,18 +142,38 @@ fn filter_lite_tools(object: &RawObject) -> (Option<Vec<Box<RawValue>>>, Vec<Str
 }
 
 fn is_lite(object: &RawObject) -> bool {
-    let has_additional_tools = object
+    let model = object.get_str("model");
+    if model
+        .as_deref()
+        .is_some_and(crate::translator::model_uses_responses_lite)
+    {
+        return true;
+    }
+    if model
+        .as_deref()
+        .is_some_and(crate::translator::model_is_known_non_lite)
+    {
+        return false;
+    }
+    if object
+        .get("client_metadata")
+        .and_then(|raw| RawObject::parse(raw.get()).ok())
+        .and_then(|cm| cm.get_str("ws_request_header_x_openai_internal_codex_responses_lite"))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if crate::translator::is_guardian_classifier_raw(object) {
+        return true;
+    }
+    object
         .get("input")
         .and_then(|raw| raw_array(raw).ok())
         .is_some_and(|items| {
             items
                 .iter()
                 .any(|item| item_type(item).as_deref() == Some("additional_tools"))
-        });
-    has_additional_tools
-        || object
-            .get_str("model")
-            .is_some_and(|model| crate::translator::model_uses_responses_lite(&model))
+        })
 }
 
 fn item_type(item: &RawValue) -> Option<String> {
@@ -203,12 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn lite_request_keeps_function_custom_and_client_tool_search() {
-        let body = r#"{"input":[{"type":"additional_tools"}],"tools":[{"type":"function","name":"a"},{"type":"web_search"},{"type":"custom","name":"b"},{"type":"tool_search","execution":"client"},{"type":"tool_search","execution":"server"},{"type":"image_generation"}]}"#;
+    fn lite_request_keeps_function_custom_namespace_and_tool_search() {
+        let body = r#"{"input":[{"type":"additional_tools"}],"tools":[{"type":"function","name":"a"},{"type":"web_search"},{"type":"custom","name":"b"},{"type":"namespace","name":"mcp__browser","tools":[]},{"type":"tool_search","execution":"client"},{"type":"tool_search","execution":"server"},{"type":"image_generation"}]}"#;
         let (out, fixes) = normalize_native_body(body);
         assert_eq!(
             fixes.dropped_lite_tools,
-            vec!["web_search".to_owned(), "tool_search".to_owned(), "image_generation".to_owned()]
+            vec!["web_search".to_owned(), "image_generation".to_owned()]
         );
         let kept: Vec<String> = parse(&out)["tools"]
             .as_array()
@@ -216,7 +241,10 @@ mod tests {
             .iter()
             .map(|tool| tool["type"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(kept, vec!["function", "custom", "tool_search"]);
+        assert_eq!(
+            kept,
+            vec!["function", "custom", "namespace", "tool_search", "tool_search"]
+        );
     }
 
     #[test]
@@ -240,6 +268,28 @@ mod tests {
         let body = r#"{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[]}],"tools":["not_an_object",{"type":"function","name":"ok"},{"type":"tool_search","execution":"unknown"}]}"#;
         let (out, fixes) = normalize_native_body(body);
         assert_eq!(fixes.dropped_lite_tools, vec!["?".to_owned(), "tool_search".to_owned()]);
+        let parsed = parse(&out);
+        let tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "ok");
+    }
+
+    #[test]
+    fn round4_ws_lite_header_signal_triggers_lite_tool_filtering_on_unknown_model() {
+        let body = r#"{"model":"gpt-99-unknown","input":[{"type":"message","role":"user","content":[]}],"tools":[{"type":"web_search"},{"type":"function","name":"ok"}],"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}"#;
+        let (out, fixes) = normalize_native_body(body);
+        assert_eq!(fixes.dropped_lite_tools, vec!["web_search".to_owned()]);
+        let parsed = parse(&out);
+        let tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "ok");
+    }
+
+    #[test]
+    fn round5_guardian_classifier_signal_triggers_lite_tool_filtering_on_unknown_model() {
+        let body = r#"{"model":"gpt-99-unknown","prompt_cache_key":"guardian-v2:019a0000-0000-7000-8000-000000009301","input":[{"type":"message","role":"user","content":[]}],"tools":[{"type":"web_search"},{"type":"function","name":"ok"}]}"#;
+        let (out, fixes) = normalize_native_body(body);
+        assert_eq!(fixes.dropped_lite_tools, vec!["web_search".to_owned()]);
         let parsed = parse(&out);
         let tools = parsed["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);

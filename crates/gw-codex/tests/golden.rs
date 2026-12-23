@@ -453,3 +453,339 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }
+
+#[test]
+fn real_01780_cli_wire_captures_match_gw_codex_contract() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/codex_01780_wire_captures.json"
+    ))
+    .expect("0.178.0 wire fixture 必为有效 JSON");
+
+    let mut win_identity = CodexIdentity::generate("golden-01780-win");
+    win_identity.os_type = "Windows".to_owned();
+    win_identity.os_version = "10.0.26300".to_owned();
+    win_identity.arch = "x86_64".to_owned();
+    win_identity.terminal = "WindowsTerminal".to_owned();
+    win_identity.originator = "codex-tui".to_owned();
+    win_identity.client_version = "0.178.0".to_owned();
+
+    // 1) Control-plane & OAuth wire header orders (strip transport-generated host / content-length)
+    let hdr_names = |arr: &Value| -> Vec<String> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| pair[0].as_str().unwrap().to_ascii_lowercase())
+            .filter(|k| !matches!(k.as_str(), "host" | "content-length"))
+            .collect()
+    };
+    assert_eq!(
+        hdr_names(&fixture["oauth_token"]["headers"]),
+        vec![
+            "content-type",
+            "originator",
+            "user-agent",
+            "accept",
+            "accept-encoding",
+        ]
+    );
+    assert_eq!(
+        fixture["oauth_token"]["body"]["refresh_reason"].as_str(),
+        Some("proactive_expiry")
+    );
+    assert_eq!(
+        hdr_names(&fixture["wham_accounts_check"]["headers"]),
+        vec![
+            "user-agent",
+            "authorization",
+            "chatgpt-account-id",
+            "accept",
+            "accept-encoding",
+        ]
+    );
+    assert_eq!(
+        hdr_names(&fixture["codex_models"]["headers"]),
+        vec![
+            "version",
+            "authorization",
+            "chatgpt-account-id",
+            "originator",
+            "user-agent",
+            "accept",
+            "accept-encoding",
+        ]
+    );
+    assert_eq!(
+        hdr_names(&fixture["wham_usage"]["headers"]),
+        vec![
+            "user-agent",
+            "authorization",
+            "chatgpt-account-id",
+            "accept",
+            "accept-encoding",
+        ]
+    );
+    assert_eq!(
+        hdr_names(&fixture["wham_rate_limit_reset_credits"]["headers"]),
+        vec![
+            "user-agent",
+            "authorization",
+            "chatgpt-account-id",
+            "accept",
+            "accept-encoding",
+        ]
+    );
+    // Steady-state 0.178.0 codex/models & wham/usage carry full suffixed User-Agent matching identity.user_agent()
+    let models_ua = fixture["codex_models"]["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p[0].as_str().unwrap().eq_ignore_ascii_case("user-agent"))
+        .unwrap()[1]
+        .as_str()
+        .unwrap();
+    assert_eq!(models_ua, win_identity.user_agent());
+
+    // 2) HTTP POST fallback (non-Lite gpt-5.4 with stream_options + Lite gpt-5.6-sol with additional_tools)
+    for (label, section_key, expect_lite, expect_stream_options) in [
+        ("http_gpt54", "http_gpt54_zstd", false, true),
+        ("http_gpt56_sol_lite", "http_gpt56_sol_lite_zstd", true, false),
+    ] {
+        let sec = &fixture[section_key];
+        assert_eq!(sec["content_encoding"].as_str(), Some("zstd"));
+        let raw_body = sec["body"].as_str().unwrap();
+        let captured_headers: Vec<(String, String)> = sec["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_str().unwrap().to_owned(), p[1].as_str().unwrap().to_owned()))
+            .collect();
+
+        // Feed genuine 0.178.0 captured request through rewrite(TargetTransport::Http)
+        let rewritten = rewrite(
+            raw_body,
+            &captured_headers,
+            TargetTransport::Http,
+            &win_identity,
+            "acct_01780_golden",
+            "tok_01780_golden",
+        )
+        .unwrap_or_else(|e| panic!("{label} HTTP rewrite 失败: {e}"));
+
+        // Compare header order against real 0.178.0 capture (accounting for x-codex-installation-id
+        // which official client adds for chatgpt.com and omits only on 127.0.0.1)
+        let captured_order: Vec<String> = captured_headers
+            .iter()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .filter(|k| !matches!(k.as_str(), "host" | "content-length"))
+            .collect();
+        let rewritten_without_inst: Vec<String> = rewritten
+            .headers
+            .iter()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .filter(|k| k != "x-codex-installation-id")
+            .collect();
+        assert_eq!(
+            rewritten_without_inst, captured_order,
+            "{label} HTTP 头序偏离 0.178.0 真实抓包"
+        );
+        // Verify x-codex-installation-id is placed right after x-codex-routing-hint (client.rs:2355)
+        let rh_pos = rewritten
+            .headers
+            .iter()
+            .position(|(k, _)| k == "x-codex-routing-hint")
+            .unwrap();
+        let inst_pos = rewritten
+            .headers
+            .iter()
+            .position(|(k, _)| k == "x-codex-installation-id")
+            .unwrap();
+        assert_eq!(inst_pos, rh_pos + 1, "{label} installation-id 位置错误");
+
+        // Verify Lite header & stream_options presence match capture
+        let has_lite_hdr = header(&rewritten.headers, "x-openai-internal-codex-responses-lite")
+            == Some("true");
+        assert_eq!(has_lite_hdr, expect_lite, "{label} lite header mismatch");
+        let parsed_body: Value = serde_json::from_str(&rewritten.body).unwrap();
+        assert_eq!(
+            parsed_body.get("stream_options").is_some(),
+            expect_stream_options,
+            "{label} stream_options mismatch"
+        );
+        // Verify zstd level-3 streaming round-trip
+        let zstd_bytes = encode_http_body(rewritten.body.as_bytes());
+        let decoded = zstd::stream::decode_all(zstd_bytes.as_slice()).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), rewritten.body);
+    }
+
+    // 3) WS Upgrade + prewarm + formal turn 1 + turn 2 (non-Lite gpt-5.5 & Lite gpt-5.6-sol)
+    for (label, section_key, is_lite) in [
+        ("ws_gpt55", "ws_gpt55_non_lite", false),
+        ("ws_gpt56_sol_lite", "ws_gpt56_sol_lite", true),
+    ] {
+        let sec = &fixture[section_key];
+        let upgrade_headers: Vec<(String, String)> = sec["upgrade_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_str().unwrap().to_owned(), p[1].as_str().unwrap().to_owned()))
+            .collect();
+        let frames: Vec<&str> = sec["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(frames.len(), 3, "{label} 应含 prewarm + turn1 + turn2");
+
+        // Prewarm frame check
+        let prewarm_val: Value = serde_json::from_str(frames[0]).unwrap();
+        assert_eq!(prewarm_val["generate"], false);
+        if is_lite {
+            assert_eq!(prewarm_val["input"].as_array().unwrap().len(), 0);
+            assert!(prewarm_val.get("tools").is_none());
+            assert_eq!(prewarm_val["parallel_tool_calls"], false);
+            assert_eq!(prewarm_val["reasoning"]["context"], "all_turns");
+            assert_eq!(
+                prewarm_val["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"],
+                "true"
+            );
+        } else {
+            assert_eq!(prewarm_val["input"].as_array().unwrap().len(), 1);
+            assert!(prewarm_val.get("tools").is_some());
+        }
+
+        // WS handshake rewrite check
+        let rewritten_hs = rewrite(
+            frames[0],
+            &upgrade_headers,
+            TargetTransport::WsHandshake,
+            &win_identity,
+            "acct_01780_golden",
+            "tok_01780_golden",
+        )
+        .unwrap_or_else(|e| panic!("{label} WS handshake rewrite 失败: {e}"));
+        let hs_names: Vec<&str> = rewritten_hs.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            hs_names,
+            vec![
+                "Connection",
+                "Upgrade",
+                "Sec-WebSocket-Version",
+                "chatgpt-account-id",
+                "authorization",
+                "user-agent",
+                "originator",
+                "version",
+                "x-codex-exclude-stream-fields",
+                "x-codex-exclude",
+                "x-codex-beta-features",
+                "x-client-request-id",
+                "session-id",
+                "thread-id",
+                "x-codex-window-id",
+                "x-codex-turn-metadata",
+                "x-codex-routing-hint",
+                "openai-beta",
+                "x-codex-installation-id",
+                "sec-websocket-extensions",
+            ],
+            "{label} WS handshake 头序偏离 0.178.0 契约"
+        );
+
+        // Formal frames pass through rewrite(WsFrame) + translate_request cleanly
+        for (idx, frame_raw) in frames.iter().enumerate() {
+            let rw = rewrite(
+                frame_raw,
+                &upgrade_headers,
+                TargetTransport::WsFrame,
+                &win_identity,
+                "acct_01780_golden",
+                "tok_01780_golden",
+            )
+            .unwrap_or_else(|e| panic!("{label} frame[{idx}] rewrite 失败: {e}"));
+            let v: Value = serde_json::from_str(&rw.body).unwrap();
+            assert_eq!(
+                v["client_metadata"]["x-codex-installation-id"].as_str(),
+                Some(win_identity.installation_id.as_str())
+            );
+            assert_eq!(
+                v["client_metadata"]["guardian_credits_requested"].as_str(),
+                Some("true")
+            );
+        }
+    }
+}
+
+#[test]
+fn translator_strips_stream_options_without_summary_and_rejects_pco_retention() {
+    use gw_codex::translator::{
+        translate_request, DerivedSessionIds, TranslateOptions,
+    };
+
+    let identity = CodexIdentity::generate("golden-01780-stream-opts");
+    let ids = DerivedSessionIds {
+        session_id: "019a0000-0000-7000-8000-000000000001".to_owned(),
+        thread_id: "019a0000-0000-7000-8000-000000000001".to_owned(),
+        prompt_cache_key: "019a0000-0000-7000-8000-000000000001".to_owned(),
+        window_id: "019a0000-0000-7000-8000-000000000001:0".to_owned(),
+        context_window_id: "019a0000-0000-7000-8000-000000000002".to_owned(),
+        session_created_at_ms: 1_797_660_000_000,
+        active_turn_started_at_ms: Some(1_797_660_000_100),
+        remapped: false,
+        switched_account: false,
+        account_switched: false,
+        cold_session: false,
+        generation: 1,
+        client_mode: None,
+    };
+
+    // 1) Without reasoning.summary (gpt-5.5), stream_options must be omitted AND prompt_cache_options.retention stripped
+    let dirty = serde_json::json!({
+        "model": "gpt-5.5",
+        "stream": true,
+        "reasoning": {"effort": "medium"},
+        "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"},
+        "prompt_cache_options": {"ttl": "30m", "retention": "24h"},
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    });
+    let out = translate_request(
+        &dirty.to_string(),
+        &[("originator".to_owned(), "codex-tui".to_owned())],
+        "gpt-5.5",
+        "019a0000-0000-7000-8000-000000000099",
+        &identity,
+        &ids,
+        &TranslateOptions::default(),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&out.body).unwrap();
+    assert!(
+        parsed.get("stream_options").is_none(),
+        "缺少 reasoning.summary 时不得发出 stream_options"
+    );
+    assert_eq!(parsed["prompt_cache_options"], serde_json::json!({"ttl": "30m"}));
+
+    // 2) With reasoning.summary="auto" on summary-capable model, stream_options is preserved
+    let with_summary = serde_json::json!({
+        "model": "gpt-5.5",
+        "stream": true,
+        "reasoning": {"effort": "medium", "summary": "auto"},
+        "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"},
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    });
+    let out2 = translate_request(
+        &with_summary.to_string(),
+        &[("originator".to_owned(), "codex-tui".to_owned())],
+        "gpt-5.5",
+        "019a0000-0000-7000-8000-000000000098",
+        &identity,
+        &ids,
+        &TranslateOptions::default(),
+    )
+    .unwrap();
+    let parsed2: Value = serde_json::from_str(&out2.body).unwrap();
+    assert_eq!(
+        parsed2["stream_options"],
+        serde_json::json!({"reasoning_summary_delivery": "sequential_cutoff"})
+    );
+}

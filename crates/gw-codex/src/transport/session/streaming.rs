@@ -16,13 +16,15 @@ use super::super::stream::{
 use super::super::ws::WsConnection;
 use super::super::{http, TransportError};
 use super::{
-    build_prewarm, build_ws_request, effective_stream_idle_timeout, guard_outbound_frame,
-    incremental_input, is_upgrade_required_426, prewarm_total_timeout, read_bounded_http_error,
-    record_rendered_payload, refresh_ws_stream_start_ms, request_is_lite,
-    sanitize_functions_namespace_event, sanitize_metadata_event, should_skip_http_fallback,
-    turn_state_from_event, with_turn_state, CodexSessionManager, LastResponse, SessionKey,
-    SessionOutcome, SessionRequest, SessionTransport, PREWARM_MAX_BYTES, PREWARM_MAX_FRAMES,
-    TRANSIENT_HTTP_FALLBACK_TTL, UPGRADE_426_HTTP_FALLBACK_TTL,
+    build_prewarm_with_guardian, build_ws_request_with_guardian, effective_stream_idle_timeout,
+    guard_outbound_frame, incremental_input, is_upgrade_required_426, prewarm_total_timeout,
+    read_bounded_http_error, record_rendered_payload, refresh_ws_stream_start_ms,
+    render_http_body_with_guardian, request_has_deferred_tools, request_is_lite_with_headers,
+    sanitize_functions_namespace_event,
+    sanitize_metadata_event, should_skip_http_fallback, turn_state_from_event, with_turn_state,
+    CodexSessionManager, LastResponse, SessionKey, SessionOutcome, SessionRequest,
+    SessionTransport, PREWARM_MAX_BYTES, PREWARM_MAX_FRAMES, TRANSIENT_HTTP_FALLBACK_TTL,
+    UPGRADE_426_HTTP_FALLBACK_TTL,
 };
 use crate::rewrite::{encode_http_body, rewrite_with_options, TargetTransport};
 
@@ -112,7 +114,18 @@ impl CodexSessionManager {
             attempt += 1;
             match SessionStream::start_websocket(guard, key.clone(), request.clone()).await {
                 Ok(stream) => return Ok(stream),
-                Err((_guard, error, true)) => {
+                Err((mut g, error, true)) => {
+                    // B11：正式 WS 帧写出后，若上游在生成前即返回显式拒绝（401 token_revoked/token_expired、
+                    // 429 usage_limit_reached、402/403 永久停用、内容安全拒答等），绝不触发 HTTP 回退，
+                    // 但也不再包进 RequestWritten，保留 NotSubmitted 语义供 worker 触发 401 刷新/切号与调度器上报。
+                    if is_explicit_pre_generation_rejection(&error) {
+                        let state = g.sessions.entry(key.clone()).or_default();
+                        state.connection = None;
+                        state.handshake_routing_hint = None;
+                        state.last_request = None;
+                        state.last_response = None;
+                        return Err(error);
+                    }
                     return Err(TransportError::RequestWritten(Box::new(error)));
                 }
                 Err((mut g, error, false)) => {
@@ -120,6 +133,20 @@ impl CodexSessionManager {
                         return Err(error);
                     }
                     let state = g.sessions.entry(key.clone()).or_default();
+                    if matches!(error, TransportError::WebsocketMessageTooLarge) {
+                        tracing::warn!(
+                            thread = %key.thread_id,
+                            "codex WebSocket 消息超限（max_message_bytes 或 Close 1009），本轮立即回退 zstd HTTP 并启用 5m 冷却: {error}"
+                        );
+                        if let Some(mut conn) = state.connection.take() {
+                            conn.close().await;
+                        }
+                        state.handshake_routing_hint = None;
+                        state.last_request = None;
+                        state.last_response = None;
+                        state.set_http_fallback(TRANSIENT_HTTP_FALLBACK_TTL);
+                        return SessionStream::start_http(g, key, request).await;
+                    }
                     if should_skip_http_fallback(&error) {
                         tracing::warn!(
                             thread = %key.thread_id,
@@ -155,8 +182,9 @@ impl CodexSessionManager {
                             failures = state.failures,
                             "codex WebSocket 建立瞬态失败，准备重试 WS: {error}"
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            (attempt as u64 * 100).min(300),
+                        tokio::time::sleep(super::ws_retry_backoff(
+                            attempt,
+                            g.config.idle_timeout,
                         ))
                         .await;
                         guard = g;
@@ -168,7 +196,10 @@ impl CodexSessionManager {
                         failures = state.failures,
                         "codex WebSocket 重试耗尽，切换有界 TTL HTTP 回退: {error}"
                     );
-                    state.set_http_fallback(TRANSIENT_HTTP_FALLBACK_TTL);
+                    state.set_http_fallback(super::http_fallback_ttl_for_error(
+                        &error,
+                        TRANSIENT_HTTP_FALLBACK_TTL,
+                    ));
                     return SessionStream::start_http(g, key, request).await;
                 }
             }
@@ -195,16 +226,15 @@ impl SessionStream {
             Ok(body) => body,
             Err(error) => return Err((guard, TransportError::Json(error), false)),
         };
-        let desired_routing_hint = super::body_routing_hint(&logical_body);
+        // B14：对齐官方 0.178.0（`core/src/client.rs:2120-2133`），模型或 service_tier 切换时不主动拆掉
+        // 既有 WS 连接，直接在现有长连接上由 `incremental_input` 退化为全量帧发送新 model/tier。
+        let is_guardian = crate::translator::is_guardian_headers(&request.client_headers)
+            || crate::translator::is_guardian_json(&logical_body);
+        let desired_routing_hint =
+            super::body_routing_hint_for_request(&logical_body, is_guardian);
         let state = guard.sessions.entry(key.clone()).or_default();
-        if state.connection.is_some() && state.handshake_routing_hint != desired_routing_hint {
-            if let Some(mut old) = state.connection.take() {
-                old.close().await;
-            }
-            state.handshake_routing_hint = None;
-            state.last_request = None;
-            state.last_response = None;
-        }
+        // 单轮粘性作用域：跨轮次自动清空上一轮 `turn_state`（对齐官方 `core/src/client.rs:399-422`）。
+        state.sync_turn_scope(&request.turn_id);
         let needs_connection = state
             .connection
             .as_ref()
@@ -212,37 +242,69 @@ impl SessionStream {
         let had_connection = !needs_connection;
         let mut rate_limits = Vec::new();
         let stream_idle_timeout = effective_stream_idle_timeout(config.idle_timeout, &logical_body);
-        let is_lite = request_is_lite(&logical_body);
+        let is_lite = request_is_lite_with_headers(&logical_body, &request.client_headers);
+        let has_deferred_tools = request_has_deferred_tools(&logical_body);
 
         if needs_connection {
             // 新建 WS 连接（含从 HTTP 回退恢复）：绝不复用上一轮 HTTP/旧连接算出的增量后缀。
-            // 对齐官方 0.178.0 `startup_prewarm.rs:561-570`：
-            // - 握手头恒携带 `request_kind: "prewarm", turn_id: ""`；
-            // - `codex_exec` 非交互模式命中 `warmup_claimed` (`reason="consumer"`)，跳过推测性 `generate: false` 预热帧，直接发完整首轮；
-            // - `codex-tui` / `codex_desktop` 发送 `generate: false` 预热帧，再发跳过预热前缀的正式帧。
-            let skip_speculative_prewarm = request.identity.originator == "codex_exec";
-            let prewarm = match build_prewarm(&request.body, &logical_body) {
-                Ok(prewarm) => prewarm,
-                Err(error) => return Err((guard, error, false)),
-            };
+            // 对齐官方 0.178.0 实包（含 `04_cli_01780_exec.json`）：
+            // 常规新建建连握手头携带 `request_kind: "prewarm", turn_id: ""` 并发送 `generate: false` 预热帧；
+            // 携带 deferred 顶层工具（Guardian replay）时对齐 `core/src/client.rs:2655-2659` 跳过预热直发全量帧。
+            let handshake_headers = super::inbound_headers_without_turn_state(&request);
             let headers = with_turn_state(&request, state);
-            // P1 #7：在 WsConnection::connect 之前先构建并校验预热帧与正式帧，
-            // 确保任何本地出站 schema 违规零建连、零握手元数据外发，并独立归类为 LocalSchema。
-            let handshake = match rewrite_with_options(
-                &prewarm,
-                &headers,
-                TargetTransport::WsHandshake,
-                &request.identity,
-                &request.account_id,
-                &request.access_token,
-                &rewrite_opts,
-            ) {
-                Ok(handshake) => handshake,
-                Err(error) => return Err((guard, error.into(), false)),
-            };
-            let prewarm_frame = if skip_speculative_prewarm {
-                None
+            let (handshake, prewarm_frame) = if has_deferred_tools {
+                let formal_for_handshake = match build_ws_request_with_guardian(
+                    &request.body,
+                    &logical_body,
+                    None,
+                    None,
+                    false,
+                    state.turn_state.as_deref(),
+                    is_lite,
+                    is_guardian,
+                ) {
+                    Ok(frame) => frame,
+                    Err(error) => return Err((guard, error, false)),
+                };
+                let mut turn_handshake_opts = rewrite_opts;
+                turn_handshake_opts.ws_handshake_turn_metadata = true;
+                let handshake = match rewrite_with_options(
+                    &formal_for_handshake,
+                    &handshake_headers,
+                    TargetTransport::WsHandshake,
+                    &request.identity,
+                    &request.account_id,
+                    &request.access_token,
+                    &turn_handshake_opts,
+                ) {
+                    Ok(handshake) => handshake,
+                    Err(error) => return Err((guard, error.into(), false)),
+                };
+                (handshake, None)
             } else {
+                let prewarm = match build_prewarm_with_guardian(
+                    &request.body,
+                    &logical_body,
+                    is_lite,
+                    is_guardian,
+                ) {
+                    Ok(prewarm) => prewarm,
+                    Err(error) => return Err((guard, error, false)),
+                };
+                // P1 #7：在 WsConnection::connect 之前先构建并校验预热帧与正式帧，
+                // 确保任何本地出站 schema 违规零建连、零握手元数据外发，并独立归类为 LocalSchema。
+                let handshake = match rewrite_with_options(
+                    &prewarm,
+                    &handshake_headers,
+                    TargetTransport::WsHandshake,
+                    &request.identity,
+                    &request.account_id,
+                    &request.access_token,
+                    &rewrite_opts,
+                ) {
+                    Ok(handshake) => handshake,
+                    Err(error) => return Err((guard, error.into(), false)),
+                };
                 let frame = match rewrite_with_options(
                     &prewarm,
                     &headers,
@@ -261,18 +323,21 @@ impl SessionStream {
                     is_lite,
                     rewrite_opts.analytics_enabled,
                     allow_fast_tier,
+                    is_guardian,
                 ) {
                     return Err((guard, error, false));
                 }
-                Some(frame)
+                (handshake, Some(frame))
             };
-            let formal_preflight_value = match build_ws_request(
+            let formal_preflight_value = match build_ws_request_with_guardian(
                 &request.body,
                 &logical_body,
                 None,
                 None,
-                !skip_speculative_prewarm,
+                prewarm_frame.is_some(),
                 state.turn_state.as_deref(),
+                is_lite,
+                is_guardian,
             ) {
                 Ok(frame) => frame,
                 Err(error) => return Err((guard, error, false)),
@@ -295,6 +360,7 @@ impl SessionStream {
                 is_lite,
                 rewrite_opts.analytics_enabled,
                 allow_fast_tier,
+                is_guardian,
             ) {
                 return Err((guard, error, false));
             }
@@ -310,10 +376,8 @@ impl SessionStream {
             };
             // P2 #4：WS 握手一返回立即记录观测时间戳（早于预热），避免预热期间的新配额拒绝对撞旧握手头。
             let handshake_observed_at = std::time::SystemTime::now();
-            state.turn_state = connection
-                .turn_state
-                .clone()
-                .or_else(|| state.turn_state.clone());
+            // 前部已由 sync_turn_scope(&request.turn_id) 隔离跨轮票据；同轮 WS 重建若 101 省略 turn_state，保留本轮既有粘性票据。
+            state.turn_state = connection.turn_state.clone().or_else(|| state.turn_state.clone());
             rate_limits.extend(rate_limits_from_headers(&connection.response_headers));
             log_rate_limits("响应头", &rate_limits);
 
@@ -356,19 +420,21 @@ impl SessionStream {
                     (prev_id, true, "预热后的首轮正式请求")
                 } else {
                     state.last_response = None;
-                    (None, false, "codex_exec 跳过推测预热")
+                    (None, false, "携带 deferred 工具跳过预热")
                 };
             state.response_headers = connection.response_headers.clone();
             state.handshake_observed_at = Some(handshake_observed_at);
             state.handshake_routing_hint = desired_routing_hint;
             state.last_request = None;
-            let frame_value = match build_ws_request(
+            let frame_value = match build_ws_request_with_guardian(
                 &request.body,
                 &logical_body,
                 previous_response_id.clone(),
                 None,
                 did_prewarm,
                 state.turn_state.as_deref(),
+                is_lite,
+                is_guardian,
             ) {
                 Ok(frame) => frame,
                 Err(error) => return Err((guard, error, false)),
@@ -392,12 +458,14 @@ impl SessionStream {
                 is_lite,
                 rewrite_opts.analytics_enabled,
                 allow_fast_tier,
+                is_guardian,
             ) {
                 return Err((guard, error, false));
             }
             record_rendered_payload(&rendered_payload, &frame.body);
             if let Err(error) = connection.send_text(frame.body, config.idle_timeout).await {
-                return Err((guard, error, true));
+                let written = !matches!(error, TransportError::WebsocketMessageTooLarge);
+                return Err((guard, error, written));
             }
             let response_headers = connection.response_headers.clone();
             let turn_state = state.turn_state.clone();
@@ -439,7 +507,8 @@ impl SessionStream {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     let guard = stream.abort_without_state();
-                    return Err((guard, error, true));
+                    let written = !matches!(error, TransportError::WebsocketMessageTooLarge);
+                    return Err((guard, error, written));
                 }
                 Err(_) => {
                     let guard = stream.abort_without_state();
@@ -450,8 +519,10 @@ impl SessionStream {
             Ok(stream)
         } else {
             let previous = state.last_response.as_ref();
-            let after_prewarm = state.last_request.is_none() && previous.is_some();
-            let incremental = if after_prewarm {
+            // 对齐官方 `core/src/client.rs:2655-2659`：携带 deferred 顶层工具时即使刚完成 prewarm 也强制走 full 帧。
+            let after_prewarm =
+                !has_deferred_tools && state.last_request.is_none() && previous.is_some();
+            let incremental = if after_prewarm || has_deferred_tools {
                 None
             } else {
                 match (state.last_request.as_ref(), previous) {
@@ -464,12 +535,15 @@ impl SessionStream {
                     _ => None,
                 }
             };
-            let previous_response_id = if after_prewarm || incremental.is_some() {
-                previous.map(|response| response.response_id.clone())
-            } else {
-                None
-            };
-            let (input_mode, input_mode_reason) = if after_prewarm {
+            let previous_response_id =
+                if !has_deferred_tools && (after_prewarm || incremental.is_some()) {
+                    previous.map(|response| response.response_id.clone())
+                } else {
+                    None
+                };
+            let (input_mode, input_mode_reason) = if has_deferred_tools {
+                ("full", "携带 deferred 顶层工具强制全量")
+            } else if after_prewarm {
                 ("full", "预热后的首轮正式请求")
             } else if incremental.is_some() {
                 ("incremental", "历史前缀连续")
@@ -490,13 +564,15 @@ impl SessionStream {
                 }
                 ("full", "历史不连续")
             };
-            let frame_value = match build_ws_request(
+            let frame_value = match build_ws_request_with_guardian(
                 &request.body,
                 &logical_body,
                 previous_response_id.clone(),
                 incremental,
                 after_prewarm,
                 state.turn_state.as_deref(),
+                is_lite,
+                is_guardian,
             ) {
                 Ok(frame) => frame,
                 Err(error) => return Err((guard, error, false)),
@@ -520,6 +596,7 @@ impl SessionStream {
                 is_lite,
                 rewrite_opts.analytics_enabled,
                 allow_fast_tier,
+                is_guardian,
             ) {
                 return Err((guard, error, false));
             }
@@ -528,7 +605,8 @@ impl SessionStream {
             state.last_response = None;
             record_rendered_payload(&rendered_payload, &frame.body);
             if let Err(error) = connection.send_text(frame.body, config.idle_timeout).await {
-                return Err((guard, error, true));
+                let written = !matches!(error, TransportError::WebsocketMessageTooLarge);
+                return Err((guard, error, written));
             }
             // R1 P2：复用 WS 连接不再重复暴露首次握手时的陈旧响应头，避免用旧额度覆盖新冷却。
             let turn_state = state.turn_state.clone();
@@ -570,7 +648,8 @@ impl SessionStream {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     let guard = stream.abort_without_state();
-                    return Err((guard, error, true));
+                    let written = !matches!(error, TransportError::WebsocketMessageTooLarge);
+                    return Err((guard, error, written));
                 }
                 Err(_) => {
                     let guard = stream.abort_without_state();
@@ -597,10 +676,11 @@ impl SessionStream {
             .clone()
             .unwrap_or_else(|| guard.rendered_payload());
         let state = guard.sessions.entry(key.clone()).or_default();
+        state.sync_turn_scope(&request.turn_id);
         let logical_body: Value = serde_json::from_str(&request.body)?;
         let stream_idle_timeout = effective_stream_idle_timeout(config.idle_timeout, &logical_body);
         let mut headers = with_turn_state(&request, state);
-        let is_lite = request_is_lite(&logical_body);
+        let is_lite = request_is_lite_with_headers(&logical_body, &request.client_headers);
         if is_lite
             && !headers
                 .iter()
@@ -611,7 +691,9 @@ impl SessionStream {
                 "true".to_owned(),
             ));
         }
-        let http_body = super::render_http_body(&request.body)?;
+        let is_guardian = crate::translator::is_guardian_headers(&request.client_headers)
+            || crate::translator::is_guardian_json(&logical_body);
+        let http_body = render_http_body_with_guardian(&request.body, is_lite, is_guardian)?;
         let rewritten = rewrite_with_options(
             &http_body,
             &headers,
@@ -621,12 +703,12 @@ impl SessionStream {
             &request.access_token,
             &rewrite_opts,
         )?;
-        guard_outbound_frame(
+        super::guard_outbound_http_frame(
             &rewritten.body,
-            false,
             is_lite,
             rewrite_opts.analytics_enabled,
             allow_fast_tier,
+            is_guardian,
         )?;
         record_rendered_payload(&rendered_payload, &rewritten.body);
         let compressed = encode_http_body(rewritten.body.as_bytes());
@@ -650,7 +732,11 @@ impl SessionStream {
             )
             .await;
             super::release_http_pin_on_request_error(state, status);
-            return Err(TransportError::UpstreamStatus { status, message });
+            return Err(TransportError::UpstreamStatus {
+                status,
+                headers: response_headers,
+                message,
+            });
         }
         let body = response.body;
         let mut stream = Self {
@@ -775,10 +861,25 @@ impl SessionStream {
                         };
                         connection.next_text(idle_timeout).await
                     };
-                    let Some(text) = next? else {
-                        return Err(TransportError::Protocol(
-                            WS_CLOSED_BEFORE_COMPLETED.to_owned(),
-                        ));
+                    let text = match next {
+                        Ok(Some(text)) => text,
+                        Ok(None) => {
+                            return Err(TransportError::Protocol(
+                                WS_CLOSED_BEFORE_COMPLETED.to_owned(),
+                            ));
+                        }
+                        Err(TransportError::WebsocketMessageTooLarge) => {
+                            // B19：对齐官方 `responses_websocket.rs:1316`：仅在首帧前（recover=true，
+                            // 即尚未向调用方发射任何事件）收到 CloseCode::Size (1009) 才触发 HTTP 回退；
+                            // 已收到首帧后绝不重放。
+                            if recover {
+                                return Err(TransportError::WebsocketMessageTooLarge);
+                            }
+                            return Err(TransportError::Protocol(
+                                WS_CLOSED_BEFORE_COMPLETED.to_owned(),
+                            ));
+                        }
+                        Err(error) => return Err(error),
                     };
                     if text.is_empty() {
                         continue;
@@ -857,7 +958,19 @@ impl SessionStream {
             let guard = self.guard.as_ref().expect("线程锁存在");
             (guard.rewrite_options(), guard.allow_fast_tier())
         };
-        let frame_value = build_ws_request(&self.request.body, &self.logical_body, None, None, false, self.turn_state.as_deref())?;
+        let is_lite = request_is_lite_with_headers(&self.logical_body, &self.request.client_headers);
+        let is_guardian = crate::translator::is_guardian_headers(&self.request.client_headers)
+            || crate::translator::is_guardian_json(&self.logical_body);
+        let frame_value = build_ws_request_with_guardian(
+            &self.request.body,
+            &self.logical_body,
+            None,
+            None,
+            false,
+            self.turn_state.as_deref(),
+            is_lite,
+            is_guardian,
+        )?;
         let retry_state = super::SessionState {
             turn_state: self.turn_state.clone(),
             ..Default::default()
@@ -872,13 +985,13 @@ impl SessionStream {
             &self.request.access_token,
             &rewrite_opts,
         )?;
-        let is_lite = request_is_lite(&self.logical_body);
         guard_outbound_frame(
             &frame.body,
             false,
             is_lite,
             rewrite_opts.analytics_enabled,
             allow_fast_tier,
+            is_guardian,
         )?;
         let rendered_payload = self.request.rendered_payload.clone().unwrap_or_else(|| {
             self.guard
@@ -927,53 +1040,39 @@ impl SessionStream {
             state.last_request = None;
             state.last_response = None;
         }
-        let skip_speculative_prewarm = self.request.identity.originator == "codex_exec";
-        let prewarm = build_prewarm(&self.request.body, &self.logical_body)?;
-        let is_lite = request_is_lite(&self.logical_body);
+        // B14：对齐官方 0.178.0（`core/src/client.rs:2560-2589`、`client_websockets.rs:2154-2173`），
+        // 轮内断线重连（`websocket_connection_limit_reached`）不再伪装成 `prewarm` 握手或补发 `generate: false` 预热帧，
+        // 而是以当前 turn 的真实 `request_kind: "turn"` + `turn_id` 直接握手建连并发送全量正式帧。
+        let is_lite = request_is_lite_with_headers(&self.logical_body, &self.request.client_headers);
+        let is_guardian = crate::translator::is_guardian_headers(&self.request.client_headers)
+            || crate::translator::is_guardian_json(&self.logical_body);
         let reconnect_state = super::SessionState {
             turn_state: self.turn_state.clone(),
             response_headers: self.response_headers.clone(),
             ..Default::default()
         };
+        let handshake_headers = super::inbound_headers_without_turn_state(&self.request);
         let headers = with_turn_state(&self.request, &reconnect_state);
-        // P1 #7：重连建连前同样先构建并校验预热帧与正式帧。
-        let handshake = rewrite_with_options(
-            &prewarm,
-            &headers,
-            TargetTransport::WsHandshake,
-            &self.request.identity,
-            &self.request.account_id,
-            &self.request.access_token,
-            &rewrite_opts,
-        )?;
-        let prewarm_frame = if skip_speculative_prewarm {
-            None
-        } else {
-            let frame = rewrite_with_options(
-                &prewarm,
-                &headers,
-                TargetTransport::WsFrame,
-                &self.request.identity,
-                &self.request.account_id,
-                &self.request.access_token,
-                &rewrite_opts,
-            )?;
-            guard_outbound_frame(
-                &frame.body,
-                true,
-                is_lite,
-                rewrite_opts.analytics_enabled,
-                allow_fast_tier,
-            )?;
-            Some(frame)
-        };
-        let formal_preflight_value = build_ws_request(
+        let formal_preflight_value = build_ws_request_with_guardian(
             &self.request.body,
             &self.logical_body,
             None,
             None,
-            !skip_speculative_prewarm,
+            false,
             self.turn_state.as_deref(),
+            is_lite,
+            is_guardian,
+        )?;
+        let mut reconnect_handshake_opts = rewrite_opts;
+        reconnect_handshake_opts.ws_handshake_turn_metadata = true;
+        let handshake = rewrite_with_options(
+            &formal_preflight_value,
+            &handshake_headers,
+            TargetTransport::WsHandshake,
+            &self.request.identity,
+            &self.request.account_id,
+            &self.request.access_token,
+            &reconnect_handshake_opts,
         )?;
         let formal_preflight = rewrite_with_options(
             &formal_preflight_value,
@@ -990,6 +1089,7 @@ impl SessionStream {
             is_lite,
             rewrite_opts.analytics_enabled,
             allow_fast_tier,
+            is_guardian,
         )?;
         let mut connection =
             WsConnection::connect(&endpoints.websocket_url, handshake.headers, &config).await?;
@@ -998,35 +1098,15 @@ impl SessionStream {
         let header_limits = rate_limits_from_headers(&connection.response_headers);
         log_rate_limits("响应头", &header_limits);
         self.rate_limits.extend(header_limits);
-        let (previous_response_id, did_prewarm) = if let Some(prewarm_frame) = prewarm_frame {
-            let prewarm_body = refresh_ws_stream_start_ms(&prewarm_frame.body)?;
-            record_rendered_payload(&rendered_payload, &prewarm_body);
-            let prewarm_deadline =
-                tokio::time::Instant::now() + prewarm_total_timeout(config.idle_timeout);
-            connection
-                .send_text_with_deadline(prewarm_body, prewarm_deadline)
-                .await?;
-            let prewarm_response = tokio::time::timeout_at(
-                prewarm_deadline,
-                read_prewarm(&mut connection, &config, prewarm_deadline),
-            )
-            .await
-            .map_err(|_| TransportError::Timeout)??;
-            self.turn_state = prewarm_response
-                .turn_state
-                .or_else(|| self.turn_state.clone());
-            self.rate_limits.extend(prewarm_response.rate_limits);
-            (Some(prewarm_response.response_id), true)
-        } else {
-            (None, false)
-        };
-        let frame_value = build_ws_request(
+        let frame_value = build_ws_request_with_guardian(
             &self.request.body,
             &self.logical_body,
-            previous_response_id.clone(),
             None,
-            did_prewarm,
+            None,
+            false,
             self.turn_state.as_deref(),
+            is_lite,
+            is_guardian,
         )?;
         let frame = rewrite_with_options(
             &frame_value,
@@ -1043,6 +1123,7 @@ impl SessionStream {
             is_lite,
             rewrite_opts.analytics_enabled,
             allow_fast_tier,
+            is_guardian,
         )?;
         record_rendered_payload(&rendered_payload, &frame.body);
         connection.send_text(frame.body, config.idle_timeout).await?;
@@ -1052,14 +1133,15 @@ impl SessionStream {
             let state = guard.sessions.entry(self.key.clone()).or_default();
             state.response_headers = self.response_headers.clone();
             state.handshake_observed_at = Some(reconnect_observed_at);
-            state.handshake_routing_hint = super::body_routing_hint(&self.logical_body);
+            state.handshake_routing_hint =
+                super::body_routing_hint_for_request(&self.logical_body, is_guardian);
         }
         self.active = Some(ActiveTurn::WebSocket(Box::new(connection)));
         self.transport_log = "ws 新建";
-        self.prewarmed = did_prewarm;
+        self.prewarmed = false;
         self.input_mode = "full";
         self.input_mode_reason = "WS 连接达到时限，新连接发全量";
-        self.has_previous_response = previous_response_id.is_some();
+        self.has_previous_response = false;
         Ok(())
     }
 
@@ -1136,7 +1218,11 @@ impl SessionStream {
             });
             state.last_request = Some(self.logical_body.clone());
         }
-        state.turn_state = self.turn_state.clone().or_else(|| state.turn_state.clone());
+        if self.turn_state.is_some() {
+            state.turn_state = self.turn_state.clone();
+            state.turn_state_turn_id =
+                (!self.request.turn_id.is_empty()).then(|| self.request.turn_id.clone());
+        }
         state.response_headers = self.response_headers.clone();
         state.failures = 0;
         self.outcome = Some(SessionOutcome {

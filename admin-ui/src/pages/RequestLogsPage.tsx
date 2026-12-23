@@ -42,6 +42,14 @@ function formatTime(unixSec: number): string {
 function contextWindow(model: string): number {
   const m = model.toLowerCase().replace(/\./g, '-')
   if (
+    m.includes('gpt-6-3-astra') ||
+    m.includes('gpt-6-2-astra') ||
+    m.includes('gpt-6-astra') ||
+    m.includes('gpt-astra-latest')
+  ) {
+    return 1_050_000
+  }
+  if (
     m.includes('opus-5') ||
     m.includes('opus-4-8') ||
     m.includes('opus-4-7') ||
@@ -115,9 +123,10 @@ function laneLabel(lane: string): string {
   return providerDisplayName(lane)
 }
 
-/** 根据请求所属 lane 推断入口协议路径(Codex 通道仅支持原生 /v1/responses)。 */
+/** 根据请求所属 lane 推断入口协议路径(Codex / Kilo 通道仅支持原生 /v1/responses)。 */
 function endpointPath(row: Pick<RequestLogRow, 'lane'>): string {
-  return row.lane?.trim() === 'codex' ? '/v1/responses' : '/v1/messages'
+  const lane = row.lane?.trim()
+  return lane === 'codex' || lane === 'kilo' ? '/v1/responses' : '/v1/messages'
 }
 
 /** 通道徽章:仅在非空 lane 时展示,区分 Google Ultra 3P 与 AGY 等通道。 */
@@ -380,9 +389,16 @@ function LogDetailModal({ id, onClose }: LogDetailModalProps) {
                   mode={payloadMode}
                   blobs={data.blobs}
                   inlineText={data.inlinePayloads?.kiro}
-                  title={() =>
-                    t(data.lane?.trim() === 'codex' ? 'logs.detail.codexPayload' : 'logs.detail.kiroPayload')
-                  }
+                  title={() => {
+                    const lane = data.lane?.trim()
+                    return t(
+                      lane === 'codex'
+                        ? 'logs.detail.codexPayload'
+                        : lane === 'kilo'
+                          ? 'logs.detail.kiloPayload'
+                          : 'logs.detail.kiroPayload',
+                    )
+                  }}
                 />
                 {/* 模型回复 / 失败时客户端实收的错误体(旧日志无此字段) */}
                 {(data.payloads.response?.bytes ?? 0) > 0 && (
@@ -553,6 +569,7 @@ export default function RequestLogsPage() {
           <option value="claude-dario">Claude</option>
           <option value="kiro">Kiro</option>
           <option value="codex">Codex</option>
+          <option value="kilo">Kilo</option>
           <option value="cursor">Cursor</option>
         </Select>
         <input

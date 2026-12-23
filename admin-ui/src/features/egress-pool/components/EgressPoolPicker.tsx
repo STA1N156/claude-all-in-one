@@ -179,10 +179,14 @@ export function EgressPoolTriggerCard({
                 </code>
                 {selectedProxy.label && <span className="truncate">{selectedProxy.label}</span>}
                 <span className="tabular-nums">
-                  {t('egressPool.leases', {
-                    used: selectedProxy.active_leases_count,
-                    max: selectedProxy.max_leases,
-                  })}
+                  {selectedProxy.max_leases > 0
+                    ? t('egressPool.leases', {
+                        used: selectedProxy.active_leases_count,
+                        max: selectedProxy.max_leases,
+                      })
+                    : t('egressPool.leasesUnlimited', {
+                        used: selectedProxy.active_leases_count,
+                      })}
                 </span>
                 {typeof selectedProxy.latency_ms === 'number' && (
                   <span className="font-mono tabular-nums">{selectedProxy.latency_ms}ms</span>
@@ -370,7 +374,7 @@ export function EgressPoolSidePanel({
   const isProxySelectable = (item: EgressPoolProxyItem) => {
     const selected = selectedProxyId === item.id
     const inactive = item.status !== 'active'
-    const full = item.active_leases_count >= item.max_leases && !selected
+    const full = item.max_leases > 0 && item.active_leases_count >= item.max_leases && !selected
     const protoOk = supportsProtocol(item, requiredProtocol)
     return !inactive && !full && protoOk
   }
@@ -441,8 +445,8 @@ export function EgressPoolSidePanel({
       const aProto = supportsProtocol(a, requiredProtocol) ? 0 : 1
       const bProto = supportsProtocol(b, requiredProtocol) ? 0 : 1
       if (aProto !== bProto) return aProto - bProto
-      const aFull = a.active_leases_count >= a.max_leases ? 1 : 0
-      const bFull = b.active_leases_count >= b.max_leases ? 1 : 0
+      const aFull = a.max_leases > 0 && a.active_leases_count >= a.max_leases ? 1 : 0
+      const bFull = b.max_leases > 0 && b.active_leases_count >= b.max_leases ? 1 : 0
       if (aFull !== bFull) return aFull - bFull
       if (a.active_leases_count !== b.active_leases_count) {
         return a.active_leases_count - b.active_leases_count
@@ -703,7 +707,7 @@ export function EgressPoolSidePanel({
               {pagedItems.map((proxy) => {
                 const selected = selectedProxyId === proxy.id
                 const inactive = proxy.status !== 'active'
-                const full = proxy.active_leases_count >= proxy.max_leases && !selected
+                const full = proxy.max_leases > 0 && proxy.active_leases_count >= proxy.max_leases && !selected
                 const protocolUnsupported = !supportsProtocol(proxy, requiredProtocol)
                 const unselectable = disabled || inactive || full || protocolUnsupported
                 const cc = proxy.geo.country_code?.toUpperCase() || '??'
@@ -831,10 +835,14 @@ export function EgressPoolSidePanel({
                             className="text-xs font-medium tabular-nums text-foreground"
                             title={boundTitle || undefined}
                           >
-                            {t('egressPool.leases', {
-                              used: proxy.active_leases_count,
-                              max: proxy.max_leases,
-                            })}
+                            {proxy.max_leases > 0
+                              ? t('egressPool.leases', {
+                                  used: proxy.active_leases_count,
+                                  max: proxy.max_leases,
+                                })
+                              : t('egressPool.leasesUnlimited', {
+                                  used: proxy.active_leases_count,
+                                })}
                           </span>
                           {providerChips.length > 0 && (
                             <div className="flex flex-wrap justify-end gap-1">

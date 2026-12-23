@@ -355,4 +355,32 @@ describe('EgressPoolPicker 手动节点选择与标污点', () => {
     expect(formatEgressGeoTooltip(geo)).toContain('Asia/Tokyo')
     expect(formatEgressGeoTooltip(geo)).toContain('198.51.100.10')
   })
+
+  it('max_leases === 0（无上限）节点始终可选，且仅显示已用租约数不显示已满', () => {
+    const unlimitedProxy: EgressPoolProxyItem = {
+      ...sampleProxies[0],
+      id: 'p-unlimited',
+      label: 'sg-unlimited',
+      max_leases: 0,
+      active_leases_count: 15,
+    }
+    const onSelectProxy = vi.fn()
+    renderPicker({
+      proxiesOverride: [unlimitedProxy],
+      selectedProxyId: null,
+      onSelectProxy,
+    })
+    const row = document.querySelector('[data-testid="egress-pool-item-p-unlimited"]')!
+    expect(row.textContent).toContain('租约 15')
+    expect(row.textContent).not.toContain('15/0')
+    expect(row.textContent).not.toContain('已满')
+    const pickBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="egress-pool-select-p-unlimited"]',
+    )!
+    expect(pickBtn.disabled).toBe(false)
+    act(() => {
+      pickBtn.click()
+    })
+    expect(onSelectProxy).toHaveBeenCalledWith('p-unlimited')
+  })
 })

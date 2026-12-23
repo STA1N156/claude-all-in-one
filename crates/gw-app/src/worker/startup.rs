@@ -386,11 +386,18 @@ pub async fn run(
             "组内暂无账号(可经 admin 添加,30s 内生效);期间请求将报『组内无账号』");
     }
 
-    // provider 家族:yaml 组定义优先,否则取组内首个账号的 provider,缺省 kiro。
-    let provider_family = accounts_cfg
-        .as_ref()
-        .and_then(|c| c.group(&wcfg.account_group))
-        .map(|g| g.provider.clone())
+    // provider 家族:显式环境变量 `GW_WORKER_PROVIDER` / yaml 组定义优先,否则取组内首个账号的 provider,缺省 kiro。
+    let env_provider = std::env::var("GW_WORKER_PROVIDER")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let provider_family = env_provider
+        .or_else(|| {
+            accounts_cfg
+                .as_ref()
+                .and_then(|c| c.group(&wcfg.account_group))
+                .map(|g| g.provider.clone())
+        })
         .or_else(|| {
             accounts
                 .first()
@@ -434,6 +441,10 @@ pub async fn run(
         )?;
         wire_google_plan_nonce_persistence(gp.as_ref(), store.as_ref());
         gp
+    } else if provider_family == "kilo" {
+        let mut kilo_cfg = provider_cfg.clone();
+        egress::inject_worker_egress(&mut kilo_cfg, &wcfg.egress);
+        registry.build("kilo", &kilo_cfg, client.clone())?
     } else {
         registry.build(&provider_family, &provider_cfg, client.clone())?
     };
@@ -467,6 +478,10 @@ pub async fn run(
         // 认不出的客户端系统提示的去留:进程级全局,启动即载入(不载的话头 30s 按默认 drop_unknown 跑)。
         if let Err(e) = apply_client_system_policy(&effective_system.client_system_policy) {
             tracing::error!("客户端系统提示策略启动初载失败,本进程沿用默认(drop_unknown): {e}");
+        }
+        // 认不出的客户端拒不拒:同样是进程级全局,启动即载入(不载的话头 30s 按默认 reject 跑)。
+        if let Err(e) = apply_unknown_client_policy(&effective_system.unknown_client_policy) {
+            tracing::error!("认不出的客户端放行策略启动初载失败,本进程沿用默认(reject): {e}");
         }
         // 自动模式分类器开关:同样是进程级全局,启动即载入(不载的话头 30s 按默认 off 跑)。
         if let Err(e) = gates::automode::set_config(&effective_system.auto_mode_classifier) {
@@ -627,9 +642,10 @@ pub async fn run(
         tracing::info!("Google Plan (3P) 号池熔断已启用");
         Some(rt)
     } else {
-        if provider.family() == "agy" && store.is_some() {
-            // AGY 嵌入式 3P 熔断与协议守卫告警邮件初始化（幂等，缺 SMTP 配置时静默关闭）。
+        if matches!(provider.family(), "agy" | "kilo") && store.is_some() {
+            // AGY 嵌入式 3P / Kilo 协议守卫告警邮件与 Qmsg 初始化（幂等，缺配置时静默关闭）。
             super::alert_email::init_from_env();
+            super::alert_qmsg::init_from_env();
         }
         None
     };
@@ -702,7 +718,8 @@ pub async fn run(
         &lifecycles,
         lifecycle_enabled,
     )
-    .with_google_plan_config(&effective_system.google_plan);
+    .with_google_plan_config(&effective_system.google_plan)
+    .with_codex_client_mode_policy(effective_system.codex_client_mode_policy);
     if let Some(shared) = &shared_lane_limits {
         scheduler = scheduler.with_shared_limits(shared.clone());
     }
@@ -842,6 +859,14 @@ pub async fn run(
                         super::alert_qmsg::spawn_trip_alert(&trip);
                     }
                 }
+                // 巡检后台自行锁存的协议守卫（例如 GooglePlan 上游版本监控在零流量期间触发守卫），
+                // 确保无需等待业务请求即可走统一去重入口派发邮件/Qmsg/Webhook（P2-05）。
+                super::observe_tripped_protocol_guard(&st);
+                super::flush_provider_guard_block_notifications(&st);
+                if let Some(tp) = st.third_party_state() {
+                    super::observe_tripped_protocol_guard(&tp);
+                    super::flush_provider_guard_block_notifications(&tp);
+                }
                 // 热应用 DB 设置 overlay:代理/计费/图像(provider)+ 调度参数 + cache_sim。
                 // 用**有效全量**(YAML 基线叠 overlay,再回灌 from_effective)喂给 provider,
                 // 这样 overlay 删某字段时能正确恢复到 YAML 默认(而非停留在上次热值)。
@@ -927,6 +952,8 @@ pub async fn run(
                         };
                         st.scheduler.update_tuning(&eff.scheduler);
                         st.scheduler.update_google_plan_config(&eff.google_plan);
+                        st.scheduler
+                            .update_codex_client_mode_policy(eff.codex_client_mode_policy);
                         let tp_policy = ThirdPartyPolicy::from_system(&eff);
                         *st.third_party_policy.write() = tp_policy;
                         if let Some(builder) = st.third_party.builder() {
@@ -958,6 +985,15 @@ pub async fn run(
                             Err(e) => {
                                 tracing::error!("客户端系统提示策略未应用(沿用上一份有效值): {e}");
                                 let msg = format!("客户端系统提示策略未应用: {e}");
+                                if apply_err.is_empty() { msg } else { format!("{apply_err}; {msg}") }
+                            }
+                        };
+                        // 认不出的客户端拒不拒:同一条原则(失败保留上一份 + 说出来)。
+                        let apply_err = match apply_unknown_client_policy(&eff.unknown_client_policy) {
+                            Ok(()) => apply_err,
+                            Err(e) => {
+                                tracing::error!("认不出的客户端放行策略未应用(沿用上一份有效值): {e}");
+                                let msg = format!("认不出的客户端放行策略未应用: {e}");
                                 if apply_err.is_empty() { msg } else { format!("{apply_err}; {msg}") }
                             }
                         };
@@ -1071,7 +1107,6 @@ pub async fn run(
     state.warm_subscription_titles();
 
     let mut app = Router::new()
-        .route("/v1/messages", post(messages))
         .route("/v1/models", get(models))
         .route("/health", get(health))
         // 只回显设置同步实况的**轻量**端点。
@@ -1081,6 +1116,15 @@ pub async fn run(
         // 「对付费账号打上游」。这个账号池对封禁很敏感,一个只读的可观测性接口
         // 不该和生产流量耦合(对抗审查三视角一致指出)。这里只读一把 RwLock。
         .route("/settings-sync", get(settings_sync));
+
+    // Anthropic `/v1/messages` 入口按 `Provider::messages_wire()` 挂载：
+    // 例如纯原生 `/v1/responses` 的 `kilo` 直接回 404 + `x-gw-endpoint-unavailable: 1`，
+    // 零账号租约与零上游刷新，且允许 router 在混合分组中安全执行 capability_failover。
+    if state.provider.messages_wire() {
+        app = app.route("/v1/messages", post(messages));
+    } else {
+        app = app.route("/v1/messages", post(unsupported_anthropic_endpoint));
+    }
 
     // OpenAI 线缆拆分为 `/v1/chat/completions` 与 `/v1/responses` 两道能力闸门：
     // 例如 Codex 仅开放 `/v1/responses`，对 `/v1/chat/completions` 返回 404 + x-gw-endpoint-unavailable: 1，
@@ -1138,6 +1182,7 @@ pub async fn run(
             .route("/oauth/exchange", post(oauth_exchange))
             .route("/guard/google-plan/reset", post(reset_google_plan_guard))
             .route("/guard/codex/reset", post(reset_codex_guard))
+            .route("/guard/kilo/reset", post(reset_kilo_guard))
             .route("/sync", post(sync_now));
     } else if state.third_party.is_loaded() || state.third_party_policy.read().enabled {
         tracing::warn!(
@@ -1220,6 +1265,21 @@ fn apply_client_system_policy(raw: &str) -> Result<(), String> {
             from = before.as_str(),
             to = policy.as_str(),
             "客户端系统提示策略已切换(认不出的客户端的系统提示: drop_unknown=不发上游, keep=照发)"
+        );
+    }
+    Ok(())
+}
+
+/// 把全局设定 `unknown_client_policy` 换进本进程(所有线路共用一个值,见
+/// [`gw_core::clients::UnknownClientPolicy`])。值不合法时不换、返回原因;值变了才打日志。
+fn apply_unknown_client_policy(raw: &str) -> Result<(), String> {
+    let policy = gw_core::clients::UnknownClientPolicy::parse(raw)?;
+    let before = gw_core::clients::UnknownClientPolicy::set_current(policy);
+    if before != policy {
+        tracing::info!(
+            from = before.as_str(),
+            to = policy.as_str(),
+            "认不出的客户端放行策略已切换(reject=带系统提示或工具即拒, allow=照常接单按兜底处理)"
         );
     }
     Ok(())
@@ -1341,9 +1401,22 @@ fn provider_cfg(effective_system: &SystemConfig, default_proxy: Option<&str>) ->
             serde_json::json!(effective_system.effective_codex_default_reasoning_effort()),
         );
         map.insert(
+            "codex_client_mode_policy".into(),
+            serde_json::json!(effective_system.codex_client_mode_policy.as_str()),
+        );
+        map.insert(
             "codex_max_ws_per_account".into(),
             serde_json::json!(effective_system.scheduler.codex_max_ws_per_account.max(1)),
         );
+        if !effective_system.kilo_prompt_rewrites.trim().is_empty() {
+            map.insert(
+                "kilo_prompt_rewrites".into(),
+                serde_json::json!(effective_system.kilo_prompt_rewrites),
+            );
+        }
+        if let Some(cap) = effective_system.kilo_max_output_tokens {
+            map.insert("kilo_max_output_tokens".into(), serde_json::json!(cap));
+        }
     }
     cfg
 }

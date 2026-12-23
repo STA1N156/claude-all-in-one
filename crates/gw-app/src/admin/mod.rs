@@ -21,6 +21,7 @@ pub(crate) mod egress_pool;
 mod google_plan;
 mod groups;
 mod keys;
+pub(crate) mod kilo;
 mod logs;
 pub(crate) mod nodes;
 mod pool_breaker;
@@ -48,6 +49,11 @@ pub struct AdminState {
     pub egress_sync_in_flight: Arc<AtomicBool>,
     /// router 侧按组熔断作用域缓存（与 router 进程共享，`/sync` 与熔断重置时主动失效刷新）。
     pub router_scope_cache: Option<Arc<crate::router::RouterScopeCache>>,
+    /// 实例级 Kilo Device Code 待完成会话表（挂在 AdminState 上而非进程全局 static，避免并行测试串味）。
+    pub(crate) kilo_pending_sessions: Arc<kilo::KiloPendingSessionStore>,
+    /// 仅单测可注入的 Kilo 控制面端点与自签 CA 覆盖。
+    #[cfg(test)]
+    pub kilo_admin_config: Option<Arc<kilo::KiloAdminConfig>>,
 }
 
 impl AdminState {
@@ -75,7 +81,16 @@ impl AdminState {
             egress_pool: egress_client,
             egress_sync_in_flight: Arc::new(AtomicBool::new(false)),
             router_scope_cache: None,
+            kilo_pending_sessions: Arc::new(kilo::KiloPendingSessionStore::default()),
+            #[cfg(test)]
+            kilo_admin_config: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_kilo_admin_config(mut self, cfg: kilo::KiloAdminConfig) -> Self {
+        self.kilo_admin_config = Some(Arc::new(cfg));
+        self
     }
 
     /// 注入自定义 `gw-egress` 客户端（离线 mock 集成测试用；传 `None` 可显式禁用且隔离宿主环境变量）。
@@ -116,6 +131,7 @@ pub fn admin_api_router(state: AdminState) -> Router {
         .merge(keys::router())
         .merge(groups::router())
         .merge(accounts::router())
+        .merge(kilo::router())
         .merge(egress_pool::router())
         .merge(settings::router())
         .merge(logs::router())

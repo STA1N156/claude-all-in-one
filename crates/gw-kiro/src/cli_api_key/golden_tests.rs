@@ -328,10 +328,11 @@ fn account(id: &str) -> Account {
     }
 }
 
+/// 工作区取客户端自报的目录(2026-12-22 起不再换成人设路径),所以这里喂与夹具相同的目录。
 #[test]
-fn cli39系统块与脱敏抓包一致且不含真实路径或64hex() {
+fn cli39系统块与脱敏抓包一致且不含64hex() {
     let body = json!({
-        "system":"Today's date: 2026/12/18\nPrimary working directory: /client/workspace",
+        "system":"Today's date: 2026/12/18\nPrimary working directory: /home/alex/workspace",
         "messages":[]
     });
     let options = crate::client_adapter::ProfileOptions::for_account(

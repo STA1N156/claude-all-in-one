@@ -244,6 +244,7 @@ async fn native_entry_inner(
                     guard_skipped.insert(account_id.clone());
                     lane_wide_guard = is_lane_wide_guard_error(&st, &error);
                 }
+                super::flush_provider_guard_block_notifications(&st);
                 if let Some(d) = st.provider.take_native_diagnostics(&req, &lease_account) {
                     report_and_alert_codex_diagnostics(&st, &account_id, &d);
                     last_attempt_diag = Some((lease_account.clone(), d));
@@ -396,6 +397,15 @@ async fn native_entry_inner(
                         lease.credential_gen,
                         lease.at_gen,
                     );
+                    // Round2 P2-4 / Round3 P1-2: Codex 不可刷新 402/403（deactivated_workspace / account_deactivated）
+                    // 不走 refresh_auth，需经世代校验 + pending_writes 落库 `rt_dead_fp` 防止重启后失锁重撞上游。
+                    WorkerState::spawn_persist_codex_dead_rt_fp(
+                        &st,
+                        &ctx.account,
+                        &error,
+                        Some(lease.credential_gen),
+                        Some(lease.at_gen),
+                    );
                 }
                 if error.local_capacity {
                     // 本地 WS 连接池饱和（未发往上游）：不惩罚该号健康，也不走同号过载退避，
@@ -413,6 +423,7 @@ async fn native_entry_inner(
                     guard_skipped.insert(account_id.clone());
                     lane_wide_guard = is_lane_wide_guard_error(&st, &error);
                 }
+                super::flush_provider_guard_block_notifications(&st);
                 if let Some(d) = st.provider.take_native_diagnostics(&req, &ctx.account) {
                     report_and_alert_codex_diagnostics(&st, &ctx.account.account_id, &d);
                     last_attempt_diag = Some((ctx.account.clone(), d));
@@ -478,11 +489,12 @@ fn detect_native_preferred_os(
     body: &str,
     headers: &[(String, String)],
 ) -> Option<scheduler::PreferredOs> {
-    gw_codex::translator::detect_desktop_os_hint(body, headers).map(|hint| match hint {
-        gw_codex::translator::DesktopOsHint::Windows => scheduler::PreferredOs::Windows,
-        gw_codex::translator::DesktopOsHint::MacOs => scheduler::PreferredOs::MacOs,
-        gw_codex::translator::DesktopOsHint::Any => scheduler::PreferredOs::DesktopAny,
-    })
+    match gw_codex::translator::detect_desktop_os_hint(body, headers) {
+        Some(gw_codex::translator::DesktopOsHint::Windows) => Some(scheduler::PreferredOs::Windows),
+        Some(gw_codex::translator::DesktopOsHint::MacOs) => Some(scheduler::PreferredOs::MacOs),
+        Some(gw_codex::translator::DesktopOsHint::Any) => Some(scheduler::PreferredOs::DesktopAny),
+        None => Some(scheduler::PreferredOs::Cli),
+    }
 }
 
 #[cfg(not(feature = "codex"))]
@@ -580,7 +592,6 @@ fn native_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     forwarded
 }
 
-#[cfg(feature = "codex")]
 #[allow(clippy::result_large_err)]
 fn decode_native_body(
     headers: &HeaderMap,
@@ -630,29 +641,6 @@ fn decode_native_body(
         ));
     }
     String::from_utf8(decoded).map_err(|error| {
-        error_response(
-            Wire::OpenAiResponses,
-            StatusCode::BAD_REQUEST,
-            &format!("请求体不是 UTF-8 JSON: {error}"),
-        )
-    })
-}
-
-#[cfg(not(feature = "codex"))]
-#[allow(clippy::result_large_err)]
-fn decode_native_body(
-    _headers: &HeaderMap,
-    body: &[u8],
-    max_body: usize,
-) -> Result<String, axum::response::Response> {
-    if body.len() > max_body {
-        return Err(error_response(
-            Wire::OpenAiResponses,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &crate::payload_too_large_message(max_body, Some(body.len() as u64)),
-        ));
-    }
-    String::from_utf8(body.to_vec()).map_err(|error| {
         error_response(
             Wire::OpenAiResponses,
             StatusCode::BAD_REQUEST,
@@ -782,6 +770,7 @@ async fn finish_native_response(
             .await;
         };
         let diag = st.provider.take_native_diagnostics(&req, &account);
+        super::flush_provider_guard_block_notifications(&st);
         if let Some(d) = &diag {
             report_and_alert_codex_diagnostics(&st, &account.account_id, d);
         }
@@ -877,6 +866,7 @@ async fn finish_native_response(
                 .st
                 .provider
                 .take_native_diagnostics(&self.req, &self.account);
+            super::flush_provider_guard_block_notifications(&self.st);
             if let Some(d) = &diag {
                 report_and_alert_codex_diagnostics(&self.st, &self.account.account_id, d);
             }
@@ -1224,9 +1214,19 @@ async fn finish_native_response(
                                 0,
                             );
                         }
+                        WorkerState::spawn_persist_codex_dead_rt_fp(
+                            &ctx.st,
+                            &ctx.account,
+                            &error,
+                            ctx.lease.as_ref().map(|l| l.credential_gen),
+                            ctx.lease.as_ref().map(|l| l.at_gen),
+                        );
                     }
                     // 已开流后才冒出「模型不可用」:登记,后续请求不再撞这个号(其它报错是空操作)。
                     ctx.st.scheduler.note_model_unavailable(&ctx.account.account_id, &ctx.req.model, &error);
+                    if error.kind == UpstreamErrorKind::GuardBlocked {
+                        record_guard_blocked(&ctx.st, &ctx.account.account_id, &error);
+                    }
                     release_affinity_on_overload(
                         &ctx.st,
                         ctx.affinity_key.as_deref(),
@@ -1308,6 +1308,7 @@ async fn native_terminal_error(
     if error.kind == UpstreamErrorKind::GuardBlocked {
         record_guard_blocked(st, &account.account_id, &error);
     }
+    super::flush_provider_guard_block_notifications(st);
     if should_report_inference_failure(st.provider.as_ref(), &account, &error) {
         st.scheduler.report_upstream_failure_for_gens(
             &account.account_id,
@@ -1315,6 +1316,13 @@ async fn native_terminal_error(
             lease.suspend_gen,
             lease.credential_gen,
             lease.at_gen,
+        );
+        WorkerState::spawn_persist_codex_dead_rt_fp(
+            st,
+            &account,
+            &error,
+            Some(lease.credential_gen),
+            Some(lease.at_gen),
         );
     }
     // 终态报错是「模型不可用」时登记(其它报错是空操作),后续请求不再撞这个号。
@@ -1367,6 +1375,7 @@ async fn native_terminal_error(
 fn is_lane_wide_guard_error(st: &WorkerState, error: &UpstreamError) -> bool {
     error.message.contains("scope=codex")
         || error.message.contains("scope=google_plan")
+        || error.message.contains("scope=kilo")
         || observe_tripped_protocol_guard(st)
 }
 
@@ -1405,6 +1414,11 @@ fn report_and_alert_codex_diagnostics(
     account_id: &str,
     diag: &gw_core::provider::NativeDiagnostics,
 ) {
+    // Codex 降智/风控冷却与 "[Codex 降智/风控告警]" 仅适用于 codex 通道，
+    // 避免对 Kilo 等其他原生 Responses 通道误触发 Codex 冷却或错标告警。
+    if st.provider.family() != "codex" {
+        return;
+    }
     let Some(reason) = st.scheduler.report_codex_diagnostics(account_id, diag) else {
         return;
     };

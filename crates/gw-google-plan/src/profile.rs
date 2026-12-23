@@ -1,4 +1,4 @@
-//! 白名单客户端身份配置（默认对齐 OpenCode v2.6.1，支持环境变量覆盖）。
+//! 白名单客户端身份配置（默认对齐 OpenCode v2.6.3，支持环境变量覆盖）。
 
 use std::fmt;
 
@@ -6,10 +6,10 @@ use gw_core::account::Account;
 
 pub const DEFAULT_PROFILE_ID: &str = "opencode";
 
-/// OpenCode 2.6.1 内置的 Google Desktop OAuth 客户端（RFC 8252 §8.5 公开桌面客户端）。
+/// OpenCode 2.6.3 内置的 Google Desktop OAuth 客户端（RFC 8252 §8.5 公开桌面客户端）。
 const OPENCODE_CLIENT_ID: &str =
     "680186431664-n77kagmc2shlutibutg718vdv027dpl1.apps.googleusercontent.com";
-const OPENCODE_USER_AGENT: &str = "opencode/2.6.1";
+const OPENCODE_USER_AGENT: &str = "opencode/2.6.3";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientProfile {

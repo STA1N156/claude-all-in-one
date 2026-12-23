@@ -39,7 +39,7 @@ use crate::account::Account;
 use crate::config::EnvNormalizeConfig;
 
 /// 可开关的线路(provider family)。
-pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor", "agy", "codex", "google-plan"];
+pub const KNOWN_FAMILIES: &[&str] = &["kiro", "claude-dario", "cursor", "agy", "codex", "google-plan", "kilo"];
 
 /// 一套标准人设:同一个号在各平台大类下呈现的系统版本,以及 git 用户名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,5 +579,32 @@ mod tests {
         assert_eq!(body["messages"][1]["content"].as_str().unwrap(), OMO);
         assert_eq!(body["messages"][2]["content"].as_str().unwrap(), CC_ENV);
         assert_eq!(body["messages"][3]["content"].as_str().unwrap(), OMO);
+    }
+
+    #[test]
+    fn kilo_family_is_known_and_normalizes_idempotently() {
+        assert!(KNOWN_FAMILIES.contains(&"kilo"));
+        let kilo_cfg = EnvNormalizeConfig {
+            providers: vec!["kilo".into()],
+            timezone: "UTC".into(),
+            locale: "en-US".into(),
+        };
+        assert!(validate(&kilo_cfg).is_ok());
+        let a = acct("kilo-1", &[("env_persona", "p1"), ("timezone", "America/New_York")]);
+        let mut body = json!({
+            "system": CC_ENV,
+            "messages": [
+                {"role": "user", "content": OMO},
+            ]
+        });
+        let st1 = normalize_body_with(&mut body, &a, &kilo_cfg);
+        assert!(st1.total() >= 3);
+        let once = body.clone();
+        let st2 = normalize_body_with(&mut body, &a, &kilo_cfg);
+        assert_eq!(st2.total(), 0, "二次标准化必须幂等");
+        assert_eq!(body, once);
+        assert!(body["system"].as_str().unwrap().contains("OS Version: Windows 11 Pro 10.0.26100"));
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("Timezone: America/New_York"));
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("Locale: en-US"));
     }
 }

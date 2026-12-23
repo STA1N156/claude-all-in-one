@@ -462,6 +462,23 @@ pub(super) fn looks_like_google_plan_import_item(val: &serde_json::Value) -> boo
     let Some(obj) = val.as_object() else {
         return false;
     };
+    // 明确排除 Kilo 凭据（同样含 `dpop_key`，绝不得误归类为 Google Ultra 3P 导致凭据外泄至 Google OAuth）。
+    if obj
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case("kilo"))
+        || obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("kilo"))
+        || obj.contains_key("kilo_sub")
+        || obj
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|rt| rt.trim().starts_with("kilo_rt_"))
+    {
+        return false;
+    }
     if obj
         .get("type")
         .and_then(|v| v.as_str())

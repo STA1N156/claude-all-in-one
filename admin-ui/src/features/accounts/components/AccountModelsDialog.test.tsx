@@ -109,6 +109,36 @@ describe('AccountModelsDialog', () => {
     expect(Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '保存')).toBeUndefined()
   })
 
+  it('kilo 支持勾选式 model_allowlist 编辑并提交保存（含 ~openai/gpt-astra-latest 别名）', async () => {
+    const orig = modelsData.models
+    modelsData.models = [
+      { id: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', supported: true, mark_remaining_secs: null, available: true },
+      { id: '~openai/gpt-astra-latest', display_name: 'GPT Astra Latest', supported: true, mark_remaining_secs: null, available: true },
+      { id: 'gpt-6.2-astra', display_name: 'GPT-6.2 Astra', supported: true, mark_remaining_secs: null, available: true },
+    ]
+    try {
+      const onClose = vi.fn()
+      renderDialog(makeRow('kilo'), onClose)
+
+      const checkboxes = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      expect(checkboxes).toHaveLength(3)
+      act(() => {
+        checkboxes[2].click()
+      })
+      const saveBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '保存')!
+      await act(async () => {
+        saveBtn.click()
+      })
+      expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+        id: 'kilo-1',
+        patch: { model_allowlist: 'gpt-6.3-astra, ~openai/gpt-astra-latest' },
+      })
+      expect(onClose).toHaveBeenCalledOnce()
+    } finally {
+      modelsData.models = orig
+    }
+  })
+
   it('模型 supported=true 且无标记但 available=false（如 3P 熔断/守卫拦截）时展示告警拦截徽章而非绿色可用', () => {
     const orig = modelsData.models
     modelsData.models = [

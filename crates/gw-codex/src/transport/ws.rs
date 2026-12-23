@@ -54,6 +54,8 @@ pub struct WsConnection {
     closed: Arc<AtomicBool>,
     pub response_headers: Vec<(String, String)>,
     pub turn_state: Option<String>,
+    /// B19：从 101 握手响应头 `x-codex-websocket-max-message-bytes` 解析的服务端单帧最大字节限制。
+    pub max_message_bytes: Option<usize>,
     pub last_used: Instant,
 }
 
@@ -116,8 +118,10 @@ impl WsConnection {
         }
 
         // 若按账号 Cookie Jar 中已有匹配 cookie（如 __cf_bm / _cfuvid），自动附带。
-        // 对齐官方 `codex-cli 0.178.0` 实包头序：`cookie` 紧跟 `Sec-WebSocket-Key`（位于 `Sec-WebSocket-Version` 后、
-        // `chatgpt-account-id` 前，即线序 #6）。
+        // 对齐官方 `codex-cli 0.178.0` 线缆机制（`tungstenite-rs/src/handshake/client.rs:163-213` 5 次 HeaderMap::swap_remove）：
+        // - 有 `cookie` 时：`cookie` 位于第 6 位（`Sec-WebSocket-Key` 后、`chatgpt-account-id` 前），
+        //   `x-codex-installation-id` 留在 `openai-beta` 与 `sec-websocket-extensions` 之间；
+        // - 无 `cookie` 时（首次冷建连）：末尾 5 个头前移，`x-codex-installation-id` 紧跟 `originator`（第 10 位）。
         if let Some(s) = &state {
             let caller_has_cookie = headers
                 .iter()
@@ -133,15 +137,19 @@ impl WsConnection {
                 }
             }
         }
+        align_no_cookie_installation_id_order(&mut headers);
 
         let (response_headers, stream) =
             ordered_handshake(stream, &url, &target, headers, state.as_deref()).await?;
 
-        let websocket_config = negotiate_websocket_config(&response_headers);
+        let websocket_config = negotiate_websocket_config(&response_headers)?;
         let turn_state = response_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-codex-turn-state"))
             .map(|(_, value)| value.clone());
+        let max_message_bytes = find_header(&response_headers, "x-codex-websocket-max-message-bytes")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
 
         let ws_stream =
             WebSocketStream::from_raw_socket(stream, Role::Client, Some(websocket_config)).await;
@@ -160,6 +168,7 @@ impl WsConnection {
             closed,
             response_headers,
             turn_state,
+            max_message_bytes,
             last_used: Instant::now(),
         })
     }
@@ -183,6 +192,11 @@ impl WsConnection {
         text: String,
         deadline: Instant,
     ) -> Result<(), TransportError> {
+        // B19：对齐官方 `responses_websocket.rs:373-378`：若帧字节数超过 101 响应声明的
+        // `x-codex-websocket-max-message-bytes`，在写出任何字节前即返回 WebsocketMessageTooLarge 触发 HTTP 回退。
+        if self.max_message_bytes.is_some_and(|limit| text.len() > limit) {
+            return Err(TransportError::WebsocketMessageTooLarge);
+        }
         if Instant::now() >= deadline {
             self.closed.store(true, Ordering::Release);
             return Err(TransportError::Timeout);
@@ -294,83 +308,152 @@ async fn ws_actor_loop(
     incoming_tx: mpsc::Sender<Result<String, TransportError>>,
     closed: Arc<AtomicBool>,
 ) {
+    // B19 / Round1：有界背压队列（容量上限 64）。当 incoming_tx 满载导致消息溢入 pending_incoming 时，
+    // 只要队列未达高水位，仍持续与 incoming_tx.reserve() 并行 poll `stream.next()`，
+    // 确保服务端 Ping/Close 控制帧不会在慢消费背压下被饿死，同时内存严格有界。
+    const MAX_PENDING_INCOMING: usize = 64;
+    let mut pending_incoming: std::collections::VecDeque<Result<String, TransportError>> =
+        std::collections::VecDeque::new();
+    let mut terminal_pending = false;
+
     loop {
-        // 先获取一个背压许可：空闲与正常流式消费期立即就绪，保证服务端 Ping/Close 零延迟响应。
-        let permit = tokio::select! {
+        if terminal_pending && pending_incoming.is_empty() {
+            break;
+        }
+        let has_pending = !pending_incoming.is_empty();
+        let can_poll_stream = !terminal_pending && pending_incoming.len() < MAX_PENDING_INCOMING;
+
+        tokio::select! {
+            biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(cmd) => {
                         if !handle_actor_command(&mut stream, cmd).await {
                             break;
                         }
-                        continue;
                     }
                     None => break,
                 }
             }
-            reserved = incoming_tx.reserve() => {
+            reserved = incoming_tx.reserve(), if has_pending => {
                 match reserved {
-                    Ok(permit) => permit,
+                    Ok(permit) => {
+                        if let Some(msg) = pending_incoming.pop_front() {
+                            permit.send(msg);
+                        }
+                    }
                     Err(_) => break,
                 }
             }
-        };
-
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                drop(permit);
-                match cmd {
-                    Some(cmd) => {
-                        if !handle_actor_command(&mut stream, cmd).await {
+            next = stream.next(), if can_poll_stream => {
+                match next {
+                    Some(Ok(Message::Text(text))) => {
+                        let msg = Ok(text.to_string());
+                        if !pending_incoming.is_empty() {
+                            pending_incoming.push_back(msg);
+                        } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                            incoming_tx.try_send(msg)
+                        {
+                            pending_incoming.push_back(returned);
+                        } else if incoming_tx.is_closed() {
                             break;
                         }
                     }
-                    None => break,
-                }
-            }
-            next = stream.next() => {
-                match next {
-                    Some(Ok(Message::Text(text))) => {
-                        permit.send(Ok(text.to_string()));
-                    }
                     Some(Ok(Message::Ping(payload))) => {
-                        drop(permit);
                         match timeout(PONG_WRITE_TIMEOUT, stream.send(Message::Pong(payload))).await {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
-                                let _ = incoming_tx
-                                    .try_send(Err(TransportError::WebSocket(error.to_string())));
-                                break;
+                                let err = Err(TransportError::WebSocket(error.to_string()));
+                                if !pending_incoming.is_empty() {
+                                    pending_incoming.push_back(err);
+                                    terminal_pending = true;
+                                } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                                    incoming_tx.try_send(err)
+                                {
+                                    pending_incoming.push_back(returned);
+                                    terminal_pending = true;
+                                } else {
+                                    break;
+                                }
                             }
                             Err(_) => {
-                                let _ = incoming_tx.try_send(Err(TransportError::Timeout));
-                                break;
+                                let err = Err(TransportError::Timeout);
+                                if !pending_incoming.is_empty() {
+                                    pending_incoming.push_back(err);
+                                    terminal_pending = true;
+                                } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                                    incoming_tx.try_send(err)
+                                {
+                                    pending_incoming.push_back(returned);
+                                    terminal_pending = true;
+                                } else {
+                                    break;
+                                }
                             }
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {
-                        drop(permit);
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Size => {
+                        let _ = timeout(CLOSE_ACK_TIMEOUT, stream.flush()).await;
+                        let err = Err(TransportError::WebsocketMessageTooLarge);
+                        if !pending_incoming.is_empty() {
+                            pending_incoming.push_back(err);
+                            terminal_pending = true;
+                        } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                            incoming_tx.try_send(err)
+                        {
+                            pending_incoming.push_back(returned);
+                            terminal_pending = true;
+                        } else {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        drop(permit);
                         let _ = timeout(CLOSE_ACK_TIMEOUT, stream.flush()).await;
-                        break;
+                        if pending_incoming.is_empty() {
+                            break;
+                        }
+                        terminal_pending = true;
                     }
                     Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
-                        permit.send(Err(TransportError::Protocol(
+                        let err = Err(TransportError::Protocol(
                             "Responses WebSocket 收到非文本消息".to_owned(),
-                        )));
-                        break;
+                        ));
+                        if !pending_incoming.is_empty() {
+                            pending_incoming.push_back(err);
+                            terminal_pending = true;
+                        } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                            incoming_tx.try_send(err)
+                        {
+                            pending_incoming.push_back(returned);
+                            terminal_pending = true;
+                        } else {
+                            break;
+                        }
                     }
                     Some(Err(error)) => {
-                        permit.send(Err(TransportError::WebSocket(error.to_string())));
-                        break;
+                        let err = Err(TransportError::WebSocket(error.to_string()));
+                        if !pending_incoming.is_empty() {
+                            pending_incoming.push_back(err);
+                            terminal_pending = true;
+                        } else if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                            incoming_tx.try_send(err)
+                        {
+                            pending_incoming.push_back(returned);
+                            terminal_pending = true;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
     closed.store(true, Ordering::Release);
+    drain_pending_commands(&mut cmd_rx);
+}
+
+fn drain_pending_commands(cmd_rx: &mut mpsc::Receiver<WsCommand>) {
     // 退出前若仍有排队中的 Close 指令，及时回执避免调用方空等 CLOSE_ACK_TIMEOUT。
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
@@ -386,59 +469,174 @@ async fn ws_actor_loop(
     }
 }
 
+/// B19：无 `cookie` 首次建连时，按 `tungstenite-rs/src/handshake/client.rs:163-213` 5 次 `HeaderMap::swap_remove`
+/// 真实线缆布局，将 `x-codex-installation-id` 移至 `originator` 之后（有 `cookie` 时保持在 `openai-beta` 与 `sec-websocket-extensions` 之间）。
+pub(crate) fn align_no_cookie_installation_id_order(headers: &mut Vec<(String, String)>) {
+    let has_cookie = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+    if has_cookie {
+        return;
+    }
+    let Some(orig_idx) = headers
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("originator"))
+    else {
+        return;
+    };
+    let Some(inst_idx) = headers
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("x-codex-installation-id"))
+    else {
+        return;
+    };
+    if inst_idx > orig_idx + 1 {
+        let entry = headers.remove(inst_idx);
+        headers.insert(orig_idx + 1, entry);
+    }
+}
+
 /// 生成 RFC 6455 合规的 16 字节 CSPRNG `Sec-WebSocket-Key`（彻底消除 UUIDv4 固定位特征）。
 pub(crate) fn generate_websocket_key() -> Result<String, TransportError> {
     let bytes = random_bytes::<16>()?;
     Ok(BASE64.encode(bytes))
 }
 
-/// 依据服务端 101 响应的 `Sec-WebSocket-Extensions` 头动态协商 `permessage-deflate` 配置。
-pub(crate) fn negotiate_websocket_config(response_headers: &[(String, String)]) -> WebSocketConfig {
+/// 依据服务端 101 响应的 `Sec-WebSocket-Extensions` 头严格动态协商 `permessage-deflate` 配置。
+/// B19：对齐 RFC 6455 §9.1 与 `tungstenite-rs/src/handshake/client.rs:254-322`：
+/// 拒绝任何客户端未提议的未知扩展名、重复扩展或非法 `permessage-deflate` 参数。
+pub(crate) fn negotiate_websocket_config(
+    response_headers: &[(String, String)],
+) -> Result<WebSocketConfig, TransportError> {
     let mut extensions = ExtensionsConfig::default();
-    let negotiated = response_headers
+    let mut negotiated: Option<DeflateConfig> = None;
+    for (_, value) in response_headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-extensions"))
-        .find_map(|(_, value)| parse_negotiated_deflate(value));
+    {
+        for element in value.split(',') {
+            let trimmed = element.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = parse_strict_deflate_element(trimmed)?;
+            if negotiated.is_some() {
+                return Err(TransportError::Protocol(
+                    "WebSocket 101 响应重复返回 permessage-deflate 扩展".to_owned(),
+                ));
+            }
+            negotiated = Some(parsed);
+        }
+    }
     extensions.permessage_deflate = negotiated;
     let mut config = WebSocketConfig::default();
     config.extensions = extensions;
-    config
+    Ok(config)
 }
 
-fn parse_negotiated_deflate(header_value: &str) -> Option<DeflateConfig> {
-    for element in header_value.split(',') {
-        let mut params = element.split(';').map(str::trim).filter(|s| !s.is_empty());
-        let Some(ext_name) = params.next() else {
-            continue;
-        };
-        if !ext_name.eq_ignore_ascii_case("permessage-deflate") {
-            continue;
-        }
-        let mut cfg = DeflateConfig::default();
-        for param in params {
-            if param.eq_ignore_ascii_case("server_no_context_takeover") {
-                cfg.server_no_context_takeover = true;
-            } else if param.eq_ignore_ascii_case("client_no_context_takeover") {
-                cfg.client_no_context_takeover = true;
-            } else if let Some((key, val)) = param.split_once('=') {
-                let key = key.trim();
-                let val = val.trim().trim_matches('"');
-                if let Ok(bits) = val.parse::<u8>() {
-                    if key.eq_ignore_ascii_case("server_max_window_bits") {
-                        if let Ok(updated) = cfg.set_max_window_bits(Role::Server, bits) {
-                            cfg = updated;
-                        }
-                    } else if key.eq_ignore_ascii_case("client_max_window_bits") {
-                        if let Ok(updated) = cfg.set_max_window_bits(Role::Client, bits) {
-                            cfg = updated;
-                        }
-                    }
-                }
-            }
-        }
-        return Some(cfg);
+fn parse_strict_deflate_element(element: &str) -> Result<DeflateConfig, TransportError> {
+    let mut params = element.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let Some(ext_name) = params.next() else {
+        return Err(TransportError::Protocol(
+            "WebSocket 101 响应包含空的 Sec-WebSocket-Extensions 项".to_owned(),
+        ));
+    };
+    if !ext_name.eq_ignore_ascii_case("permessage-deflate") {
+        return Err(TransportError::Protocol(format!(
+            "WebSocket 101 响应返回未提议的扩展：{ext_name}"
+        )));
     }
-    None
+    let mut cfg = DeflateConfig::default();
+    let mut seen_server_no_ctx = false;
+    let mut seen_client_no_ctx = false;
+    let mut seen_server_bits = false;
+    let mut seen_client_bits = false;
+    for param in params {
+        if param.eq_ignore_ascii_case("server_no_context_takeover") {
+            if seen_server_no_ctx {
+                return Err(TransportError::Protocol(
+                    "WebSocket permessage-deflate 包含重复参数：server_no_context_takeover"
+                        .to_owned(),
+                ));
+            }
+            seen_server_no_ctx = true;
+            cfg.server_no_context_takeover = true;
+        } else if param.eq_ignore_ascii_case("client_no_context_takeover") {
+            if seen_client_no_ctx {
+                return Err(TransportError::Protocol(
+                    "WebSocket permessage-deflate 包含重复参数：client_no_context_takeover"
+                        .to_owned(),
+                ));
+            }
+            seen_client_no_ctx = true;
+            cfg.client_no_context_takeover = true;
+        } else if param.eq_ignore_ascii_case("client_max_window_bits") {
+            // 对齐 `tungstenite-rs/src/extensions/compression/deflate/config.rs:512-529`：
+            // 服务端回显无值 `client_max_window_bits` 表示不收窄客户端窗口，保持默认 15 bits。
+            if seen_client_bits {
+                return Err(TransportError::Protocol(
+                    "WebSocket permessage-deflate 包含重复参数：client_max_window_bits"
+                        .to_owned(),
+                ));
+            }
+            seen_client_bits = true;
+        } else if let Some((key, val)) = param.split_once('=') {
+            let key = key.trim();
+            let val = val.trim().trim_matches('"');
+            let bits = val.parse::<u8>().map_err(|_| {
+                TransportError::Protocol(format!(
+                    "WebSocket permessage-deflate 参数值无效：{param}"
+                ))
+            })?;
+            if key.eq_ignore_ascii_case("server_max_window_bits") {
+                if seen_server_bits {
+                    return Err(TransportError::Protocol(
+                        "WebSocket permessage-deflate 包含重复参数：server_max_window_bits"
+                            .to_owned(),
+                    ));
+                }
+                seen_server_bits = true;
+                cfg = cfg.set_max_window_bits(Role::Server, bits).map_err(|_| {
+                    TransportError::Protocol(format!(
+                        "WebSocket server_max_window_bits 超出范围：{bits}"
+                    ))
+                })?;
+            } else if key.eq_ignore_ascii_case("client_max_window_bits") {
+                if seen_client_bits {
+                    return Err(TransportError::Protocol(
+                        "WebSocket permessage-deflate 包含重复参数：client_max_window_bits"
+                            .to_owned(),
+                    ));
+                }
+                seen_client_bits = true;
+                cfg = cfg.set_max_window_bits(Role::Client, bits).map_err(|_| {
+                    TransportError::Protocol(format!(
+                        "WebSocket client_max_window_bits 超出范围：{bits}"
+                    ))
+                })?;
+            } else {
+                return Err(TransportError::Protocol(format!(
+                    "WebSocket permessage-deflate 包含未知参数：{key}"
+                )));
+            }
+        } else {
+            return Err(TransportError::Protocol(format!(
+                "WebSocket permessage-deflate 包含未知或非法参数：{param}"
+            )));
+        }
+    }
+    Ok(cfg)
+}
+
+fn header_contains_token(headers: &[(String, String)], name: &str, expected: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .any(|(_, value)| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case(expected))
+        })
 }
 
 fn validate_ws_header(name: &str, value: &str) -> Result<(), TransportError> {
@@ -498,8 +696,7 @@ async fn ordered_handshake(
     )
     .await?;
 
-    let response = String::from_utf8(head_bytes)
-        .map_err(|error| TransportError::Protocol(error.to_string()))?;
+    let response = String::from_utf8_lossy(&head_bytes);
     let mut lines = response.split("\r\n");
     let status = lines
         .next()
@@ -509,7 +706,7 @@ async fn ordered_handshake(
     let headers = lines
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
-            Some((name.to_owned(), value.trim_start().to_owned()))
+            Some((name.trim().to_owned(), value.trim().to_owned()))
         })
         .collect::<Vec<_>>();
 
@@ -524,9 +721,25 @@ async fn ordered_handshake(
         let body_text = String::from_utf8_lossy(&decoded).trim().to_owned();
         let cf_mitigated = find_header(&headers, "cf-mitigated").map(str::trim);
         let message = format_non_101_message(status, &body_text, cf_mitigated);
-        return Err(TransportError::UpstreamStatus { status, message });
+        return Err(TransportError::UpstreamStatus {
+            status,
+            headers,
+            message,
+        });
     }
 
+    // B19：对齐 RFC 6455 §4.1 & `tungstenite-rs/src/handshake/client.rs:254-322`：
+    // 严格校验 101 响应必须携带 Upgrade: websocket、Connection: Upgrade 以及匹配的 Sec-WebSocket-Accept。
+    if !header_contains_token(&headers, "upgrade", "websocket") {
+        return Err(TransportError::Protocol(
+            "WebSocket 101 响应缺少合法的 Upgrade: websocket 头".to_owned(),
+        ));
+    }
+    if !header_contains_token(&headers, "connection", "upgrade") {
+        return Err(TransportError::Protocol(
+            "WebSocket 101 响应缺少合法的 Connection: Upgrade 头".to_owned(),
+        ));
+    }
     let expected_accept = derive_accept_key(key.as_bytes());
     let accept = find_header(&headers, "sec-websocket-accept");
     if accept != Some(expected_accept.as_str()) {
@@ -720,14 +933,15 @@ mod tests {
 
     #[test]
     fn negotiate_websocket_config_respects_server_101_extensions() {
-        let without = negotiate_websocket_config(&[]);
+        let without = negotiate_websocket_config(&[]).unwrap();
         assert!(without.extensions.permessage_deflate.is_none());
 
         let with_params = negotiate_websocket_config(&[(
             "Sec-WebSocket-Extensions".to_owned(),
             "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=12; client_max_window_bits=11"
                 .to_owned(),
-        )]);
+        )])
+        .unwrap();
         let deflate = with_params
             .extensions
             .permessage_deflate
@@ -736,6 +950,23 @@ mod tests {
         assert!(deflate.client_no_context_takeover);
         assert_eq!(deflate.server_max_window_bits().get(), 12);
         assert_eq!(deflate.client_max_window_bits().get(), 11);
+
+        // B19：未知扩展与非法参数必须 fail-closed 拒绝
+        assert!(negotiate_websocket_config(&[(
+            "Sec-WebSocket-Extensions".to_owned(),
+            "x-unknown-ext".to_owned(),
+        )])
+        .is_err());
+        assert!(negotiate_websocket_config(&[(
+            "Sec-WebSocket-Extensions".to_owned(),
+            "permessage-deflate; server_max_window_bits=99".to_owned(),
+        )])
+        .is_err());
+        assert!(negotiate_websocket_config(&[(
+            "Sec-WebSocket-Extensions".to_owned(),
+            "permessage-deflate; foo=bar".to_owned(),
+        )])
+        .is_err());
     }
 
     #[test]
@@ -780,6 +1011,7 @@ mod tests {
             closed,
             response_headers: Vec::new(),
             turn_state: None,
+            max_message_bytes: None,
             last_used: Instant::now(),
         };
         let payload = "x".repeat(4096);
@@ -908,6 +1140,7 @@ mod tests {
                 closed,
                 response_headers: Vec::new(),
                 turn_state: None,
+                max_message_bytes: None,
                 last_used: Instant::now(),
             };
             let err = conn
@@ -929,5 +1162,107 @@ mod tests {
             server_io.read_to_end(&mut received).await.unwrap();
             assert!(received.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn slice3_b19_ws_actor_answers_ping_when_incoming_channel_is_full() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let client_ws = WebSocketStream::from_raw_socket(
+            Box::new(client_io) as Box<dyn AsyncIo>,
+            Role::Client,
+            None,
+        )
+        .await;
+        let mut server_ws = WebSocketStream::from_raw_socket(
+            Box::new(server_io) as Box<dyn AsyncIo>,
+            Role::Server,
+            None,
+        )
+        .await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        // 极小容量 1：快速塞满 incoming_tx 模拟慢消费背压
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let actor_closed = Arc::clone(&closed);
+        let handle = tokio::spawn(async move {
+            ws_actor_loop(client_ws, cmd_rx, incoming_tx, actor_closed).await;
+        });
+
+        // 连发 2 条文本帧：第 1 条填满容量 1 的 incoming_tx，第 2 条真正溢入 pending_incoming 背压队列；
+        // 再发 Ping：即便 pending_incoming 非空且下游尚未消费，actor 也必须立刻回复 Pong。
+        server_ws.send(Message::Text("msg-1".into())).await.unwrap();
+        server_ws.send(Message::Text("msg-2".into())).await.unwrap();
+        server_ws
+            .send(Message::Ping(Bytes::from_static(b"hb")))
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(1), server_ws.next())
+            .await
+            .expect("慢消费且 pending_incoming 非空时仍须及时回复 Pong")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, Message::Pong(Bytes::from_static(b"hb")));
+
+        // 下游恢复消费后按原序完整收到 msg-1 与 msg-2
+        assert_eq!(incoming_rx.recv().await.unwrap().unwrap(), "msg-1");
+        assert_eq!(incoming_rx.recv().await.unwrap().unwrap(), "msg-2");
+        drop(cmd_tx);
+        drop(incoming_rx);
+        let _ = timeout(Duration::from_secs(1), handle).await;
+    }
+
+    #[test]
+    fn round1_deflate_accepts_bare_client_max_window_bits_and_rejects_duplicates() {
+        let cfg = parse_strict_deflate_element(
+            "permessage-deflate; server_no_context_takeover; client_max_window_bits",
+        )
+        .expect("服务端回显无值 client_max_window_bits 必须放行");
+        assert!(cfg.server_no_context_takeover);
+
+        let err = parse_strict_deflate_element(
+            "permessage-deflate; server_no_context_takeover; server_no_context_takeover",
+        )
+        .expect_err("重复 deflate 参数必须拒绝");
+        assert!(err.to_string().contains("重复参数"));
+    }
+
+    #[test]
+    fn slice3_b19_no_cookie_installation_id_matches_tungstenite_swap_remove() {
+        let mut no_cookie = vec![
+            ("Connection".to_owned(), "Upgrade".to_owned()),
+            ("Upgrade".to_owned(), "websocket".to_owned()),
+            ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+            ("chatgpt-account-id".to_owned(), "acct".to_owned()),
+            ("authorization".to_owned(), "Bearer t".to_owned()),
+            ("user-agent".to_owned(), "ua".to_owned()),
+            ("originator".to_owned(), "codex-tui".to_owned()),
+            ("version".to_owned(), "0.178.0".to_owned()),
+            ("openai-beta".to_owned(), "beta".to_owned()),
+            ("x-codex-installation-id".to_owned(), "inst-1".to_owned()),
+            ("sec-websocket-extensions".to_owned(), "permessage-deflate".to_owned()),
+        ];
+        align_no_cookie_installation_id_order(&mut no_cookie);
+        let names: Vec<&str> = no_cookie.iter().map(|(k, _)| k.as_str()).collect();
+        let orig = names.iter().position(|k| *k == "originator").unwrap();
+        let inst = names.iter().position(|k| *k == "x-codex-installation-id").unwrap();
+        assert_eq!(inst, orig + 1, "无 cookie 时 x-codex-installation-id 应紧跟 originator: {names:?}");
+
+        let mut with_cookie = vec![
+            ("Connection".to_owned(), "Upgrade".to_owned()),
+            ("Upgrade".to_owned(), "websocket".to_owned()),
+            ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+            ("cookie".to_owned(), "__cf_bm=abc".to_owned()),
+            ("originator".to_owned(), "codex-tui".to_owned()),
+            ("openai-beta".to_owned(), "beta".to_owned()),
+            ("x-codex-installation-id".to_owned(), "inst-1".to_owned()),
+            ("sec-websocket-extensions".to_owned(), "permessage-deflate".to_owned()),
+        ];
+        align_no_cookie_installation_id_order(&mut with_cookie);
+        let wc_names: Vec<&str> = with_cookie.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(
+            wc_names.iter().position(|k| *k == "openai-beta").unwrap()
+                < wc_names.iter().position(|k| *k == "x-codex-installation-id").unwrap(),
+            "有 cookie 时 x-codex-installation-id 保持在 openai-beta 之后"
+        );
     }
 }

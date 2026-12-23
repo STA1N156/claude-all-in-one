@@ -11,10 +11,115 @@ use crate::vendor::default_client::codex_user_agent;
 
 pub const CODEX_CLIENT_VERSION: &str = "0.178.0";
 pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
-pub const CODEX_DESKTOP_ORIGINATOR: &str = "codex_desktop";
-pub const CODEX_DESKTOP_APP_VERSION: &str = "26.1212.4238.0";
+/// 闭源 Codex Desktop（Electron app-server 宿主）在真实线缆头与 `initialize` 中发送的官方 originator。
+/// 实证来源：本机 `OpenAI.Codex 26.1215.2850.0` `app.asar`（`app-server-host.js`）+ 开源 `login/src/auth/default_client.rs:145`。
+pub const CODEX_DESKTOP_ORIGINATOR: &str = "Codex Desktop";
+/// 兼容旧版配置/OTel 规范化使用的下划线形式（出站统一映射为 `CODEX_DESKTOP_ORIGINATOR`）。
+pub const LEGACY_CODEX_DESKTOP_ORIGINATOR: &str = "codex_desktop";
+pub const CODEX_DESKTOP_APP_VERSION: &str = "26.1215.2850.0";
+
+/// 判断给定 originator 是否表示 Codex Desktop（兼容 `"Codex Desktop"` 与历史 `"codex_desktop"`）。
+pub fn is_desktop_originator(originator: &str) -> bool {
+    originator.eq_ignore_ascii_case(CODEX_DESKTOP_ORIGINATOR)
+        || originator.eq_ignore_ascii_case(LEGACY_CODEX_DESKTOP_ORIGINATOR)
+}
 
 const EXTRA_PREFIX: &str = "codex_";
+
+pub use gw_core::config::CodexClientModePolicy;
+
+/// 账号级 `extra.codex_client_mode` 显式覆写值。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CodexAccountClientModeOverride {
+    /// 该账号强制锁定为 `codex-tui` (CLI) 身份。
+    Cli,
+    /// 该账号强制锁定为 `Codex Desktop` 身份（仅 macOS/Windows；Linux 账号仍强制 `Cli`）。
+    Desktop,
+    /// 该账号允许按线程动态投影 `Cli` / `Desktop`（Linux 仍强制 `Cli`）。
+    Dynamic,
+}
+
+/// 解析账号 `extra.codex_client_mode` 字段（非法/空值返回 `None`，回退全局 `CodexClientModePolicy`）。
+pub fn parse_account_client_mode_override(
+    raw: Option<&str>,
+) -> Option<CodexAccountClientModeOverride> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "cli" | "codex-tui" | "single_cli" => Some(CodexAccountClientModeOverride::Cli),
+        "desktop" | "codex_desktop" | "codex desktop" => {
+            Some(CodexAccountClientModeOverride::Desktop)
+        }
+        "dynamic" | "auto" => Some(CodexAccountClientModeOverride::Dynamic),
+        _ => None,
+    }
+}
+
+/// 判断给定账号在当前全局策略下是否处于动态双模切换状态。
+pub fn is_dynamic_client_mode(
+    account_override: Option<CodexAccountClientModeOverride>,
+    policy: CodexClientModePolicy,
+) -> bool {
+    match account_override {
+        Some(CodexAccountClientModeOverride::Dynamic) => true,
+        Some(CodexAccountClientModeOverride::Cli | CodexAccountClientModeOverride::Desktop) => {
+            false
+        }
+        None => matches!(policy, CodexClientModePolicy::Dynamic),
+    }
+}
+
+/// 单一事实源：解析推理请求在目标账号上实际生效的出站客户端模式。
+/// Linux 账号在任何策略与覆写下均强制保持 `CodexClientMode::Cli`。
+pub fn resolve_effective_client_mode(
+    base: &CodexIdentity,
+    account_override: Option<CodexAccountClientModeOverride>,
+    policy: CodexClientModePolicy,
+    requested: CodexClientMode,
+) -> CodexClientMode {
+    if !base.supports_desktop() {
+        return CodexClientMode::Cli;
+    }
+    match account_override {
+        Some(CodexAccountClientModeOverride::Cli) => CodexClientMode::Cli,
+        Some(CodexAccountClientModeOverride::Desktop) => CodexClientMode::Desktop,
+        Some(CodexAccountClientModeOverride::Dynamic) => requested,
+        None => match policy.resolved() {
+            CodexClientModePolicy::SingleCli | CodexClientModePolicy::Unknown => {
+                CodexClientMode::Cli
+            }
+            CodexClientModePolicy::LockPerAccount => {
+                if base.is_desktop_mode() {
+                    CodexClientMode::Desktop
+                } else {
+                    CodexClientMode::Cli
+                }
+            }
+            CodexClientModePolicy::Dynamic => requested,
+        },
+    }
+}
+
+/// 单一事实源：解析控制面（`wham/usage`、`wham/accounts/check`、`codex/models`、`reset_credit`、`/oauth/token`）
+/// 在目标账号上使用的出站客户端模式；锁定模式下完全脱离内存态 `active_runtime`，重启不漂移。
+pub fn resolve_control_plane_client_mode(
+    base: &CodexIdentity,
+    account_override: Option<CodexAccountClientModeOverride>,
+    policy: CodexClientModePolicy,
+    active_runtime: Option<CodexClientMode>,
+) -> CodexClientMode {
+    if !base.supports_desktop() {
+        return CodexClientMode::Cli;
+    }
+    if is_dynamic_client_mode(account_override, policy) {
+        return active_runtime.unwrap_or_else(|| {
+            if base.is_desktop_mode() {
+                CodexClientMode::Desktop
+            } else {
+                CodexClientMode::Cli
+            }
+        });
+    }
+    resolve_effective_client_mode(base, account_override, policy, CodexClientMode::Cli)
+}
 
 /// 单账号双客户端模式投影（OS / installation_id / home_dir / arch / timezone 保持固定）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -62,88 +167,119 @@ const DEFAULT_US_TIMEZONES: &[&str] = &[
 ];
 
 /// 新生成账号默认使用多样化的真实 macOS / Windows 设备画像（存量 DB Linux 账号原样保留，继续服务 CLI/OpenCode）。
-/// 终端名与 OS 版本号严格对齐官方 `codex-cli 0.178.0` 二进制枚举（Windows 终端使用 `windows_terminal` 等真实标识，
-/// 摒弃不存在的 `WindowsTerminal` / `mintty/3.7.7` 及过高占比的 Insider `10.0.26300`）。
+/// 终端名、arch 与 OS 版本号严格对齐开源 `openai/codex` `rust-v0.178.0`：
+/// - `terminal-detection/src/lib.rs:177-208`（Windows Terminal 真实 UA 为 `WindowsTerminal`，`Alacritty`/`kitty` 无后缀版本）；
+/// - `login/src/auth/default_client.rs:155-165`（Apple Silicon macOS `os_info.architecture()` 恒为 `arm64`，绝非 `aarch64`）。
 const DEVICE_PROFILES: &[DeviceProfile] = &[
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "15.4.1",
-        arch: "aarch64",
+        arch: "arm64",
         terminal: "iTerm.app/3.5.14",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.26100",
         arch: "x86_64",
-        terminal: "windows_terminal",
+        terminal: "WindowsTerminal",
     },
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "15.3.2",
-        arch: "aarch64",
+        arch: "arm64",
         terminal: "Apple_Terminal/455",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.26100",
         arch: "x86_64",
-        terminal: "WezTerm/20250412",
+        terminal: "WezTerm/20240203-110809-5046fc22",
     },
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "15.5.0",
-        arch: "aarch64",
+        arch: "arm64",
         terminal: "ghostty/1.1.3",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.26200",
         arch: "x86_64",
-        terminal: "windows_terminal",
+        terminal: "WindowsTerminal",
     },
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "15.2.0",
-        arch: "aarch64",
-        terminal: "WezTerm/20250412",
+        arch: "arm64",
+        terminal: "WezTerm/20240203-110809-5046fc22",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.22631",
         arch: "x86_64",
-        terminal: "Alacritty/0.15.1",
+        terminal: "Alacritty",
     },
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "14.7.5",
-        arch: "aarch64",
-        terminal: "kitty/0.41.1",
+        arch: "arm64",
+        terminal: "kitty",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.26100",
         arch: "x86_64",
-        terminal: "xterm-256color",
+        terminal: "vscode/1.99.3",
     },
     DeviceProfile {
         os_type: "Mac OS",
         os_version: "15.6.0",
-        arch: "aarch64",
-        terminal: "WarpTerminal/0.2026.02",
+        arch: "arm64",
+        terminal: "WarpTerminal/v0.2025.12.10.08.12.stable_03",
     },
     DeviceProfile {
         os_type: "Windows",
         os_version: "10.0.26200",
         arch: "x86_64",
-        terminal: "windows_terminal",
+        terminal: "WindowsTerminal",
     },
 ];
 
-/// 判断存储的终端名是否属于历史虚构 Windows 终端（官方 `0.178.0` 二进制零命中）。
+/// 判断存储的终端名是否属于历史误迁的无效 Windows UA 标识。
+/// 官方 `terminal-detection/src/lib.rs:204` 的真实 UA token 是 `"WindowsTerminal"`；
+/// `"windows_terminal"` 仅用于 TUI 内部遥测，绝不会出现在 HTTP/WS `User-Agent` 中。
 pub fn is_legacy_invalid_terminal(terminal: &str) -> bool {
-    terminal == "WindowsTerminal"
-        || terminal.eq_ignore_ascii_case("mintty/3.7.7")
-        || terminal.to_ascii_lowercase().starts_with("mintty/")
+    terminal.eq_ignore_ascii_case("windows_terminal")
+}
+
+/// 从账号 `extra` 中提取显式地理/出口 IANA 时区（如 `extra["timezone"]`、`extra["egress_geo"]["iana_timezone"]`）。
+pub(crate) fn explicit_geo_timezone_from_btree(
+    extra: &std::collections::BTreeMap<String, Value>,
+) -> Option<String> {
+    let candidates = [
+        extra.get("timezone").and_then(Value::as_str),
+        extra
+            .get("egress_geo")
+            .and_then(|g| g.get("iana_timezone"))
+            .and_then(Value::as_str),
+        extra
+            .get("geo")
+            .and_then(|g| g.get("timezone"))
+            .and_then(Value::as_str),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed.contains('/')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
 
 /// 从账号 `extra` 中提取显式地理/出口 IANA 时区（如 `extra["timezone"]`、`extra["egress_geo"]["iana_timezone"]`）。
@@ -423,11 +559,33 @@ impl CodexIdentity {
             }
             if identity.runtime_os() == "windows" && is_legacy_invalid_terminal(&identity.terminal)
             {
-                identity.terminal = "windows_terminal".to_owned();
+                identity.terminal = "WindowsTerminal".to_owned();
                 delta.insert(
                     "codex_terminal".to_owned(),
-                    Value::String("windows_terminal".to_owned()),
+                    Value::String("WindowsTerminal".to_owned()),
                 );
+            }
+            if identity.runtime_os() == "macos" && identity.arch.eq_ignore_ascii_case("aarch64") {
+                identity.arch = "arm64".to_owned();
+                delta.insert("codex_arch".to_owned(), Value::String("arm64".to_owned()));
+            }
+            if identity
+                .originator
+                .eq_ignore_ascii_case(LEGACY_CODEX_DESKTOP_ORIGINATOR)
+            {
+                identity.originator = CODEX_DESKTOP_ORIGINATOR.to_owned();
+                delta.insert(
+                    "codex_originator".to_owned(),
+                    Value::String(CODEX_DESKTOP_ORIGINATOR.to_owned()),
+                );
+            }
+            // B15：若账号 extra 中存在权威出口地理时区（`egress_geo.iana_timezone` / `extra.timezone`），
+            // 与已冻结的 `codex_timezone` 不一致时自动对齐并回写，防止先导入后绑纯 IP 代理时永久残留美区默认时区。
+            if let Some(geo_tz) = explicit_geo_timezone(extra) {
+                if identity.timezone != geo_tz {
+                    identity.timezone = geo_tz.clone();
+                    delta.insert("codex_timezone".to_owned(), Value::String(geo_tz));
+                }
             }
             return (identity, delta);
         }
@@ -465,18 +623,36 @@ impl CodexIdentity {
         };
 
         let installation_id = pick("installation_id", fallback.installation_id);
-        let originator = pick("originator", fallback.originator);
+        let mut originator = pick("originator", fallback.originator);
         let os_type = pick("os_type", fallback.os_type);
         let os_version = pick("os_version", fallback.os_version);
-        let arch = pick("arch", fallback.arch);
+        let mut arch = pick("arch", fallback.arch);
         let mut terminal = pick("terminal", fallback.terminal);
-        let timezone = pick("timezone", fallback_tz);
+        let mut timezone = pick("timezone", fallback_tz);
         drop(pick);
+        // B15：部分字段补齐路径同样对齐权威地理出口 IANA 时区（如 Tokyo 出口强制对齐 Asia/Tokyo）。
+        if let Some(geo_tz) = explicit_geo_timezone(extra) {
+            if timezone != geo_tz {
+                timezone = geo_tz.clone();
+                delta.insert("codex_timezone".to_owned(), Value::String(geo_tz));
+            }
+        }
         if runtime_os_for_type(&os_type) == "windows" && is_legacy_invalid_terminal(&terminal) {
-            terminal = "windows_terminal".to_owned();
+            terminal = "WindowsTerminal".to_owned();
             delta.insert(
                 "codex_terminal".to_owned(),
-                Value::String("windows_terminal".to_owned()),
+                Value::String("WindowsTerminal".to_owned()),
+            );
+        }
+        if runtime_os_for_type(&os_type) == "macos" && arch.eq_ignore_ascii_case("aarch64") {
+            arch = "arm64".to_owned();
+            delta.insert("codex_arch".to_owned(), Value::String("arm64".to_owned()));
+        }
+        if originator.eq_ignore_ascii_case(LEGACY_CODEX_DESKTOP_ORIGINATOR) {
+            originator = CODEX_DESKTOP_ORIGINATOR.to_owned();
+            delta.insert(
+                "codex_originator".to_owned(),
+                Value::String(CODEX_DESKTOP_ORIGINATOR.to_owned()),
             );
         }
         let home_dir = match optional_string(extra, "home_dir") {
@@ -528,34 +704,32 @@ impl CodexIdentity {
         matches!(self.runtime_os(), "macos" | "windows")
     }
 
-    /// 当前身份视图是否处于 Codex Desktop 模式（必须同时满足 OS 为 macOS/Windows 且 originator 为 `codex_desktop`）。
+    /// 当前身份视图是否处于 Codex Desktop 模式（必须同时满足 OS 为 macOS/Windows 且 originator 为 Desktop）。
     pub fn is_desktop_mode(&self) -> bool {
-        self.supports_desktop() && self.originator.eq_ignore_ascii_case(CODEX_DESKTOP_ORIGINATOR)
+        self.supports_desktop() && is_desktop_originator(&self.originator)
     }
 
     /// 在不修改设备冻结信息（OS / `installation_id` / `home_dir` / `arch` / `timezone`）的前提下，
-    /// 将同一账号投影为 CLI (`codex-tui`) 或 Desktop (`codex_desktop`) 客户端视图。
-    /// Linux 账号即使收到 Desktop 请求也绝不伪装为 `codex_desktop`，强制保持 CLI 形态。
+    /// 将同一账号投影为 CLI (`codex-tui`) 或 Desktop (`Codex Desktop`) 客户端视图。
+    /// Linux 账号即使收到 Desktop 请求也绝不伪装为 `Codex Desktop`，强制保持 CLI 形态。
     pub fn for_client_mode(&self, mode: CodexClientMode) -> Self {
         let mut projected = self.clone();
         match mode {
             CodexClientMode::Desktop if self.supports_desktop() => {
                 projected.originator = CODEX_DESKTOP_ORIGINATOR.to_owned();
-                projected.terminal = "dumb".to_owned();
+                projected.terminal = "unknown".to_owned();
             }
             _ => {
-                if projected
-                    .originator
-                    .eq_ignore_ascii_case(CODEX_DESKTOP_ORIGINATOR)
-                {
+                if is_desktop_originator(&projected.originator) {
                     projected.originator = DEFAULT_CODEX_ORIGINATOR.to_owned();
                 }
                 if projected.terminal.eq_ignore_ascii_case("dumb")
+                    || projected.terminal.eq_ignore_ascii_case("unknown")
                     || (projected.runtime_os() == "windows"
                         && is_legacy_invalid_terminal(&projected.terminal))
                 {
                     projected.terminal = match projected.runtime_os() {
-                        "windows" => "windows_terminal".to_owned(),
+                        "windows" => "WindowsTerminal".to_owned(),
                         "macos" => "iTerm.app/3.5.14".to_owned(),
                         _ => "xterm-256color".to_owned(),
                     };
@@ -567,7 +741,7 @@ impl CodexIdentity {
 
     /// originator、UA 首段和可选客户端后缀使用对应产品名：
     /// - CLI: `codex-tui/0.178.0 (<os> <ver>; <arch>) <terminal> (codex-tui; 0.178.0)`
-    /// - Desktop: `codex_desktop/0.178.0 (<os> <ver>; <arch>) dumb (codex_desktop; 26.1212.4238.0)`
+    /// - Desktop: `Codex Desktop/0.178.0 (<os> <ver>; <arch>) unknown (Codex Desktop; 26.1215.2850.0)`
     pub fn user_agent(&self) -> String {
         if self.is_desktop_mode() {
             codex_user_agent(
@@ -576,7 +750,7 @@ impl CodexIdentity {
                 &self.os_type,
                 &self.os_version,
                 &self.arch,
-                "dumb",
+                "unknown",
                 Some((CODEX_DESKTOP_ORIGINATOR, CODEX_DESKTOP_APP_VERSION)),
             )
         } else {
@@ -601,7 +775,7 @@ impl CodexIdentity {
                 &self.os_type,
                 &self.os_version,
                 &self.arch,
-                "dumb",
+                "unknown",
                 None,
             )
         } else {
@@ -745,11 +919,12 @@ mod tests {
             match profile.os_type {
                 "Mac OS" => {
                     saw_mac = true;
-                    assert_eq!(profile.arch, "aarch64");
+                    assert_eq!(profile.arch, "arm64");
                 }
                 "Windows" => {
                     saw_win = true;
                     assert_eq!(profile.arch, "x86_64");
+                    assert_ne!(profile.terminal, "windows_terminal");
                 }
                 other => panic!("新画像应收敛到 macOS 或 Windows: {other}"),
             }
@@ -765,6 +940,8 @@ mod tests {
             match id.runtime_os() {
                 "macos" => {
                     gen_mac += 1;
+                    assert_eq!(id.arch, "arm64");
+                    assert_eq!(id.runtime_arch(), "aarch64");
                     assert!(id.home_dir.starts_with("/Users/"), "{}", id.home_dir);
                     assert_eq!(id.sandbox_name(), "seatbelt");
                     assert_eq!(id.shell_name(), "zsh");
@@ -774,8 +951,7 @@ mod tests {
                     assert!(id.home_dir.starts_with("C:\\Users\\"), "{}", id.home_dir);
                     assert_eq!(id.sandbox_name(), "windows_sandbox");
                     assert_eq!(id.shell_name(), "powershell");
-                    assert_ne!(id.terminal, "WindowsTerminal");
-                    assert!(!id.terminal.to_ascii_lowercase().starts_with("mintty"));
+                    assert_ne!(id.terminal, "windows_terminal");
                 }
                 other => panic!("新生成账号不应出现其他 OS: {other}"),
             }
@@ -794,7 +970,7 @@ mod tests {
         win.os_type = "Windows".to_owned();
         win.os_version = "10.0.26100".to_owned();
         win.arch = "x86_64".to_owned();
-        win.terminal = "windows_terminal".to_owned();
+        win.terminal = "WindowsTerminal".to_owned();
         win.home_dir = "C:\\Users\\alex".to_owned();
 
         let win_cli = win.for_client_mode(CodexClientMode::Cli);
@@ -803,7 +979,7 @@ mod tests {
         assert_eq!(win_cli.sandbox_name(), "windows_sandbox");
         assert_eq!(
             win_cli.user_agent(),
-            format!("codex-tui/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) windows_terminal (codex-tui; {CODEX_CLIENT_VERSION})")
+            format!("codex-tui/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; {CODEX_CLIENT_VERSION})")
         );
 
         let win_desktop = win.for_client_mode(CodexClientMode::Desktop);
@@ -819,24 +995,25 @@ mod tests {
         assert_eq!(
             win_desktop.user_agent(),
             format!(
-                "codex_desktop/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) dumb (codex_desktop; {CODEX_DESKTOP_APP_VERSION})"
+                "Codex Desktop/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) unknown (Codex Desktop; {CODEX_DESKTOP_APP_VERSION})"
             )
         );
         assert_eq!(
             win_desktop.user_agent_without_suffix(),
-            format!("codex_desktop/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) dumb")
+            format!("Codex Desktop/{CODEX_CLIENT_VERSION} (Windows 10.0.26100; x86_64) unknown")
         );
-        // 从 Desktop 视图切回 CLI 视图时不得残留 dumb 终端
+        // 从 Desktop 视图切回 CLI 视图时不得残留 unknown/dumb 终端
         let win_back_to_cli = win_desktop.for_client_mode(CodexClientMode::Cli);
         assert!(!win_back_to_cli.is_desktop_mode());
         assert_eq!(win_back_to_cli.originator, "codex-tui");
-        assert_eq!(win_back_to_cli.terminal, "windows_terminal");
+        assert_eq!(win_back_to_cli.terminal, "WindowsTerminal");
+        assert!(!win_back_to_cli.user_agent().contains(" unknown "));
         assert!(!win_back_to_cli.user_agent().contains(" dumb "));
 
         let mut mac = CodexIdentity::generate("dual-mac");
         mac.os_type = "Mac OS".to_owned();
         mac.os_version = "15.4.1".to_owned();
-        mac.arch = "aarch64".to_owned();
+        mac.arch = "arm64".to_owned();
         mac.terminal = "iTerm.app/3.5.11".to_owned();
         mac.home_dir = "/Users/liam".to_owned();
         let mac_desktop = mac.for_client_mode(CodexClientMode::Desktop);
@@ -848,7 +1025,7 @@ mod tests {
         assert_eq!(
             mac_desktop.user_agent(),
             format!(
-                "codex_desktop/{CODEX_CLIENT_VERSION} (Mac OS 15.4.1; aarch64) dumb (codex_desktop; {CODEX_DESKTOP_APP_VERSION})"
+                "Codex Desktop/{CODEX_CLIENT_VERSION} (Mac OS 15.4.1; arm64) unknown (Codex Desktop; {CODEX_DESKTOP_APP_VERSION})"
             )
         );
 
@@ -1092,17 +1269,210 @@ mod tests {
             Some("Asia/Tokyo")
         );
 
-        // 存量 Windows DB 账号若含历史虚构终端 WindowsTerminal / mintty/3.7.7，仅平滑迁到 windows_terminal
+        // 存量 Windows DB 账号若含历史误迁终端 `windows_terminal`，平滑迁回官方真实 `WindowsTerminal`；
+        // 同时 `mintty/...` 保持原样不误杀。
         let mut legacy_win = CodexIdentity::generate("legacy-win-term");
         legacy_win.os_type = "Windows".to_owned();
-        legacy_win.terminal = "WindowsTerminal".to_owned();
+        legacy_win.terminal = "windows_terminal".to_owned();
         let legacy_extra = legacy_win.to_extra();
         let (migrated, mig_delta) = CodexIdentity::resolve_preserving(&legacy_extra, "legacy-win-term");
-        assert_eq!(migrated.terminal, "windows_terminal");
+        assert_eq!(migrated.terminal, "WindowsTerminal");
         assert_eq!(migrated.installation_id, legacy_win.installation_id);
         assert_eq!(
             mig_delta.get("codex_terminal").and_then(serde_json::Value::as_str),
-            Some("windows_terminal")
+            Some("WindowsTerminal")
+        );
+
+        // 存量 macOS DB 账号若含 `aarch64` 或 `codex_desktop`，平滑迁移至 `arm64` 与 `Codex Desktop`
+        let mut legacy_mac = CodexIdentity::generate("legacy-mac-arch");
+        legacy_mac.os_type = "Mac OS".to_owned();
+        legacy_mac.arch = "aarch64".to_owned();
+        legacy_mac.originator = "codex_desktop".to_owned();
+        let mac_extra = legacy_mac.to_extra();
+        let (mac_mig, mac_delta) = CodexIdentity::resolve_preserving(&mac_extra, "legacy-mac-arch");
+        assert_eq!(mac_mig.arch, "arm64");
+        assert_eq!(mac_mig.runtime_arch(), "aarch64");
+        assert_eq!(mac_mig.originator, "Codex Desktop");
+        assert_eq!(
+            mac_delta.get("codex_arch").and_then(serde_json::Value::as_str),
+            Some("arm64")
+        );
+        assert_eq!(
+            mac_delta.get("codex_originator").and_then(serde_json::Value::as_str),
+            Some("Codex Desktop")
+        );
+
+        // B15：已有冻结的 codex_timezone（如无代理线索导入时落入美区）在账号写入权威 egress_geo.iana_timezone 后必须自动对齐并回写
+        let mut frozen = CodexIdentity::generate_for_proxy("acct-tokyo-egress", None);
+        frozen.timezone = "America/Los_Angeles".to_owned();
+        let mut frozen_extra = frozen.to_extra();
+        frozen_extra.insert(
+            "egress_geo".to_owned(),
+            serde_json::json!({"iana_timezone": "Asia/Tokyo"}),
+        );
+        let (aligned, aligned_delta) = CodexIdentity::resolve_preserving_with_proxy(
+            &frozen_extra,
+            "acct-tokyo-egress",
+            Some("http://160.21.115.211:443"),
+        );
+        assert_eq!(aligned.timezone, "Asia/Tokyo");
+        assert_eq!(
+            aligned_delta
+                .get("codex_timezone")
+                .and_then(serde_json::Value::as_str),
+            Some("Asia/Tokyo")
+        );
+    }
+
+    #[test]
+    fn client_mode_policy_and_account_override_matrix() {
+        use super::{
+            is_dynamic_client_mode, parse_account_client_mode_override,
+            resolve_control_plane_client_mode, resolve_effective_client_mode,
+            CodexAccountClientModeOverride, CodexClientModePolicy,
+        };
+
+        // 1) 账号覆写解析（含别名、空白、大小写与脏值回退）
+        assert_eq!(
+            parse_account_client_mode_override(Some("cli")),
+            Some(CodexAccountClientModeOverride::Cli)
+        );
+        assert_eq!(
+            parse_account_client_mode_override(Some("  Codex-TUI ")),
+            Some(CodexAccountClientModeOverride::Cli)
+        );
+        assert_eq!(
+            parse_account_client_mode_override(Some("desktop")),
+            Some(CodexAccountClientModeOverride::Desktop)
+        );
+        assert_eq!(
+            parse_account_client_mode_override(Some("Codex Desktop")),
+            Some(CodexAccountClientModeOverride::Desktop)
+        );
+        assert_eq!(
+            parse_account_client_mode_override(Some("dynamic")),
+            Some(CodexAccountClientModeOverride::Dynamic)
+        );
+        assert_eq!(parse_account_client_mode_override(Some("auto")), Some(CodexAccountClientModeOverride::Dynamic));
+        assert_eq!(parse_account_client_mode_override(Some("")), None);
+        assert_eq!(parse_account_client_mode_override(Some("unknown_mode")), None);
+        assert_eq!(parse_account_client_mode_override(None), None);
+
+        let mut win_cli = CodexIdentity::generate("mode-win-cli");
+        win_cli.os_type = "Windows".to_owned();
+        win_cli.originator = "codex-tui".to_owned();
+
+        let mut mac_desktop = CodexIdentity::generate("mode-mac-desk");
+        mac_desktop.os_type = "Mac OS".to_owned();
+        mac_desktop.originator = "Codex Desktop".to_owned();
+
+        let mut linux_cli = CodexIdentity::generate("mode-linux-cli");
+        linux_cli.os_type = "Ubuntu".to_owned();
+        linux_cli.originator = "codex-tui".to_owned();
+
+        // 2) 默认 SingleCli：无论来流是 Desktop 还是 CLI，也无论 base.originator 历史值，一律锁定 Cli
+        assert_eq!(
+            resolve_effective_client_mode(&win_cli, None, CodexClientModePolicy::SingleCli, CodexClientMode::Desktop),
+            CodexClientMode::Cli
+        );
+        assert_eq!(
+            resolve_effective_client_mode(&mac_desktop, None, CodexClientModePolicy::SingleCli, CodexClientMode::Desktop),
+            CodexClientMode::Cli
+        );
+        assert_eq!(
+            resolve_control_plane_client_mode(
+                &mac_desktop,
+                None,
+                CodexClientModePolicy::SingleCli,
+                Some(CodexClientMode::Desktop)
+            ),
+            CodexClientMode::Cli
+        );
+
+        // 3) SingleCli 下单号覆写 desktop：Windows/macOS 生效（含控制面），但 Linux 依然硬锁 Cli
+        assert_eq!(
+            resolve_effective_client_mode(
+                &win_cli,
+                Some(CodexAccountClientModeOverride::Desktop),
+                CodexClientModePolicy::SingleCli,
+                CodexClientMode::Cli
+            ),
+            CodexClientMode::Desktop
+        );
+        assert_eq!(
+            resolve_control_plane_client_mode(
+                &win_cli,
+                Some(CodexAccountClientModeOverride::Desktop),
+                CodexClientModePolicy::SingleCli,
+                Some(CodexClientMode::Cli)
+            ),
+            CodexClientMode::Desktop
+        );
+        assert_eq!(
+            resolve_effective_client_mode(
+                &linux_cli,
+                Some(CodexAccountClientModeOverride::Desktop),
+                CodexClientModePolicy::SingleCli,
+                CodexClientMode::Desktop
+            ),
+            CodexClientMode::Cli
+        );
+        assert_eq!(
+            resolve_control_plane_client_mode(
+                &linux_cli,
+                Some(CodexAccountClientModeOverride::Desktop),
+                CodexClientModePolicy::SingleCli,
+                Some(CodexClientMode::Desktop)
+            ),
+            CodexClientMode::Cli
+        );
+
+        // 4) LockPerAccount：跟随 base.is_desktop_mode()，不受来流与内存态影响
+        assert_eq!(
+            resolve_effective_client_mode(&win_cli, None, CodexClientModePolicy::LockPerAccount, CodexClientMode::Desktop),
+            CodexClientMode::Cli
+        );
+        assert_eq!(
+            resolve_effective_client_mode(&mac_desktop, None, CodexClientModePolicy::LockPerAccount, CodexClientMode::Cli),
+            CodexClientMode::Desktop
+        );
+        assert_eq!(
+            resolve_control_plane_client_mode(
+                &mac_desktop,
+                None,
+                CodexClientModePolicy::LockPerAccount,
+                Some(CodexClientMode::Cli)
+            ),
+            CodexClientMode::Desktop
+        );
+
+        // 5) Dynamic：推理跟随来流，控制面跟随 active_runtime；单号覆写 cli 可覆盖全局 Dynamic
+        assert!(is_dynamic_client_mode(None, CodexClientModePolicy::Dynamic));
+        assert!(!is_dynamic_client_mode(
+            Some(CodexAccountClientModeOverride::Cli),
+            CodexClientModePolicy::Dynamic
+        ));
+        assert_eq!(
+            resolve_effective_client_mode(&win_cli, None, CodexClientModePolicy::Dynamic, CodexClientMode::Desktop),
+            CodexClientMode::Desktop
+        );
+        assert_eq!(
+            resolve_control_plane_client_mode(
+                &win_cli,
+                None,
+                CodexClientModePolicy::Dynamic,
+                Some(CodexClientMode::Desktop)
+            ),
+            CodexClientMode::Desktop
+        );
+        assert_eq!(
+            resolve_effective_client_mode(
+                &win_cli,
+                Some(CodexAccountClientModeOverride::Cli),
+                CodexClientModePolicy::Dynamic,
+                CodexClientMode::Desktop
+            ),
+            CodexClientMode::Cli
         );
     }
 }

@@ -51,6 +51,8 @@ const LABELS: Record<string, string> = {
   tier_hold_window_ms: '降层等待窗口',
   rate_limit_pace_ms: '429 节流（亲和）',
   rate_limit_pace_max_strikes: '节流熔断次数（亲和）',
+  kilo_max_output_tokens: 'Kilo 默认最大输出 token',
+  kilo_prompt_rewrites: 'Kilo 系统提示防误判改写',
 }
 
 /**

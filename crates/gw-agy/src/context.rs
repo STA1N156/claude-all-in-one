@@ -1828,6 +1828,15 @@ mod tests {
         });
         let p2 = prepare_prompt(&mut known, "acc", "conv-drop-2", 1, false, &registry, &echo_ring, &policies, ClientSystemPolicy::DropUnknown);
         assert!(text_of(&p2.blocks[0]).contains("DSH-RULES"));
+        // omp:工具说明、skill 清单、MCP 用法都只写在 system 里,必须保留;开头的身份句照规则改写。
+        let mut omp = serde_json::json!({
+            "system": "You are omp's trusted coding assistant.\n\n# Skills & Rules\n<skills>\n- demo: OMP-SKILL\n</skills>",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let p3 = prepare_prompt(&mut omp, "acc", "conv-drop-3", 1, false, &registry, &echo_ring, &policies, ClientSystemPolicy::DropUnknown);
+        let first3 = text_of(&p3.blocks[0]);
+        assert!(first3.contains("OMP-SKILL") && first3.contains("client_system_instructions"), "{first3}");
+        assert!(first3.contains("You are a trusted coding assistant.") && !first3.contains("omp's trusted"), "{first3}");
     }
 
     #[test]

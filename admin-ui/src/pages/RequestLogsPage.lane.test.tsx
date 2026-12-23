@@ -94,6 +94,27 @@ const rows: RequestLogRow[] = [
     real_cache_read_tokens: 600,
     metering_credit: 0,
   },
+  {
+    id: 105,
+    created_at: 1_794_699_600,
+    client_key_id: 'key-1',
+    lane: 'kilo',
+    account_id: 'kilo-acct-1',
+    model: 'gpt-6.3-astra',
+    stream: true,
+    success: true,
+    status_code: 200,
+    error_kind: null,
+    duration_ms: 1600,
+    ttfb_ms: 260,
+    input_tokens: 105_000,
+    output_tokens: 400,
+    cache_read_tokens: 50_000,
+    cache_creation_tokens: 0,
+    reported_tokens: 105_000,
+    real_cache_read_tokens: 50_000,
+    metering_credit: 0,
+  },
 ]
 
 const pageData: LogsPage = {
@@ -132,6 +153,20 @@ const detailById: Record<number, RequestLogDetail> = {
           output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi from astra' }] }],
         },
       }),
+    },
+    blobs: [],
+  },
+  105: {
+    ...rows[4],
+    payloads: {
+      client: { bytes: 64, stored_bytes: 64 },
+      kiro: { bytes: 64, stored_bytes: 64 },
+      response: { bytes: 64, stored_bytes: 64 },
+    },
+    inlinePayloads: {
+      client: JSON.stringify({ model: 'gpt-6.3-astra', input: 'hello kilo' }),
+      kiro: JSON.stringify({ model: 'openai/gpt-6.3-astra', input: [{ role: 'user', content: 'hello kilo' }] }),
+      response: JSON.stringify({ type: 'response.completed' }),
     },
     blobs: [],
   },
@@ -211,6 +246,7 @@ describe('RequestLogsPage lane badge & filter', () => {
       ['google-plan', 'Ultra 3P'],
       ['agy', 'AGY'],
       ['codex', 'Codex'],
+      ['kilo', 'Kilo'],
     ])
     expect(container!.textContent).toContain('legacy-acct')
     const codexTr = [...container!.querySelectorAll<HTMLTableRowElement>('tbody tr')].find((tr) =>
@@ -236,6 +272,7 @@ describe('RequestLogsPage lane badge & filter', () => {
       ['google-plan', 'Ultra 3P'],
       ['agy', 'AGY'],
       ['codex', 'Codex'],
+      ['kilo', 'Kilo'],
     ])
   })
 
@@ -302,6 +339,19 @@ describe('RequestLogsPage lane badge & filter', () => {
     const select = container!.querySelector<HTMLSelectElement>('select[aria-label="通道筛选"]')!
     const values = [...select.options].map((o) => o.value)
     expect(values).toContain('cursor')
+    expect(values).toContain('kilo')
+
+    const kiloTr = [...container!.querySelectorAll<HTMLTableRowElement>('tbody tr')].find((tr) =>
+      tr.textContent?.includes('kilo-acct-1'),
+    )!
+    expect(kiloTr.textContent).toContain('/v1/responses · 流式')
+    expect(kiloTr.textContent).toContain('10.0%')
+    act(() => kiloTr.click())
+    const kiloDialog = document.body.querySelector('[role="dialog"]') ?? container!
+    expect(kiloDialog.textContent).toContain('发 Kilo 前报文')
+    expect(kiloDialog.textContent).not.toContain('发 Kiro 前报文')
+    const closeBtn = kiloDialog.querySelector<HTMLButtonElement>('button[aria-label]')
+    if (closeBtn) act(() => closeBtn.click())
 
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!

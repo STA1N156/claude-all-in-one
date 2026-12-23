@@ -19,6 +19,8 @@ export function defaultTestModel(provider: string | undefined): string {
   switch (provider) {
     case 'codex':
       return 'gpt-6.2-astra'
+    case 'kilo':
+      return 'gpt-6.3-astra'
     case 'agy':
     case 'google-plan':
       return 'gemini-4-hydrogen'

@@ -67,6 +67,7 @@ vi.mock('@/features/accounts/hooks', () => ({
         error: queryState.runtime === 'stale' ? new Error('poll failed') : null,
       },
   useDeleteAccount: mutation,
+  useFetchAccountQuota: mutation,
   useRefreshAccount: mutation,
   useResetAccount: mutation,
   useResetAccountGooglePlan: mutation,
@@ -107,6 +108,7 @@ vi.mock('@/features/accounts/components/OnDemandDialog', () => ({ OnDemandDialog
 vi.mock('@/features/accounts/components/TestChatDialog', () => ({ TestChatDialog: () => null }))
 vi.mock('@/features/accounts/components/ResetCreditDialog', () => ({ ResetCreditDialog: () => null }))
 vi.mock('@/features/accounts/components/CursorAccountDialog', () => ({ CursorAccountDialog: () => null }))
+vi.mock('@/features/accounts/components/KiloDeviceAuthDialog', () => ({ KiloDeviceAuthDialog: () => null }))
 vi.mock('@/features/accounts/components/EditAccountDialog', () => ({ EditAccountDialog: () => null }))
 vi.mock('@/features/accounts/components/ImportAccountsDialog', () => ({ ImportAccountsDialog: () => null }))
 vi.mock('@/features/accounts/components/OAuthAccountDialog', () => ({ OAuthAccountDialog: () => null }))

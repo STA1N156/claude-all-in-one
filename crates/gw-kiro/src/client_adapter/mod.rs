@@ -4,17 +4,28 @@
 //! `extra.kiro_system_mode`，只替换发给上游的画像，原始请求仍负责会话身份与亲和计算。
 //! 合法 `ksk_` 凭据强制进入独立 CLI 3.9.0 API Key 画像，旧 mode 标签只告警不生效。
 
+mod clients;
+
+pub(crate) use clients::{translator_of, SystemHandling};
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
 mod integration_tests;
 pub(crate) mod loaded_cache;
+#[cfg(test)]
+mod omp_tests;
+#[cfg(test)]
+mod opencode_compaction_tests;
+#[cfg(test)]
+mod pi_tests;
 mod profile;
 pub(crate) mod title;
 mod tool_shape;
 #[cfg(test)]
 mod tool_shape_tests;
 mod tools;
+#[cfg(test)]
+mod workspace_tests;
 
 pub use profile::{
     rewrite_client_system_for_client, sanitize_tool_description_for_client,
@@ -24,79 +35,10 @@ pub use profile::{
 pub use tools::{DeferredResource, NativeToolAction, ToolRestorer, ToolTranslator};
 
 use gw_core::account::Account;
-use gw_core::clients::{recognize, ClientKind, ClientSignals};
+use gw_core::clients::ClientSignals;
 use serde_json::Value;
 
 use crate::anthropic_types::MessagesRequest;
-
-const CHATBOX_AGENT_PREFIX: &str = "You are Chatbox agent, running inside the Chatbox client.";
-const CHATBOX_RUNTIME_MARKER: &str = "out-of-band runtime metadata from Chatbox";
-/// Chatbox 的两种非标题辅助请求:不带工具、只认这两个精确开头,认出来按 Chatbox 放行,不改写。
-const CHATBOX_AGENT_MODE_AUX_PREFIX: &str =
-    "Decide whether this first user message should be answered in Agent Mode.";
-const CHATBOX_WEB_SEARCH_AUX_PREFIX: &str =
-    "You are deciding whether a web search would help answer the user's query.";
-const CHATBOX_SIGNATURE_TOOLS: [&str; 5] = [
-    "knowledge_base",
-    "parse_link",
-    "search_conversation_history",
-    "create_download",
-    "chatbox_cli",
-];
-
-/// OpenCode 内置子代理的 system 提示词第一整句(精确开头,大小写敏感)。
-///
-/// 出处:anomalyco/opencode(原 sst/opencode)`packages/opencode/src/agent/prompt/explore.txt`
-/// 第一行,自 fed47764(2025-12-15)到 TS 版最后一次提交 fc7e4cf(2026-07-21)未变。
-/// 内置子代理只有两个:explore 带自己的提示词;general 没有 `prompt` 字段
-/// (`packages/opencode/src/agent/agent.ts`),沿用主对话提示词,已被公共层
-/// `OPENCODE_PREFIXES` 识别,这里不重复。compaction / title / summary 是隐藏的 primary 代理,
-/// 不在本次范围。
-const OPENCODE_SUBAGENT_PROMPT_PREFIXES: [&str; 1] = [
-    "You are a file search specialist. You excel at thoroughly navigating and exploring codebases.",
-];
-
-/// OpenCode 内置工具名(大小写敏感)。判据是「tools 非空且每个工具名都在集合内」。
-///
-/// 出处:anomalyco/opencode `packages/opencode/src/tool/registry.ts`(TS 版,至 fc7e4cf)与
-/// `packages/core/src/tool/plugin/*.ts` 的 `export const name`(dev 分支 2.x)。
-/// shell / bash:TS 版 `tool/shell/id.ts` 把对外工具名固定为 `bash`(注释写明 2.0 才改名),
-/// 2.x `tool/plugin/shell.ts` 已是 `shell`,两个都要认。
-const OPENCODE_BUILTIN_TOOL_NAMES: [&str; 29] = [
-    // 两代都有的核心工具
-    "read",
-    "write",
-    "edit",
-    "glob",
-    "grep",
-    "webfetch",
-    "websearch",
-    "skill",
-    "question",
-    "patch",
-    // shell 工具的两代命名
-    "bash",
-    "shell",
-    // TS 版(至 fc7e4cf)
-    "task",
-    "todowrite",
-    "todoread",
-    "list",
-    "invalid",
-    "codesearch",
-    "batch",
-    "lsp",
-    "plan_exit",
-    "apply_patch",
-    // 2.x(dev)
-    "subagent",
-    "wait",
-    "cancel",
-    "classify",
-    "generate_image",
-    "generate_video",
-    "request_secret",
-];
 
 /// 明确不在白名单的客户端：system（trim_start 后）以这些开头之一起始时，一律不走工具形状识别，
 /// 维持 Unknown。Kilo 是 OpenCode 衍生版，工具形状与 OpenCode 1.x 几乎相同；Cursor / Codex /
@@ -183,53 +125,25 @@ pub enum AdapterClient {
     Pi,
     DeepSeekHarness,
     Chatbox,
+    Omp,
     Unknown,
 }
 
 impl AdapterClient {
+    /// 日志名；`Unknown` 是 `fallback`。名字由各家翻译器提供。
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "claude_code",
-            Self::ClaudeAgentSdk => "claude_agent_sdk",
-            Self::OpenCode => "opencode",
-            Self::TraeCode => "traecode",
-            Self::ZCode => "zcode",
-            Self::GrokBuild => "grok_build",
-            Self::Pi => "pi",
-            Self::DeepSeekHarness => "deepseek_harness",
-            Self::Chatbox => "chatbox",
-            Self::Unknown => "fallback",
-        }
+        clients::translator_of(self).map_or("fallback", |translator| translator.name())
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "claude_code" => Some(Self::ClaudeCode),
-            "claude_agent_sdk" => Some(Self::ClaudeAgentSdk),
-            "opencode" => Some(Self::OpenCode),
-            "traecode" => Some(Self::TraeCode),
-            "zcode" => Some(Self::ZCode),
-            "grok_build" => Some(Self::GrokBuild),
-            "pi" => Some(Self::Pi),
-            "deepseek_harness" => Some(Self::DeepSeekHarness),
-            "chatbox" => Some(Self::Chatbox),
-            _ => None,
-        }
+        clients::client_of_name(name)
     }
 }
 
-/// 支持专用适配的客户端；账号可用 `kiro_client_allowlist` 限定来源。
-pub const SUPPORTED_CLIENTS: &[&str] = &[
-    "claude_code",
-    "claude_agent_sdk",
-    "opencode",
-    "traecode",
-    "zcode",
-    "grok_build",
-    "pi",
-    "deepseek_harness",
-    "chatbox",
-];
+/// 默认白名单：全部翻译器的名字；账号可用 `kiro_client_allowlist` 缩减或恢复其中的项目。
+pub fn supported_clients() -> Vec<&'static str> {
+    clients::supported_client_names()
+}
 pub const CLIENT_ALLOWLIST_KEY: &str = "kiro_client_allowlist";
 pub const ALLOW_PLAIN_CHAT_KEY: &str = "kiro_allow_plain_chat";
 pub const DROP_SYSTEM_ON_IDENTITY_LEAK_KEY: &str = "kiro_drop_system_on_identity_leak";
@@ -254,6 +168,27 @@ impl AdapterContext {
         let mode = KiroSystemMode::for_account(account);
         let (client, recognized_by) = recognize_client_with_source(req);
         authorize(account, mode, client, req)?;
+        let profile = ProfileOptions::for_account(account, body, mode);
+        Ok(Self {
+            client,
+            profile,
+            recognized_by,
+            record_session_context: true,
+        })
+    }
+
+    /// 测试用:与 [`for_account`] 同口径,但「认不出的客户端拒不拒」由调用方显式传入
+    /// (进程级开关的用例互不污染)。
+    #[cfg(test)]
+    pub(crate) fn for_account_with_unknown_policy(
+        account: &Account,
+        body: &Value,
+        req: &MessagesRequest,
+        unknown_policy: gw_core::clients::UnknownClientPolicy,
+    ) -> Result<Self, String> {
+        let mode = KiroSystemMode::for_account(account);
+        let (client, recognized_by) = recognize_client_with_source(req);
+        authorize_with_unknown_policy(account, mode, client, req, unknown_policy)?;
         let profile = ProfileOptions::for_account(account, body, mode);
         Ok(Self {
             client,
@@ -336,20 +271,18 @@ pub fn recognize_client_with_source(req: &MessagesRequest) -> (AdapterClient, Re
     match (by_system, shape) {
         (AdapterClient::Unknown, Some(matched)) => {
             tracing::info!(
-                "Kiro 工具形状识别 client={} hits={}/{}",
+                "Kiro 工具形状识别 client={} hits={}/{} strong={}",
                 matched.client.as_str(),
                 matched.hits,
-                matched.total
+                matched.total,
+                matched.strong_hits
             );
             (matched.client, RecognizedBy::ToolShape)
         }
         (recognized, Some(matched)) => {
-            // Agent SDK 与 Claude Code 工具完全相同、方言表共用,两者之间不算分歧。
-            let same_family = |client: AdapterClient| match client {
-                AdapterClient::ClaudeAgentSdk => AdapterClient::ClaudeCode,
-                other => other,
-            };
-            if same_family(recognized) != same_family(matched.client) {
+            // 同一族(工具面相同、方言共用,例如 Agent SDK 与 Claude Code)之间不算分歧;
+            // 族的判据在各家翻译器里。
+            if clients::family_of(recognized) != clients::family_of(matched.client) {
                 tracing::info!(
                     "Kiro 识别分歧 system={} tool_shape={}",
                     recognized.as_str(),
@@ -363,25 +296,8 @@ pub fn recognize_client_with_source(req: &MessagesRequest) -> (AdapterClient, Re
     }
 }
 
-/// 原有的识别判据：适配层前缀 + 公共责任链 + Chatbox / OpenCode 子代理的工具面判据。
+/// 走识别链(clients/chain):适配层前缀 + 公共链逐环 + Chatbox / OpenCode 子代理判据。
 fn recognize_by_system(req: &MessagesRequest, system_text: String) -> AdapterClient {
-    let trimmed = system_text.trim_start();
-    if trimmed.starts_with("You are a Claude agent, built on Anthropic's Claude Agent SDK.")
-        || trimmed.starts_with("You are a Claude agent, built on Anthropic’s Claude Agent SDK.")
-    {
-        return AdapterClient::ClaudeAgentSdk;
-    }
-    if trimmed.starts_with("You are an agent for Claude Code.") {
-        return AdapterClient::ClaudeCode;
-    }
-    if trimmed.starts_with("You are an interactive agent in TraeCode")
-        || trimmed.starts_with("You are TraeCode")
-    {
-        return AdapterClient::TraeCode;
-    }
-    if trimmed.starts_with("You are ZCode") {
-        return AdapterClient::ZCode;
-    }
     let signals = ClientSignals {
         system_text,
         tool_names: req
@@ -396,72 +312,7 @@ fn recognize_by_system(req: &MessagesRequest, system_text: String) -> AdapterCli
             .take_while(|m| m.role != "assistant")
             .any(|m| m.role == "developer"),
     };
-    match recognize(&signals) {
-        ClientKind::ClaudeCode => AdapterClient::ClaudeCode,
-        ClientKind::OpenCode => AdapterClient::OpenCode,
-        ClientKind::GrokBuild => AdapterClient::GrokBuild,
-        ClientKind::DeveloperRole => AdapterClient::Pi,
-        ClientKind::DeepSeekHarness => AdapterClient::DeepSeekHarness,
-        ClientKind::Fallback if is_chatbox(req, &signals) => AdapterClient::Chatbox,
-        ClientKind::Fallback if is_opencode_subagent(req, &signals) => AdapterClient::OpenCode,
-        _ => AdapterClient::Unknown,
-    }
-}
-
-fn is_chatbox(req: &MessagesRequest, signals: &ClientSignals) -> bool {
-    let system = signals.system_text.trim_start();
-    // 辅助请求的 system 可能在顶层,也可能放在 messages[0] 的 role=system 里。
-    let leading_system = req
-        .messages
-        .first()
-        .filter(|message| message.role == "system")
-        .map(|message| leading_system_text(&message.content))
-        .unwrap_or_default();
-    let leading_system = leading_system.trim_start();
-    if system.starts_with(CHATBOX_AGENT_PREFIX)
-        || signals.system_text.contains(CHATBOX_RUNTIME_MARKER)
-        || system.starts_with(CHATBOX_AGENT_MODE_AUX_PREFIX)
-        || system.starts_with(CHATBOX_WEB_SEARCH_AUX_PREFIX)
-        || leading_system.starts_with(CHATBOX_AGENT_MODE_AUX_PREFIX)
-        || leading_system.starts_with(CHATBOX_WEB_SEARCH_AUX_PREFIX)
-    {
-        return true;
-    }
-    CHATBOX_SIGNATURE_TOOLS
-        .iter()
-        .filter(|name| signals.tool_names.iter().any(|tool| tool == *name))
-        .count()
-        >= 2
-}
-
-/// OpenCode 内置子代理:system 以某个内置子代理提示词的精确开头起始,且 tools 非空、
-/// 每个工具名都是 OpenCode 内置工具名。两条同时满足才认成 OpenCode。
-fn is_opencode_subagent(_req: &MessagesRequest, signals: &ClientSignals) -> bool {
-    let system = signals.system_text.trim_start();
-    if !OPENCODE_SUBAGENT_PROMPT_PREFIXES
-        .iter()
-        .any(|prefix| system.starts_with(prefix))
-    {
-        return false;
-    }
-    !signals.tool_names.is_empty()
-        && signals
-            .tool_names
-            .iter()
-            .all(|name| OPENCODE_BUILTIN_TOOL_NAMES.contains(name))
-}
-
-/// messages[0] 的 role=system 文本(字符串或 text 块数组)。
-fn leading_system_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
+    clients::chain::recognize(req, &signals)
 }
 
 fn authorize(
@@ -469,6 +320,24 @@ fn authorize(
     mode: KiroSystemMode,
     client: AdapterClient,
     req: &MessagesRequest,
+) -> Result<(), String> {
+    authorize_with_unknown_policy(
+        account,
+        mode,
+        client,
+        req,
+        gw_core::clients::UnknownClientPolicy::current(),
+    )
+}
+
+/// 与 [`authorize`] 同口径,「认不出的客户端拒不拒」由调用方传入:线上读全局设定的当前值,
+/// 测试显式传策略,进程级开关的用例互不污染。
+fn authorize_with_unknown_policy(
+    account: &Account,
+    mode: KiroSystemMode,
+    client: AdapterClient,
+    req: &MessagesRequest,
+    unknown_policy: gw_core::clients::UnknownClientPolicy,
 ) -> Result<(), String> {
     let no_tools = req.tools.as_ref().is_none_or(|tools| tools.is_empty());
     let no_system = req
@@ -480,26 +349,37 @@ fn authorize(
         .get(ALLOW_PLAIN_CHAT_KEY)
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let unknown_without_allowlist =
-        client == AdapterClient::Unknown && !account.extra.contains_key(CLIENT_ALLOWLIST_KEY);
-    if allow_plain && ((no_tools && no_system) || unknown_without_allowlist) {
+    if no_tools && no_system && allow_plain {
         return Ok(());
     }
+    if client == AdapterClient::Unknown && allow_plain && !account.extra.contains_key(CLIENT_ALLOWLIST_KEY) {
+        if unknown_policy == gw_core::clients::UnknownClientPolicy::Allow {
+            return Ok(());
+        }
+        return Err(rejection(mode, client, "无法识别来源客户端"));
+    }
     if !allowed_clients(account).contains(&client.as_str()) {
-        return Err(format!(
-            "Kiro 客户端适配模式 {} 拒绝请求：不在账号白名单内（识别结果 {}）。请检查该账号的客户端访问设置",
-            mode.as_str(),
-            client.as_str(),
-        ));
+        return Err(rejection(mode, client, "不在账号白名单内"));
     }
     Ok(())
 }
 
-/// 读取账号覆盖。缺省是 [`SUPPORTED_CLIENTS`]；JSON 数组或逗号分隔字符串均可。
+fn rejection(mode: KiroSystemMode, client: AdapterClient, reason: &str) -> String {
+    format!(
+        "Kiro 客户端适配模式 {} 拒绝请求：{}（识别结果 {}）。支持列表为 {}；可调整账号 extra.{}",
+        mode.as_str(),
+        reason,
+        client.as_str(),
+        supported_clients().join("、"),
+        CLIENT_ALLOWLIST_KEY,
+    )
+}
+
+/// 读取账号覆盖。缺省是 [`supported_clients`]；JSON 数组或逗号分隔字符串均可。
 /// 未识别名称会忽略，空数组会关闭依赖白名单的访问。
 fn allowed_clients(account: &Account) -> Vec<&'static str> {
     let Some(raw) = account.extra.get(CLIENT_ALLOWLIST_KEY) else {
-        return SUPPORTED_CLIENTS.to_vec();
+        return supported_clients();
     };
     let names: Vec<String> = match raw {
         Value::Array(items) => items
@@ -522,8 +402,14 @@ fn allowed_clients(account: &Account) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::clients::chatbox::{
+        CHATBOX_AGENT_MODE_AUX_PREFIX, CHATBOX_AGENT_PREFIX, CHATBOX_RUNTIME_MARKER,
+        CHATBOX_WEB_SEARCH_AUX_PREFIX,
+    };
+    use super::clients::opencode::OPENCODE_SUBAGENT_PROMPT_PREFIXES;
     use super::*;
     use crate::anthropic_types::{Message, SystemMessage};
+    use gw_core::clients::{recognize, ClientKind};
     use serde_json::json;
 
     fn request(
@@ -933,6 +819,237 @@ mod tests {
             assert_eq!(recognize_client(&req), AdapterClient::Unknown);
             let context = AdapterContext::for_account(&account, &body, &req).unwrap();
             assert_eq!(context.client, AdapterClient::Unknown);
+        }
+    }
+
+    /// 第 0 步钉行为:识别链 13 条先后的对照表。
+    ///
+    /// 期望值取自改动前的实现;后面每一步「搬家」之后,这张表必须一个字不改就过。
+    #[test]
+    fn 识别链先后顺序对照表() {
+        fn req_of(system: Option<&str>, tools: &[Value], messages: Value) -> MessagesRequest {
+            let mut body = json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 128,
+                "messages": messages,
+            });
+            if let Some(system) = system {
+                body["system"] = json!(system);
+            }
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
+            serde_json::from_value(body).unwrap()
+        }
+
+        fn tool_of(name: &str, params: &[&str]) -> Value {
+            let properties: serde_json::Map<String, Value> = params
+                .iter()
+                .map(|param| ((*param).to_string(), json!({"type": "string"})))
+                .collect();
+            json!({
+                "name": name,
+                "description": "d",
+                "input_schema": {"type": "object", "properties": properties},
+            })
+        }
+
+        let plain_tool = |name: &str| tool_of(name, &[]);
+        let user_only = json!([{"role": "user", "content": "hi"}]);
+        let pi_messages = json!([
+            {"role": "user", "content": "..."},
+            {"role": "developer", "content": "系统提示"},
+            {"role": "user", "content": "首句"}
+        ]);
+        let copilot_system = "You are an expert AI programming assistant, working with a user in the VS Code editor.\nWhen asked for your name, you must respond with \"GitHub Copilot\".";
+        let subagent_prefix = OPENCODE_SUBAGENT_PROMPT_PREFIXES[0];
+        // OpenCode 2.x 的工具形状(参数名与 tool_shape 的签名一致):排除前缀不生效时会被第二层认出。
+        let opencode_2x_tools = vec![
+            tool_of("read", &["limit", "offset", "path"]),
+            tool_of("glob", &["hidden", "limit", "path", "pattern"]),
+            tool_of("shell", &["background", "command", "timeout", "workdir"]),
+            tool_of("edit", &["newString", "oldString", "path", "replaceAll"]),
+        ];
+        let chatbox_tools = vec![plain_tool("knowledge_base"), plain_tool("parse_link")];
+        let grok_tools = vec![
+            plain_tool("spawn_subagent"),
+            plain_tool("kill_command_or_subagent"),
+        ];
+        let builtin_tools = vec![
+            plain_tool("glob"),
+            plain_tool("grep"),
+            plain_tool("read"),
+            plain_tool("shell"),
+            plain_tool("webfetch"),
+            plain_tool("websearch"),
+        ];
+        let chatbox_marked_subagent = format!(
+            "{subagent_prefix}\n\nYour strengths:\n- Rapidly finding files\n\n{CHATBOX_RUNTIME_MARKER}"
+        );
+
+        let cases: Vec<(&str, MessagesRequest, AdapterClient)> = vec![
+            // —— 每家各一条正例(按 13 条先后的顺序)——
+            (
+                "1 sdk 直撇号",
+                req_of(
+                    Some("You are a Claude agent, built on Anthropic's Claude Agent SDK."),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::ClaudeAgentSdk,
+            ),
+            (
+                "1 sdk 弯撇号",
+                req_of(
+                    Some("You are a Claude agent, built on Anthropic’s Claude Agent SDK."),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::ClaudeAgentSdk,
+            ),
+            (
+                "2 agent for claude code",
+                req_of(Some("You are an agent for Claude Code."), &[], user_only.clone()),
+                AdapterClient::ClaudeCode,
+            ),
+            (
+                "3 traecode 长开头",
+                req_of(
+                    Some("You are an interactive agent in TraeCode, a coding assistant."),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::TraeCode,
+            ),
+            (
+                "3 traecode 短开头",
+                req_of(Some("You are TraeCode, an agent."), &[], user_only.clone()),
+                AdapterClient::TraeCode,
+            ),
+            (
+                "4 zcode",
+                req_of(Some("You are ZCode, an interactive coding agent"), &[], user_only.clone()),
+                AdapterClient::ZCode,
+            ),
+            (
+                "5 公共链 计费头",
+                req_of(Some("x-anthropic-billing-header: cc_version=2.1;"), &[], user_only.clone()),
+                AdapterClient::ClaudeCode,
+            ),
+            (
+                "5 公共链 cc 身份行",
+                req_of(
+                    Some("You are Claude Code, Anthropic's official CLI for Claude."),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::ClaudeCode,
+            ),
+            (
+                "6 developer 角色",
+                req_of(None, &[], pi_messages.clone()),
+                AdapterClient::Pi,
+            ),
+            (
+                "7 grok 开头",
+                req_of(Some("You are Grok released by xAI"), &[], user_only.clone()),
+                AdapterClient::GrokBuild,
+            ),
+            (
+                "8 opencode 开头",
+                req_of(Some("You are OpenCode, an interactive CLI"), &[], user_only.clone()),
+                AdapterClient::OpenCode,
+            ),
+            (
+                "9 deepseek 开头",
+                req_of(
+                    Some("You are an AI agent powered by DeepSeek Harness."),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::DeepSeekHarness,
+            ),
+            (
+                "10 copilot 到此为止",
+                req_of(Some(copilot_system), &[], user_only.clone()),
+                AdapterClient::Unknown,
+            ),
+            (
+                "11 chatbox agent 开头",
+                req_of(Some(CHATBOX_AGENT_PREFIX), &[], user_only.clone()),
+                AdapterClient::Chatbox,
+            ),
+            (
+                "11 chatbox 签名工具",
+                req_of(Some("You are a helpful assistant."), &chatbox_tools, user_only.clone()),
+                AdapterClient::Chatbox,
+            ),
+            (
+                "12 opencode 内置子代理",
+                req_of(Some(subagent_prefix), &builtin_tools, user_only.clone()),
+                AdapterClient::OpenCode,
+            ),
+            (
+                "13 opencode 压缩会话",
+                req_of(
+                    Some("You are a context summarization agent. You are given a conversation between a user and an agent. Your goal"),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::OpenCode,
+            ),
+            (
+                "13 都不认",
+                req_of(Some("An unrecognized custom client prompt"), &[], user_only.clone()),
+                AdapterClient::Unknown,
+            ),
+            // —— 容易串的组合(把先后顺序锁死)——
+            (
+                "trae 开头 + cc 身份行",
+                req_of(
+                    Some(
+                        "You are an interactive agent in TraeCode, a coding assistant.\n                         You are Claude Code, Anthropic's official CLI for Claude.",
+                    ),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::TraeCode,
+            ),
+            (
+                "zcode 开头 + 计费头",
+                req_of(
+                    Some(
+                        "You are ZCode, an interactive coding agent\n                         x-anthropic-billing-header: cc_version=2.1;",
+                    ),
+                    &[],
+                    user_only.clone(),
+                ),
+                AdapterClient::ZCode,
+            ),
+            (
+                "copilot 开头 + chatbox 签名工具",
+                req_of(Some(copilot_system), &chatbox_tools, user_only.clone()),
+                AdapterClient::Unknown,
+            ),
+            (
+                "copilot 开头 + opencode 内置工具",
+                req_of(Some(copilot_system), &opencode_2x_tools, user_only.clone()),
+                AdapterClient::Unknown,
+            ),
+            (
+                "chatbox 运行时标记 + opencode 子代理开头",
+                req_of(Some(&chatbox_marked_subagent), &builtin_tools, user_only.clone()),
+                AdapterClient::Chatbox,
+            ),
+            (
+                "developer 角色 + grok 签名工具",
+                req_of(None, &grok_tools, pi_messages.clone()),
+                AdapterClient::Pi,
+            ),
+        ];
+
+        for (label, req, expected) in cases {
+            assert_eq!(recognize_client(&req), expected, "{label}");
         }
     }
 }

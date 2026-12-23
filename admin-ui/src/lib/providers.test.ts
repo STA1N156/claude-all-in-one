@@ -6,11 +6,13 @@ import { PROVIDERS, STANDALONE_PROVIDERS, providerById, providerForAccount } fro
 
 describe('渠道注册表', () => {
   it('账号筛选、显示名与设置 id 共用同一注册项，并把内嵌的 google-plan 排除在独立名册外', () => {
-    expect(PROVIDERS.map((provider) => provider.id)).toEqual(['kiro', 'dario', 'cursor', 'agy', 'codex', 'google-plan'])
-    expect(STANDALONE_PROVIDERS.map((provider) => provider.id)).toEqual(['kiro', 'dario', 'cursor', 'agy', 'codex'])
+    expect(PROVIDERS.map((provider) => provider.id)).toEqual(['kiro', 'dario', 'cursor', 'agy', 'codex', 'kilo', 'google-plan'])
+    expect(STANDALONE_PROVIDERS.map((provider) => provider.id)).toEqual(['kiro', 'dario', 'cursor', 'agy', 'codex', 'kilo'])
     expect(providerForAccount('claude-dario')).toBe(providerById('dario'))
+    expect(providerForAccount('kilo')).toBe(providerById('kilo'))
     expect(providerForAccount('google-plan')?.name).toBe('Ultra 3P')
     expect(providerTabLabel('codex')).toBe('Codex')
+    expect(providerTabLabel('kilo')).toBe('Kilo')
     expect(providerTabLabel('google-plan')).toBe('Ultra 3P')
     expect(new Set(PROVIDERS.map((provider) => provider.accountFilter)).size).toBe(PROVIDERS.length)
     expect(new Set(PROVIDERS.map((provider) => provider.settingsPrefix)).size).toBe(PROVIDERS.length)
@@ -26,6 +28,7 @@ describe('渠道注册表', () => {
       { provider: 'kiro', count: 0 }, { provider: 'claude-dario', count: 0 },
       { provider: 'cursor', count: 0 }, { provider: 'agy', count: 0 },
       { provider: 'codex', count: 2 },
+      { provider: 'kilo', count: 0 },
       { provider: 'quick', count: 1 },
     ])
 
@@ -34,6 +37,7 @@ describe('渠道注册表', () => {
       { provider: 'kiro', count: 0 }, { provider: 'claude-dario', count: 0 },
       { provider: 'cursor', count: 0 }, { provider: 'agy', count: 0 },
       { provider: 'codex', count: 2 },
+      { provider: 'kilo', count: 0 },
       { provider: 'google-plan', count: 1 },
       { provider: 'quick', count: 1 },
     ])

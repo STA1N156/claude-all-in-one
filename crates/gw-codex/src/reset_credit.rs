@@ -7,15 +7,19 @@
 //   回包 {"code": "reset"|"nothing_to_reset"|"no_credit"|"already_redeemed", "windows_reset": N}
 // 幂等键官方 TUI 用 uuid v4,我们同样每次人工点击生成一个新的。
 
+use std::sync::Arc;
+
 use gw_core::account::Account;
-use gw_core::error::{UpstreamError, UpstreamErrorKind};
+use gw_core::error::{RequestDelivery, UpstreamError, UpstreamErrorKind};
 use gw_core::provider::ResetCreditOutcome;
 use serde_json::Value;
 
 use crate::auth::map_transport_error;
 use crate::config::CodexConfig;
-use crate::quota::backend_headers;
-use crate::transport::http;
+use crate::guard::ProtocolGuard;
+use crate::identity::CodexIdentity;
+use crate::quota::{backend_headers, backend_headers_with_identity};
+use crate::transport::{http, AccountTransportPool};
 
 /// 用掉该号的一张重置卡。调用方负责只在人工动作里调用(见 Provider::consume_reset_credit)。
 ///
@@ -25,14 +29,44 @@ pub async fn consume_reset_credit(
     config: &CodexConfig,
     redeem_request_id: &str,
 ) -> Result<ResetCreditOutcome, UpstreamError> {
+    consume_reset_credit_with_options(account, config, redeem_request_id, None, None, None).await
+}
+
+pub async fn consume_reset_credit_with_options(
+    account: &Account,
+    config: &CodexConfig,
+    redeem_request_id: &str,
+    pool: Option<Arc<AccountTransportPool>>,
+    identity_override: Option<&CodexIdentity>,
+    guard: Option<&ProtocolGuard>,
+) -> Result<ResetCreditOutcome, UpstreamError> {
+    if let Some(g) = guard {
+        g.check_account_before_send(&account.account_id)?;
+    }
     if !valid_redeem_request_id(redeem_request_id) {
         return Err(UpstreamError::bad_request(
             "redeem_request_id 必须是 8~128 位的字母、数字、- 或 _",
         ));
     }
-    let transport = config.transport_for_account(account)?;
-    let mut headers = backend_headers(account)?;
-    headers.push(("content-type".to_owned(), "application/json".to_owned()));
+    let mut transport = config.transport_for_account(account)?;
+    transport.account_id = Some(account.account_id.clone());
+    if let Some(pool) = pool {
+        transport.pool = Some(pool);
+    }
+    let mut headers = match identity_override {
+        Some(id) => backend_headers_with_identity(account, id)?,
+        None => backend_headers(account)?,
+    };
+    // 对齐官方 `backend-client/src/client/rate_limit_resets.rs:116-123` + reqwest 线序：
+    // `content-type: application/json` 严格位于 `chatgpt-account-id` 之后、`accept`/`accept-encoding` 之前。
+    let insert_pos = headers
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        .unwrap_or(headers.len());
+    headers.insert(
+        insert_pos,
+        ("content-type".to_owned(), "application/json".to_owned()),
+    );
     let response = http::post(
         &consume_url(&config.chatgpt_base_url),
         headers,
@@ -42,9 +76,21 @@ pub async fn consume_reset_credit(
     .await
     .map_err(map_transport_error)?;
     let status = response.status;
+    let resp_headers = response.headers.clone();
+    if let Some(g) = guard {
+        g.inspect_headers(status, &resp_headers, RequestDelivery::NotSubmitted)?;
+    }
     let body = response.into_bytes().await.map_err(map_transport_error)?;
     if !(200..300).contains(&status) {
-        return Err(crate::auth::classify_inference_error(Some(status), &body));
+        let req_key = format!("reset_credit:{}", account.account_id);
+        return Err(crate::auth::classify_inference_error_with_guard(
+            Some(status),
+            &body,
+            RequestDelivery::NotSubmitted,
+            guard,
+            &account.account_id,
+            &req_key,
+        ));
     }
     let outcome = parse_outcome(&body)?;
     tracing::info!(

@@ -131,7 +131,11 @@ async fn rejected_websocket_falls_back_to_golden_http() {
     // 所以它之前的部分逐字节比对,它本身按语义比对(它是两边的最后一个顶层字段)。
     let actual = String::from_utf8(body).unwrap();
     let (actual_head, actual_metadata) = split_client_metadata(&actual);
-    let (expected_head, expected_metadata) = split_client_metadata(&expected_body.body);
+    let (expected_head, mut expected_metadata) = split_client_metadata(&expected_body.body);
+    // 0.177.3 golden fixture 含旧字段 `mcp_attribution`，0.178.0 协议已彻底移除并由出站白名单剥离。
+    if let Some(obj) = expected_metadata.as_object_mut() {
+        obj.remove("mcp_attribution");
+    }
     assert_eq!(actual_head, expected_head);
     assert_eq!(actual_metadata, expected_metadata);
     let mut expected_header_names = header_names(&expected_body.headers);
@@ -308,6 +312,21 @@ async fn run_ws_golden(name: &str, expected_frame_count: usize) {
         }
         expected_ws_names.push(hname.to_ascii_lowercase());
     }
+    // B19：无 cookie 首次建连按 `tungstenite` 5 次 `HeaderMap::swap_remove` 布局，
+    // `x-codex-installation-id` 位于 `originator` 之后。
+    if !expected_ws_names.iter().any(|n| n == "cookie") {
+        if let (Some(orig), Some(inst)) = (
+            expected_ws_names.iter().position(|n| n == "originator"),
+            expected_ws_names
+                .iter()
+                .position(|n| n == "x-codex-installation-id"),
+        ) {
+            if inst > orig + 1 {
+                let name = expected_ws_names.remove(inst);
+                expected_ws_names.insert(orig + 1, name);
+            }
+        }
+    }
     assert_eq!(header_names(&capture.handshake), expected_ws_names);
     for (name, expected_value) in &expected_ws.headers {
         if name.eq_ignore_ascii_case("x-codex-turn-metadata") {
@@ -330,6 +349,10 @@ async fn run_ws_golden(name: &str, expected_frame_count: usize) {
 fn expected_01780_frames(fixture: &Fixture) -> Vec<Value> {
     let mut frames = fixture.frames();
     for frame in &mut frames {
+        // 0.178.0 已彻底移除 `client_metadata.mcp_attribution`，0.177.3 抓包基线里的该键应被白名单剥离。
+        if let Some(cm) = frame.get_mut("client_metadata").and_then(Value::as_object_mut) {
+            cm.remove("mcp_attribution");
+        }
         if let Some(meta_str) = frame
             .pointer("/client_metadata/x-codex-turn-metadata")
             .and_then(Value::as_str)
@@ -338,7 +361,7 @@ fn expected_01780_frames(fixture: &Fixture) -> Vec<Value> {
             if let Ok(mut meta) = serde_json::from_str::<Value>(&meta_str) {
                 if let Some(obj) = meta.as_object_mut() {
                     if obj.get("turn_trigger").and_then(Value::as_str) == Some("exec") {
-                        obj.insert("turn_trigger".to_owned(), Value::String("tui".to_owned()));
+                        obj.insert("turn_trigger".to_owned(), Value::String("user".to_owned()));
                     }
                     if obj.get("thread_source").and_then(Value::as_str) == Some("exec") {
                         obj.insert("thread_source".to_owned(), Value::String("cli".to_owned()));
@@ -888,7 +911,7 @@ async fn ws_non_101_reads_json_error_body_and_cf_mitigated_header() {
         .expect("402 应报错");
     assert_eq!(err1.status_code(), Some(402));
     match err1 {
-        TransportError::UpstreamStatus { status, message } => {
+        TransportError::UpstreamStatus { status, message, .. } => {
             assert_eq!(status, 402);
             assert_eq!(message, json_body);
         }
@@ -1111,4 +1134,156 @@ async fn http_truncated_zstd_response_returns_error() {
         .expect_err("截断的 zstd 响应体必须返回错误");
     assert!(matches!(err, TransportError::Http(_)));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn slice3_b19_ws_101_strict_validation_and_message_too_large_http_fallback() {
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    // 1) 101 响应缺少 Upgrade/Connection 或返回未提议扩展必须 fail-closed 拒绝
+    for (label, bad_resp) in [
+        ("missing_upgrade", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACCEPT}\r\n\r\n"),
+        ("missing_connection", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {ACCEPT}\r\n\r\n"),
+        ("unknown_extension", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACCEPT}\r\nSec-WebSocket-Extensions: x-evil-ext\r\n\r\n"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tpl = bad_resp.to_owned();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (hdrs, _) = read_http_request(&mut sock).await;
+            let key = header(&hdrs, "sec-websocket-key").unwrap();
+            let accept = derive_accept_key(key.as_bytes());
+            let raw = tpl.replace("{ACCEPT}", &accept);
+            sock.write_all(raw.as_bytes()).await.unwrap();
+        });
+        let err = gw_codex::transport::ws::WsConnection::connect(
+            &format!("ws://{addr}/backend-api/codex/responses"),
+            vec![
+                ("Connection".to_owned(), "Upgrade".to_owned()),
+                ("Upgrade".to_owned(), "websocket".to_owned()),
+                ("Sec-WebSocket-Version".to_owned(), "13".to_owned()),
+            ],
+            &test_config(),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("bad 101 {label} 必须被拒绝"));
+        assert!(matches!(err, TransportError::Protocol(_)), "{label}: {err:?}");
+        srv.await.unwrap();
+    }
+
+    // 2) x-codex-websocket-max-message-bytes 超限：发帧前直接回退 zstd HTTP（WS 0 帧写出）
+    let fixture = Fixture::load("s2_http_fallback_sol");
+    let ws_frames_seen = Arc::new(Mutex::new(0usize));
+    let ws_frames_seen_srv = Arc::clone(&ws_frames_seen);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_srv = tokio::spawn(async move {
+        let (mut sock, _) = ws_listener.accept().await.unwrap();
+        let (hdrs, _) = read_http_request(&mut sock).await;
+        let key = header(&hdrs, "sec-websocket-key").unwrap();
+        let accept = derive_accept_key(key.as_bytes());
+        // 仅允许极小 64 字节，迫使真实正式帧在发送前即触发 WebsocketMessageTooLarge
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-websocket-max-message-bytes: 64\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            sock,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Text(_)) {
+                *ws_frames_seen_srv.lock().unwrap() += 1;
+            }
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_seen = Arc::new(Mutex::new(false));
+    let http_seen_srv = Arc::clone(&http_seen);
+    let http_srv = tokio::spawn(async move {
+        let (mut sock, _) = http_listener.accept().await.unwrap();
+        let (_hdrs, body) = read_http_request(&mut sock).await;
+        // 顺带验证 B19 zstd::stream::encode_all 产出可被流式解压
+        let decoded = zstd::stream::decode_all(&body[..]).unwrap();
+        assert!(String::from_utf8(decoded).unwrap().contains("gpt-6.2-sol"));
+        *http_seen_srv.lock().unwrap() = true;
+        let completed = r#"{"type":"response.completed","response":{"id":"resp_size_http","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: response.completed\ndata: {completed}\n\n"
+        );
+        sock.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let manager = Arc::new(tokio::sync::Mutex::new(CodexSessionManager::new(
+        test_config(),
+        SessionEndpoints {
+            websocket_url: format!("ws://{ws_addr}/backend-api/codex/responses"),
+            http_url: format!("http://{http_addr}/backend-api/codex/responses"),
+        },
+    )));
+    let mut req = fixture.session_request("s3_size_limit", Value::Null);
+    req.body = fixture.request("http").body.clone().unwrap();
+    // 使用 codex_exec 跳过 prewarm，直接测试正式帧触发 max-message-bytes 拦截
+    req.identity.originator = "codex_exec".to_owned();
+    let outcome = run_stream(&manager, req).await.unwrap();
+    assert_eq!(outcome.transport, SessionTransport::Http);
+    assert!(*http_seen.lock().unwrap());
+    assert_eq!(*ws_frames_seen.lock().unwrap(), 0, "超限帧在写出任何 WS 字节前即应回退 HTTP");
+    assert!(
+        manager.lock().await.session_is_http_only(&fixture.account_id, "thread-s3_size_limit"),
+        "超限回退 HTTP 应按官方 0.178.0 启动 5m 冷却，避免超大线程每轮重连预热震荡"
+    );
+    ws_srv.await.unwrap();
+    http_srv.await.unwrap();
+
+    // 3) 服务端在首帧前返回 CloseCode::Size (1009) -> 回退 HTTP 成功
+    let ws2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws2_addr = ws2_listener.local_addr().unwrap();
+    let ws2_srv = tokio::spawn(async move {
+        let (stream, _) = ws2_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await; // 收到正式帧
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Size,
+            reason: "message too big".into(),
+        })))
+        .await
+        .unwrap();
+    });
+    let http2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http2_addr = http2_listener.local_addr().unwrap();
+    let http2_srv = tokio::spawn(async move {
+        let (mut sock, _) = http2_listener.accept().await.unwrap();
+        let _ = read_http_request(&mut sock).await;
+        let completed = r#"{"type":"response.completed","response":{"id":"resp_1009_http","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: response.completed\ndata: {completed}\n\n"
+        );
+        sock.write_all(response.as_bytes()).await.unwrap();
+    });
+    let manager2 = Arc::new(tokio::sync::Mutex::new(CodexSessionManager::new(
+        test_config(),
+        SessionEndpoints {
+            websocket_url: format!("ws://{ws2_addr}/backend-api/codex/responses"),
+            http_url: format!("http://{http2_addr}/backend-api/codex/responses"),
+        },
+    )));
+    let mut req2 = fixture.session_request("s3_close_1009", Value::Null);
+    req2.body = fixture.request("http").body.clone().unwrap();
+    req2.identity.originator = "codex_exec".to_owned();
+    let outcome2 = run_stream(&manager2, req2).await.unwrap();
+    assert_eq!(outcome2.transport, SessionTransport::Http);
+    ws2_srv.await.unwrap();
+    http2_srv.await.unwrap();
 }

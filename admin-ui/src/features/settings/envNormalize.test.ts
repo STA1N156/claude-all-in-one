@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   buildEnvNormalizePatch,
+  ENV_NORMALIZE_FAMILIES,
   envNormalizeFormFromSettings,
   hasEnvNormalizeErrors,
   toggleFamily,
@@ -38,5 +39,12 @@ describe('envNormalize form', () => {
     expect(hasEnvNormalizeErrors(e)).toBe(true)
     expect(buildEnvNormalizePatch(form, base)).toEqual({})
     expect(hasEnvNormalizeErrors(validateEnvNormalizeForm({ providers: [], timezone: 'Etc/GMT+8', locale: 'en' }))).toBe(false)
+  })
+
+  it('ENV_NORMALIZE_FAMILIES 覆盖后端全部线路（含 google-plan 与 kilo）', () => {
+    expect(ENV_NORMALIZE_FAMILIES).toContain('google-plan')
+    expect(ENV_NORMALIZE_FAMILIES).toContain('kilo')
+    const toggled = toggleFamily(envNormalizeFormFromSettings(base), 'kilo', true)
+    expect(toggled.providers).toEqual(['kilo'])
   })
 })

@@ -27,12 +27,28 @@ pub async fn fetch_account_quota_with_pool(
     config: &CodexConfig,
     pool: Option<Arc<AccountTransportPool>>,
 ) -> Result<AccountQuota, UpstreamError> {
+    fetch_account_quota_with_options(account, config, pool, None, None).await
+}
+
+pub async fn fetch_account_quota_with_options(
+    account: &Account,
+    config: &CodexConfig,
+    pool: Option<Arc<AccountTransportPool>>,
+    identity_override: Option<&CodexIdentity>,
+    guard: Option<&crate::guard::ProtocolGuard>,
+) -> Result<AccountQuota, UpstreamError> {
+    if let Some(g) = guard {
+        g.check_account_before_send(&account.account_id)?;
+    }
     let mut transport = config.transport_for_account(account)?;
     transport.account_id = Some(account.account_id.clone());
     if let Some(pool) = pool {
         transport.pool = Some(pool);
     }
-    let headers = backend_headers(account)?;
+    let headers = match identity_override {
+        Some(id) => backend_headers_with_identity(account, id)?,
+        None => backend_headers(account)?,
+    };
     let response = http::get(
         &format!("{}wham/usage", config.chatgpt_base_url),
         headers,
@@ -41,9 +57,25 @@ pub async fn fetch_account_quota_with_pool(
     .await
     .map_err(map_transport_error)?;
     let status = response.status;
+    let resp_headers = response.headers.clone();
+    if let Some(g) = guard {
+        g.inspect_headers(
+            status,
+            &resp_headers,
+            gw_core::error::RequestDelivery::NotSubmitted,
+        )?;
+    }
     let body = response.into_bytes().await.map_err(map_transport_error)?;
     if !(200..300).contains(&status) {
-        return Err(crate::auth::classify_inference_error(Some(status), &body));
+        let req_key = format!("quota:wham_usage:{}", account.account_id);
+        return Err(crate::auth::classify_inference_error_with_guard(
+            Some(status),
+            &body,
+            gw_core::error::RequestDelivery::NotSubmitted,
+            guard,
+            &account.account_id,
+            &req_key,
+        ));
     }
     let payload: Value = serde_json::from_slice(&body).map_err(|error| {
         UpstreamError::new(
@@ -64,21 +96,37 @@ pub async fn fetch_account_quota_with_pool(
     Ok(quota)
 }
 
-/// 控制面(`wham/*`)请求头:与该号真 Codex CLI 的身份一致(originator / UA / 账号头)。
-/// 额度查询与重置卡共用,保证两者在上游眼里是同一个客户端。
+/// 控制面（`wham/*`）请求头：严格对齐官方 `0.178.0` `backend-client/src/client.rs:280, 380-403`：
+/// **不发送 `originator` 头**，精确头序 `user-agent -> authorization -> chatgpt-account-id -> accept -> accept-encoding`。
+/// 额度查询与重置卡共用，保证两者在上游眼里与推理端身份一致。
 pub(crate) fn backend_headers(account: &Account) -> Result<Vec<(String, String)>, UpstreamError> {
     let identity = identity_for(account);
+    backend_headers_with_identity(account, &identity)
+}
+
+pub(crate) fn backend_headers_with_identity(
+    account: &Account,
+    identity: &CodexIdentity,
+) -> Result<Vec<(String, String)>, UpstreamError> {
     let account_id = account
         .extra_str("chatgpt_account_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| UpstreamError::bad_request("codex 缺少 chatgpt_account_id"))?;
     let access_token = account
         .extra_str("access_token")
-        .ok_or_else(|| UpstreamError::bad_request("codex 缺少 access_token"))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            UpstreamError::new(
+                gw_core::error::UpstreamErrorKind::TokenInvalid,
+                "codex 缺少 access_token",
+            )
+        })?;
     Ok(vec![
+        ("user-agent".to_owned(), identity.user_agent()),
         ("authorization".to_owned(), format!("Bearer {access_token}")),
         ("chatgpt-account-id".to_owned(), account_id.to_owned()),
-        ("originator".to_owned(), identity.originator.clone()),
-        ("user-agent".to_owned(), identity.user_agent()),
         ("accept".to_owned(), "*/*".to_owned()),
         ("accept-encoding".to_owned(), "zstd,gzip".to_owned()),
     ])
@@ -222,12 +270,18 @@ fn window_from_json(value: Option<&Value>) -> Option<crate::transport::stream::R
     let value = value?;
     Some(crate::transport::stream::RateLimitWindow {
         used_percent: value.get("used_percent")?.as_f64()?,
-        // wham/usage 用 `limit_window_seconds`(2026-11 实测,prolite 只有一个 604800s 的周窗口),
-        // 流内 rate_limits 事件用 `window_minutes`,两种都认。
+        // 对齐官方 `backend-client/src/client.rs:915-922`：`<= 0` 视为 None，正数按 `(s + 59) / 60` 向上取整。
         window_minutes: value
             .get("window_minutes")
             .and_then(Value::as_i64)
-            .or_else(|| value.get("limit_window_seconds").and_then(Value::as_i64).map(|s| s / 60)),
+            .filter(|&m| m > 0)
+            .or_else(|| {
+                value
+                    .get("limit_window_seconds")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s > 0)
+                    .map(|s| (s + 59) / 60)
+            }),
         reset_at: value.get("reset_at").and_then(Value::as_i64),
     })
 }
@@ -351,5 +405,60 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].percent_used, 98.0);
         assert_eq!(windows[0].reset_at, Some(200));
+    }
+
+    #[test]
+    fn wham_backend_headers_omit_originator_and_match_official_order() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("access_token".to_owned(), Value::String("tok-q".to_owned()));
+        extra.insert(
+            "chatgpt_account_id".to_owned(),
+            Value::String("cgpt-q".to_owned()),
+        );
+        let account = Account {
+            account_id: "acct-wham-hdr".to_owned(),
+            provider: "codex".to_owned(),
+            max_concurrency: 1,
+            disabled: false,
+            created_at: 0,
+            extra,
+        };
+        let base_id = crate::identity::CodexIdentity::generate("acct-wham-hdr");
+        let desktop_id = base_id.for_client_mode(crate::identity::CodexClientMode::Desktop);
+        let headers = backend_headers_with_identity(&account, &desktop_id).unwrap();
+        let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "user-agent",
+                "authorization",
+                "chatgpt-account-id",
+                "accept",
+                "accept-encoding",
+            ],
+            "B9: wham/* 控制面不得发送 originator 头，头序须严格对齐官方 backend-client"
+        );
+        assert!(
+            headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("originator")),
+            "wham/* 绝不允许 originator 头"
+        );
+        assert_eq!(headers[0].1, desktop_id.user_agent());
+        assert_eq!(headers[3].1, "*/*");
+        assert_eq!(headers[4].1, "zstd,gzip");
+
+        // Round 2 P1-4: 空白 access_token / chatgpt_account_id 必须 fail-closed
+        let mut blank_at = account.clone();
+        blank_at
+            .extra
+            .insert("access_token".to_owned(), Value::String("   ".to_owned()));
+        let err_at = backend_headers_with_identity(&blank_at, &desktop_id).unwrap_err();
+        assert_eq!(err_at.kind, gw_core::error::UpstreamErrorKind::TokenInvalid);
+
+        let mut blank_ws = account.clone();
+        blank_ws
+            .extra
+            .insert("chatgpt_account_id".to_owned(), Value::String(" \t ".to_owned()));
+        let err_ws = backend_headers_with_identity(&blank_ws, &desktop_id).unwrap_err();
+        assert_eq!(err_ws.kind, gw_core::error::UpstreamErrorKind::BadRequest);
     }
 }

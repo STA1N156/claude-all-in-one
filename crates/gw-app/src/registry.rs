@@ -38,6 +38,7 @@ impl Registry {
         reg.register("cursor", gw_cursor::CursorProvider::from_config);
         reg.register("agy", gw_agy::AgyProvider::from_config);
         reg.register("google-plan", gw_google_plan::GooglePlanProvider::from_config);
+        reg.register("kilo", |cfg, _| gw_kilo::KiloProvider::from_config(cfg));
         #[cfg(feature = "codex")]
         reg.register("codex", |cfg, _| {
             Ok(Arc::new(gw_codex::provider::CodexProvider::from_config(cfg)?))
@@ -135,7 +136,23 @@ mod tests {
 
             let agy = reg.build("agy", &cfg, reqwest::Client::new()).unwrap();
             assert_eq!(agy.family(), "agy");
+
+            let kilo = reg.build("kilo", &cfg, reqwest::Client::new()).unwrap();
+            assert_eq!(kilo.family(), "kilo");
+            assert!(kilo.native_responses());
+            assert!(kilo.responses_wire());
+            assert!(!kilo.chat_completions_wire());
         }
+    }
+
+    #[test]
+    fn builtins_include_kilo() {
+        let reg = Registry::with_builtins();
+        assert!(reg.families().contains(&"kilo"));
+        let p = reg
+            .build("kilo", &serde_json::Value::Null, reqwest::Client::new())
+            .unwrap();
+        assert_eq!(p.family(), "kilo");
     }
 
     #[test]

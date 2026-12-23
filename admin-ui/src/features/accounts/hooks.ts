@@ -7,14 +7,22 @@ import {
   cursorLoginPoll,
   cursorLoginStart,
   deleteAccount,
+  fetchAccountQuotaNow,
   fetchAccounts,
   fetchAccountsRuntime,
   getAccountModelsLocal,
   consumeAccountResetCredit,
   importAccounts,
   importApiKeys,
+  kiloDeviceAuthCommit,
+  kiloDeviceAuthDiscard,
+  kiloDeviceAuthPoll,
+  kiloDeviceAuthStart,
   testChatAccount,
+  oauthCommit,
   oauthComplete,
+  oauthCompletePreview,
+  oauthDiscard,
   oauthStart,
   refreshAccount,
   redeemAccountResetCard,
@@ -23,7 +31,16 @@ import {
   setAccountOnDemand,
   updateAccount,
 } from './api'
-import type { CursorLoginStartPayload, OAuthStartPayload } from './api'
+import type {
+  CursorLoginStartPayload,
+  KiloDeviceAuthCommitPayload,
+  KiloDeviceAuthDiscardPayload,
+  KiloDeviceAuthPollPayload,
+  KiloDeviceAuthStartPayload,
+  OAuthCommitPayload,
+  OAuthDiscardPayload,
+  OAuthStartPayload,
+} from './api'
 import type {
   CreateAccountPayload,
   ImportAccountsPayload,
@@ -148,12 +165,40 @@ export function useOAuthStart() {
   })
 }
 
-/** OAuth 上号第二步：换码落库；成功后刷新账号域（新账号入列）。 */
+/** OAuth 上号第二步（原位续签）：换码直接落库；成功后刷新账号域。 */
 export function useOAuthComplete() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: ({ state, code }: { state: string; code: string }) => oauthComplete(state, code),
     onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** OAuth 上号第二步（新建预览）：换出 RT 与凭据暂不落库，由操作员决定是否上号。 */
+export function useOAuthCompletePreview() {
+  return useMutation({
+    mutationFn: ({ state, code }: { state: string; code: string }) =>
+      oauthCompletePreview(state, code),
+  })
+}
+
+/** OAuth 上号第三步（确认上号）：将预览凭据正式落库并刷新账号域。 */
+export function useOAuthCommit() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: OAuthCommitPayload) => oauthCommit(payload),
+    onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** OAuth 放弃待授权或预览会话：清理内存凭据并释放暂持代理池租约。 */
+export function useOAuthDiscard() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: OAuthDiscardPayload) => oauthDiscard(payload),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.egressPool.root })
+    },
   })
 }
 
@@ -178,11 +223,58 @@ export function useCursorLoginPoll() {
   })
 }
 
+/** Kilo Device Code 上号/续签第一步：发起 Device Authorization（不改账号列表）。 */
+export function useKiloDeviceAuthStart() {
+  return useMutation({
+    mutationFn: (payload: KiloDeviceAuthStartPayload) => kiloDeviceAuthStart(payload),
+  })
+}
+
+/** Kilo Device Code 轮询：approved 时已原子落库并验证 BYOK，立刻刷新账号、分组与出口池域。 */
+export function useKiloDeviceAuthPoll() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: KiloDeviceAuthPollPayload) => kiloDeviceAuthPoll(payload),
+    onSuccess: (result) => {
+      if (result.status === 'approved') invalidateAccountDomains(queryClient)
+    },
+  })
+}
+
+/** Kilo 预览凭据确认正式上号落库，成功后刷新账号、分组与代理池域。 */
+export function useKiloDeviceAuthCommit() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: KiloDeviceAuthCommitPayload) => kiloDeviceAuthCommit(payload),
+    onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** 放弃 Kilo 待授权或待确认预览会话，清空内存凭据并释放暂持代理池租约。 */
+export function useKiloDeviceAuthDiscard() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: KiloDeviceAuthDiscardPayload) => kiloDeviceAuthDiscard(payload),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.egressPool.root })
+    },
+  })
+}
+
 /** 人工强制刷新 token（rt→at）；成功后刷新 runtime（新 token 有效期 / 配额可能随之回正）。 */
 export function useRefreshAccount() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (id: string) => refreshAccount(id),
+    onSuccess: () => invalidateAccountDomains(queryClient),
+  })
+}
+
+/** 人工按需查配额（只读、绝不发 chat）；成功后刷新账号与运行态以立刻反映最新额度快照。 */
+export function useFetchAccountQuota() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => fetchAccountQuotaNow(id),
     onSuccess: () => invalidateAccountDomains(queryClient),
   })
 }

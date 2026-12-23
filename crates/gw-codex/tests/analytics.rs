@@ -122,10 +122,11 @@ fn turn_event_matches_golden_shape_and_request_derived_values() {
     first.input_tokens = 1000;
     first.output_tokens = 10;
     // 抓包里 mock 上游回的工具调用被真 Codex 当场拒掉(`unsupported call`),计数为 0;
-    // 这里用同样不计数的 update_plan 代替,只为让本轮走「有工具调用 → 续一次采样」的路径。
+    // 这里用不计入控制工具总数的 tool_search 代替（0.178.0 plan.rs:101 已将 update_plan 归为 builtin control tool）,
+    // 只为让本轮走「有工具调用 → 续一次采样」的路径。
     first.tool_calls.push(gw_codex::analytics::ToolCall {
         item_type: "function_call".to_owned(),
-        name: Some("update_plan".to_owned()),
+        name: Some("tool_search".to_owned()),
         namespace: None,
     });
     assert!(tracker.record("acct", &facts, first).is_empty());

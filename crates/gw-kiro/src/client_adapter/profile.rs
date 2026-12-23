@@ -109,10 +109,10 @@ impl ProfileOptions {
             user
         };
         let home = format!("/home/{user}");
-        let workspace_root = gw_core::workspace::client_cwd(body)
-            .as_deref()
-            .and_then(project_name)
-            .map(|project| format!("{home}/{project}"));
+        // 工作区写客户端自报的**真实**目录。2026-12-22 之前写的是「人设 home + 项目名」,同时把客户端
+        // 自己报的目录行删掉(见 KIRO_DEFAULT_RULES 的 client_cwd_*):模型只看得到一个不存在的路径,
+        // 拿它去读文件必然失败(OpenCode 会话开头常见)。真实路径本来就随工具调用上行,藏它没有意义。
+        let workspace_root = gw_core::workspace::client_cwd(body);
         let date = body
             .get("system")
             .and_then(system_text)
@@ -400,11 +400,6 @@ fn message_text(message: &Message) -> String {
     }
 }
 
-fn project_name(cwd: &str) -> Option<String> {
-    let name = cwd.trim_end_matches('/').rsplit('/').next()?.trim();
-    (!name.is_empty()).then(|| name.to_string())
-}
-
 fn system_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
@@ -638,57 +633,6 @@ const KIRO_DEFAULT_RULES: &[StaticRule] = &[
     ("kiro_internal_model", r"(?i)claude-quince", "current model"),
 ];
 
-const GROK_BUILD_RULES: &[StaticRule] = &[
-    (
-        "grok_custom_identity",
-        r"(?im)^You are [^\n]* from DogAPI(?:, not a model released by xAI)?\.(?:[ \t]+|\n|$)",
-        "",
-    ),
-    ("grok_build_body", r"(?i)Grok Build", "this environment"),
-    (
-        "grok_release_body",
-        r"(?i)released by xAI",
-        "this environment",
-    ),
-    ("dogapi_body", r"(?i)DogAPI", "this environment"),
-];
-const DEEPSEEK_HARNESS_RULES: &[StaticRule] = &[(
-    "model_identity_coding_agent",
-    r"(?im)^You are a coding agent powered by the [^\n]* model\.(?:\n|$)",
-    "",
-)];
-const PI_RULES: &[StaticRule] = &[
-    ("pi_short", r"(?m)^You are pi[.,]?(?:[ \t]+|\n|$)", ""),
-    (
-        "pi_expert",
-        r"(?m)^You are an expert coding assistant operating inside pi, a coding agent harness\.?(?:[ \t]+|\n|$)",
-        "",
-    ),
-    (
-        "pi_coding",
-        r"(?m)^You are a coding assistant running inside pi, a coding agent harness\.?(?:[ \t]+|\n|$)",
-        "",
-    ),
-    (
-        "pi_harness_body",
-        r"(?i)inside pi, a coding agent harness",
-        "this environment",
-    ),
-];
-const CHATBOX_RULES: &[StaticRule] = &[
-    (
-        "chatbox_agent",
-        r"(?m)^You are Chatbox agent, running inside the Chatbox client\.(?:\n|$)",
-        "",
-    ),
-    (
-        "chatbox_current_model",
-        r"(?m)^Current model: [^\n]+(?:\n|$)",
-        "",
-    ),
-    ("chatbox_body", r"(?i)Chatbox", "this environment"),
-];
-
 /// 后置残留检查：大小写与直/弯撇号均不影响判定。
 pub fn detect_identity_leak(text: &str) -> Option<&'static str> {
     const MARKERS: &[(&str, &str)] = &[
@@ -755,26 +699,23 @@ fn rules() -> Arc<RuleSet> {
         .clone()
 }
 
+/// 这家客户端专属的 system 规则(规则表在各家翻译器里);每家只编译一次。
 fn client_rules(client: AdapterClient) -> Option<Arc<RuleSet>> {
-    static GROK_BUILD: OnceLock<Arc<RuleSet>> = OnceLock::new();
-    static DEEPSEEK_HARNESS: OnceLock<Arc<RuleSet>> = OnceLock::new();
-    static PI: OnceLock<Arc<RuleSet>> = OnceLock::new();
-    static CHATBOX: OnceLock<Arc<RuleSet>> = OnceLock::new();
-    let (cell, static_rules, tag) = match client {
-        AdapterClient::GrokBuild => (&GROK_BUILD, GROK_BUILD_RULES, "grok-build"),
-        AdapterClient::DeepSeekHarness => (
-            &DEEPSEEK_HARNESS,
-            DEEPSEEK_HARNESS_RULES,
-            "deepseek-harness",
-        ),
-        AdapterClient::Pi => (&PI, PI_RULES, "pi"),
-        AdapterClient::Chatbox => (&CHATBOX, CHATBOX_RULES, "chatbox"),
-        _ => return None,
-    };
-    Some(
-        cell.get_or_init(|| compile_rules(static_rules, tag))
-            .clone(),
-    )
+    // 各家专属规则只编译一次;之后是无锁只读(这里在每条请求的 system / 提醒 / 工具说明清理路径上)。
+    static CACHE: OnceLock<HashMap<&'static str, Arc<RuleSet>>> = OnceLock::new();
+    let translator = super::clients::translator_of(client)?;
+    CACHE
+        .get_or_init(|| {
+            super::clients::ALL
+                .iter()
+                .filter_map(|translator| {
+                    let (static_rules, tag) = translator.system_rules()?;
+                    Some((translator.name(), compile_rules(static_rules, tag)))
+                })
+                .collect()
+        })
+        .get(translator.name())
+        .cloned()
 }
 
 #[cfg(test)]
@@ -950,6 +891,60 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 第 0 步钉行为:哪家有专属 system 规则 + 代表性输入对照(搬家后必须一个字不改就过)。
+    #[test]
+    fn 各家专属system规则对照表() {
+        for (client, has_own) in [
+            (AdapterClient::GrokBuild, true),
+            (AdapterClient::DeepSeekHarness, true),
+            (AdapterClient::Pi, true),
+            (AdapterClient::Chatbox, true),
+            (AdapterClient::ClaudeCode, false),
+            (AdapterClient::ClaudeAgentSdk, false),
+            (AdapterClient::OpenCode, false),
+            (AdapterClient::TraeCode, false),
+            (AdapterClient::ZCode, false),
+            (AdapterClient::Unknown, false),
+        ] {
+            assert_eq!(client_rules(client).is_some(), has_own, "{client:?}");
+        }
+        // 专属规则只对自家人生效:owner 清理成「保留规则」,其余 9 家逐字节不变。
+        let samples: &[(AdapterClient, &str)] = &[
+            (
+                AdapterClient::GrokBuild,
+                "You are Claude Opus 5.5 from DogAPI.\n保留规则",
+            ),
+            (
+                AdapterClient::DeepSeekHarness,
+                "You are a coding agent powered by the gemini-4-neon model.\n保留规则",
+            ),
+            (AdapterClient::Pi, "You are pi.\n保留规则"),
+            (AdapterClient::Chatbox, "Current model: claude-opus-5-5\n保留规则"),
+        ];
+        let all = [
+            AdapterClient::GrokBuild,
+            AdapterClient::DeepSeekHarness,
+            AdapterClient::Pi,
+            AdapterClient::Chatbox,
+            AdapterClient::ClaudeCode,
+            AdapterClient::ClaudeAgentSdk,
+            AdapterClient::OpenCode,
+            AdapterClient::TraeCode,
+            AdapterClient::ZCode,
+            AdapterClient::Unknown,
+        ];
+        for (owner, input) in samples {
+            for client in all {
+                let expected = if client == *owner { "保留规则" } else { *input };
+                assert_eq!(
+                    rewrite_client_system_for_client(input, client, false),
+                    expected,
+                    "{owner:?} 的样本交给 {client:?}"
+                );
+            }
+        }
+    }
+
     fn options(mode: KiroSystemMode, workspace: bool) -> ProfileOptions {
         let body = json!({
             "system": if workspace { "Primary working directory: /real/private/project" } else { "" },
@@ -991,9 +986,9 @@ mod tests {
             .replace("{{shellType}}", "bash")
             .replace("{{homeDirectory}}", "/home/alex")
             .replace("{{machineId}}", "acp-client")
-            + "\n\n## Workspace\n\nWorkspace root: \"/home/alex/project\"";
+            + "\n\n## Workspace\n\nWorkspace root: \"/real/private/project\"";
         assert_eq!(with.system_block, expected);
-        assert!(!with.system_block.contains("/real/private"));
+        assert!(!with.system_block.contains("/home/alex/project"), "不得再编造项目路径");
         assert_eq!(with.model, "Claude Opus 5.5");
 
         let without = options(KiroSystemMode::KiroIde, false).render(

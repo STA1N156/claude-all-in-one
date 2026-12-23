@@ -461,6 +461,7 @@ fn zero_reasoning_collapse_lite要求high以上且超200tokens_非lite保留medi
         cached_input_tokens: 0,
         output_tokens: 199,
         reasoning_output_tokens: Some(0),
+        ..Usage::default()
     };
     assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_below_floor)));
     assert!(!d_non_lite.is_zero_reasoning_collapse(Some("medium"), Some(&usage_below_floor)));
@@ -470,6 +471,7 @@ fn zero_reasoning_collapse_lite要求high以上且超200tokens_非lite保留medi
         cached_input_tokens: 0,
         output_tokens: 240,
         reasoning_output_tokens: Some(12),
+        ..Usage::default()
     };
     assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_with_reasoning)));
 }
@@ -489,6 +491,7 @@ fn 缺失reasoning_tokens时保留none且不误判零思考塌陷() {
         cached_input_tokens: 0,
         output_tokens: 220,
         reasoning_output_tokens: None,
+        ..Usage::default()
     };
     assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_missing)));
     let snap = d.snapshot(Some("high"), "ws", Some(&usage_missing));
@@ -503,6 +506,7 @@ fn 缺失reasoning_tokens时保留none且不误判零思考塌陷() {
         cached_input_tokens: 0,
         output_tokens: 220,
         reasoning_output_tokens: Some(0),
+        ..Usage::default()
     };
     assert!(d.is_zero_reasoning_collapse(Some("high"), Some(&usage_explicit_zero)));
 
@@ -512,6 +516,7 @@ fn 缺失reasoning_tokens时保留none且不误判零思考塌陷() {
         cached_input_tokens: 0,
         output_tokens: 23,
         reasoning_output_tokens: Some(0),
+        ..Usage::default()
     };
     assert!(!d.is_zero_reasoning_collapse(Some("medium"), Some(&usage_short_tool_hop)));
     assert!(!d.is_zero_reasoning_collapse(Some("high"), Some(&usage_short_tool_hop)));
@@ -652,5 +657,33 @@ fn codex_response_metadata_提取逐轮票长与安全缓冲头() {
     assert!(
         !d.headers.iter().any(|(k, _)| k == "x-models-etag" || k == "x-codex-turn-state"),
         "非白名单头与票原文不得进入 headers 列表"
+    );
+}
+
+#[test]
+fn slice3_b20_diag_parses_safety_buffering_released_moderation_and_reasoning_removals() {
+    let mut d = CodexDiag::new(Instant::now(), &[], "gpt-6.3-astra");
+    // 1) safety_buffering_released 计入 sb_released 且不误计 sb_malformed
+    let released = r#"{"type":"response.metadata","metadata":{"type":"safety_buffering_released"}}"#;
+    assert!(needs_parse("response.metadata", released));
+    d.observe("response.metadata", released);
+    assert_eq!(d.sb_released, 1);
+    assert_eq!(d.sb_malformed, 0);
+
+    // 2) openai_chatgpt_moderation_metadata 提取脱敏 presentation（非法字符串降级为 present，不漏原文）
+    let mod_ev = r#"{"type":"response.metadata","metadata":{"openai_chatgpt_moderation_metadata":{"presentation":"inline","raw_text":"secret user prompt"}}}"#;
+    assert!(needs_parse("response.metadata", mod_ev));
+    d.observe("response.metadata", mod_ev);
+    assert_eq!(d.moderation_metadata.as_deref(), Some("inline"));
+
+    // 3) response.completed input_transformations 统计 reasoning_removals
+    let completed = r#"{"type":"response.completed","response":{"id":"r_b20","model":"gpt-6.3-astra","input_transformations":[{"type":"reasoning","action":"removed","reason":"model_mismatch"},{"type":"reasoning","action":"removed","reason":"turn_boundary"},{"type":"reasoning","action":"removed","reason":"turn_boundary"},{"type":"reasoning","action":"kept","reason":"ignored"},{"type":"message","action":"removed","reason":"ignored"},{"type":"reasoning","action":"removed","reason":"weird_new_reason"}],"usage":{"input_tokens":50,"output_tokens":20}}}"#;
+    d.observe("response.completed", completed);
+    let snap = d.snapshot(Some("high"), "ws", None);
+    assert_eq!(snap.sb_released, 1);
+    assert_eq!(snap.moderation_metadata.as_deref(), Some("inline"));
+    assert_eq!(
+        snap.reasoning_removals.as_deref(),
+        Some("model_mismatch=1,other=1,turn_boundary=2")
     );
 }

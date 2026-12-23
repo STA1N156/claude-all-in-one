@@ -177,7 +177,8 @@ fn normalized_capture_system(wire: ConvertWire, generated: &str) -> String {
             if line.starts_with("Session ID: ") {
                 session
             } else if line.starts_with("Workspace root: ") {
-                "Workspace root: \"/home/alex/workspace\""
+                // 工作区是客户端自报的真实目录(见 request_body 的 system)。
+                "Workspace root: \"/private/real/workspace\""
             } else {
                 line
             }

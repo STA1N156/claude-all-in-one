@@ -377,6 +377,11 @@ impl ThirdPartyPriority {
     }
 }
 
+/// 服务端独占维护的已失效 `refresh_token` 指纹（sha256 前 16 位十六进制），
+/// 由 worker 在上游确认 RT 永久失效或账号永久停用时落盘，用于重启重水合与防止未换凭据反复撞上游；
+/// 管理面写入接口忽略外部传入值，由 Store 在未换 RT 时保留、换绑新 RT 时自动清除。
+pub const RT_DEAD_FP_KEY: &str = "rt_dead_fp";
+
 /// AGY 主通道是否已关闭（显式置 `agy_disabled=true`，或缺少 AGY `refresh_token`）。
 pub fn is_agy_channel_disabled(account: &Account) -> bool {
     account

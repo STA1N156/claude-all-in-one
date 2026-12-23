@@ -557,7 +557,7 @@ pub(crate) fn convert_request_for_upstream_adapted(
 
     // 7. 构建历史消息（当前轮之前的所有消息;需要先构建,以便收集历史中使用的工具）
     // promoted_system: 块1a 从 messages 数组提升上来的稳定 system 文本。
-    // legacy 折叠进 history[0]；新档案经去身份后进入第一条真实用户消息。
+    // 经清理后进入第一条真实用户消息。
     // conversationId 身份哈希在前面已按原始 system 派生,不受影响。
     // 注：新模式白名单包含公共识别链尚未纳入的 TraeCode/ZCode 及 CC 子代理，
     // 已通过白名单识别的来源不得被公共层默认 DropUnknown 误丢。
@@ -565,20 +565,24 @@ pub(crate) fn convert_request_for_upstream_adapted(
     // 提示词塞进它的 system，按 system 前缀认出与按工具形状认出的都丢，全局设定
     // client_system_policy=keep 也不豁免。
     // 其余客户端（含被工具形状认出的 OpenCode / Claude Code）恢复原有策略：去除身份信息后
-    // 放进首条用户消息保留。认不出的客户端（Unknown）仍走公共层 DropUnknown 口径。
+    // 放进首条用户消息保留。认不出的客户端（Unknown）只看全局设定是不是 keep（见下面的判定）。
     // 识别来源（adapter.recognized_by）只用于日志与评估，不参与 system 去留判断。
-    let deepseek_harness =
-        adapter.client == crate::client_adapter::AdapterClient::DeepSeekHarness;
+    // 这家的 system 是否一律不发上游(只有 DeepSeek Harness 是,判据在它的翻译器里)。
+    let always_drop_system = crate::client_adapter::translator_of(adapter.client)
+        .is_some_and(|translator| {
+            translator.system_handling()
+                == crate::client_adapter::SystemHandling::AlwaysDrop
+        });
     // 识别来源只随日志带上（观测与以后评估用），不参与上面的去留判断。
     let recognized_by = adapter.recognized_by;
-    let keep_client_system = if deepseek_harness {
-        false
-    } else {
-        adapter.client != crate::client_adapter::AdapterClient::Unknown
-            || system_policy.keeps(client)
-    };
+    // 「认不出」只认适配层识别链的结论:链上没人认领(含认出但不支持的 Copilot)= 认不出,
+    // 去留只看全局设定是不是 keep。公共链把 Copilot 算作认得出,这里不采信那个口径——
+    // 否则 `unknown_client_policy=allow` 放行后,Copilot 的 system 在 drop_unknown 下也会上行。
+    let keep_client_system = !always_drop_system
+        && (adapter.client != crate::client_adapter::AdapterClient::Unknown
+            || system_policy == ClientSystemPolicy::KeepAll);
     if !keep_client_system {
-        if deepseek_harness {
+        if always_drop_system {
             tracing::debug!(
                 client = client.as_str(),
                 recognized_by = ?recognized_by,

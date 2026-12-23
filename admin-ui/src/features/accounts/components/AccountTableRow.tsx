@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { FileJson, HeartPulse, KeyRound, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
+import { FileJson, Gauge, HeartPulse, KeyRound, ListChecks, MessageSquare, Pencil, RefreshCw, Ticket, Trash2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -49,6 +49,11 @@ import {
   GooglePlanSubPanel,
   GooglePlanTogglePill,
 } from './GooglePlanSubPanel'
+import { deriveKiloFallbackAuthWindow, type KiloGptLinkView } from '../kilo-link'
+import {
+  KiloLinkedGptQuotaBlock,
+  KiloProviderBadges,
+} from './KiloAccountInfo'
 import { CollapsibleQuotaGroup, QuotaProgress, QuotaWindows, ResetCardDetails } from './QuotaDetails'
 import { pendingRedeemIdOf } from './ResetCreditDialog'
 import { isAuthLifetimeWindow } from '../mobile-quota'
@@ -60,6 +65,43 @@ const iconButtonClass =
 
 /** runtime 查询的三态：初载 / 失败（无数据可用）/ 就绪。 */
 export type RuntimeQueryState = 'loading' | 'error' | 'ready'
+
+export interface QuotaFetchTarget {
+  targetId: string
+  linkedCodex: boolean
+}
+
+const QUOTA_FETCHABLE_PROVIDERS = new Set([
+  'kiro',
+  'cursor',
+  'agy',
+  'claude-dario',
+  'codex',
+  'quick',
+])
+
+/** 判定当前账号行是否可触发单行只读查额度（Kilo 仅在其关联了启用中 Codex 号时代理查关联号额度）。 */
+export function resolveQuotaFetchTarget(
+  row: AccountRow,
+  agyLaneInactive: boolean,
+  kiloGptLink?: KiloGptLinkView,
+): QuotaFetchTarget | null {
+  if (row.provider === 'kilo') {
+    if (
+      kiloGptLink?.mode === 'codex' &&
+      kiloGptLink.codexAccountId &&
+      kiloGptLink.codexRow &&
+      !kiloGptLink.codexRow.disabled
+    ) {
+      return { targetId: kiloGptLink.codexAccountId, linkedCodex: true }
+    }
+    return null
+  }
+  if (!QUOTA_FETCHABLE_PROVIDERS.has(row.provider)) return null
+  if (agyLaneInactive) return null
+  if (row.provider === 'codex' && row.disabled) return null
+  return { targetId: row.account_id, linkedCodex: false }
+}
 
 interface AccountTableRowProps {
   row: AccountRow
@@ -84,6 +126,8 @@ interface AccountTableRowProps {
   onDelete: (id: string) => void
   onReset: (id: string) => void
   onRefresh: (id: string) => void
+  /** 单行只读查额度（调 POST /accounts/{id}/quota，不发 chat）。 */
+  onFetchQuota?: (id: string) => void
   /** 打开「查看模型」弹窗（仅 kiro 行会渲染入口，纯本地零上游）。 */
   onViewModels: (row: AccountRow) => void
   /** 打开超额额度设置弹窗。 */
@@ -103,6 +147,8 @@ interface AccountTableRowProps {
   onResetGooglePlan?: (id: string) => void
   /** 在 AGY 账号上发起 3P 绑定或 7 天续签。 */
   onBindGooglePlan?: (row: AccountRow) => void
+  /** Kilo 账号的 BYOK 快照与关联 ChatGPT/Codex 聚合视图（纯本地聚合）。 */
+  kiloGptLink?: KiloGptLinkView
 }
 
 export function AccountTableRow({
@@ -121,6 +167,7 @@ export function AccountTableRow({
   onDelete,
   onReset,
   onRefresh,
+  onFetchQuota,
   onViewModels,
   onEditOnDemand,
   onUseResetCard,
@@ -131,6 +178,7 @@ export function AccountTableRow({
   onUpdateGooglePlan,
   onResetGooglePlan,
   onBindGooglePlan,
+  kiloGptLink,
 }: AccountTableRowProps) {
   const { t } = useI18n()
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -309,6 +357,7 @@ export function AccountTableRow({
               {t('accounts.gp.laneAgyOffBadge')}
             </Badge>
           )}
+          {row.provider === 'kilo' && kiloGptLink && <KiloProviderBadges view={kiloGptLink} />}
         </span>
       </TD>
 
@@ -417,7 +466,18 @@ export function AccountTableRow({
             }
             // ccmax:只展示利用率窗口;Anthropic 无只读用量接口,须先跑过流量才有数。
             // 仅走 3P 的 AGY 账号（或尚未拉到 AGY 窗口快照时）若有近 30 天 3P 等效 API 统计，直接展示。
-            if (!quota?.windows || quota.windows.length === 0) {
+            const isKilo = row.provider === 'kilo'
+            const fallbackKiloAuthWindow =
+              isKilo && (!quota?.windows || quota.windows.length === 0)
+                ? deriveKiloFallbackAuthWindow(kiloGptLink)
+                : null
+            const effectiveWindows =
+              quota?.windows && quota.windows.length > 0
+                ? quota.windows
+                : fallbackKiloAuthWindow !== null
+                  ? [fallbackKiloAuthWindow]
+                  : []
+            if (effectiveWindows.length === 0) {
               const fallbackBadge = tierBadge ?? (quotaShare != null ? (
                 <Badge variant="muted" title={shareHint ?? undefined} className="mr-1.5">
                   {quotaShare}× Pro
@@ -431,13 +491,25 @@ export function AccountTableRow({
                   </div>
                 )
               }
+              if (isKilo && kiloGptLink && kiloGptLink.mode === 'codex') {
+                return (
+                  <div>
+                    {fallbackBadge}
+                    <KiloLinkedGptQuotaBlock view={kiloGptLink} />
+                  </div>
+                )
+              }
               return <>{fallbackBadge}<span className="text-muted-foreground">—</span></>
             }
-            const windows = quota.windows
+            const windows = effectiveWindows
             const isAgy = row.provider === 'agy'
             const isClaude = row.provider === 'claude-dario'
             const isGooglePlan = row.provider === 'google-plan'
-            const labelOf = (w: QuotaWindow) => isAgy ? w.label.replace(/ 周$/, ' 7d') : w.label
+            const labelOf = (w: QuotaWindow) => {
+              if (isAgy) return w.label.replace(/ 周$/, ' 7d')
+              if (isKilo && w.label === '30d_auth') return t('accounts.kilo.authLifetime')
+              return w.label
+            }
             const costOf = (w: QuotaWindow) =>
               windowCosts?.get(windowCostKey(row.account_id, w.label, isClaude ? w : undefined))
             // 悬停明细:每个窗口的利用率、重置/到期时间,有折算结果时再附金额与「整个窗口约值」。
@@ -481,7 +553,7 @@ export function AccountTableRow({
               return parts.join(' · ')
             }
             const anyCost = windows.some((w) => costOf(w) !== undefined)
-            const title = [quota.label, shareHint, ...windows.map(windowDetail),
+            const title = [quota?.label, shareHint, ...windows.map(windowDetail),
               anyCost && t(isClaude ? 'table.claudeWindowCostNote' : 'table.windowCostNote')]
               .filter(Boolean)
               .join('\n')
@@ -497,8 +569,8 @@ export function AccountTableRow({
               const full = impliedFullValue(c.cost_real_usd, w.percent_used)
               return [`${t('table.windowSpent')} ${formatUsdCents(c.cost_real_usd)} · ${t('table.windowEstTotal')} ${full !== null ? formatUsdCents(full) : '—'}`]
             }
-            if (isAgy || isClaude || isGooglePlan) {
-              const renderDetails = isGooglePlan ? undefined : (w: QuotaWindow) => {
+            if (isAgy || isClaude || isGooglePlan || isKilo) {
+              const renderDetails = isGooglePlan || isKilo ? undefined : (w: QuotaWindow) => {
                 const lines = costSummary(w)
                 return lines && lines.map((line, idx) => (
                   <div key={idx} className="whitespace-nowrap text-xs text-muted-foreground">{line}</div>
@@ -527,6 +599,12 @@ export function AccountTableRow({
                     />
                   )}
                   {renderGpMonthlyBlock(primaryWindows.length > 0 || claudeGptWindows.length > 0)}
+                  {isKilo && kiloGptLink && (
+                    <KiloLinkedGptQuotaBlock
+                      view={kiloGptLink}
+                      withDivider={primaryWindows.length > 0}
+                    />
+                  )}
                 </div>
               )
             }
@@ -892,8 +970,8 @@ export function AccountTableRow({
           </span>
         ) : (
           <span className="inline-flex items-center gap-1.5">
-            {/* 查看模型：kiro / cursor / agy / google-plan 均支持本地模型可用性与白名单视图。纯本地零上游,不依赖 runtime.online。 */}
-            {['kiro', 'cursor', 'agy', 'google-plan'].includes(row.provider) && (
+            {/* 查看模型：kiro / cursor / agy / google-plan / kilo 均支持本地模型可用性与白名单视图。纯本地零上游,不依赖 runtime.online。 */}
+            {['kiro', 'cursor', 'agy', 'google-plan', 'kilo'].includes(row.provider) && (
               <button
                 type="button"
                 onClick={() => onViewModels(row)}
@@ -904,12 +982,20 @@ export function AccountTableRow({
                 <ListChecks className="h-3.5 w-3.5" />
               </button>
             )}
-            {/* 原位 OAuth 续签：google-plan 7 天到期重授，沿用原组与原出口。 */}
-            {row.provider === 'google-plan' && (
+            {/* 原位续签：google-plan（7 天 OAuth）、codex（OAuth 沿用原出口）与 kilo（30 天 Device Code）。 */}
+            {(row.provider === 'google-plan' ||
+              row.provider === 'codex' ||
+              row.provider === 'kilo') && (
               <button
                 type="button"
                 onClick={() => onReauth?.(row)}
-                title={t('accounts.action.reauth')}
+                title={
+                  row.provider === 'codex'
+                    ? t('accounts.action.reauthCodex')
+                    : row.provider === 'kilo'
+                      ? t('accounts.action.reauthKilo')
+                      : t('accounts.action.reauth')
+                }
                 disabled={busy}
                 className={cn(iconButtonClass, 'text-primary hover:text-primary')}
               >
@@ -940,6 +1026,28 @@ export function AccountTableRow({
                 <Ticket className="h-3.5 w-3.5" />
               </button>
             )}
+            {/* 单行只读查额度：支持主动拉取配额的渠道；Kilo 行若关联了启用中的 Codex 号则快捷拉关联 GPT 额度。 */}
+            {onFetchQuota && (() => {
+              const quotaTarget = resolveQuotaFetchTarget(row, agyLaneInactive, kiloGptLink)
+              if (quotaTarget === null) return null
+              return (
+                <button
+                  type="button"
+                  data-account-action="fetch-quota"
+                  data-quota-target={quotaTarget.targetId}
+                  onClick={() => onFetchQuota(quotaTarget.targetId)}
+                  title={t(
+                    quotaTarget.linkedCodex
+                      ? 'accounts.action.fetchLinkedCodexQuota'
+                      : 'accounts.action.fetchQuota',
+                  )}
+                  disabled={busy}
+                  className={cn(iconButtonClass, 'text-primary hover:text-primary')}
+                >
+                  <Gauge className="h-3.5 w-3.5" />
+                </button>
+              )
+            })()}
             {/* 刷新 token 始终可用(与编辑/删除一致)，但纯 3P 或 AGY 已关闭的 AGY 账号打原生 AGY 刷新必回 400，直接隐藏。 */}
             {!agyLaneInactive && (
               <button

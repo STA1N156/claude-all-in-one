@@ -3,207 +3,44 @@
 //! 系统提示缺少特征时，用内置工具的「工具名 + 参数名集合」识别，便于选用专用适配。
 //!
 //! - 只在现有识别结果为 Unknown 时才用（本模块只给判据，用不用由调用方决定）；
-//! - 命中数 >= 3、严格大于第二名、且 hits * 2 >= 非 MCP 工具总数，三条同时满足才认。
+//! - 命中数 >= 3、严格大于第二名，这两条必须满足；
+//! - 另外还要满足下面两条之一：
+//!   1. 占比：hits * 2 >= 非 MCP 工具总数；
+//!   2. 强签名：命中的签名项里参数不少于 3 个的达到 4 个。
+//! - 客户端自己声明了「必须命中」的工具名（`ClientTranslator::tool_shape_required`）时，
+//!   这些名字还得全部在命中里（2026-12-21 补，pi 用：它的 read / bash / write 太通用）。
+//!
+//! 第 2 条是 2026-12-19 补的。只有 Claude Code 的 MCP 工具带 `mcp__` 前缀、能从分母里剔掉；
+//! OpenCode 的插件工具和 MCP 工具都是普通名字，装几个插件分母就翻倍，内置工具全部对得上
+//! （线上实例：命中 10 个、第二名 0）也过不了占比这条。插件工具列举不完，所以改成看证据强度：
+//! 名字和参数集合都对得上、且参数不少于 3 个的签名项，别家客户端凑巧撞上 4 个的可能性可以忽略；
+//! 只有一两个参数的签名项（skill / question / execute 之类）谁都可能同名同参，不算强证据。
 
 use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::clients::Signature;
 use super::AdapterClient;
 use crate::anthropic_types::Tool;
-
-/// 一个签名项：工具名 + 参数名集合（input_schema.properties 的键）。
-struct Signature {
-    name: &'static str,
-    params: &'static [&'static str],
-}
-
-const fn sig(name: &'static str, params: &'static [&'static str]) -> Signature {
-    Signature { name, params }
-}
-
-/// OpenCode 2.x（→ OpenCode）。
-static OPENCODE_2X: &[Signature] = &[
-    sig("edit", &["newString", "oldString", "path", "replaceAll"]),
-    sig("glob", &["hidden", "limit", "path", "pattern"]),
-    sig(
-        "grep",
-        &["caseSensitive", "include", "limit", "literal", "path", "pattern"],
-    ),
-    sig("question", &["questions"]),
-    sig("read", &["limit", "offset", "path"]),
-    sig("shell", &["background", "command", "timeout", "workdir"]),
-    sig("skill", &["id"]),
-    sig("webfetch", &["format", "timeout", "url"]),
-    sig("websearch", &["query"]),
-    sig("write", &["content", "path"]),
-    sig("execute", &["code"]),
-    sig(
-        "subagent",
-        &["agent", "description", "model", "prompt", "sessionID"],
-    ),
-    sig("todowrite", &["todos"]),
-];
-
-/// OpenCode 1.x（→ OpenCode）。
-static OPENCODE_1X: &[Signature] = &[
-    sig("bash", &["command", "timeout", "workdir"]),
-    sig("edit", &["filePath", "newString", "oldString", "replaceAll"]),
-    sig("read", &["filePath", "limit", "offset"]),
-    sig("write", &["content", "filePath"]),
-    sig("glob", &["path", "pattern"]),
-    sig("grep", &["include", "path", "pattern"]),
-    sig("skill", &["name"]),
-    sig(
-        "task",
-        &["command", "description", "prompt", "subagent_type", "task_id"],
-    ),
-    sig("todowrite", &["todos"]),
-    sig("webfetch", &["format", "timeout", "url"]),
-    sig("question", &["questions"]),
-];
-
-/// Claude Code / Agent SDK（→ ClaudeCode；Agent SDK 工具与它完全相同，方言表也共用）。
-static CLAUDE_CODE: &[Signature] = &[
-    sig("Read", &["allow_large", "file_path", "limit", "offset", "pages"]),
-    sig("Edit", &["file_path", "new_string", "old_string", "replace_all"]),
-    sig("Write", &["content", "file_path"]),
-    sig(
-        "Bash",
-        &[
-            "command",
-            "dangerouslyDisableSandbox",
-            "description",
-            "run_in_background",
-            "timeout",
-        ],
-    ),
-    sig("Glob", &["path", "pattern"]),
-    sig(
-        "Grep",
-        &[
-            "-A", "-B", "-C", "-i", "-n", "-o", "context", "glob", "head_limit",
-            "multiline", "offset", "output_mode", "path", "pattern", "type",
-        ],
-    ),
-    sig("Skill", &["args", "skill"]),
-    sig(
-        "AskUserQuestion",
-        &["annotations", "answers", "metadata", "questions"],
-    ),
-    sig(
-        "Agent",
-        &[
-            "description",
-            "effort",
-            "isolation",
-            "model",
-            "prompt",
-            "subagent_type",
-        ],
-    ),
-    sig("WebFetch", &["offset", "prompt", "url"]),
-    sig("WebSearch", &["allowed_domains", "blocked_domains", "query"]),
-    sig("ToolSearch", &["max_results", "query"]),
-    // 审查补充(yapi 语料 40~45 个终端用户一致):Claude Code 主对话常带 30 个上下的工具,
-    // 只靠上面这些签名「占一半」容易不达标(如自定义 system 的 Agent SDK 应用)。
-    sig("ReportFindings", &["findings", "level"]),
-    sig(
-        "Workflow",
-        &["args", "description", "name", "resumeFromRunId", "script", "scriptPath", "title"],
-    ),
-    sig("ScheduleWakeup", &["delaySeconds", "noop", "prompt", "reason", "stop"]),
-    sig("ListAgents", &["channel", "cursor", "q"]),
-    sig("TaskStop", &["shell_id", "task_id"]),
-    sig("Monitor", &["command", "description", "timeout_ms", "ws"]),
-    sig("ExitPlanMode", &["allowedPrompts"]),
-    // 空参数签名：计入分母、不计入命中数（证据太弱）。
-    sig("EnterPlanMode", &[]),
-];
-
-/// DeepSeek Harness（→ DeepSeekHarness）。
-static DEEPSEEK_HARNESS: &[Signature] = &[
-    sig("read", &["file_path", "limit", "offset"]),
-    sig(
-        "edit",
-        &[
-            "file_path",
-            "justification",
-            "new_string",
-            "old_string",
-            "replace_all",
-            "sandbox_permissions",
-        ],
-    ),
-    sig(
-        "write",
-        &["content", "file_path", "justification", "sandbox_permissions"],
-    ),
-    sig(
-        "pwsh",
-        &[
-            "command",
-            "description",
-            "justification",
-            "run_in_background",
-            "sandbox_permissions",
-            "timeoutMs",
-            "workdir",
-        ],
-    ),
-    sig("glob", &["path", "pattern"]),
-    sig("grep", &["include", "path", "pattern"]),
-    sig("job_kill", &["job_id", "reason"]),
-    // 空参数签名：计入分母、不计入命中数（证据太弱）。
-    sig("job_list", &[]),
-    sig("job_output", &["job_id", "timeout_ms", "wait"]),
-    sig("present", &["files"]),
-    sig("read_image", &["file_path"]),
-    sig("create_goal", &["max_goal_rounds", "objective"]),
-    // 空参数签名：计入分母、不计入命中数（证据太弱）。
-    sig("get_goal", &[]),
-    sig(
-        "update_goal",
-        &[
-            "action",
-            "blocked_reason",
-            "goal_id",
-            "max_goal_rounds",
-            "objective",
-            "revision",
-        ],
-    ),
-    sig("ask_user_question", &["questions"]),
-    sig("skill", &["name"]),
-    sig("web_fetch", &["url"]),
-    sig("web_search", &["queries"]),
-    sig("workflow", &["args", "meta", "run_in_background", "script"]),
-    sig("todo_write", &["todos"]),
-    // 空参数签名：计入分母、不计入命中数（证据太弱）。
-    sig("list_agents", &[]),
-    sig("list_subagent_models", &["model", "provider"]),
-];
-
-/// 签名表：来源为线上 request_logs 24h 采样 + yapi 语料（均为 ≥3 个不同终端用户一致出现的形状）。
-/// 同一客户端可以有多代（OpenCode 1.x / 2.x），命中数按客户端合并。
-static SIGNATURE_TABLE: &[(AdapterClient, &[Signature])] = &[
-    (AdapterClient::OpenCode, OPENCODE_2X),
-    (AdapterClient::OpenCode, OPENCODE_1X),
-    (AdapterClient::ClaudeCode, CLAUDE_CODE),
-    (AdapterClient::DeepSeekHarness, DEEPSEEK_HARNESS),
-];
 
 /// Jaccard 相似度阈值 0.8，用整数比较（交集 × 5 ≥ 并集 × 4）避免浮点误差。
 const JACCARD_NUM: usize = 5;
 const JACCARD_DEN: usize = 4;
 /// 至少命中这么多个签名工具。
 const MIN_HITS: usize = 3;
+/// 「强签名」：参数不少于这么多个的签名项。
+const STRONG_SIGNATURE_PARAMS: usize = 3;
+/// 强签名命中达到这个数时，不再要求命中数占非 MCP 工具总数的一半。
+const MIN_STRONG_HITS: usize = 4;
 
 /// 一次工具形状识别的结果（只给日志用，不带任何工具定义 / system 内容）。
 pub(super) struct ToolShapeMatch {
     pub client: AdapterClient,
     /// 命中数。
     pub hits: usize,
+    /// 其中强签名（参数不少于 [`STRONG_SIGNATURE_PARAMS`] 个）的命中数。
+    pub strong_hits: usize,
     /// 分母 = 非 MCP 工具总数。
     pub total: usize,
 }
@@ -228,20 +65,25 @@ pub(super) fn score_by_tool_shape(tools: &[Tool]) -> Option<ToolShapeMatch> {
         return None;
     }
 
-    // 按客户端聚合（OpenCode 两代合并成一家），命中数按客户端算。
-    let mut groups: Vec<(AdapterClient, Vec<&'static Signature>)> = Vec::new();
-    for (client, entries) in SIGNATURE_TABLE {
-        match groups.iter_mut().find(|(group, _)| group == client) {
-            Some((_, list)) => list.extend(entries.iter()),
-            None => groups.push((*client, entries.iter().collect())),
+    // 按客户端聚合（OpenCode 两代合并成一家），命中数按客户端算；
+    // 聚合顺序 = clients::TOOL_SHAPE_TRANSLATORS（与改动前的 SIGNATURE_TABLE 一致）。
+    let mut groups: Vec<(AdapterClient, Vec<&'static Signature>, &'static [&'static str])> = Vec::new();
+    for translator in super::clients::TOOL_SHAPE_TRANSLATORS {
+        let mut entries: Vec<&'static Signature> = Vec::new();
+        for generation in translator.tool_signatures() {
+            entries.extend(generation.iter());
         }
+        groups.push((translator.client(), entries, translator.tool_shape_required()));
     }
 
-    let mut ranked: Vec<(AdapterClient, usize)> = Vec::with_capacity(groups.len());
-    for (client, entries) in groups {
+    // (客户端, 命中数, 强签名命中数, 这家声明的必须命中项是否齐了)
+    let mut ranked: Vec<(AdapterClient, usize, usize, bool)> = Vec::with_capacity(groups.len());
+    for (client, entries, required) in groups {
+        let mut hit_names: HashSet<&'static str> = HashSet::new();
         let mut used_entries: HashSet<usize> = HashSet::new();
         let mut used_tools: HashSet<usize> = HashSet::new();
         let mut hits = 0usize;
+        let mut strong_hits = 0usize;
         for (tool_index, (tool, params)) in request_tools.iter().enumerate() {
             // 同一请求工具对同一客户端最多算一次命中。
             if used_tools.contains(&tool_index) {
@@ -265,21 +107,41 @@ pub(super) fn score_by_tool_shape(tools: &[Tool]) -> Option<ToolShapeMatch> {
                 }
                 used_entries.insert(entry_index);
                 used_tools.insert(tool_index);
+                hit_names.insert(entry.name);
                 hits += 1;
+                if entry.params.len() >= STRONG_SIGNATURE_PARAMS {
+                    strong_hits += 1;
+                }
                 break;
             }
         }
-        ranked.push((client, hits));
+        let required_met = required.iter().all(|name| hit_names.contains(name));
+        ranked.push((client, hits, strong_hits, required_met));
     }
 
     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let (client, hits) = *ranked.first()?;
-    let second = ranked.get(1).map_or(0, |(_, hits)| *hits);
-    // 三条同时满足才认：命中数够、严格领先第二名、且占非 MCP 工具总数的一半以上。
-    if hits < MIN_HITS || hits <= second || hits * 2 < total {
+    let (client, hits, strong_hits, required_met) = *ranked.first()?;
+    let second = ranked.get(1).map_or(0, |(_, hits, _, _)| *hits);
+    // 命中数够、严格领先第二名，这两条必须满足。
+    if hits < MIN_HITS || hits <= second {
         return None;
     }
-    Some(ToolShapeMatch { client, hits, total })
+    // 再满足其一：占非 MCP 工具总数的一半以上，或强签名命中够数（内置工具被插件工具稀释的情形）。
+    let majority = hits * 2 >= total;
+    let strong_enough = strong_hits >= MIN_STRONG_HITS;
+    if !majority && !strong_enough {
+        return None;
+    }
+    // 这家声明了必须命中的工具形状，缺一个就不认（只收紧，不影响排名与平局判定）。
+    if !required_met {
+        return None;
+    }
+    Some(ToolShapeMatch {
+        client,
+        hits,
+        strong_hits,
+        total,
+    })
 }
 
 /// 工具的 input_schema.properties 键集合；没有 properties 视为空集。
@@ -377,6 +239,27 @@ mod tests {
             tool("glob", &["hidden", "limit", "path", "pattern"]),
         ];
         assert!(recognize_by_tool_shape(&tools).is_none());
+    }
+
+    #[test]
+    fn 强签名命中够数时不要求占比过半() {
+        // 4 个强签名命中（参数 >= 3），另有 9 个不认识的工具：4 * 2 < 13，仍认。
+        let mut tools = vec![
+            tool("edit", &["newString", "oldString", "path", "replaceAll"]),
+            tool("glob", &["hidden", "limit", "path", "pattern"]),
+            tool("shell", &["background", "command", "timeout", "workdir"]),
+            tool("read", &["limit", "offset", "path"]),
+        ];
+        for index in 0..9 {
+            tools.push(tool(&format!("plugin_{index}"), &["input"]));
+        }
+        let matched = score_by_tool_shape(&tools).expect("应认出 OpenCode");
+        assert_eq!(matched.client, AdapterClient::OpenCode);
+        assert_eq!((matched.hits, matched.strong_hits, matched.total), (4, 4, 13));
+
+        // 少一个强签名命中（换成弱签名 write）：命中数仍是 4，强签名只有 3，占比不足 → 不认。
+        tools[3] = tool("write", &["content", "path"]);
+        assert!(score_by_tool_shape(&tools).is_none());
     }
 
     #[test]

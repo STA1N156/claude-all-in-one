@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Menu } from 'lucide-react'
 import { useLocation, useOutlet } from 'react-router-dom'
 
+import { KiloGuardBanner } from '@/features/poolBreaker/components/KiloGuardBanner'
 import { PoolBreakerBanner } from '@/features/poolBreaker/components/PoolBreakerBanner'
 import { useI18n } from '@/lib/i18n'
 import { useMediaQuery } from '@/lib/useMediaQuery'
@@ -84,6 +85,7 @@ export function AppShell() {
 
         <PoolBreakerBanner />
         <PoolBreakerBanner scope="google-plan" />
+        <KiloGuardBanner />
 
         <main className="flex-1 overflow-y-auto">
           <AnimatePresence mode="wait" initial={false}>

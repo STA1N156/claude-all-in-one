@@ -7,10 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
 import type { GroupRow } from '@/features/groups/types'
 
-import type { OAuthStartPayload, OAuthStartResult } from '../api'
+import type {
+  OAuthCommitPayload,
+  OAuthDiscardPayload,
+  OAuthPreviewResult,
+  OAuthProvider,
+  OAuthStartPayload,
+  OAuthStartResult,
+} from '../api'
 import type { AccountRow } from '../types'
 import {
   OAuthAccountDialog,
+  isCodexOAuthGroup,
   isGooglePlanOAuthGroup,
   isNonDarioOAuthGroup,
   resolveReauthEgress,
@@ -29,6 +37,10 @@ const mockState = vi.hoisted(() => ({
   startCalls: [] as StartCall[],
   startPending: false,
   completeMutate: vi.fn(),
+  completePreviewMutate: vi.fn(),
+  completePreviewReset: vi.fn(),
+  commitMutate: vi.fn(),
+  discardMutate: vi.fn(),
   createMutate: vi.fn(),
 }))
 
@@ -36,6 +48,7 @@ vi.mock('../hooks', () => ({
   useAccounts: () => ({ data: mockState.accounts }),
   useOAuthStart: () => ({
     isPending: mockState.startPending,
+    reset: vi.fn(),
     mutate: (
       payload: OAuthStartPayload,
       opts?: { onSuccess?: (res: OAuthStartResult) => void; onError?: (err: unknown) => void },
@@ -45,7 +58,22 @@ vi.mock('../hooks', () => ({
   }),
   useOAuthComplete: () => ({
     isPending: false,
+    reset: vi.fn(),
     mutate: (...args: unknown[]) => mockState.completeMutate(...args),
+  }),
+  useOAuthCompletePreview: () => ({
+    isPending: false,
+    reset: (...args: unknown[]) => mockState.completePreviewReset(...args),
+    mutate: (...args: unknown[]) => mockState.completePreviewMutate(...args),
+  }),
+  useOAuthCommit: () => ({
+    isPending: false,
+    reset: vi.fn(),
+    mutate: (...args: unknown[]) => mockState.commitMutate(...args),
+  }),
+  useOAuthDiscard: () => ({
+    isPending: false,
+    mutate: (...args: unknown[]) => mockState.discardMutate(...args),
   }),
   useCreateAccount: () => ({
     isPending: false,
@@ -98,7 +126,7 @@ const makeGroup = (name: string, note = ''): GroupRow => ({
 function renderDialog(props: {
   open: boolean
   reauthRow?: AccountRow | null
-  reauthProvider?: 'claude-dario' | 'google-plan'
+  reauthProvider?: OAuthProvider
   onClose?: () => void
 }) {
   if (!container) {
@@ -145,6 +173,10 @@ beforeEach(() => {
   mockState.startCalls = []
   mockState.startPending = false
   mockState.completeMutate.mockReset()
+  mockState.completePreviewMutate.mockReset()
+  mockState.completePreviewReset.mockReset()
+  mockState.commitMutate.mockReset()
+  mockState.discardMutate.mockReset()
   mockState.createMutate.mockReset()
 })
 
@@ -702,5 +734,303 @@ describe('OAuthAccountDialog', () => {
     })
     expect(onClose).not.toHaveBeenCalled()
     expect(document.body.textContent).not.toContain('stale paste error')
+  })
+
+  it('Codex 新建两段式：account_id 可留空 + 手动代理 → 预览 RT 与 auth.json → 确认上号后不触发 discard', () => {
+    mockState.groups = [makeGroup('CODEX', 'Codex 组')]
+    const onClose = vi.fn()
+    renderDialog({ open: true, reauthRow: null, onClose })
+
+    expect(isCodexOAuthGroup('CODEX', [], mockState.groups)).toBe(true)
+    selectGroup('CODEX')
+
+    const proxyInput = document.querySelector<HTMLInputElement>('#oauth-manual-proxy')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        proxyInput,
+        'http://u:p@10.0.0.5:8080',
+      )
+      proxyInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    // 未填 account_id 直接点生成授权链接
+    const genBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('生成授权链接'),
+    )!
+    act(() => genBtn.click())
+    expect(mockState.startCalls).toHaveLength(1)
+    expect(mockState.startCalls[0].payload).toMatchObject({
+      account_id: '',
+      group: 'CODEX',
+      proxy: 'http://u:p@10.0.0.5:8080',
+    })
+
+    act(() => {
+      mockState.startCalls[0].onSuccess?.({
+        provider: 'codex',
+        authorize_url: 'https://auth.openai.com/oauth/authorize?state=st-cdx',
+        state: 'st-cdx',
+        expires_in_sec: 600,
+        resolved_proxy: 'http://u:***@10.0.0.5:8080',
+      })
+    })
+
+    const codeInput = document.querySelector<HTMLTextAreaElement>('#oauth-code')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        codeInput,
+        'http://127.0.0.1:1455/auth/callback?code=ac_1&state=st-cdx',
+      )
+      codeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    const previewBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('换取凭据'),
+    )!
+    act(() => previewBtn.click())
+    expect(mockState.completePreviewMutate).toHaveBeenCalledTimes(1)
+    expect(mockState.completePreviewMutate.mock.calls[0][0]).toEqual({
+      state: 'st-cdx',
+      code: 'http://127.0.0.1:1455/auth/callback?code=ac_1&state=st-cdx',
+    })
+
+    const previewOpts = mockState.completePreviewMutate.mock.calls[0][1] as {
+      onSuccess?: (res: OAuthPreviewResult) => void
+    }
+    act(() => {
+      previewOpts.onSuccess?.({
+        preview: true,
+        commit_token: 'ct-codex-1',
+        expires_in_sec: 600,
+        provider: 'codex',
+        group: 'CODEX',
+        account_id: '',
+        suggested_account_id: 'codex-alice-1234',
+        max_concurrency: 1,
+        can_commit: true,
+        proxy: 'http://u:***@10.0.0.5:8080',
+        egress_from_pool: false,
+        credentials: {
+          refresh_token: 'rt_preview_codex_xyz',
+          email: 'alice@example.com',
+          subscription_title: 'Plus',
+          chatgpt_account_id: 'ws-alice-1',
+          auth_json: { auth_mode: 'chatgpt', tokens: { refresh_token: 'rt_preview_codex_xyz' } },
+        },
+      })
+    })
+
+    // 预览页显示 RT 与摘要，并支持展开 JSON
+    expect(document.querySelector('[data-oauth-preview-rt]')?.textContent).toContain(
+      'rt_preview_codex_xyz',
+    )
+    expect(document.querySelector('[data-oauth-preview-summary]')?.textContent).toContain(
+      'alice@example.com',
+    )
+    const toggleJsonBtn = document.querySelector<HTMLButtonElement>('[data-oauth-toggle-json]')!
+    act(() => toggleJsonBtn.click())
+    expect(document.querySelector('[data-oauth-preview-json]')?.textContent).toContain(
+      '"auth_mode": "chatgpt"',
+    )
+
+    // 确认上号使用自动推荐的 ID
+    const commitIdInput = document.querySelector<HTMLInputElement>('[data-oauth-commit-account-id]')!
+    expect(commitIdInput.value).toBe('codex-alice-1234')
+    const commitBtn = document.querySelector<HTMLButtonElement>('[data-oauth-commit-btn]')!
+    act(() => commitBtn.click())
+    expect(mockState.commitMutate).toHaveBeenCalledTimes(1)
+    expect(mockState.commitMutate.mock.calls[0][0] as OAuthCommitPayload).toEqual({
+      commit_token: 'ct-codex-1',
+      account_id: 'codex-alice-1234',
+      max_concurrency: 1,
+    })
+
+    const commitOpts = mockState.commitMutate.mock.calls[0][1] as { onSuccess?: () => void }
+    act(() => commitOpts.onSuccess?.())
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(mockState.discardMutate).not.toHaveBeenCalled()
+  })
+
+  it('预览页点「不上号，关闭」触发 discard 释放租约且不调用 commit', () => {
+    mockState.groups = [makeGroup('CODEX')]
+    const onClose = vi.fn()
+    renderDialog({ open: true, reauthRow: null, onClose })
+    selectGroup('CODEX')
+
+    // 直连仅刷 RT 需先勾选风险确认
+    selectEgress('direct')
+    expect(document.querySelector('[data-oauth-direct-warning]')?.textContent).toContain('直连仅刷 RT')
+    const confirmBox = document.querySelector<HTMLInputElement>('[data-oauth-allow-direct-confirm]')!
+    act(() => confirmBox.click())
+
+    const genBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('生成授权链接'),
+    )!
+    act(() => genBtn.click())
+    expect(mockState.startCalls[0].payload).toMatchObject({
+      group: 'CODEX',
+      egress: 'direct',
+      allow_direct: true,
+    })
+
+    act(() => {
+      mockState.startCalls[0].onSuccess?.({
+        provider: 'codex',
+        authorize_url: 'https://auth.openai.com/oauth/authorize?state=st-dir',
+        state: 'st-dir',
+        expires_in_sec: 600,
+        direct_mint_only: true,
+      })
+    })
+
+    const codeInput = document.querySelector<HTMLTextAreaElement>('#oauth-code')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(codeInput, 'ac_dir#st-dir')
+      codeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const previewBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('换取凭据'),
+    )!
+    act(() => previewBtn.click())
+
+    const previewOpts = mockState.completePreviewMutate.mock.calls[0][1] as {
+      onSuccess?: (res: OAuthPreviewResult) => void
+    }
+    act(() => {
+      previewOpts.onSuccess?.({
+        preview: true,
+        commit_token: 'ct-direct-1',
+        expires_in_sec: 600,
+        provider: 'codex',
+        group: 'CODEX',
+        account_id: '',
+        max_concurrency: 1,
+        can_commit: false,
+        commit_block_reason: '直连模式仅用于刷取 RT，不可直接上号',
+        direct_mint_only: true,
+        credentials: {
+          refresh_token: 'rt_direct_copy_only',
+        },
+      })
+    })
+
+    expect(document.querySelector('[data-oauth-commit-blocked]')?.textContent).toContain('不可直接上号')
+    expect(document.querySelector('[data-oauth-commit-btn]')).toBeNull()
+    const closeBtn = document.querySelector<HTMLButtonElement>('[data-oauth-discard-btn]')!
+    act(() => closeBtn.click())
+    expect(mockState.discardMutate).toHaveBeenCalledWith({
+      commit_token: 'ct-direct-1',
+    } as OAuthDiscardPayload)
+    expect(mockState.commitMutate).not.toHaveBeenCalled()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('Codex 原位续签无代理时阻断且不提供直连跳过，有代理时自动发起续签', () => {
+    const noProxyCodex = makeRow('cdx-noproxy', 'codex', 'CODEX', {})
+    renderDialog({ open: true, reauthRow: noProxyCodex })
+    expect(mockState.startCalls).toHaveLength(0)
+    expect(document.querySelector('[data-oauth-codex-no-proxy-error]')).not.toBeNull()
+    expect(document.querySelector('[data-oauth-allow-direct-confirm]')).toBeNull()
+
+    const withProxyCodex = makeRow('cdx-ok', 'codex', 'CODEX', { proxy: 'http://u:***@10.0.0.8:8080' })
+    renderDialog({ open: true, reauthRow: withProxyCodex })
+    expect(mockState.startCalls).toHaveLength(1)
+    expect(mockState.startCalls[0].payload).toEqual({ account_id: 'cdx-ok', reauth: true })
+  })
+
+  it('进行中关闭弹窗时：迟到的 start / preview 响应自动触发 discard 释放租约并重置敏感缓存', () => {
+    mockState.groups = [makeGroup('CODEX')]
+    const onClose = vi.fn()
+    renderDialog({ open: true, reauthRow: null, onClose })
+    selectGroup('CODEX')
+
+    const proxyInput = document.querySelector<HTMLInputElement>('#oauth-manual-proxy')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        proxyInput,
+        'http://10.0.0.5:8080',
+      )
+      proxyInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const genBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('生成授权链接'),
+    )!
+    act(() => genBtn.click())
+    const inFlightStart = mockState.startCalls[0]
+
+    // 1) start 尚未返回就点取消关闭 → 迟到响应必须自动 discard(state)
+    const cancelBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent === '取消',
+    )!
+    act(() => cancelBtn.click())
+    act(() => {
+      inFlightStart.onSuccess?.({
+        provider: 'codex',
+        authorize_url: 'https://auth.openai.com/oauth/authorize?state=late-state',
+        state: 'late-state',
+        expires_in_sec: 600,
+      })
+    })
+    expect(mockState.discardMutate).toHaveBeenCalledWith({ state: 'late-state' })
+
+    // 2) preview 请求在途时关闭 → 迟到 preview 响应必须自动 discard(commit_token) 且清理敏感 mutation 缓存
+    mockState.discardMutate.mockReset()
+    mockState.completePreviewReset.mockReset()
+    renderDialog({ open: false, reauthRow: null, onClose })
+    renderDialog({ open: true, reauthRow: null, onClose })
+    selectGroup('CODEX')
+    const proxyInput2 = document.querySelector<HTMLInputElement>('#oauth-manual-proxy')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        proxyInput2,
+        'http://10.0.0.6:8080',
+      )
+      proxyInput2.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const genBtn2 = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('生成授权链接'),
+    )!
+    act(() => genBtn2.click())
+    act(() => {
+      mockState.startCalls[1].onSuccess?.({
+        provider: 'codex',
+        authorize_url: 'https://auth.openai.com/oauth/authorize?state=st-inflight',
+        state: 'st-inflight',
+        expires_in_sec: 600,
+      })
+    })
+    const codeInput = document.querySelector<HTMLTextAreaElement>('#oauth-code')!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        codeInput,
+        'ac_inflight#st-inflight',
+      )
+      codeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const previewBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('换取凭据'),
+    )!
+    act(() => previewBtn.click())
+    const inFlightPreviewOpts = mockState.completePreviewMutate.mock.calls[0][1] as {
+      onSuccess?: (res: OAuthPreviewResult) => void
+    }
+    // 关闭弹窗
+    renderDialog({ open: false, reauthRow: null, onClose })
+    expect(mockState.completePreviewReset).toHaveBeenCalled()
+    // 迟到的 preview 响应返回
+    act(() => {
+      inFlightPreviewOpts.onSuccess?.({
+        preview: true,
+        commit_token: 'late-commit-token',
+        expires_in_sec: 600,
+        provider: 'codex',
+        group: 'CODEX',
+        account_id: '',
+        max_concurrency: 1,
+        can_commit: true,
+        credentials: { refresh_token: 'rt_late_discard' },
+      })
+    })
+    expect(mockState.discardMutate).toHaveBeenCalledWith({ commit_token: 'late-commit-token' })
   })
 })

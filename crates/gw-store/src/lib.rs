@@ -512,6 +512,101 @@ pub enum AccountExtraEdit {
     Replace { allow_credential_drop: bool },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexReauthOutcome {
+    Ok,
+    NotFound,
+    /// provider 或必填凭据无效。
+    Conflict,
+    /// 目标账号的分组、出口代理或账号实例（created_at）在换码期间发生变更。
+    Drifted,
+    /// 续签返回的 Codex 工作区或用户身份（chatgpt_account_id / chatgpt_user_id / email）与原账号不一致或缺失。
+    IdentityMismatch,
+    /// 新 refresh_token 已被另一启用中的 Codex 账号持有。
+    DuplicateRefreshToken { owner: String },
+}
+
+#[derive(Default)]
+struct CodexIdentityAnchors {
+    workspace_id: Option<String>,
+    user_id: Option<String>,
+    email_lower: Option<String>,
+}
+
+fn decode_jwt_payload_map(jwt: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use base64::Engine as _;
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 从 Codex `extra`（及回退解码 `id_token` / `access_token` JWT）提取工作区 ID、用户 ID 与小写邮箱，
+/// 用于原位续签时在 SQLite 事务内防同 Team 工作区跨用户覆盖。
+fn codex_identity_anchors(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> CodexIdentityAnchors {
+    let jwt_maps: Vec<serde_json::Map<String, serde_json::Value>> = ["id_token", "access_token"]
+        .into_iter()
+        .filter_map(|k| extra_map_nonempty_str(map, k).and_then(decode_jwt_payload_map))
+        .collect();
+    let jwt_auth_str = |field: &str| -> Option<String> {
+        for claims in &jwt_maps {
+            if let Some(val) = claims
+                .get("https://api.openai.com/auth")
+                .and_then(|v| v.as_object())
+                .and_then(|a| a.get(field))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    };
+    let jwt_email = || -> Option<String> {
+        for claims in &jwt_maps {
+            if let Some(val) = claims
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    claims
+                        .get("https://api.openai.com/profile")
+                        .and_then(|v| v.as_object())
+                        .and_then(|p| p.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    };
+    let workspace_id = extra_map_nonempty_str(map, "chatgpt_account_id")
+        .map(str::to_string)
+        .or_else(|| jwt_auth_str("chatgpt_account_id"));
+    let user_id = extra_map_nonempty_str(map, "chatgpt_user_id")
+        .or_else(|| extra_map_nonempty_str(map, "user_id"))
+        .map(str::to_string)
+        .or_else(|| jwt_auth_str("chatgpt_user_id"))
+        .or_else(|| jwt_auth_str("user_id"));
+    let email_lower = extra_map_nonempty_str(map, "email")
+        .map(str::to_string)
+        .or_else(jwt_email)
+        .map(|s| s.to_ascii_lowercase());
+    CodexIdentityAnchors {
+        workspace_id,
+        user_id,
+        email_lower,
+    }
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS api_keys (
     key       TEXT PRIMARY KEY,
@@ -1718,6 +1813,27 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
             return Ok(CreateAccountOutcome::AlreadyExists);
         }
         let extra_json = normalize_extra_credentials_json(provider, extra_json)?;
+        // 纵深防御：新建账号落库前剥离值为 null 的服务端独占租约键，防止残留 `"egress_lease_id": null`
+        // 导致后续管理台回传 extra 执行 PATCH 时触发 `reject_server_managed_egress_keys` 400。
+        let extra_json = match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+            &extra_json,
+        ) {
+            Ok(mut map) => {
+                let mut stripped = false;
+                for key in gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS {
+                    if map.get(*key).is_some_and(serde_json::Value::is_null) {
+                        map.remove(*key);
+                        stripped = true;
+                    }
+                }
+                if stripped {
+                    serde_json::to_string(&map)?
+                } else {
+                    extra_json
+                }
+            }
+            Err(_) => extra_json,
+        };
         let proxy_key = codex_proxy_key_from_extra_json(provider, disabled, &extra_json);
         if provider.eq_ignore_ascii_case("codex") && !disabled {
             if let Some(ref key) = proxy_key {
@@ -1873,6 +1989,16 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
         &self,
         assignments: &[(String, String)],
     ) -> anyhow::Result<()> {
+        self.apply_egress_rebalance_atomic_with_opts(assignments, false, true)
+    }
+
+    /// 原子提交批量出口重均衡结果，支持区分 `only_unassigned`（防止全量重均衡静默覆盖 Kilo 专属出口）。
+    pub fn apply_egress_rebalance_atomic_with_opts(
+        &self,
+        assignments: &[(String, String)],
+        only_unassigned: bool,
+        _include_google_plan: bool,
+    ) -> anyhow::Result<()> {
         if assignments.is_empty() {
             return Ok(());
         }
@@ -1924,6 +2050,11 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                     if has_managed_egress_lease {
                         anyhow::bail!(
                             "出口重均衡冲突：账号 {account_id} 已绑定外部 gw-egress 永久租约，禁止旧版重均衡覆盖"
+                        );
+                    }
+                    if !only_unassigned && provider.eq_ignore_ascii_case("kilo") {
+                        anyhow::bail!(
+                            "出口重均衡冲突：Kilo 账号 {account_id} 已绑定专属出口，禁止全量重均衡静默切换出口 IP"
                         );
                     }
                     if trimmed.is_empty() {
@@ -2298,14 +2429,23 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                         !v.is_null() && !is_masked_sentinel("google_plan_access_token", v)
                     });
                 for (key, value) in input_map {
-                    // `google_plan_rev` 由 Store 独占维护，忽略调用方任意传入值。
-                    if key == gw_core::account::GOOGLE_PLAN_REV_KEY {
+                    // `google_plan_rev` 与 `rt_dead_fp` 由服务端独占维护，忽略管理面调用方任意传入值。
+                    if key == gw_core::account::GOOGLE_PLAN_REV_KEY
+                        || key == gw_core::account::RT_DEAD_FP_KEY
+                    {
                         continue;
                     }
                     if is_masked_sentinel(&key, &value) {
                         if let Some(value) = current_map.get(&key) {
                             resolved.insert(key, value.clone());
                         }
+                    } else if value.is_null()
+                        && gw_core::account::SERVER_MANAGED_EGRESS_EXTRA_KEYS
+                            .contains(&key.as_str())
+                    {
+                        // 服务端独占租约键显式传 null 时彻底移除键本身，避免残留 `"egress_lease_id": null`
+                        // 导致后续 PATCH 回传 extra 触发 reject_server_managed_egress_keys 400。
+                        resolved.remove(&key);
                     } else {
                         resolved.insert(key, value);
                     }
@@ -2391,13 +2531,28 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                     let old_rt = extra_map_nonempty_str(&current_map, "refresh_token");
                     new_rt.is_some() && new_rt != old_rt
                 };
-                let rotated_standalone_dpop = provider == "google-plan"
+                // 服务端独占保护 `rt_dead_fp`：未更换 refresh_token 时无论 Replace/Merge 一律保留原值，
+                // 防止常规 PATCH 静默洗掉持久化锁存；换绑新 refresh_token 时自动清除旧指纹。
+                if rotated_refresh_token {
+                    resolved.remove(gw_core::account::RT_DEAD_FP_KEY);
+                } else if let Some(prev_dead_fp) = current_map
+                    .get(gw_core::account::RT_DEAD_FP_KEY)
+                    .filter(|v| !v.is_null())
+                {
+                    resolved.insert(
+                        gw_core::account::RT_DEAD_FP_KEY.to_string(),
+                        prev_dead_fp.clone(),
+                    );
+                } else {
+                    resolved.remove(gw_core::account::RT_DEAD_FP_KEY);
+                }
+                let rotated_standalone_dpop = matches!(provider.as_str(), "google-plan" | "kilo")
                     && extra_map_nonempty_str(&resolved, "dpop_key")
                         != extra_map_nonempty_str(&current_map, "dpop_key");
-                // 根凭据轮换时清空旧 AT 只对独立 google-plan 号生效(DPoP 绑定的 AT 换根即作废);
+                // 根凭据轮换时清空旧 AT 对独立 google-plan / kilo 号生效(DPoP 绑定的 RT/密钥换根后旧 AT 须立即重刷);
                 // 其余 provider 同 main:改 RT 保留现有 access_token / expires_at(审查 S4)。
-                let rotated_primary_credential =
-                    provider == "google-plan" && (rotated_refresh_token || rotated_standalone_dpop);
+                let rotated_primary_credential = matches!(provider.as_str(), "google-plan" | "kilo")
+                    && (rotated_refresh_token || rotated_standalone_dpop);
                 let rotated_gp_credential = ["google_plan_refresh_token", "google_plan_dpop_key"]
                     .iter()
                     .any(|k| {
@@ -3064,8 +3219,17 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                 continue;
             }
             match &change.value {
-                Some(value) => { current.insert(key.clone(), value.clone()); }
-                None => { current.remove(key); }
+                Some(value)
+                    if key.as_str() == gw_core::account::RT_DEAD_FP_KEY && value.is_null() =>
+                {
+                    current.remove(key);
+                }
+                Some(value) => {
+                    current.insert(key.clone(), value.clone());
+                }
+                None => {
+                    current.remove(key);
+                }
             }
         }
         let encoded = normalize_extra_credentials_json(&provider, &serde_json::to_string(&current)?)?;
@@ -3345,6 +3509,119 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
         )?;
         tx.commit()?;
         Ok(GooglePlanBindOutcome::Ok)
+    }
+
+    /// 原子校验并写入 `codex` 账号的原位续签凭据：
+    /// 在 SQLite `IMMEDIATE` 事务内核对 `provider == "codex"`、`group_name`、`extra.proxy`、
+    /// `created_at`（防删号后同名重建 ABA）、上游工作区 + 用户身份（`chatgpt_account_id` /
+    /// `chatgpt_user_id` / `email`，回退解码 `id_token` JWT，防止同 Team 工作区跨用户覆盖）与
+    /// 启用中 Codex 账号 `refresh_token` 唯一性；绝不覆盖 `proxy`/`egress_*`/`codex_*`，
+    /// 换新 RT 时自动清除 `rt_dead_fp`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn reauth_codex_if_unchanged(
+        &self,
+        account_id: &str,
+        expected_group: &str,
+        expected_proxy: Option<&str>,
+        expected_created_at: Option<i64>,
+        codex_fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<CodexReauthOutcome> {
+        let Some(new_rt) = extra_map_nonempty_str(codex_fields, "refresh_token") else {
+            return Ok(CodexReauthOutcome::Conflict);
+        };
+        if extra_map_nonempty_str(codex_fields, "access_token").is_none()
+            || extra_map_nonempty_str(codex_fields, "id_token").is_none()
+        {
+            return Ok(CodexReauthOutcome::Conflict);
+        }
+        let expected_proxy = expected_proxy.map(str::trim).filter(|s| !s.is_empty());
+        let Some(expected_proxy) = expected_proxy else {
+            return Ok(CodexReauthOutcome::Drifted);
+        };
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64, i64, String)> = tx
+            .query_row(
+                "SELECT provider, group_name, created_at, disabled, extra FROM accounts WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((provider, group_name, created_at, disabled, current_raw)) = row else {
+            return Ok(CodexReauthOutcome::NotFound);
+        };
+        if provider != "codex" {
+            return Ok(CodexReauthOutcome::Conflict);
+        }
+        if expected_created_at.is_some_and(|exp| exp != created_at) {
+            return Ok(CodexReauthOutcome::Drifted);
+        }
+        let mut current: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&current_raw).map_err(|e| {
+                anyhow::anyhow!("账号 {account_id} 的 extra JSON 已损坏，拒绝续签写入: {e}")
+            })?;
+        let cur_proxy = extra_map_nonempty_str(&current, "proxy").map(str::to_string);
+        if group_name != expected_group || cur_proxy.as_deref() != Some(expected_proxy) {
+            return Ok(CodexReauthOutcome::Drifted);
+        }
+
+        let cur_id = codex_identity_anchors(&current);
+        let new_id = codex_identity_anchors(codex_fields);
+        // 只要原账号可识别出工作区、用户 ID 或邮箱，新凭据就必须给出完全匹配的非空对应身份，
+        // 防止同 Team/Business 工作区的另一用户或缺少身份声明的令牌静默覆盖原账号。
+        if let Some(ref old_ws) = cur_id.workspace_id {
+            if new_id.workspace_id.as_deref() != Some(old_ws.as_str()) {
+                return Ok(CodexReauthOutcome::IdentityMismatch);
+            }
+        }
+        if let Some(ref old_uid) = cur_id.user_id {
+            if new_id.user_id.as_deref() != Some(old_uid.as_str()) {
+                return Ok(CodexReauthOutcome::IdentityMismatch);
+            }
+        }
+        if let Some(ref old_email) = cur_id.email_lower {
+            if new_id.email_lower.as_deref() != Some(old_email.as_str()) {
+                return Ok(CodexReauthOutcome::IdentityMismatch);
+            }
+        }
+
+        if disabled == 0 {
+            if let Some(owner) =
+                Self::find_active_refresh_token_owner_in_tx(&tx, "codex", new_rt, Some(account_id))?
+            {
+                return Ok(CodexReauthOutcome::DuplicateRefreshToken { owner });
+            }
+        }
+
+        let rotated_rt = extra_map_nonempty_str(&current, "refresh_token") != Some(new_rt);
+        const CODEX_REAUTH_WHITELIST: &[&str] = &[
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "expires_at",
+            "last_refresh",
+            "chatgpt_account_id",
+            "chatgpt_user_id",
+            "email",
+            "plan_type",
+            "subscription_title",
+        ];
+        for key in CODEX_REAUTH_WHITELIST {
+            if let Some(val) = codex_fields.get(*key).filter(|v| !v.is_null()) {
+                current.insert((*key).to_string(), val.clone());
+            }
+        }
+        if rotated_rt {
+            current.remove(gw_core::account::RT_DEAD_FP_KEY);
+        }
+
+        tx.execute(
+            "UPDATE accounts SET extra = ?1 WHERE account_id = ?2",
+            (serde_json::to_string(&current)?, account_id),
+        )?;
+        tx.commit()?;
+        Ok(CodexReauthOutcome::Ok)
     }
 
     /// 原子合并 Google Ultra 3P 导入凭据到已有 AGY 账号。
@@ -3882,6 +4159,47 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                 PoolBreakerScope::Default
             };
             out.insert(owner, scope);
+        }
+        Ok(out)
+    }
+
+    /// 返回所有纯 `kilo` 账号组名集合（活跃账号全为 `kilo`，或全停用时全量账号全为 `kilo`）。
+    /// Kilo 通道使用独立三层 `ProtocolGuard`，不参与共享 `Scope::Default` 熔断预检，
+    /// 避免 `claude-dario` 触发 `Scope::Default` 熔断时在 Router 侧 503 连坐 `worker-kilo`。
+    pub fn kilo_only_owners(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT group_name, provider, disabled FROM accounts",
+        )?;
+        let mut active: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let mut all: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (group, provider, disabled) = r?;
+            all.entry(group.clone())
+                .or_default()
+                .insert(provider.clone());
+            if disabled == 0 {
+                active.entry(group).or_default().insert(provider);
+            }
+        }
+        let mut out = std::collections::HashSet::new();
+        for (group, all_providers) in all {
+            let providers = active
+                .get(&group)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&all_providers);
+            if !providers.is_empty() && providers.iter().all(|p| p == "kilo") {
+                out.insert(group);
+            }
         }
         Ok(out)
     }
@@ -4922,9 +5240,9 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
 
     // ───────── 用量统计查询(admin 看板;按 [`UsageFilter`] 时间窗 + key 筛选) ─────────
 
-    // 账号 provider 决定 usage 语义,不按模型名猜测。已删除账号可由仍在 DARIO 组的
-    // 客户 Key 识别;其余缺元信息的存量行保留原来的 Kiro 解释。
-    const USAGE_REPORT_SOURCE: &str = "(SELECT u.*, COALESCE(a.provider, CASE WHEN k.group_name = 'DARIO' COLLATE NOCASE \
+    // 账号 provider 决定 usage 语义,不按模型名猜测。已删除账号优先保留记录里的 lane,
+    // 其次可由仍在 DARIO 组的客户 Key 识别;其余缺元信息的存量行保留原来的 Kiro 解释。
+    const USAGE_REPORT_SOURCE: &str = "(SELECT u.*, COALESCE(a.provider, NULLIF(u.lane, ''), CASE WHEN k.group_name = 'DARIO' COLLATE NOCASE \
         THEN 'claude-dario' ELSE 'kiro' END) AS usage_provider FROM usage_records u \
         LEFT JOIN accounts a ON a.account_id = u.account_id \
         LEFT JOIN api_keys k ON k.key = u.client_key_id)";
@@ -4949,7 +5267,7 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
             "SELECT COUNT(*), COALESCE(SUM(success),0), COALESCE(SUM(input_tokens),0), \
              COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), \
              COALESCE(SUM(cache_creation_tokens),0), \
-             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex', 'kilo') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
              COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) FROM {} WHERE {where_}",
             Self::USAGE_REPORT_SOURCE
         );
@@ -5037,7 +5355,7 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
         let sql = format!(
             "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
-             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex', 'kilo') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
              COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0), usage_provider, \
              CASE WHEN usage_provider = 'claude-dario' AND model LIKE 'claude-haiku-5-5%' \
                  AND input_tokens + cache_read_tokens + cache_creation_tokens > 100000 THEN 1 \
@@ -5071,6 +5389,37 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
                     row.real_input_tokens = row.input_tokens;
                     row.anthropic_requests = row.requests;
                     anthropic_price_for(&row.model, long_context)
+                } else if provider == "kilo" {
+                    let canonical_model = row.model.strip_prefix("openai/").unwrap_or(&row.model);
+                    let kilo_price = price_at(&row.model, at)
+                        .or_else(|| price_at(canonical_model, at))
+                        .or_else(|| {
+                            codex_prices
+                                .get(canonical_model)
+                                .map(|p| codex_price_for_tier(p, long_context, &pricing_tier))
+                        });
+                    // Kilo/OpenAI 的 usage.input_tokens 同时包含 cached_tokens 与 cache_write_tokens
+                    // (实测 R2 #128: input=13393, cached=0, cache_write=13390 -> 未缓存输入=3)。
+                    // 仅当价目表含 cache_creation 单价（如 price_at）时才同步扣除 cache_creation_tokens，
+                    // 防止对 cache_creation==0 的 codex_prices 回退模型误漏计费；同时严禁对 cache_write 双重计费。
+                    let deduct_cache_write = kilo_price
+                        .as_ref()
+                        .map(|p| p.cache_creation > 0.0)
+                        .unwrap_or(true);
+                    let billed_deduct = if deduct_cache_write {
+                        row.cache_read_tokens.saturating_add(row.cache_creation_tokens)
+                    } else {
+                        row.cache_read_tokens
+                    };
+                    let real_deduct = if deduct_cache_write {
+                        row.real_cache_read_tokens
+                            .saturating_add(row.cache_creation_tokens)
+                    } else {
+                        row.real_cache_read_tokens
+                    };
+                    row.billed_input_tokens = row.input_tokens.saturating_sub(billed_deduct);
+                    row.real_input_tokens = row.input_tokens.saturating_sub(real_deduct);
+                    kilo_price
                 } else {
                     row.billed_input_tokens = row.input_tokens.saturating_sub(row.cache_read_tokens);
                     row.real_input_tokens = row.input_tokens.saturating_sub(row.real_cache_read_tokens);
@@ -5191,7 +5540,7 @@ CREATE INDEX IF NOT EXISTS idx_reqlog_account ON request_logs(account_id, create
             "SELECT client_key_id, COUNT(*), COALESCE(SUM(success),0), \
              COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), \
-             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
+             COALESCE(SUM(CASE WHEN usage_provider IN ('claude-dario', 'codex', 'kilo') THEN cache_read_tokens ELSE real_cache_read_tokens END),0), \
              COALESCE(SUM(CASE WHEN metering_credit > 0 THEN metering_credit ELSE 0 END),0) \
              FROM {} WHERE {where_} GROUP BY client_key_id ORDER BY COUNT(*) DESC",
             Self::USAGE_REPORT_SOURCE
@@ -5975,6 +6324,85 @@ mod tests {
         assert_eq!(raw, (2, 0), "历史原始用量不回写");
         let empty = UsageFilter { until_unix: Some(1), ..Default::default() };
         assert!(store.usage_by_model(&empty).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_kilo_deducts_cache_creation_and_retains_lane_after_delete() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "INSERT INTO accounts (account_id,group_name,provider) VALUES ('kilo-1','KILO','kilo');",
+            )
+            .unwrap();
+        // R2 #128 实测样本：input=13393, cached=0, cache_write=13390, output=727
+        // 精确公式：3*$8/M + 13390*$10/M + 727*$40/M = $0.000024 + $0.1339 + $0.02908 = $0.163004
+        store
+            .record(UsageRecord {
+                client_key_id: "sk-kilo".into(),
+                end_user: String::new(),
+                lane: "kilo".into(),
+                account_id: "kilo-1".into(),
+                model: "gpt-6.3-astra".into(),
+                service_tier: String::new(),
+                input_tokens: 13_393,
+                output_tokens: 727,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 13_390,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+        // 已删除的 Kilo 账号（不在 accounts 表中），必须通过 usage_records.lane = 'kilo' 保留同样语义
+        store
+            .record(UsageRecord {
+                client_key_id: "sk-kilo".into(),
+                end_user: String::new(),
+                lane: "kilo".into(),
+                account_id: "kilo-deleted".into(),
+                model: "gpt-6.3-astra".into(),
+                service_tier: String::new(),
+                input_tokens: 13_393,
+                output_tokens: 727,
+                cache_read_tokens: 10_000,
+                cache_creation_tokens: 3_390,
+                real_cache_read_tokens: 0,
+                metering_credit: 0.0,
+                success: true,
+            })
+            .await
+            .unwrap();
+
+        let filter = UsageFilter {
+            client_key_id: Some("sk-kilo".into()),
+            ..Default::default()
+        };
+        let rows = store.usage_by_model(&filter).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(row.priced);
+        // 两笔未命中输入均为 3，合计 6
+        assert_eq!(row.billed_input_tokens, 6);
+        assert_eq!(row.real_input_tokens, 6);
+        // 已删除号通过 lane='kilo' 仍将 cache_read_tokens(10000) 归为 real_cache_read_tokens
+        assert_eq!(row.real_cache_read_tokens, 10_000);
+        let expected_row1 = 3.0 * 8.0 / 1e6 + 13_390.0 * 10.0 / 1e6 + 727.0 * 40.0 / 1e6;
+        let expected_row2 =
+            3.0 * 8.0 / 1e6 + 10_000.0 * 0.4 / 1e6 + 3_390.0 * 10.0 / 1e6 + 727.0 * 40.0 / 1e6;
+        let expected_total = expected_row1 + expected_row2;
+        assert!(
+            (row.cost_billed_usd - expected_total).abs() < 1e-9,
+            "Kilo cost_billed_usd={} 应等于 {expected_total}",
+            row.cost_billed_usd
+        );
+        assert!(
+            (row.cost_real_usd - expected_total).abs() < 1e-9,
+            "Kilo cost_real_usd={} 应等于 {expected_total}",
+            row.cost_real_usd
+        );
     }
 
     #[tokio::test]
@@ -8764,4 +9192,411 @@ groups:
         assert_eq!(batch[1].attempts, 1);
     }
 
+    #[test]
+    fn rt_dead_fp_is_server_protected_across_replace_merge_and_clears_on_rt_rotation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("codex", "", "").unwrap();
+        store
+            .create_account(
+                "codex-rt-prot",
+                "codex",
+                "codex",
+                1,
+                &serde_json::json!({
+                    "refresh_token": "rt-dead-1",
+                    "access_token": "at-1",
+                    "chatgpt_account_id": "ws-1",
+                    "proxy": "http://127.0.0.1:8080",
+                    "rt_dead_fp": "0123456789abcdef"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // 1) Replace 模式未回传 rt_dead_fp（且未换 RT）-> 必须自动保留原 rt_dead_fp
+        let replace_patch = AccountPatch {
+            extra: Some(
+                serde_json::json!({
+                    "refresh_token": "rt-dead-1",
+                    "access_token": "at-1",
+                    "chatgpt_account_id": "ws-1",
+                    "proxy": "http://127.0.0.1:8080",
+                    "codex_client_mode": "cli"
+                })
+                .to_string(),
+            ),
+            ..AccountPatch::default()
+        };
+        assert_eq!(
+            store
+                .update_account_from_admin(
+                    "codex-rt-prot",
+                    &replace_patch,
+                    AccountExtraEdit::Replace {
+                        allow_credential_drop: false,
+                    },
+                )
+                .unwrap(),
+            UpdateAccountOutcome::Ok
+        );
+        let after_replace: serde_json::Value =
+            serde_json::from_str(&store.get_account("codex-rt-prot").unwrap().unwrap().extra)
+                .unwrap();
+        assert_eq!(
+            after_replace.get("rt_dead_fp").and_then(|v| v.as_str()),
+            Some("0123456789abcdef"),
+            "Replace PATCH 未换 RT 时不得擦除服务端独占 rt_dead_fp"
+        );
+
+        // 2) Merge 模式企图置 null 或伪造 rt_dead_fp -> 忽略，仍保留原值
+        let merge_null_patch = AccountPatch {
+            extra: Some(serde_json::json!({ "rt_dead_fp": null }).to_string()),
+            ..AccountPatch::default()
+        };
+        assert_eq!(
+            store
+                .update_account_from_admin(
+                    "codex-rt-prot",
+                    &merge_null_patch,
+                    AccountExtraEdit::Merge,
+                )
+                .unwrap(),
+            UpdateAccountOutcome::Ok
+        );
+        let after_merge_null: serde_json::Value =
+            serde_json::from_str(&store.get_account("codex-rt-prot").unwrap().unwrap().extra)
+                .unwrap();
+        assert_eq!(
+            after_merge_null.get("rt_dead_fp").and_then(|v| v.as_str()),
+            Some("0123456789abcdef"),
+            "Merge PATCH rt_dead_fp=null 不得清除锁存"
+        );
+
+        // 3) Merge 模式换绑新 refresh_token -> 自动清除旧 rt_dead_fp
+        let rotate_patch = AccountPatch {
+            extra: Some(serde_json::json!({ "refresh_token": "rt-fresh-2" }).to_string()),
+            ..AccountPatch::default()
+        };
+        assert_eq!(
+            store
+                .update_account_from_admin("codex-rt-prot", &rotate_patch, AccountExtraEdit::Merge)
+                .unwrap(),
+            UpdateAccountOutcome::Ok
+        );
+        let after_rotate: serde_json::Value =
+            serde_json::from_str(&store.get_account("codex-rt-prot").unwrap().unwrap().extra)
+                .unwrap();
+        assert!(
+            after_rotate.get("rt_dead_fp").is_none(),
+            "换绑新 refresh_token 时必须自动清除旧 rt_dead_fp"
+        );
+
+        // 4) apply_account_extra_changes 写入 rt_dead_fp=null 必须直接删键，绝不残留 JSON null
+        let set_dead = gw_core::account::ExtraChanges::from([(
+            gw_core::account::RT_DEAD_FP_KEY.to_owned(),
+            gw_core::account::ExtraChange {
+                previous: None,
+                value: Some(serde_json::json!("fedcba9876543210")),
+                revision: 1,
+                requires_credentials: false,
+            },
+        )]);
+        let after_set = store
+            .apply_account_extra_changes("codex-rt-prot", &set_dead)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_set
+                .get(gw_core::account::RT_DEAD_FP_KEY)
+                .and_then(|v| v.as_str()),
+            Some("fedcba9876543210")
+        );
+        let clear_dead = gw_core::account::ExtraChanges::from([(
+            gw_core::account::RT_DEAD_FP_KEY.to_owned(),
+            gw_core::account::ExtraChange {
+                previous: Some(serde_json::json!("fedcba9876543210")),
+                value: Some(serde_json::Value::Null),
+                revision: 2,
+                requires_credentials: false,
+            },
+        )]);
+        let after_clear = store
+            .apply_account_extra_changes("codex-rt-prot", &clear_dead)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !after_clear.contains_key(gw_core::account::RT_DEAD_FP_KEY),
+            "apply_account_extra_changes 写 rt_dead_fp=null 必须删键而不残留 null"
+        );
+    }
+
+    #[test]
+    fn reauth_codex_if_unchanged_checks_user_workspace_proxy_aba_and_clears_rt_dead_fp() {
+        use base64::Engine as _;
+        let make_jwt = |claims: serde_json::Value| {
+            let h = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+            let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+            format!("{h}.{p}.sig")
+        };
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("CODEX", "", "").unwrap();
+        let old_id_token = make_jwt(serde_json::json!({
+            "email": "alice@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-team-1",
+                "chatgpt_user_id": "user-alice"
+            }
+        }));
+        store
+            .create_account_atomic(
+                "cx-1",
+                "CODEX",
+                "codex",
+                1,
+                false,
+                &serde_json::json!({
+                    "proxy": "http://10.0.0.1:8080",
+                    "access_token": "at_old",
+                    "refresh_token": "rt_old",
+                    "id_token": old_id_token,
+                    "chatgpt_account_id": "ws-team-1",
+                    "email": "alice@example.com",
+                    "rt_dead_fp": "deadfp123"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let row = store.get_account("cx-1").unwrap().unwrap();
+
+        // 1) 同工作区不同用户（bob vs alice）-> IdentityMismatch
+        let bob_id_token = make_jwt(serde_json::json!({
+            "email": "bob@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-team-1",
+                "chatgpt_user_id": "user-bob"
+            }
+        }));
+        let bob_fields: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "access_token": "at_bob",
+                "refresh_token": "rt_bob",
+                "id_token": bob_id_token,
+                "chatgpt_account_id": "ws-team-1",
+                "chatgpt_user_id": "user-bob",
+                "email": "bob@example.com"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .reauth_codex_if_unchanged(
+                    "cx-1",
+                    "CODEX",
+                    Some("http://10.0.0.1:8080"),
+                    Some(row.created_at),
+                    &bob_fields
+                )
+                .unwrap(),
+            CodexReauthOutcome::IdentityMismatch
+        );
+
+        // 2) 新凭据缺失 chatgpt_account_id -> IdentityMismatch（不得静默放行）
+        let no_ws_id_token = make_jwt(serde_json::json!({
+            "email": "alice@example.com",
+            "https://api.openai.com/auth": { "chatgpt_user_id": "user-alice" }
+        }));
+        let no_ws_fields: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "access_token": "at_nows",
+                "refresh_token": "rt_nows",
+                "id_token": no_ws_id_token,
+                "chatgpt_user_id": "user-alice",
+                "email": "alice@example.com"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .reauth_codex_if_unchanged(
+                    "cx-1",
+                    "CODEX",
+                    Some("http://10.0.0.1:8080"),
+                    Some(row.created_at),
+                    &no_ws_fields
+                )
+                .unwrap(),
+            CodexReauthOutcome::IdentityMismatch
+        );
+
+        // 3) 代理漂移或 created_at 漂移 -> Drifted
+        let alice_new_token = make_jwt(serde_json::json!({
+            "email": "ALICE@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-team-1",
+                "chatgpt_user_id": "user-alice"
+            }
+        }));
+        let alice_fields: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "access_token": "at_alice_new",
+                "refresh_token": "rt_alice_new",
+                "id_token": alice_new_token,
+                "chatgpt_account_id": "ws-team-1",
+                "chatgpt_user_id": "user-alice",
+                "email": "ALICE@example.com",
+                "proxy": "http://evil-override:9999"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .reauth_codex_if_unchanged(
+                    "cx-1",
+                    "CODEX",
+                    Some("http://10.0.0.99:8080"),
+                    Some(row.created_at),
+                    &alice_fields
+                )
+                .unwrap(),
+            CodexReauthOutcome::Drifted
+        );
+        assert_eq!(
+            store
+                .reauth_codex_if_unchanged(
+                    "cx-1",
+                    "CODEX",
+                    Some("http://10.0.0.1:8080"),
+                    Some(row.created_at + 1),
+                    &alice_fields
+                )
+                .unwrap(),
+            CodexReauthOutcome::Drifted
+        );
+
+        // 4) 合法同用户续签 -> Ok，更新凭据、保留原 proxy、清除 rt_dead_fp
+        assert_eq!(
+            store
+                .reauth_codex_if_unchanged(
+                    "cx-1",
+                    "CODEX",
+                    Some("http://10.0.0.1:8080"),
+                    Some(row.created_at),
+                    &alice_fields
+                )
+                .unwrap(),
+            CodexReauthOutcome::Ok
+        );
+        let updated = store.get_account("cx-1").unwrap().unwrap();
+        let extra: serde_json::Value = serde_json::from_str(&updated.extra).unwrap();
+        assert_eq!(extra["refresh_token"], "rt_alice_new");
+        assert_eq!(extra["proxy"], "http://10.0.0.1:8080");
+        assert!(extra.get(gw_core::account::RT_DEAD_FP_KEY).is_none());
+    }
+
+    #[test]
+    fn kilo_usage_real_cost_deducts_cached_tokens_and_rebalance_protects_kilo() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_group("KILO", "", "").unwrap();
+        store
+            .create_account_atomic(
+                "kilo-u1",
+                "KILO",
+                "kilo",
+                2,
+                false,
+                r#"{"refresh_token":"kilo_rt_12345678901234","dpop_key":"k1","access_token":"old_at","expires_at":"2099-01-01T00:00:00Z","proxy":"http://10.0.0.5:8080"}"#,
+            )
+            .unwrap();
+
+        // 1. 记录 1M total input（其中 900k cached_tokens）、100k output，real_cache_read_tokens=0 模拟历史行
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO usage_records (account_id, model, input_tokens, output_tokens, cache_read_tokens, real_cache_read_tokens, lane, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 'kilo', 1800000000)",
+                rusqlite::params!["kilo-u1", "gpt-6.3-astra", 1_000_000i64, 100_000i64, 900_000i64],
+            )
+            .unwrap();
+        let rows = store.usage_by_model(&UsageFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        // 100k uncached * $8/M = $0.80, 900k cached * $0.40/M = $0.36, 100k output * $40/M = $4.00 -> total $5.16
+        let expected_cost = 0.80 + 0.36 + 4.00;
+        assert!(
+            (rows[0].cost_real_usd - expected_cost).abs() < 1e-6,
+            "Kilo real_cost 必须扣除缓存读取而非全额按 $8/M 计费: got {} expected {}",
+            rows[0].cost_real_usd,
+            expected_cost
+        );
+
+        // 2. 全量重均衡（only_unassigned=false）在 DB 事务层禁止覆盖 kilo 账号出口
+        let err = store
+            .apply_egress_rebalance_atomic_with_opts(
+                &[("kilo-u1".into(), "http://10.0.0.9:8080".into())],
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Kilo"));
+
+        // 3. 轮换 kilo 的 dpop_key（未传新 access_token）应自动清空旧 access_token/expires_at
+        let patch = gw_core::store::AccountPatch {
+            extra: Some(r#"{"dpop_key":"k2"}"#.into()),
+            ..Default::default()
+        };
+        let (outcome, _) = store
+            .update_account_admin_atomic(
+                "kilo-u1",
+                &patch,
+                Some(AccountExtraEdit::Merge),
+                false,
+                &EgressAdminUpdateOptions::default(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, UpdateAccountOutcome::Ok));
+        let row = store.get_account("kilo-u1").unwrap().unwrap();
+        let ex: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+        assert!(ex.get("access_token").is_none());
+        assert!(ex.get("expires_at").is_none());
+
+        // 4. create_account_atomic 与 update_account_admin_atomic 均须物理剥离 null 服务端租约键
+        store
+            .create_account_atomic(
+                "kilo-null-lease",
+                "KILO",
+                "kilo",
+                2,
+                false,
+                r#"{"refresh_token":"kilo_rt_null_test_1234","dpop_key":"k1","proxy":"http://10.0.0.6:8080","egress_lease_id":null,"egress_proxy_id":null,"egress_geo":null}"#,
+            )
+            .unwrap();
+        let row_null = store.get_account("kilo-null-lease").unwrap().unwrap();
+        let ex_null: serde_json::Value = serde_json::from_str(&row_null.extra).unwrap();
+        let obj_null = ex_null.as_object().unwrap();
+        assert!(
+            !obj_null.contains_key("egress_lease_id")
+                && !obj_null.contains_key("egress_proxy_id")
+                && !obj_null.contains_key("egress_geo"),
+            "create_account_atomic 必须剥离 null 服务端租约键: {ex_null}"
+        );
+
+        // 5. kilo_only_owners 仅返回纯 kilo 组，不混入其他 provider 或混合组
+        store.create_group("DARIO", "", "").unwrap();
+        store
+            .create_account_atomic("dario-1", "DARIO", "claude-dario", 2, false, "{}")
+            .unwrap();
+        store.create_group("MIXED", "", "").unwrap();
+        store
+            .create_account_atomic("mix-k", "MIXED", "kilo", 2, false, "{}")
+            .unwrap();
+        store
+            .create_account_atomic("mix-d", "MIXED", "claude-dario", 2, false, "{}")
+            .unwrap();
+        let kilo_owners = store.kilo_only_owners().unwrap();
+        assert!(kilo_owners.contains("KILO"));
+        assert!(!kilo_owners.contains("DARIO"));
+        assert!(!kilo_owners.contains("MIXED"));
+    }
 }

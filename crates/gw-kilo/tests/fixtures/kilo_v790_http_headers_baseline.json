@@ -1,0 +1,327 @@
+{
+  "device_authorization": {
+    "request_line": "POST /device_authorization HTTP/1.1",
+    "headers": [
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 525
+  },
+  "token_device_code": {
+    "request_line": "POST /token HTTP/1.1",
+    "headers": [
+      "DPoP",
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 211,
+    "dpop_jwt_len": 460
+  },
+  "token_refresh_kilo_api": {
+    "request_line": "POST /token HTTP/1.1",
+    "headers": [
+      "DPoP",
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 202,
+    "dpop_jwt_len": 460
+  },
+  "token_refresh_gateway": {
+    "request_line": "POST /token HTTP/1.1",
+    "headers": [
+      "DPoP",
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 207,
+    "dpop_jwt_len": 460
+  },
+  "introspect": {
+    "request_line": "POST /introspect HTTP/1.1",
+    "headers": [
+      "DPoP",
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 98,
+    "dpop_jwt_len": 467
+  },
+  "revoke": {
+    "request_line": "POST /revoke HTTP/1.1",
+    "headers": [
+      "Content-Type",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "uts.kiloapps.io",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    },
+    "content_length": 128
+  },
+  "profile": {
+    "request_line": "GET /api/profile HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Host",
+      "Accept-Encoding"
+    ],
+    "header_values": {
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Accept": "*/*",
+      "Host": "app.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "profile_client_context": {
+    "request_line": "GET /api/profile?client_context=v1 HTTP/1.1",
+    "headers": [
+      "Accept",
+      "Authorization",
+      "Connection",
+      "User-Agent",
+      "Host",
+      "Accept-Encoding"
+    ],
+    "header_values": {
+      "Accept": "application/json",
+      "Connection": "keep-alive",
+      "User-Agent": "kilo/7.9.0",
+      "Host": "app.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "models": {
+    "request_line": "GET /api/v1/models HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Content-Type",
+      "User-Agent",
+      "Connection",
+      "Accept",
+      "Host",
+      "Accept-Encoding"
+    ],
+    "header_values": {
+      "Content-Type": "application/json",
+      "User-Agent": "opencode-kilo-provider/7.9.0",
+      "Connection": "keep-alive",
+      "Accept": "*/*",
+      "Host": "ai-gateway.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "models_org": {
+    "request_line": "GET /api/v1/models HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Content-Type",
+      "User-Agent",
+      "X-KILOCODE-ORGANIZATIONID",
+      "Connection",
+      "Accept",
+      "Host",
+      "Accept-Encoding"
+    ],
+    "header_values": {
+      "Content-Type": "application/json",
+      "User-Agent": "opencode-kilo-provider/7.9.0",
+      "X-KILOCODE-ORGANIZATIONID": "org_demo_123",
+      "Connection": "keep-alive",
+      "Accept": "*/*",
+      "Host": "ai-gateway.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "responses_personal": {
+    "request_line": "POST /api/v1/responses HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Content-Type",
+      "User-Agent",
+      "X-KILOCODE-EDITORNAME",
+      "X-KILOCODE-FEATURE",
+      "http-referer",
+      "x-kilocode-machineid",
+      "x-kilocode-mode",
+      "x-kilocode-taskid",
+      "x-session-affinity",
+      "x-session-id",
+      "x-title",
+      "Connection",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/json",
+      "User-Agent": "Kilo-Code/7.9.0 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4",
+      "X-KILOCODE-EDITORNAME": "Kilo CLI 7.9.0",
+      "X-KILOCODE-FEATURE": "cli",
+      "http-referer": "https://kilocode.ai",
+      "x-kilocode-mode": "code",
+      "x-title": "Kilo Code",
+      "Connection": "keep-alive",
+      "Accept": "*/*",
+      "Host": "ai-gateway.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "responses_subagent_git": {
+    "request_line": "POST /api/v1/responses HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Content-Type",
+      "User-Agent",
+      "X-KILOCODE-EDITORNAME",
+      "X-KILOCODE-FEATURE",
+      "http-referer",
+      "x-kilocode-machineid",
+      "x-kilocode-mode",
+      "x-kilocode-parent-taskid",
+      "x-kilocode-projectid",
+      "x-kilocode-taskid",
+      "x-parent-session-id",
+      "x-session-affinity",
+      "x-session-id",
+      "x-title",
+      "Connection",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/json",
+      "User-Agent": "Kilo-Code/7.9.0 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4",
+      "X-KILOCODE-EDITORNAME": "Kilo CLI 7.9.0",
+      "X-KILOCODE-FEATURE": "cli",
+      "http-referer": "https://kilocode.ai",
+      "x-kilocode-mode": "explore",
+      "x-kilocode-parent-taskid": "ses_d67716a1bffe3tcS76VfKuFene",
+      "x-kilocode-projectid": "demo-limiter",
+      "x-parent-session-id": "ses_d67716a1bffe3tcS76VfKuFene",
+      "x-title": "Kilo Code",
+      "Connection": "keep-alive",
+      "Accept": "*/*",
+      "Host": "ai-gateway.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  },
+  "responses_org": {
+    "request_line": "POST /api/v1/responses HTTP/1.1",
+    "headers": [
+      "Authorization",
+      "Content-Type",
+      "User-Agent",
+      "X-KILOCODE-EDITORNAME",
+      "X-KILOCODE-FEATURE",
+      "X-KILOCODE-ORGANIZATIONID",
+      "http-referer",
+      "x-kilocode-machineid",
+      "x-kilocode-mode",
+      "x-kilocode-taskid",
+      "x-session-affinity",
+      "x-session-id",
+      "x-title",
+      "Connection",
+      "Accept",
+      "Host",
+      "Accept-Encoding",
+      "Content-Length"
+    ],
+    "header_values": {
+      "Content-Type": "application/json",
+      "User-Agent": "Kilo-Code/7.9.0 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4",
+      "X-KILOCODE-EDITORNAME": "Kilo CLI 7.9.0",
+      "X-KILOCODE-FEATURE": "cli",
+      "X-KILOCODE-ORGANIZATIONID": "org_demo_123",
+      "http-referer": "https://kilocode.ai",
+      "x-kilocode-mode": "code",
+      "x-title": "Kilo Code",
+      "Connection": "keep-alive",
+      "Accept": "*/*",
+      "Host": "ai-gateway.kilo.ai",
+      "Accept-Encoding": "gzip, deflate, br, zstd"
+    }
+  }
+}

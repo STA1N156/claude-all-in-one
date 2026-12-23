@@ -50,6 +50,8 @@ pub fn router() -> Router<AdminState> {
         .route("/pool-breaker/google-plan/reset", post(google_plan_reset))
         .route("/guard/codex", get(codex_guard_status))
         .route("/guard/codex/reset", post(codex_guard_reset))
+        .route("/guard/kilo", get(kilo_guard_status))
+        .route("/guard/kilo/reset", post(kilo_guard_reset))
 }
 
 /// 一个 worker 内存里的熔断(`/health` 的 `pool_breaker.tripped`)。
@@ -115,6 +117,10 @@ async fn live_status(st: &AdminState, scope: Scope) -> LiveStatus {
                     .filter(|v| !v.is_null())
                     .and_then(|gp| live_trip_of(&serde_json::json!({"pool_breaker": gp})));
                 return (trip, worker_guard);
+            }
+            if provider == Some("kilo") {
+                // Kilo worker 使用独立三层 ProtocolGuard（见 /guard/kilo），不参与共享 pool_breaker。
+                return (None, worker_guard);
             }
             let worker_scope = match provider {
                 Some("google-plan") => Some(Scope::GooglePlan),
@@ -402,6 +408,234 @@ async fn codex_guard_reset(State(st): State<AdminState>) -> axum::response::Resp
                 Err(e) => Err((
                     StatusCode::BAD_GATEWAY,
                     format!("{listen}: /guard/codex/reset 请求失败: {e}"),
+                )),
+            }
+        }
+    });
+    let mut succeeded = Vec::new();
+    let mut conflict = false;
+    let mut errors = Vec::new();
+    for res in futures::future::join_all(resets).await {
+        match res {
+            Ok(v) => succeeded.push(v),
+            Err((code, msg)) => {
+                if code == StatusCode::CONFLICT {
+                    conflict = true;
+                }
+                errors.push(msg);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let status = if conflict {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return (
+            status,
+            Json(serde_json::json!({
+                "reset": false,
+                "conflict": conflict,
+                "succeeded": succeeded,
+                "errors": errors,
+            })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "reset": true,
+        "workers": succeeded,
+    }))
+    .into_response()
+}
+
+/// 从 DB 构建 `group -> providers` 索引：用于判断**离线/不可达**的 worker 是否确定不属于 `kilo` 分组。
+/// 对在线 worker 始终通过 `/settings-sync` 的实时 `provider` 字段判定（兼容 `GW_WORKER_PROVIDER=kilo` 复用旧分组的场景）；
+/// 仅当某 worker 离线/不可达且 DB 中该分组已有账号且全部非 `kilo` 时才跳过，避免无关离线 worker 阻塞 `POST /guard/kilo/reset`。
+fn db_group_providers(
+    st: &AdminState,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let mut group_providers: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    if let Ok(rows) = st.store.list_accounts() {
+        for r in rows {
+            if !r.group_name.is_empty() && !r.provider.is_empty() {
+                group_providers
+                    .entry(r.group_name)
+                    .or_default()
+                    .insert(r.provider);
+            }
+        }
+    }
+    group_providers
+}
+
+fn is_known_non_kilo_group(
+    group_providers: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    group: &str,
+) -> bool {
+    match group_providers.get(group) {
+        Some(providers) if !providers.is_empty() => !providers.contains("kilo"),
+        _ => false,
+    }
+}
+
+/// `GET /guard/kilo` —— 聚合所有 `kilo` worker 的运行时协议守卫快照（lane / model / account 三层隔离态）。
+async fn kilo_guard_status(State(st): State<AdminState>) -> axum::response::Response {
+    let group_providers = db_group_providers(&st);
+    let queries = st.workers.iter().map(|w| {
+        let http = st.http.clone();
+        let listen = w.listen.clone();
+        let instance = w.instance;
+        let group = w.account_group.clone();
+        let skip_if_offline = is_known_non_kilo_group(&group_providers, &group);
+        async move {
+            let url = format!("http://{listen}/settings-sync");
+            let data = match http.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(v) => v,
+                    Err(_) => return (None, (!skip_if_offline).then_some(listen)),
+                },
+                _ => return (None, (!skip_if_offline).then_some(listen)),
+            };
+            if data["provider"].as_str() != Some("kilo") {
+                return (None, None);
+            }
+            let guard = data
+                .get("kilo_guard")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let control_enabled = data
+                .get("control_routes_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (
+                Some(serde_json::json!({
+                    "instance": instance,
+                    "group": group,
+                    "listen": listen,
+                    "control_routes_enabled": control_enabled,
+                    "guard": guard,
+                })),
+                None,
+            )
+        }
+    });
+    let results = futures::future::join_all(queries).await;
+    let mut workers = Vec::new();
+    let mut unreachable = Vec::new();
+    let mut any_tripped = false;
+    for (entry, err) in results {
+        if let Some(e) = entry {
+            if e.pointer("/guard/tripped").and_then(|v| v.as_bool()) == Some(true) {
+                any_tripped = true;
+            }
+            workers.push(e);
+        }
+        if let Some(u) = err {
+            unreachable.push(u);
+        }
+    }
+    Json(serde_json::json!({
+        "scope": "kilo",
+        "tripped": any_tripped,
+        "workers": workers,
+        "unreachable": unreachable,
+    }))
+    .into_response()
+}
+
+/// `POST /guard/kilo/reset` —— 两阶段预探活 + CAS `expected_seq` 扇出解除所有 `kilo` worker 的协议守卫。
+async fn kilo_guard_reset(State(st): State<AdminState>) -> axum::response::Response {
+    let group_providers = db_group_providers(&st);
+    let probes = st.workers.iter().map(|w| {
+        let http = st.http.clone();
+        let listen = w.listen.clone();
+        let instance = w.instance;
+        let group = w.account_group.clone();
+        let skip_if_offline = is_known_non_kilo_group(&group_providers, &group);
+        async move {
+            let resp = http.get(format!("http://{listen}/settings-sync")).send().await;
+            match resp {
+                Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                    Ok(v) => Ok(Some((listen, instance, group, v))),
+                    Err(e) if skip_if_offline => {
+                        tracing::debug!(listen = %listen, group = %group, "跳过无关离线非 Kilo worker: {e}");
+                        Ok(None)
+                    }
+                    Err(e) => Err(format!("{listen}: /settings-sync JSON 无效: {e}")),
+                },
+                Ok(r) if skip_if_offline => {
+                    tracing::debug!(listen = %listen, group = %group, status = r.status().as_u16(), "跳过无关异常非 Kilo worker");
+                    Ok(None)
+                }
+                Ok(r) => Err(format!("{listen}: /settings-sync HTTP {}", r.status().as_u16())),
+                Err(e) if skip_if_offline => {
+                    tracing::debug!(listen = %listen, group = %group, "跳过无关离线非 Kilo worker: {e}");
+                    Ok(None)
+                }
+                Err(e) => Err(format!("{listen}: 不可达: {e}")),
+            }
+        }
+    });
+    let mut targets: Vec<(String, u32, String, Option<u64>)> = Vec::new();
+    let mut probe_errors: Vec<String> = Vec::new();
+    for res in futures::future::join_all(probes).await {
+        match res {
+            Ok(None) => continue,
+            Ok(Some((listen, instance, group, data))) => {
+                if data["provider"].as_str() != Some("kilo") {
+                    continue;
+                }
+                if data.get("control_routes_enabled").and_then(|v| v.as_bool()) != Some(true) {
+                    probe_errors.push(format!("{listen}: 控制面路由未启用，无法重置 kilo 守卫"));
+                    continue;
+                }
+                let seq = data.pointer("/kilo_guard/seq").and_then(|v| v.as_u64());
+                targets.push((listen, instance, group, seq));
+            }
+            Err(e) => probe_errors.push(e),
+        }
+    }
+    if !probe_errors.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "reset": false,
+                "errors": probe_errors,
+            })),
+        )
+            .into_response();
+    }
+    let resets = targets.into_iter().map(|(listen, instance, group, seq)| {
+        let http = st.http.clone();
+        async move {
+            let body = serde_json::json!({"expected_seq": seq});
+            match http
+                .post(format!("http://{listen}/guard/kilo/reset"))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => Ok(serde_json::json!({
+                    "instance": instance,
+                    "group": group,
+                    "listen": listen,
+                    "expected_seq": seq,
+                    "reset": true,
+                })),
+                Ok(r) if r.status() == StatusCode::CONFLICT => Err((
+                    StatusCode::CONFLICT,
+                    format!("{listen}: 守卫世代已推进（CAS expected_seq={seq:?} 冲突）"),
+                )),
+                Ok(r) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("{listen}: /guard/kilo/reset 返回 HTTP {}", r.status().as_u16()),
+                )),
+                Err(e) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("{listen}: /guard/kilo/reset 请求失败: {e}"),
                 )),
             }
         }

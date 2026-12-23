@@ -66,6 +66,8 @@ export interface SystemSettings {
   batch_guard_allow_prefixes?: string[]
   /** 认不出的客户端的系统提示发不发上游，全局一份。旧后端不返回 → 设置页不显示这一项。 */
   client_system_policy?: 'drop_unknown' | 'keep'
+  /** 认不出的客户端带系统提示或工具的请求拒不拒，全局一份。旧后端不返回 → 设置页不显示这一项。 */
+  unknown_client_policy?: 'reject' | 'allow'
   /** 号池熔断：off / observe（只记录）/ enforce（暂停接单）。旧后端不返回 → 视同 enforce。 */
   pool_breaker_mode?: BatchGuardMode
   /** 熔断计数窗口（秒）。 */
@@ -147,6 +149,10 @@ export interface SystemSettings {
   agy_tool_guard?: string
   agy_tool_loop_nudge?: string
   agy_prompt_rewrites?: string
+  /** Kilo 客户端系统提示改写规则（空串=默认 17 类中性化；off/[]=关闭；JSON 规则数组）。 */
+  kilo_prompt_rewrites?: string
+  /** Kilo 单次出站 max_output_tokens 钳制上限（1–128000，默认 32000）。 */
+  kilo_max_output_tokens?: number
   /** AGY 第三方 Agent（3P）通道全局总开关。 */
   agy_third_party_enabled?: boolean
   /** AGY 账号默认额度优先级（单账号为 inherit 时遵循此值）。 */

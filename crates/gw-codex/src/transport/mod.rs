@@ -90,10 +90,16 @@ pub enum TransportError {
     PreviousResponseNotFound,
     #[error("WebSocket 到达连接时限，需要新建连接")]
     WebSocketConnectionLimitReached,
+    #[error("WebSocket 消息超过服务端上限，需回退 HTTP")]
+    WebsocketMessageTooLarge,
     #[error("正式请求已写出：{0}")]
     RequestWritten(Box<TransportError>),
     #[error("上游返回状态 {status}：{message}")]
-    UpstreamStatus { status: u16, message: String },
+    UpstreamStatus {
+        status: u16,
+        headers: Vec<(String, String)>,
+        message: String,
+    },
     #[error("上游错误事件：{body}")]
     UpstreamEvent { status: Option<u16>, body: String },
     #[error("JSON 解析失败：{0}")]
@@ -119,6 +125,7 @@ impl TransportError {
                 | Self::Url(_)
                 | Self::Http(_)
                 | Self::WebSocket(_)
+                | Self::WebsocketMessageTooLarge
         )
     }
 
@@ -157,8 +164,8 @@ pub struct StaleProxyRevision {
 }
 
 /// 按 `account_id` 严格隔离的传输池：
-/// - 每号独立缓存 `Arc<ClientConfig>`：HTTP ALPN `["h2","http/1.1"]`、HTTPS 代理 CONNECT ALPN `["http/1.1"]`、WS ALPN `[]`；
-/// - 每号独立 HTTP/2 + HTTP/1.1 长连接池与内存 Cookie Jar；
+/// - 每号独立缓存 `Arc<ClientConfig>`：HTTP 控制面/回退使用空 ALPN `[]`（与官方默认 `native-tls` 行为一致，纯 HTTP/1.1）+ OS 匹配的 `ClientHelloProfile`；HTTPS 代理 CONNECT ALPN `["http/1.1"]`；WS ALPN `[]`；
+/// - 每号独立 HTTP 长连接池（保留 H2/H1 路径）与内存 Cookie Jar；
 /// - 按持久化权威单调 `revision`（或兼容旧接口的本地单调代际）管理代理出口，保留退役墓碑，拒绝过期版本或已退役/缺失账号私自建连。
 #[derive(Default)]
 pub struct AccountTransportPool {
@@ -346,6 +353,15 @@ impl AccountTransportPool {
                 );
                 Ok(false)
             }
+        }
+    }
+
+    /// 凭据原地换绑（即使出口代理 URL 未变）时强制清空账号级传输状态（Cookie Jar、TLS 票据与连接池），
+    /// 杜绝旧凭据会话 Cookie 或连接复用串带到新凭据。
+    pub fn reset_account_state(&self, account_id: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(slot) = inner.accounts.get_mut(account_id) {
+            slot.state = None;
         }
     }
 
@@ -659,8 +675,61 @@ pub(crate) struct AccountCookieJar {
     entries: Vec<StoredCookie>,
 }
 
+/// 对齐官方 `openai/codex` `rust-v0.178.0` `http-client/src/chatgpt_hosts.rs:3-11`：
+/// 生产流量仅允许 `https`/`wss` 下的 ChatGPT 域读写 Cloudflare/路由 Cookie，
+/// 严禁对 `auth.openai.com`、第三方域或明文 `http://chatgpt.com` / `ws://chatgpt.com` 存取 Cookie；
+/// 仅本地回环 mock 测试端点（`127.0.0.1`/`::1`/`localhost` 且路径以 `/backend-api/` 开头，绝不含 `/oauth/`）放行。
+fn is_allowed_chatgpt_cookie_url(url: &Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_loopback = host == "localhost"
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if is_loopback {
+        return matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+            && url.path().starts_with("/backend-api/");
+    }
+    if !matches!(url.scheme(), "https" | "wss") {
+        return false;
+    }
+    host == "chatgpt.com"
+        || host.ends_with(".chatgpt.com")
+        || host == "chat.openai.com"
+        || host == "chatgpt-staging.com"
+        || host.ends_with(".chatgpt-staging.com")
+}
+
+/// 对齐官方 `openai/codex` `rust-v0.178.0` `http-client/src/chatgpt_cloudflare_cookies.rs:197-214`：
+/// 严格仅放行 10 个 Cloudflare / OpenAI LB 基础设施 Cookie 精确名及 `cf_chl_*` 前缀，拒绝任何会话/鉴权 Cookie。
+fn is_allowed_cloudflare_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__cf_bm"
+            | "__cflb"
+            | "__cfruid"
+            | "__cfseq"
+            | "__cfwaitingroom"
+            | "__oailb"
+            | "_cfuvid"
+            | "cf_clearance"
+            | "cf_ob_info"
+            | "cf_use_ob"
+    ) || name.starts_with("cf_chl_")
+}
+
 impl AccountCookieJar {
     pub(crate) fn store_from_headers(&mut self, url: &Url, headers: &[(String, String)]) {
+        if !is_allowed_chatgpt_cookie_url(url) {
+            return;
+        }
         let Some(raw_host) = url.host_str() else {
             return;
         };
@@ -669,6 +738,7 @@ impl AccountCookieJar {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(raw_host)
             .to_ascii_lowercase();
+        let from_secure_origin = matches!(url.scheme(), "https" | "wss");
         let default_path = default_cookie_path(url.path());
         let now = now_unix_secs();
         for (name, value) in headers {
@@ -676,13 +746,18 @@ impl AccountCookieJar {
                 continue;
             }
             if let Some(parsed) = parse_set_cookie(value, &host, &default_path, now) {
-                self.upsert(parsed, now);
+                if is_allowed_cloudflare_cookie_name(&parsed.name) {
+                    self.upsert(parsed, now, from_secure_origin);
+                }
             }
         }
         self.prune(now);
     }
 
     pub(crate) fn cookie_header_for(&mut self, url: &Url) -> Option<String> {
+        if !is_allowed_chatgpt_cookie_url(url) {
+            return None;
+        }
         let raw_host = url.host_str()?;
         let host = raw_host
             .strip_prefix('[')
@@ -694,10 +769,14 @@ impl AccountCookieJar {
         let now = now_unix_secs();
         self.prune(now);
 
-        let pairs: Vec<String> = self
+        // RFC 6265 §5.4：匹配 Cookie 按 path 长度降序排列（同长保持先写入顺序）。
+        let mut matched: Vec<&StoredCookie> = self
             .entries
             .iter()
             .filter(|c| {
+                if !is_allowed_cloudflare_cookie_name(&c.name) {
+                    return false;
+                }
                 if c.secure && !is_secure {
                     return false;
                 }
@@ -706,6 +785,10 @@ impl AccountCookieJar {
                 }
                 path_matches(path, &c.path)
             })
+            .collect();
+        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        let pairs: Vec<String> = matched
+            .into_iter()
             .map(|c| format!("{}={}", c.name, c.value))
             .collect();
         if pairs.is_empty() {
@@ -715,7 +798,22 @@ impl AccountCookieJar {
         }
     }
 
-    fn upsert(&mut self, cookie: StoredCookie, now: i64) {
+    fn upsert(&mut self, cookie: StoredCookie, now: i64, from_secure_origin: bool) {
+        // RFC 6265bis §5.3：明文源不得写入 Secure Cookie，也不得覆写/删除既有 Secure Cookie。
+        if !from_secure_origin {
+            if cookie.secure {
+                return;
+            }
+            let would_clobber_secure = self.entries.iter().any(|existing| {
+                existing.secure
+                    && existing.name == cookie.name
+                    && existing.domain == cookie.domain
+                    && existing.path == cookie.path
+            });
+            if would_clobber_secure {
+                return;
+            }
+        }
         // RFC 6265 §5.3：Cookie 名称区分大小写。
         self.entries.retain(|existing| {
             !(existing.name == cookie.name
@@ -1264,49 +1362,102 @@ mod tests {
                 // 不匹配的 Domain 必须整条拒绝，绝不降级成 host-only
                 (
                     "set-cookie".to_owned(),
-                    "evil=1; Domain=other.com; Path=/; Secure".to_owned(),
+                    "__cf_bm=evil; Domain=other.com; Path=/; Secure".to_owned(),
                 ),
                 // 单标签公共后缀必须拒绝
                 (
                     "set-cookie".to_owned(),
-                    "tld=1; Domain=com; Path=/; Secure".to_owned(),
+                    "__cflb=tld; Domain=com; Path=/; Secure".to_owned(),
                 ),
                 // 空 Domain 必须拒绝
                 (
                     "set-cookie".to_owned(),
-                    "empty_dom=1; Domain=; Path=/; Secure".to_owned(),
+                    "_cfuvid=empty; Domain=; Path=/; Secure".to_owned(),
                 ),
-                // 大小写不同的同名 cookie 必须独立共存
-                ("set-cookie".to_owned(), "Token=UPPER; Path=/; Secure".to_owned()),
-                ("set-cookie".to_owned(), "token=lower; Path=/; Secure".to_owned()),
+                // 非 Cloudflare 会话/鉴权 Cookie 必须拒绝（对齐 official chatgpt_cloudflare_cookies.rs）
+                (
+                    "set-cookie".to_owned(),
+                    "__Secure-next-auth.session-token=secret; Path=/; Secure".to_owned(),
+                ),
+                ("set-cookie".to_owned(), "oai-did=12345; Path=/; Secure".to_owned()),
+                // 允许的 Cloudflare / __oailb / cf_chl_* Cookie（对齐官方严格区分大小写；前缀匹配 cf_chl_，后缀大小写独立共存）
+                ("set-cookie".to_owned(), "cf_chl_rc_m=UPPER; Path=/; Secure".to_owned()),
+                ("set-cookie".to_owned(), "cf_chl_RC_M=LOWER; Path=/; Secure".to_owned()),
+                ("set-cookie".to_owned(), "CF_CHL_rc_m=REJECTED; Path=/; Secure".to_owned()),
+                ("set-cookie".to_owned(), "__oailb=lb1; Domain=.chatgpt.com; Path=/; Secure".to_owned()),
             ],
         );
         let hdr = jar.cookie_header_for(&url).unwrap();
-        assert!(!hdr.contains("evil="), "非法 Domain 不得降级为 host-only");
-        assert!(!hdr.contains("tld="), "单标签公共后缀 Domain 必须拒绝");
-        assert!(!hdr.contains("empty_dom="), "空 Domain 必须拒绝");
-        assert!(hdr.contains("Token=UPPER"));
-        assert!(hdr.contains("token=lower"));
+        assert!(!hdr.contains("__cf_bm=evil"), "非法 Domain 不得降级为 host-only");
+        assert!(!hdr.contains("__cflb=tld"), "单标签公共后缀 Domain 必须拒绝");
+        assert!(!hdr.contains("_cfuvid=empty"), "空 Domain 必须拒绝");
+        assert!(!hdr.contains("session-token"), "非 CF 会话 Cookie 必须拒绝");
+        assert!(!hdr.contains("oai-did"), "oai-did 必须拒绝");
+        assert!(hdr.contains("cf_chl_rc_m=UPPER"));
+        assert!(hdr.contains("cf_chl_RC_M=LOWER"));
+        assert!(!hdr.contains("CF_CHL_rc_m=REJECTED"), "大写前缀 CF_CHL_ 按官方严格匹配必须拒绝");
+        assert!(hdr.contains("__oailb=lb1"));
 
-        // 二级公共后缀（如 co.uk）必须拒绝，但合法可注册子域 example.co.uk 允许
-        let uk_url = Url::parse("https://app.example.co.uk/api").unwrap();
+        // auth.openai.com、第三方域名与明文 http://chatgpt.com / ws://chatgpt.com 严禁存取任何 Cookie
+        let auth_url = Url::parse("https://auth.openai.com/oauth/token").unwrap();
         jar.store_from_headers(
-            &uk_url,
+            &auth_url,
             &[
-                (
-                    "set-cookie".to_owned(),
-                    "bad_uk=1; Domain=co.uk; Path=/; Secure".to_owned(),
-                ),
-                (
-                    "set-cookie".to_owned(),
-                    "ok_uk=1; Domain=.example.co.uk; Path=/; Secure".to_owned(),
-                ),
+                ("set-cookie".to_owned(), "__cf_bm=auth_cf; Path=/; Secure".to_owned()),
+                ("set-cookie".to_owned(), "oai-did=auth_did; Path=/; Secure".to_owned()),
+            ],
+        );
+        assert!(
+            jar.cookie_header_for(&auth_url).is_none(),
+            "auth.openai.com 严禁存储或发送 Cookie"
+        );
+        let insecure_chatgpt = Url::parse("http://chatgpt.com/backend-api/codex/responses").unwrap();
+        jar.store_from_headers(
+            &insecure_chatgpt,
+            &[("set-cookie".to_owned(), "__cf_bm=http_cf; Path=/".to_owned())],
+        );
+        assert!(
+            jar.cookie_header_for(&insecure_chatgpt).is_none(),
+            "明文 http://chatgpt.com 严禁读写 Cookie"
+        );
+        let third_party = Url::parse("https://app.example.co.uk/api").unwrap();
+        jar.store_from_headers(
+            &third_party,
+            &[("set-cookie".to_owned(), "__cf_bm=other; Path=/; Secure".to_owned())],
+        );
+        assert!(
+            jar.cookie_header_for(&third_party).is_none(),
+            "非 ChatGPT 域名严禁读写 Cookie"
+        );
+
+        // 明文回环 mock 源不得写入 Secure Cookie，也不得覆写既有 Secure Cookie
+        let mut secure_jar = AccountCookieJar::default();
+        let loopback_https = Url::parse("https://127.0.0.1/backend-api/wham/usage").unwrap();
+        let loopback_http = Url::parse("http://127.0.0.1/backend-api/wham/usage").unwrap();
+        let loopback_oauth = Url::parse("http://127.0.0.1/oauth/token").unwrap();
+        secure_jar.store_from_headers(
+            &loopback_https,
+            &[("set-cookie".to_owned(), "__cf_bm=secure_val; Path=/; Secure".to_owned())],
+        );
+        secure_jar.store_from_headers(
+            &loopback_http,
+            &[
+                ("set-cookie".to_owned(), "__cf_bm=cleartext_overwrite; Path=/".to_owned()),
+                ("set-cookie".to_owned(), "_cfuvid=cleartext_sec; Path=/; Secure".to_owned()),
             ],
         );
         assert_eq!(
-            jar.cookie_header_for(&uk_url).as_deref(),
-            Some("ok_uk=1"),
-            "co.uk 必须拒绝而 example.co.uk 应允许"
+            secure_jar.cookie_header_for(&loopback_https).as_deref(),
+            Some("__cf_bm=secure_val"),
+            "明文响应不得覆写既有 Secure Cookie 或注入 Secure Cookie"
+        );
+        secure_jar.store_from_headers(
+            &loopback_oauth,
+            &[("set-cookie".to_owned(), "__cf_bm=oauth_no; Path=/".to_owned())],
+        );
+        assert!(
+            secure_jar.cookie_header_for(&loopback_oauth).is_none(),
+            "即便是回环 /oauth/token 也不得读写 Cookie"
         );
 
         // 畸形 Domain（尾随点、双前导点、空标签、非法连字符）必须整条拒绝，绝不静默清洗
@@ -1316,19 +1467,19 @@ mod tests {
             &[
                 (
                     "set-cookie".to_owned(),
-                    "trail_dot=1; Domain=chatgpt.com.; Path=/; Secure".to_owned(),
+                    "__cf_bm=1; Domain=chatgpt.com.; Path=/; Secure".to_owned(),
                 ),
                 (
                     "set-cookie".to_owned(),
-                    "double_dot=1; Domain=..chatgpt.com; Path=/; Secure".to_owned(),
+                    "__cflb=1; Domain=..chatgpt.com; Path=/; Secure".to_owned(),
                 ),
                 (
                     "set-cookie".to_owned(),
-                    "empty_label=1; Domain=a..chatgpt.com; Path=/; Secure".to_owned(),
+                    "_cfuvid=1; Domain=a..chatgpt.com; Path=/; Secure".to_owned(),
                 ),
                 (
                     "set-cookie".to_owned(),
-                    "bad_hyphen=1; Domain=-chatgpt.com; Path=/; Secure".to_owned(),
+                    "__oailb=1; Domain=-chatgpt.com; Path=/; Secure".to_owned(),
                 ),
             ],
         );
@@ -1374,25 +1525,52 @@ mod tests {
         );
         assert!(malformed_jar.cookie_header_for(&workers_url).is_none());
 
-        // 官方 Mozilla PSL 多级公共后缀（如 k12.ca.us）必须拒绝，但可注册子域 school.k12.ca.us 允许
+        // 官方 Mozilla PSL 多级公共后缀校验（单标签、workers.dev、k12.ca.us 判公共后缀，chatgpt.com 与 school.k12.ca.us 可注册）
+        assert!(is_public_suffix_or_single_label("com"));
+        assert!(is_public_suffix_or_single_label("co.uk"));
+        assert!(is_public_suffix_or_single_label("workers.dev"));
+        assert!(is_public_suffix_or_single_label("k12.ca.us"));
+        assert!(!is_public_suffix_or_single_label("chatgpt.com"));
+        assert!(!is_public_suffix_or_single_label("school.k12.ca.us"));
+        // 第三方域名即便可注册，也绝不允许通过 AccountCookieJar 存取 Cookie
         let k12_url = Url::parse("https://portal.school.k12.ca.us/login").unwrap();
         malformed_jar.store_from_headers(
             &k12_url,
-            &[
-                (
-                    "set-cookie".to_owned(),
-                    "bad_k12=1; Domain=k12.ca.us; Path=/; Secure".to_owned(),
-                ),
-                (
-                    "set-cookie".to_owned(),
-                    "ok_k12=1; Domain=.school.k12.ca.us; Path=/; Secure".to_owned(),
-                ),
-            ],
+            &[(
+                "set-cookie".to_owned(),
+                "__cf_bm=1; Domain=.school.k12.ca.us; Path=/; Secure".to_owned(),
+            )],
+        );
+        assert!(
+            malformed_jar.cookie_header_for(&k12_url).is_none(),
+            "非 ChatGPT 域名绝不允许读写 Cookie"
+        );
+    }
+
+    #[test]
+    fn reset_account_state_clears_cookies_even_when_proxy_unchanged() {
+        let pool = AccountTransportPool::new();
+        let cfg = TransportConfig {
+            account_id: Some("acct-rebind".to_owned()),
+            ..TransportConfig::default()
+        };
+        let state = pool.state_for("acct-rebind", &cfg).unwrap();
+        let url = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        state.cookies.lock().store_from_headers(
+            &url,
+            &[("set-cookie".to_owned(), "__cf_bm=old_cred_cookie; Path=/; Secure".to_owned())],
         );
         assert_eq!(
-            malformed_jar.cookie_header_for(&k12_url).as_deref(),
-            Some("ok_k12=1"),
-            "k12.ca.us 属官方 PSL 公共后缀必须拒绝，school.k12.ca.us 应允许"
+            state.cookies.lock().cookie_header_for(&url).as_deref(),
+            Some("__cf_bm=old_cred_cookie")
+        );
+
+        // 模拟同代理原地换绑新凭据：reset_account_state 必须立即清空旧 Cookie / TLS 状态
+        pool.reset_account_state("acct-rebind");
+        let fresh = pool.state_for("acct-rebind", &cfg).unwrap();
+        assert!(
+            fresh.cookies.lock().cookie_header_for(&url).is_none(),
+            "原地换绑凭据后绝不能残留旧号 Cloudflare/LB Cookie"
         );
     }
 }

@@ -223,10 +223,12 @@ fn parse_sse_event(raw: &str) -> Result<Option<SseEvent>, TransportError> {
 pub struct Usage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    pub cache_write_input_tokens: u64,
     pub output_tokens: u64,
     /// `None` 表示上游回包未携带 `output_tokens_details.reasoning_tokens`；
     /// `Some(0)` 表示上游显式回报了 `reasoning_tokens: 0`。
     pub reasoning_output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
 }
 
 pub fn usage_from_completed(event_json: &str) -> Result<Option<Usage>, TransportError> {
@@ -243,8 +245,13 @@ pub fn usage_from_completed(event_json: &str) -> Result<Option<Usage>, Transport
         cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or_default(),
+        cache_write_input_tokens: usage["input_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| usage["cache_write_input_tokens"].as_u64())
+            .unwrap_or_default(),
         output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
         reasoning_output_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        total_tokens: usage["total_tokens"].as_u64(),
     }))
 }
 
@@ -413,8 +420,10 @@ mod tests {
             Some(Usage {
                 input_tokens: 10,
                 cached_input_tokens: 4,
+                cache_write_input_tokens: 0,
                 output_tokens: 3,
                 reasoning_output_tokens: Some(2),
+                total_tokens: None,
             })
         );
         let headers = vec![

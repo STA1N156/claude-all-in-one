@@ -418,8 +418,8 @@ export type QuotaKind = 'credits' | 'windows' | 'none'
 export function quotaKindForProvider(provider: string): QuotaKind {
   // codex:ChatGPT 的 5h / 周用量窗口(wham/usage 与 rate_limits 事件)。
   if (provider === 'claude-dario' || provider === 'codex') return 'windows'
-  // agy / google-plan: 展示窗口（agy 为 5h/周用量窗口；google-plan 为 7d OAuth 授权寿命窗口）。
-  if (provider === 'agy' || provider === 'google-plan') return 'windows'
+  // agy / google-plan / kilo: 展示窗口（agy 为 5h/周用量窗口；google-plan 为 7d、kilo 为 30d 授权寿命窗口）。
+  if (provider === 'agy' || provider === 'google-plan' || provider === 'kilo') return 'windows'
   // cursor 曾标 'none'(后端未采集);现已接 DashboardService,与积分列同形展示美元。
   if (provider === 'cursor') return 'credits'
   return 'credits'
@@ -504,6 +504,17 @@ export function deriveAccountTier(
   runtime?: AccountRuntimeEntry,
 ): string | null {
   if (row.provider === 'kiro') return deriveTier(row, runtime)
+  if (row.provider === 'kilo') {
+    const rawTier = runtime?.status.quota?.plan_tier
+    if (typeof rawTier === 'string' && rawTier.trim() !== '') {
+      const normalized = rawTier.trim().toUpperCase().replace(/_/g, ' ')
+      return normalized
+    }
+    if (typeof row.kilo_byok_model_count === 'number' && row.kilo_byok_model_count > 0) {
+      return 'SIWC BYOK'
+    }
+    return null
+  }
   if (!['agy', 'cursor', 'codex', 'google-plan'].includes(row.provider)) return null
   const quota = runtime?.status.quota
   if (row.provider === 'codex') {
@@ -532,7 +543,7 @@ export function buildTierOptions(
     const tier = deriveAccountTier(row, runtimeByAccount.get(row.account_id))
     counts.set(tier, (counts.get(tier) ?? 0) + 1)
   }
-  const preferred = ['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'ULTRA', 'ULTRA 3P', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'FREE', 'OTHER']
+  const preferred = ['PRO MAX', 'PRO+', 'PRO', 'PRO LITE', 'ULTRA', 'ULTRA 3P', 'SIWC BYOK', 'POWER', 'PAID', 'BUSINESS', 'ENTERPRISE', 'PLUS', 'STUDENT', 'FREE', 'OTHER']
   return [...counts.entries()]
     .sort(([a], [b]) => {
       if (a === null) return 1

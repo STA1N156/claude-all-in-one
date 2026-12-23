@@ -1,0 +1,25 @@
+{
+  "model": "~openai/gpt-astra-latest",
+  "input": [
+    {
+      "role": "developer",
+      "content": "You are Kilo."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "hi"
+        }
+      ]
+    }
+  ],
+  "max_output_tokens": 32000,
+  "store": false,
+  "include": ["reasoning.encrypted_content"],
+  "reasoning": {
+    "effort": "low"
+  },
+  "stream": true
+}
