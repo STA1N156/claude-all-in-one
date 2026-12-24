@@ -861,6 +861,9 @@ pub struct SystemConfig {
     /// 写侧 admin 与读侧 worker 共用。**只影响 kiro 家族**。
     #[serde(default)]
     pub kiro_extra_models: Vec<KiroExtraModelSpec>,
+    /// 停止向 Kiro 账号分配 Opus 5.5 请求（包括所有别名和思考版）。
+    #[serde(default)]
+    pub kiro_disable_opus_5_5: bool,
     /// **cursor 内建工具护栏的策略句**(默认空 = 用 gw-cursor 内置默认)。
     ///
     /// Cursor 的内建工具(终端、读写文件、代码库检索、网页搜索)是服务端自带的,
@@ -1112,6 +1115,7 @@ impl Default for SystemConfig {
             dario: Default::default(),
             cursor_extra_models: Default::default(),
             kiro_extra_models: Default::default(),
+            kiro_disable_opus_5_5: false,
             cursor_tool_guard: Default::default(),
             dario_cc_translate: Default::default(),
             env_normalize: Default::default(),
@@ -2450,6 +2454,8 @@ pub struct SystemSettings {
     /// 热追加的 Kiro 模型(整表替换;None = 用 yaml 基线)。详见 [`SystemConfig::kiro_extra_models`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiro_extra_models: Option<Vec<KiroExtraModelSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_disable_opus_5_5: Option<bool>,
     /// cursor 内建工具护栏的策略句(None = 用 yaml 基线;空串 = 回 gw-cursor 内置默认)。
     /// 详见 [`SystemConfig::cursor_tool_guard`]。**只影响 cursor 家族。**
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2754,6 +2760,9 @@ impl SystemSettings {
         if let Some(v) = &self.kiro_extra_models {
             base.kiro_extra_models = v.clone();
         }
+        if let Some(disabled) = self.kiro_disable_opus_5_5 {
+            base.kiro_disable_opus_5_5 = disabled;
+        }
         if let Some(v) = &self.env_normalize_providers {
             base.env_normalize.providers = v.clone();
         }
@@ -3021,6 +3030,7 @@ impl SystemSettings {
             history_thinking_turns: Some(cfg.thinking.history_thinking_turns),
             cursor_extra_models: Some(cfg.cursor_extra_models.clone()),
             kiro_extra_models: Some(cfg.kiro_extra_models.clone()),
+            kiro_disable_opus_5_5: Some(cfg.kiro_disable_opus_5_5),
             cursor_tool_guard: Some(cfg.cursor_tool_guard.clone()),
             dario_cc_translate: Some(cfg.dario_cc_translate.clone()),
             env_normalize_providers: Some(cfg.env_normalize.providers.clone()),
