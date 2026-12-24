@@ -62,7 +62,6 @@ pub mod usage_limits;
 pub mod wire_profile;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use gw_core::account::{Account, FieldSpec, FieldType};
@@ -113,7 +112,6 @@ const KIRO_ACCOUNT_SCHEMA: &[FieldSpec] = &[
 /// 计费/图像参数用 `RwLock` 承接热调(admin 设置面板 30s 生效)。
 pub struct KiroProvider {
     family: &'static str,
-    disable_opus_5_5: AtomicBool,
     /// 出口 client 解析器:按账号(专属代理 → 默认代理 → worker 源 IP)选 client。
     /// 同一账号 refresh/quota/profile/chat 全程用 `resolver.client_for(account)`,同出口。
     resolver: Arc<resolver::EgressResolver>,
@@ -169,7 +167,6 @@ impl KiroProvider {
     pub fn new(egress_client: reqwest::Client) -> Self {
         Self {
             family: "kiro",
-            disable_opus_5_5: AtomicBool::new(false),
             resolver: resolver::EgressResolver::new(egress_client, None),
             cache_policy: parking_lot::RwLock::new(CachePolicy::default()),
             image_cfg: parking_lot::RwLock::new(gw_core::config::ImageConfig::default()),
@@ -216,9 +213,6 @@ impl KiroProvider {
             .map(str::to_string);
         Ok(Arc::new(Self {
             family: "kiro",
-            disable_opus_5_5: AtomicBool::new(
-                cfg.get("kiro_disable_opus_5_5").and_then(|v| v.as_bool()).unwrap_or(false),
-            ),
             resolver: resolver::EgressResolver::new(egress_client, default_proxy),
             cache_policy: parking_lot::RwLock::new(CachePolicy::from_cfg(cfg)),
             image_cfg: parking_lot::RwLock::new(image_cfg),
@@ -230,11 +224,6 @@ impl KiroProvider {
 }
 
 impl KiroProvider {
-    fn model_disabled(&self, model: &str) -> bool {
-        self.disable_opus_5_5.load(Ordering::Relaxed)
-            && converter::map_model(model).as_deref() == Some("claude-opus-5.5")
-    }
-
     /// 该账号的设备指纹(machineId/UA)—— **Kiro 专属**,不在通用 Provider trait 内
     /// (审查 H5b:subprocess/dario 无 machineId 概念)。发包指纹的单一事实来源。
     ///
@@ -350,7 +339,6 @@ impl Provider for KiroProvider {
         // get_context_window_size 统一推导。真实 ListAvailableModels(逐账号上游查询)留 P2。
         let models = converter::advertised_models()
             .into_iter()
-            .filter(|am| !self.model_disabled(&am.id))
             .map(|am| {
                 let mut m = ModelInfo::new(am.id.clone());
                 m.display_name = Some(am.display_name);
@@ -365,10 +353,6 @@ impl Provider for KiroProvider {
     }
 
     async fn chat(&self, mut req: ChatRequest, ctx: &CallCtx) -> Result<ChatStream, UpstreamError> {
-        let model = req.body.get("model").and_then(|v| v.as_str()).unwrap_or(&req.model);
-        if self.model_disabled(model) {
-            return Err(UpstreamError::bad_request_visible("Kiro Opus 5.5 已停用"));
-        }
         // 报文环境标准化(按当次号的人设;开关见 gw_core::envnorm)。必须早于转换:
         // conversationId、缓存模拟器、发出去的字节都要基于同一份报文。
         gw_core::envnorm::apply_for(self.family, &mut req.body, &ctx.account);
@@ -515,19 +499,12 @@ impl Provider for KiroProvider {
     fn settings_fingerprints(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
         m.insert("kiro_extra_models_active".into(), serde_json::json!(converter::active_extra_ids()));
-        m.insert(
-            "kiro_disable_opus_5_5".into(),
-            serde_json::json!(self.disable_opus_5_5.load(Ordering::Relaxed)),
-        );
         m
     }
 
     /// 热应用设置(worker 30s 轮询):更新默认代理 + 缓存计费 + 图像压缩参数。
     /// 仅覆盖 JSON 中出现的字段(部分更新);无副作用、线程安全(内部 RwLock)。
     fn apply_hot_settings(&self, settings: &serde_json::Value) -> Result<(), String> {
-        if let Some(disabled) = settings.get("kiro_disable_opus_5_5").and_then(|v| v.as_bool()) {
-            self.disable_opus_5_5.store(disabled, Ordering::Relaxed);
-        }
         // 默认代理(空串/缺失 → None,resolver 内部再归一)。
         let default_proxy = settings
             .get("default_proxy")
@@ -637,9 +614,6 @@ impl Provider for KiroProvider {
     /// 误判 TokenInvalid 而永久禁用健康号。`subscription_title` 缺失(未导入且未查过
     /// 配额)放行,首次配额查询回填该字段后收敛。非 opus 模型全部放行。
     fn account_supports_model(&self, account: &Account, model: &str) -> bool {
-        if self.model_disabled(model) {
-            return false;
-        }
         // ① 账号级模型白名单(`extra.model_allowlist`,与 cursor 共用 gw_core 那个匹配器,
         //    不另写一套)。缺失/null = 不限,空表/类型错 = 全禁。
         //    2026-10-23 接入时全库 0 个 kiro 号设过这个键,所以这条对存量是零行为变化。
@@ -777,23 +751,6 @@ mod tests {
             created_at: 0,
             extra: map,
         })
-    }
-
-    #[tokio::test]
-    async fn opus_5_5_pause_filters_routing_and_catalog() {
-        let provider = KiroProvider::new(client());
-        let account = account_with(&[]);
-        provider.apply_hot_settings(&serde_json::json!({"kiro_disable_opus_5_5": true})).unwrap();
-        for model in ["claude-opus-5-5", "claude-opus-5-5-thinking", "claude-opus-5.5"] {
-            assert!(!provider.account_supports_model(&account, model), "{model}");
-        }
-        assert!(provider.account_supports_model(&account, "claude-haiku-5-5"));
-        let models = provider.list_models().await.unwrap();
-        assert!(!models.iter().any(|model| model.id.starts_with("claude-opus-5-5")));
-        assert!(models.iter().any(|model| model.id == "claude-haiku-5-5"));
-
-        provider.apply_hot_settings(&serde_json::json!({"kiro_disable_opus_5_5": false})).unwrap();
-        assert!(provider.account_supports_model(&account, "claude-opus-5-5-thinking"));
     }
 
     #[tokio::test]
