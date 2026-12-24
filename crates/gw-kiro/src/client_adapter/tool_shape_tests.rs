@@ -868,7 +868,10 @@ fn 认不出的客户端默认放行且可显式拒绝() {
         UnknownClientPolicy::Reject,
     )
     .unwrap_err();
-    assert!(error.contains("无法识别"), "{error}");
+    assert_eq!(
+        error,
+        "当前客户端限制已开启，且您当前请求客户端非Harness环境，为保护账户安全，当前请求已被阻止"
+    );
 }
 
 /// allow:带 system、无工具的认不出客户端放行;`client_system_policy=drop_unknown` 时 system 一句都不上行。

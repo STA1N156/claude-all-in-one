@@ -147,6 +147,8 @@ pub fn supported_clients() -> Vec<&'static str> {
 pub const CLIENT_ALLOWLIST_KEY: &str = "kiro_client_allowlist";
 pub const ALLOW_PLAIN_CHAT_KEY: &str = "kiro_allow_plain_chat";
 pub const DROP_SYSTEM_ON_IDENTITY_LEAK_KEY: &str = "kiro_drop_system_on_identity_leak";
+const UNKNOWN_CLIENT_REJECTION: &str =
+    "当前客户端限制已开启，且您当前请求客户端非Harness环境，为保护账户安全，当前请求已被阻止";
 
 /// 一次转换所需的账号画像与来源客户端。识别只读原始 `MessagesRequest`。
 #[derive(Debug, Clone)]
@@ -356,7 +358,7 @@ fn authorize_with_unknown_policy(
         if unknown_policy == gw_core::clients::UnknownClientPolicy::Allow {
             return Ok(());
         }
-        return Err(rejection(mode, client, "无法识别来源客户端"));
+        return Err(UNKNOWN_CLIENT_REJECTION.into());
     }
     if !allowed_clients(account).contains(&client.as_str()) {
         return Err(rejection(mode, client, "不在账号白名单内"));

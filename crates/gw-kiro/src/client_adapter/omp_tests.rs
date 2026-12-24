@@ -145,7 +145,7 @@ fn 压缩摘要与起标题请求无工具也按omp放行() {
         UnknownClientPolicy::Reject,
     )
     .expect_err("认不出的带 system 无工具请求应拒");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
 }
 
 #[test]

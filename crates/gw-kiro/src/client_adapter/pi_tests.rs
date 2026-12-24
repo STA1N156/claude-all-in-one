@@ -136,7 +136,7 @@ fn 只有三个通用工具没有edit时不认成pi() {
     let three: Vec<Value> =
         builtin_tools().into_iter().filter(|t| t["name"] != "edit").collect();
     let err = recognize(CUSTOM_SYSTEM, &three).expect_err("应拒");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
     // edit 名字在、但参数形状不是 pi 的(旧式单点替换):同样不认。
     let mut wrong_edit = three.clone();
     wrong_edit.push(tool("edit", &["path", "old_string", "new_string"]));
@@ -147,7 +147,7 @@ fn 只有三个通用工具没有edit时不认成pi() {
 #[test]
 fn 换了system且扩展工具过半时不认() {
     let err = recognize(CUSTOM_SYSTEM, &tools_with_extensions()).expect_err("应拒");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
     // 只对上 read / write 两个(与 OpenCode 新一代撞签名)也不认。
     let two: Vec<Value> = builtin_tools()
         .into_iter()
@@ -182,7 +182,7 @@ fn 自写agent只撞一个签名不认成pi() {
     ];
     let err = recognize("You are a helpful coding assistant with access to tools.", &tools)
         .expect_err("应拒");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
 }
 
 fn family_of_client(client: AdapterClient) -> AdapterClient {
@@ -228,6 +228,6 @@ fn 压缩请求按摘要模板开头加无工具认成pi() {
         ("模板不在开头", "Be brief. You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant.", &[][..]),
     ] {
         let err = recognize(system, tools).expect_err(label);
-        assert!(err.contains("无法识别来源客户端"), "{label}: {err}");
+        assert_eq!(err, UNKNOWN_CLIENT_REJECTION, "{label}");
     }
 }

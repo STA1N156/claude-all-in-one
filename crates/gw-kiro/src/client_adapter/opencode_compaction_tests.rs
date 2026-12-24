@@ -114,7 +114,7 @@ fn 两代压缩模板的开头都认_前导空白和空tools数组不影响() {
 fn 通用摘要开头不认_不带计费头的老式压缩请求照旧被拒() {
     let generic = "You are a helpful AI assistant tasked with summarizing conversations.\n\nWhen asked to summarize, provide a detailed but concise summary of the conversation.";
     let err = recognize(generic, &[]).expect_err("通用摘要开头不该放行");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
 }
 
 /// system 分成多块、压缩模板不在第一块:拼起来不是以模板开头,不认。
@@ -133,7 +133,7 @@ fn 多块system里模板不在第一块时不认() {
         UnknownClientPolicy::Reject,
     )
     .expect_err("模板不在第一块不该放行");
-    assert!(err.contains("无法识别来源客户端"), "{err}");
+    assert_eq!(err, UNKNOWN_CLIENT_REJECTION);
 }
 
 /// 防批量口径不放宽:只多认「压缩模板精确开头 + 无工具」这一种形态。
@@ -157,6 +157,6 @@ fn 压缩判据不放宽其余形态仍被拒() {
     ];
     for (label, system, tools) in cases {
         let err = recognize(system, &tools).expect_err(label);
-        assert!(err.contains("无法识别来源客户端"), "{label}: {err}");
+        assert_eq!(err, UNKNOWN_CLIENT_REJECTION, "{label}");
     }
 }
