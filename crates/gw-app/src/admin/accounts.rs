@@ -93,6 +93,17 @@ pub(crate) fn proxy_host_port_key(raw: &str) -> Option<String> {
     gw_store::normalize_codex_proxy_key(raw)
 }
 
+const KIRO_PROXY_IN_USE: &str = "该代理已绑定到其他 Kiro 账号，请选择未绑定的代理";
+const KIRO_PROXY_POOL_EXHAUSTED: &str = "代理池没有未绑定的 Kiro 代理，请先补充代理";
+
+fn account_write_error(error: anyhow::Error) -> axum::response::Response {
+    if gw_store::is_kiro_proxy_conflict(&error) {
+        api_error(StatusCode::CONFLICT, KIRO_PROXY_IN_USE)
+    } else {
+        internal_error(error)
+    }
+}
+
 /// Codex 账号代理校验：除基础合法性外，要求 `http://` 或 `https://`（对齐 `gw-codex` 传输层）。
 fn validate_codex_proxy_url(raw: &str) -> Result<String, &'static str> {
     let valid = validate_proxy_url(raw)?;
@@ -196,6 +207,7 @@ pub(crate) struct EgressAssigner {
     assigned_by_url: Vec<(String, u32)>,
     /// 已被启用中 Codex 账号占用的代理 `host:port` 集合(Codex 选 `auto` 时禁止复用)。
     codex_occupied: std::collections::HashSet<String>,
+    kiro_occupied: std::collections::HashSet<String>,
 }
 
 impl EgressAssigner {
@@ -222,6 +234,7 @@ impl EgressAssigner {
             rng,
             assigned_by_url,
             codex_occupied: std::collections::HashSet::new(),
+            kiro_occupied: std::collections::HashSet::new(),
         };
         assigner.pool.shuffle(&mut assigner.rng);
         Some(assigner)
@@ -284,6 +297,20 @@ impl EgressAssigner {
         Ok(url)
     }
 
+    fn next_for_kiro(&mut self) -> Result<String, String> {
+        let occupied = std::mem::take(&mut self.kiro_occupied);
+        let picked = self.next_matching(|url| {
+            validate_proxy_url(url).is_ok()
+                && proxy_host_port_key(url).is_some_and(|key| !occupied.contains(&key))
+        });
+        self.kiro_occupied = occupied;
+        let url = picked.ok_or_else(|| KIRO_PROXY_POOL_EXHAUSTED.to_owned())?;
+        if let Some(key) = proxy_host_port_key(&url) {
+            self.kiro_occupied.insert(key);
+        }
+        Ok(url)
+    }
+
     fn assigned(&self) -> u32 {
         self.assigned_by_url.iter().map(|(_, count)| *count).sum()
     }
@@ -307,10 +334,11 @@ impl Drop for EgressAssigner {
     }
 }
 
-/// 启用中 Codex 账号已占用的出口 `host:port`(读库失败按空集处理,与旧实现同口径)。
-fn codex_occupied_hosts(store: &gw_store::SqliteStore) -> std::collections::HashSet<String> {
-    let rows = store.list_accounts().unwrap_or_default();
-    enabled_codex_proxy_owners(&rows, None).into_keys().collect()
+fn kiro_occupied_hosts(rows: &[AccountRow]) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter(|row| row.provider.eq_ignore_ascii_case("kiro"))
+        .filter_map(|row| account_proxy(&row.extra).and_then(|url| proxy_host_port_key(&url)))
+        .collect()
 }
 
 /// 上号(导入/新建)时选择的出口网关解析。前端下拉回传 `egress`:
@@ -334,7 +362,13 @@ impl EgressPicker {
         match sel.map(str::trim) {
             None | Some("") | Some("direct") => Ok(EgressPicker::Direct),
             Some("auto") => match EgressAssigner::from_pool(pool) {
-                Some(a) => Ok(EgressPicker::Auto(a.with_codex_occupied(codex_occupied_hosts(store)))),
+                Some(a) => {
+                    let rows = store.list_accounts().map_err(|e| format!("读取已绑定代理失败: {e}"))?;
+                    let codex_occupied = enabled_codex_proxy_owners(&rows, None).into_keys().collect();
+                    let mut assigner = a.with_codex_occupied(codex_occupied);
+                    assigner.kiro_occupied = kiro_occupied_hosts(&rows);
+                    Ok(EgressPicker::Auto(assigner))
+                }
                 None => {
                     const MSG: &str =
                         "请求 egress=auto 但 egress_pool 为空/不可读,请先在设置里配置 egress_pool";
@@ -382,16 +416,12 @@ impl EgressPicker {
         }
     }
 
-    /// 按 provider 分配下一个出口：Codex 在 `auto` 下避开已被其他启用中 Codex 占用的出口。
+    /// 自动分配时，Kiro 和 Codex 分别避开各自已绑定的出口。
     pub(crate) fn next_for_provider(&mut self, provider: &str) -> Result<Option<String>, String> {
-        if provider == "codex" {
-            match self {
-                EgressPicker::Direct => Ok(None),
-                EgressPicker::Fixed(u) => Ok(Some(u.clone())),
-                EgressPicker::Auto(a) => a.next_for_codex().map(Some),
-            }
-        } else {
-            Ok(self.next())
+        match (self, provider) {
+            (EgressPicker::Auto(a), "codex") => a.next_for_codex().map(Some),
+            (EgressPicker::Auto(a), "kiro") => a.next_for_kiro().map(Some),
+            (picker, _) => Ok(picker.next()),
         }
     }
 
@@ -1666,7 +1696,7 @@ async fn create_account(
                 StatusCode::BAD_REQUEST,
                 &format!("该 Codex refresh_token 已被启用中的账号 `{owner}` 持有，禁止重复上号"),
             )),
-            Err(e) => Err(internal_error(e)),
+            Err(e) => Err(account_write_error(e)),
         }
     }
     .await;
@@ -4040,7 +4070,7 @@ async fn finish_oauth_account_inner(
                 &format!("该 refresh_token 已被启用中的账号 `{owner}` 持有，拒绝覆盖"),
             ),
             Ok(_) => api_error(StatusCode::BAD_REQUEST, "原位续签合并凭据被拒绝"),
-            Err(e) => internal_error(e),
+            Err(e) => account_write_error(e),
         }
     } else {
         let extra_json = match serde_json::to_string(&extra_map) {
@@ -4083,7 +4113,7 @@ async fn finish_oauth_account_inner(
                 StatusCode::BAD_REQUEST,
                 &format!("该 Codex refresh_token 已被启用中的账号 `{owner}` 持有，禁止重复上号"),
             ),
-            Err(e) => internal_error(e),
+            Err(e) => account_write_error(e),
         }
     }
 }
@@ -5481,6 +5511,12 @@ async fn import_accounts(
                             )
                         }));
                     }
+                    Err(e) if gw_store::is_kiro_proxy_conflict(&e) => {
+                        skipped += 1;
+                        items.push(serde_json::json!({
+                            "account_id": target_id, "action": "skipped", "reason": KIRO_PROXY_IN_USE
+                        }));
+                    }
                     Err(e) => break 'commit Some(internal_error(e)),
                 }
                 None
@@ -5921,6 +5957,12 @@ async fn import_accounts(
                     "reason": "账号在导入期间发生并发代理变更，请重试"
                 }));
             }
+            Err(e) if gw_store::is_kiro_proxy_conflict(&e) => {
+                skipped += 1;
+                items.push(serde_json::json!({
+                    "account_id": target_id, "action": "skipped", "reason": KIRO_PROXY_IN_USE
+                }));
+            }
             Err(e) => return internal_error(e),
         }
     }
@@ -6093,6 +6135,7 @@ fn row_is_google_plan_bound(row: &AccountRow) -> bool {
 struct RebalancePlan {
     updates: Vec<(String, String)>,
     skipped_codex_collision: u32,
+    skipped_kiro_collision: u32,
     skipped_google_plan: u32,
     counts: Vec<(String, usize)>,
 }
@@ -6202,6 +6245,8 @@ fn plan_rebalance_egress_with_options(
     }
 
     let mut skipped_codex_collision = 0u32;
+    let mut skipped_kiro_collision = 0u32;
+    assigner.kiro_occupied = kiro_occupied_hosts(rows);
 
     for (row, is_codex, is_enabled) in to_assign {
         let aid = &row.account_id;
@@ -6212,12 +6257,18 @@ fn plan_rebalance_egress_with_options(
                 validate_codex_proxy_url(u).is_ok()
                     && proxy_host_port_key(u).is_some_and(|k| !final_codex_owners.contains_key(&k))
             })
+        } else if row.provider == "kiro" {
+            assigner.next_for_kiro().ok()
         } else if row.provider == "kilo" {
             assigner.next_matching(|u| gw_kilo::transport::validate_proxy_url(u).is_ok())
         } else {
             assigner.next()
         };
         let Some(url) = picked else {
+            if row.provider == "kiro" {
+                skipped_kiro_collision += 1;
+                continue;
+            }
             if is_codex && is_enabled {
                 skipped_codex_collision += 1;
                 // 被跳过的启用中 Codex 账号保留其原有出口归属，后续任何账号不得碰撞。
@@ -6279,6 +6330,7 @@ fn plan_rebalance_egress_with_options(
     Ok(RebalancePlan {
         updates,
         skipped_codex_collision,
+        skipped_kiro_collision,
         skipped_google_plan,
         counts,
     })
@@ -6350,7 +6402,11 @@ async fn rebalance_egress(
         body.only_unassigned,
         body.include_google_plan,
     ) {
-        return api_error(StatusCode::CONFLICT, &e.to_string());
+        return if gw_store::is_kiro_proxy_conflict(&e) {
+            account_write_error(e)
+        } else {
+            api_error(StatusCode::CONFLICT, &e.to_string())
+        };
     }
     for (aid, delta) in &agy_gp_updates {
         if let Err(e) = st.store.merge_account_extra(aid, delta) {
@@ -6370,6 +6426,8 @@ async fn rebalance_egress(
     Json(serde_json::json!({
         "assigned": assigned,
         "skipped_codex_collision": plan.skipped_codex_collision,
+        "skipped_kiro_collision": plan.skipped_kiro_collision,
+        "message": (plan.skipped_kiro_collision > 0).then_some(KIRO_PROXY_POOL_EXHAUSTED),
         "skipped_google_plan": plan.skipped_google_plan,
         "pool_size": pool.len(),
         "distribution": distribution,
@@ -7793,7 +7851,7 @@ async fn update_account_commit(
                     "账号在更新代理期间已被并发修改，请刷新后重试",
                 ));
             }
-            Err(e) => return Err(internal_error(e)),
+            Err(e) => return Err(account_write_error(e)),
         }
     }
     Ok((has_patch, extra_gp_changed, lease_diff))
@@ -9482,40 +9540,25 @@ mod tests {
         assert!(super::normalize_preferred_load(f64::INFINITY).is_err());
     }
 
-    /// 自动分配不再读取现有账号的启用状态、近期用量或出口分布。
     #[tokio::test]
-    async fn egress_auto_ignores_existing_account_load() {
+    async fn kiro_egress_auto_reserves_bound_endpoints() {
         let (_app, store) = app();
         store.create_group("G0", "", "").unwrap();
         store
-            .upsert_settings(r#"{"egress_pool":["http://egress-a","http://egress-b"]}"#)
+            .upsert_settings(r#"{"egress_pool":["http://egress-a","http://egress-b","http://u:p@EGRESS-B:80"]}"#)
             .unwrap();
-        for id in ["dead-1", "dead-2"] {
-            store
-                .create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
-                .unwrap();
-            store
-                .update_account(
-                    id,
-                    &gw_core::store::AccountPatch {
-                        disabled: Some(true),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
         store
-            .create_account("live-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-b"}"#)
+            .create_account_atomic("disabled-1", "G0", "kiro", 2, true, r#"{"proxy":"http://egress-a"}"#)
             .unwrap();
 
         let mut picker = super::EgressPicker::build(&store, Some("auto")).unwrap();
-        let got = [picker.next().unwrap(), picker.next().unwrap()];
-        let unique: std::collections::HashSet<&String> = got.iter().collect();
-        assert_eq!(unique.len(), 2, "同批第一轮必须覆盖两个出口,与存量负载无关: {got:?}");
+        let chosen = picker.next_for_provider("kiro").unwrap().unwrap();
+        assert_eq!(super::proxy_host_port_key(&chosen).as_deref(), Some("egress-b:80"));
+        assert_eq!(picker.next_for_provider("kiro").unwrap_err(), super::KIRO_PROXY_POOL_EXHAUSTED);
     }
 
     #[tokio::test]
-    async fn rebalance_egress_uses_random_batch_without_load_baseline() {
+    async fn kiro_rebalance_egress_assigns_only_unused_endpoints() {
         let (app, store) = app();
         store.create_group("G0", "", "").unwrap();
         store
@@ -9523,11 +9566,7 @@ mod tests {
                 r#"{"egress_pool":["http://egress-a","http://egress-b","http://egress-c"]}"#,
             )
             .unwrap();
-        for id in ["pinned-1", "pinned-2"] {
-            store
-                .create_account(id, "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#)
-                .unwrap();
-        }
+        store.create_account("pinned-1", "G0", "kiro", 2, r#"{"proxy":"http://egress-a"}"#).unwrap();
         for n in 0..5 {
             store
                 .create_account(&format!("direct-{n}"), "G0", "kiro", 2, "{}")
@@ -9540,22 +9579,42 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let view = json_body(resp).await;
-        assert_eq!(view["assigned"], 5);
+        assert_eq!(view["assigned"], 2);
+        assert_eq!(view["skipped_kiro_collision"], 3);
+        assert_eq!(view["message"], super::KIRO_PROXY_POOL_EXHAUSTED);
         let counts: Vec<u64> = view["distribution"]
             .as_array()
             .unwrap()
             .iter()
             .map(|item| item["count"].as_u64().unwrap())
             .collect();
-        assert_eq!(counts.iter().sum::<u64>(), 5, "响应只统计本次分配,不带存量负载基线");
-        assert!(*counts.iter().max().unwrap() - *counts.iter().min().unwrap() <= 1);
+        assert_eq!(counts, vec![0, 1, 1]);
         for n in 0..5 {
             let row = store.get_account(&format!("direct-{n}")).unwrap().unwrap();
-            let proxy = super::account_proxy(&row.extra).unwrap();
-            assert!(["http://egress-a", "http://egress-b", "http://egress-c"].contains(&proxy.as_str()));
+            if let Some(proxy) = super::account_proxy(&row.extra) {
+                assert!(["http://egress-b", "http://egress-c"].contains(&proxy.as_str()));
+            }
         }
         let pinned = store.get_account("pinned-1").unwrap().unwrap();
         assert_eq!(super::account_proxy(&pinned.extra).as_deref(), Some("http://egress-a"));
+    }
+
+    #[tokio::test]
+    async fn kiro_proxy_conflict_rejects_manual_create_and_update() {
+        let (app, store) = app();
+        store.create_group("G0", "", "").unwrap();
+        store.create_account("owner", "G0", "kiro", 1, r#"{"proxy":"http://example.test"}"#).unwrap();
+        store.create_account("existing", "G0", "kiro", 1, "{}").unwrap();
+        for (method, path, body) in [
+            ("POST", "/accounts", r#"{"account_id":"new","group":"G0","extra":{"proxy":"http://u:p@EXAMPLE.TEST:80"}}"#),
+            ("PATCH", "/accounts/existing", r#"{"proxy_url":"http://u:p@EXAMPLE.TEST:80"}"#),
+        ] {
+            let response = app.clone().oneshot(req(method, path, Some(body))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(json_body(response).await["error"]["message"], super::KIRO_PROXY_IN_USE);
+        }
+        assert!(store.get_account("new").unwrap().is_none());
+        assert_eq!(super::account_proxy(&store.get_account("existing").unwrap().unwrap().extra), None);
     }
 
     #[tokio::test]

@@ -422,6 +422,58 @@ pub fn normalize_codex_proxy_key(raw: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
+const KIRO_PROXY_CONFLICT: &str = "kiro_proxy_in_use";
+
+pub fn is_kiro_proxy_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(code, Some(message)))
+            if code.code == rusqlite::ErrorCode::ConstraintViolation && message == KIRO_PROXY_CONFLICT
+    )
+}
+
+fn install_kiro_proxy_guard(conn: &Connection) -> anyhow::Result<()> {
+    conn.create_scalar_function(
+        "kiro_proxy_endpoint",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let extra: String = ctx.get(0)?;
+            Ok(serde_json::from_str::<serde_json::Value>(&extra)
+                .ok()
+                .and_then(|v| v.get("proxy").and_then(serde_json::Value::as_str)
+                    .and_then(normalize_codex_proxy_key)))
+        },
+    )?;
+    // 每个写连接都执行同一检查。TEMP 触发器允许旧库启动，并允许逐个修复历史重复绑定。
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS kiro_proxy_unique_insert
+         BEFORE INSERT ON main.accounts
+         WHEN lower(NEW.provider) = 'kiro' AND kiro_proxy_endpoint(NEW.extra) IS NOT NULL
+         BEGIN
+             SELECT RAISE(ABORT, '{KIRO_PROXY_CONFLICT}') WHERE EXISTS (
+                 SELECT 1 FROM accounts
+                 WHERE lower(provider) = 'kiro' AND account_id <> NEW.account_id
+                   AND kiro_proxy_endpoint(extra) = kiro_proxy_endpoint(NEW.extra)
+             );
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS kiro_proxy_unique_update
+         BEFORE UPDATE OF extra, provider ON main.accounts
+         WHEN lower(NEW.provider) = 'kiro' AND kiro_proxy_endpoint(NEW.extra) IS NOT NULL AND (
+             lower(OLD.provider) <> 'kiro'
+             OR kiro_proxy_endpoint(NEW.extra) IS NOT kiro_proxy_endpoint(OLD.extra)
+         )
+         BEGIN
+             SELECT RAISE(ABORT, '{KIRO_PROXY_CONFLICT}') WHERE EXISTS (
+                 SELECT 1 FROM accounts
+                 WHERE lower(provider) = 'kiro' AND account_id <> OLD.account_id
+                   AND kiro_proxy_endpoint(extra) = kiro_proxy_endpoint(NEW.extra)
+             );
+         END;"
+    ))?;
+    Ok(())
+}
+
 /// 校验字符串是否为 Codex 可用的有效 `http://` / `https://` 代理地址。
 pub fn is_valid_codex_http_proxy(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -1183,6 +1235,7 @@ impl SqliteStore {
             "last_attempt_at",
             "last_attempt_at INTEGER",
         )?;
+        install_kiro_proxy_guard(conn)?;
         Ok(())
     }
 

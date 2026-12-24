@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 gw-core.workspace = true
 async-trait.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 anyhow.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
