@@ -3625,13 +3625,14 @@ fn restriction_error() -> UpstreamError {
     UpstreamError::new(UpstreamErrorKind::ModelNotAvailable, "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)")
         .with_status(400)
         .as_model_restriction()
+        .with_model_restriction_confirmation(true)
 }
 
-/// 掉模型(号被上游限制使用某模型)在三个失败出口都要做两件事:计入号池熔断、记 (号,模型) 不可用。
+/// 明确掉模型的 Kiro 账号在三个失败出口都立即停用，并保留模型不可用和熔断记录。
 /// 出口:非流式抽干 / 流式首包前 / 流式已有输出之后。号本来就没有该模型(不带标志)只记不可用、不计熔断。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn model_restriction_counts_for_breaker_and_marks_pair_on_every_exit() {
+async fn model_restriction_disables_account_on_every_exit() {
     use super::pool_breaker::{take_noted_for_test, EventKind};
     use gw_core::config::refusal_guard::RefusalGuardMode;
     let _serial = gates::refusal_guard::TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -3650,13 +3651,16 @@ async fn model_restriction_counts_for_breaker_and_marks_pair_on_every_exit() {
         assert_eq!(calls.len(), 1, "{tag}: {calls:?}");
         let noted = take_noted_for_test();
         for acc in &calls {
+            let state = st.scheduler.status_snapshot().into_iter().find(|row| row.account_id == *acc).unwrap();
+            assert!(state.disabled);
+            assert_eq!(state.reason, "model_restricted");
             assert!(st.scheduler.is_model_unavailable(acc, "m"), "{tag}: 号 {acc} 应记为该模型不可用");
             assert!(noted.contains(&(acc.clone(), EventKind::ModelRestricted)), "{tag}: 号 {acc} 应计入号池熔断: {noted:?}");
         }
         assert!(noted.iter().all(|(_, k)| *k == EventKind::ModelRestricted), "{tag}: {noted:?}");
         assert_eq!(noted.len(), calls.len(), "{tag}: 每次限制错误只上报一次: {noted:?}");
-        // 记了不可用之后,同模型的下一条请求不再派到这个号上,落到另一个号
-        let _ = refusal_call(&st, "m", text, stream).await;
+        // 账号停用覆盖其它模型。
+        let _ = refusal_call(&st, "other-model", text, stream).await;
         let later = provider.calls.lock()[calls.len()..].to_vec();
         assert!(later.iter().all(|a| !calls.contains(a)), "{tag}: 已记不可用的号不应再被派到: 先 {calls:?} 后 {later:?}");
         assert_eq!(later.len(), 2 - calls.len(), "{tag}: 只剩没撞过的号可派: {later:?}");
@@ -3670,6 +3674,7 @@ async fn model_restriction_counts_for_breaker_and_marks_pair_on_every_exit() {
         let calls = provider.calls.lock().clone();
         assert!(!calls.is_empty());
         assert!(calls.iter().all(|a| st.scheduler.is_model_unavailable(a, "m")), "stream={stream}");
+        assert!(st.scheduler.status_snapshot().iter().all(|a| !a.disabled));
         assert!(take_noted_for_test().is_empty(), "stream={stream}: 没有模型 ≠ 被限制,不计熔断");
     }
 }
@@ -3709,6 +3714,30 @@ fn report_upstream_failure_feeds_breaker_only_for_flagged_restrictions() {
     assert_eq!(results[2], Noted::Counted(2));
     assert!(matches!(&results[3], Noted::Tripped(t) if t.events.len() == 3 && t.events.iter().all(|e| e.kind == EventKind::ModelRestricted)));
     assert!(b.blocking(&cfg).is_some());
+}
+
+#[test]
+fn confirmed_kiro_model_restriction_survives_restart() {
+    let cfg = gw_core::config::SchedulerConfig::default();
+    let scheduler = AccountScheduler::new(vec![refusal_account("a", false)], &cfg);
+    let evidence = restriction_error();
+    scheduler.report_upstream_failure("a", &evidence.clone().with_model_restriction_confirmation(false), 0);
+    assert!(!scheduler.status_snapshot()[0].disabled);
+    assert!(scheduler.take_pending_lifecycles().is_empty());
+
+    scheduler.report_upstream_failure("a", &evidence, 0);
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.create_account("a", "G0", "kiro", 1, "{}").unwrap();
+    let (id, (lifecycle, disabled)) = scheduler.take_pending_lifecycles().pop().unwrap();
+    assert!(disabled);
+    assert!(store.persist_suspend_lifecycle(&id, &lifecycle, disabled).unwrap());
+    assert!(store.get_account("a").unwrap().unwrap().disabled);
+    let restarted = AccountScheduler::new_with_lifecycles(
+        vec![refusal_account("a", true)], &cfg, &store.load_suspend_lifecycles().unwrap(), true,
+    );
+    assert_eq!(restarted.status_snapshot()[0].reason, "model_restricted");
+    assert!(store.restore_account("a").unwrap());
+    assert!(!store.get_account("a").unwrap().unwrap().disabled);
 }
 
 fn refusal_account(id: &str, disabled: bool) -> Arc<Account> {

@@ -80,6 +80,17 @@ impl OpeningHold {
         !self.done && starts_with_any(&self.buf, RESTRICTION_MARKERS)
     }
 
+    /// 固定提示配合上游拒答事件，用于区分模型权限受限与普通回答正文。
+    pub fn is_full_restriction_notice(&self) -> bool {
+        self.is_restriction()
+            && matches!(
+                self.buf.trim(),
+                "Your access to this model is restricted. You can continue using other available models. Contact support if you believe this is a mistake."
+                    | "Your access to this model has been temporarily restricted due to excessive content refusals."
+                    | "Your access to this model has been temporarily restricted due to too many content refusals."
+            )
+    }
+
     /// 扣住的内容若是分类器拒答原话(全句,或拒答信号到达时只到了一部分),返回它(去首尾空白);
     /// 否则 None。
     pub fn refusal_text(&self) -> Option<&str> {

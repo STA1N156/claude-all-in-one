@@ -304,6 +304,8 @@ enum DisabledReason {
     /// 可后台手动恢复)。实测 suspend 号 0/35 恢复,周期性复活只会把客户原文反复泼向
     /// 死号、持续喂给上游风控跨账号关联证据。
     SuspendedRetired,
+    /// Kiro 确认该账号掉模型权限，持久停用，等待管理员恢复。
+    ModelRestricted,
     /// 空响应达阈值,冷却到期自愈。
     EmptyResponse,
     /// refresh_token 永久失效(invalid_grant),持久。
@@ -3168,7 +3170,9 @@ impl AccountScheduler {
             // 自行爬回流量池(对抗审查高#5)。**例外:retired 行必须水合**——
             // 自动退役落库本来就是 disabled=1 + retired 行的组合,跳过会让重启后的
             // 退役号丢掉原因(面板不再显示已退役、restock 无法判死回收,二轮高#3)。
-            if e.config_disabled && lc.reason.as_deref() != Some("suspended_retired") {
+            if e.config_disabled
+                && !matches!(lc.reason.as_deref(), Some("suspended_retired" | "model_restricted"))
+            {
                 continue;
             }
             e.suspend_streak = lc.suspend_streak;
@@ -3178,6 +3182,11 @@ impl AccountScheduler {
                 Some("suspended_retired") => {
                     e.disabled = true;
                     e.disabled_reason = Some(DisabledReason::SuspendedRetired);
+                    e.disabled_until = None;
+                }
+                Some("model_restricted") => {
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::ModelRestricted);
                     e.disabled_until = None;
                 }
                 Some("temporarily_suspended") => match lc.retry_at {
@@ -3232,6 +3241,12 @@ impl AccountScheduler {
                     e.disabled_until = None;
                     e.probation = false;
                 }
+                Some("model_restricted") => {
+                    e.disabled = true;
+                    e.disabled_reason = Some(DisabledReason::ModelRestricted);
+                    e.disabled_until = None;
+                    e.probation = false;
+                }
                 Some("temporarily_suspended") if !e.config_disabled => match lc.retry_at {
                     Some(t) if t > now_unix => {
                         e.disabled = true;
@@ -3255,6 +3270,7 @@ impl AccountScheduler {
                         e.disabled_reason,
                         Some(DisabledReason::TemporarilySuspended)
                             | Some(DisabledReason::SuspendedRetired)
+                            | Some(DisabledReason::ModelRestricted)
                     ) {
                         e.disabled = e.config_disabled;
                         e.disabled_reason = None;
@@ -6738,8 +6754,9 @@ impl AccountScheduler {
                         if acc.disabled {
                             e.disabled = true;
                             // 停用时保留 Codex / Kilo invalid_refresh_token_fp，防止未换凭据反复 disabled true->false 绕过锁存。
-                            if !(uses_dead_rt_latch(&acc.provider)
-                                && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken))
+                            if e.disabled_reason != Some(DisabledReason::ModelRestricted)
+                                && !(uses_dead_rt_latch(&acc.provider)
+                                    && e.disabled_reason == Some(DisabledReason::InvalidRefreshToken))
                             {
                                 e.disabled_reason = None;
                             }
@@ -7636,6 +7653,7 @@ impl AccountScheduler {
                     Some(DisabledReason::RateLimited) => "rate_limited",
                     Some(DisabledReason::TemporarilySuspended) => "temporarily_suspended",
                     Some(DisabledReason::SuspendedRetired) => "suspended_retired",
+                    Some(DisabledReason::ModelRestricted) => "model_restricted",
                     Some(DisabledReason::EmptyResponse) => "empty_response",
                     Some(DisabledReason::QuotaExhausted) => "quota_exhausted",
                     Some(DisabledReason::QuotaWindow) => "quota_window",
@@ -8288,6 +8306,9 @@ impl AccountScheduler {
         // 不依赖各出口有没有 (号,模型) 标记。每个号在窗口内只计一次(熔断器自己去重)。
         if err.model_restriction {
             super::pool_breaker::note(id, super::pool_breaker::EventKind::ModelRestricted);
+            if err.confirmed_model_restriction {
+                self.disable_kiro_model_restricted(id, gen, expected_root_cred_gen);
+            }
         }
         let detail: String = err.to_string().chars().take(300).collect();
         self.report_failure_full(
@@ -8300,6 +8321,46 @@ impl AccountScheduler {
             err.quota_resets_at,
             err.quota_retry_after,
         );
+    }
+
+    fn disable_kiro_model_restricted(
+        &self,
+        id: &str,
+        gen: u64,
+        expected_root_cred_gen: Option<u64>,
+    ) {
+        let lifecycle = {
+            let mut entries = self.entries.lock();
+            let Some(e) = entries.get_mut(id) else { return };
+            if e.account.provider != "kiro"
+                || e.config_disabled
+                || e.suspend_gen != gen
+                || expected_root_cred_gen.is_some_and(|expected| expected != 0 && e.root_cred_gen != expected)
+                || (e.disabled && !e.disabled_reason.is_some_and(|reason| {
+                    reason == DisabledReason::TooManyFailures
+                        || (reason.is_cooldown() && reason != DisabledReason::TemporarilySuspended)
+                }))
+            {
+                return;
+            }
+            e.disabled = true;
+            e.disabled_reason = Some(DisabledReason::ModelRestricted);
+            e.disabled_until = None;
+            e.probation = false;
+            e.suspend_gen += 1;
+            e.persist_rev += 1;
+            let lifecycle = gw_core::store::SuspendLifecycle {
+                suspend_streak: e.suspend_streak,
+                reason: Some("model_restricted".into()),
+                retry_at: None,
+                epoch: e.persist_epoch,
+                revision: e.persist_rev,
+            };
+            self.pending_lifecycle.lock().insert(id.to_owned(), (lifecycle.clone(), true));
+            lifecycle
+        };
+        self.flush_lifecycle_now(id, lifecycle, true);
+        tracing::warn!(account = %id, "Kiro 模型访问受限，自动停用账号");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8332,6 +8393,7 @@ impl AccountScheduler {
                     DisabledReason::InvalidRefreshToken
                         | DisabledReason::InvalidApiKey
                         | DisabledReason::SuspendedRetired
+                        | DisabledReason::ModelRestricted
                         | DisabledReason::ApiKeyInvalidCooldown
                 )
             );

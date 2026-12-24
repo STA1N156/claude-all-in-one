@@ -287,6 +287,8 @@ pub struct UpstreamError {
     /// (INVALID_MODEL_ID):它是号受罚的信号,号池熔断要计数。只经
     /// [`Self::as_model_restriction`] 置位;默认 false,不设置的 provider 行为不变。
     pub model_restriction: bool,
+    /// Kiro 的上游拒答事件确认了模型权限受限，可用于持久停用账号。
+    pub confirmed_model_restriction: bool,
     /// 永久性账号/工作区拒绝（如 Codex 402 账单/工作区禁用或 403 `deactivated_workspace`），
     /// 刷新 access_token 无法恢复，worker 不得再对 `/oauth/token` 做无意义刷新。
     /// 只经 [`Self::as_non_refreshable`] 置位；默认 `false`。
@@ -330,6 +332,7 @@ impl UpstreamError {
             quota_resets_at: None,
             unavailable_scope: Vec::new(),
             model_restriction: false,
+            confirmed_model_restriction: false,
             non_refreshable: false,
             quota_retry_after: None,
             account_issue: None,
@@ -364,6 +367,11 @@ impl UpstreamError {
     /// 标记为「号被上游限制使用该模型」(见 [`Self::model_restriction`])。
     pub fn as_model_restriction(mut self) -> Self {
         self.model_restriction = true;
+        self
+    }
+
+    pub fn with_model_restriction_confirmation(mut self, confirmed: bool) -> Self {
+        self.confirmed_model_restriction = confirmed;
         self
     }
 

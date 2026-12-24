@@ -1621,13 +1621,17 @@ where
                 return;
             }
             if round.opening.is_restriction() {
+                let confirmed = round.refusal.as_ref().is_some_and(|refusal| {
+                    is_model_restriction(&refusal.explanation) || round.opening.is_full_restriction_notice()
+                });
                 let _ = tx
                     .send(Err(UpstreamError::new(
                         UpstreamErrorKind::ModelNotAvailable,
                         "kiro 号被限制使用此模型(上游正文提示 access to this model is restricted)",
                     )
                     .with_status(400)
-                    .as_model_restriction()))
+                    .as_model_restriction()
+                    .with_model_restriction_confirmation(confirmed)))
                     .await;
                 return;
             }
@@ -1645,7 +1649,8 @@ where
                             format!("kiro 模型访问被暂时限制: {explanation}"),
                         )
                         .with_status(400)
-                        .as_model_restriction()))
+                        .as_model_restriction()
+                        .with_model_restriction_confirmation(is_model_restriction(&refusal.explanation))))
                         .await;
                 } else {
                     let _ = tx
@@ -3815,11 +3820,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
         assert_eq!(err.kind, UpstreamErrorKind::ModelNotAvailable);
         assert!(err.model_restriction, "号池熔断靠这个标志计数");
+        assert!(err.confirmed_model_restriction);
 
         let items = run_stream(vec![frame(REFUSAL_META)], false).await;
         let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
         assert_eq!(err.kind, UpstreamErrorKind::ContentFiltered);
         assert!(!err.model_restriction, "普通拒答不是号被限制");
+        assert!(!err.confirmed_model_restriction);
     }
 
     #[tokio::test]
@@ -4077,6 +4084,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         let err = items.iter().find_map(|i| i.as_ref().err()).expect("应报错");
         assert_eq!(err.kind, UpstreamErrorKind::ModelNotAvailable);
         assert!(err.model_restriction, "要带「号被限制」标志,号池熔断靠它计数");
+        assert!(err.confirmed_model_restriction);
         let evs = sse_events(&items);
         assert!(
             !evs.iter()
