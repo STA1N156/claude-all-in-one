@@ -197,7 +197,10 @@ pub(crate) fn client_of_name(name: &str) -> Option<AdapterClient> {
         .map(|translator| translator.client())
 }
 
-/// 全部翻译器的日志名(默认白名单)。
+/// 默认白名单。Chatbox 保留识别能力，用于拦截。
 pub(crate) fn supported_client_names() -> Vec<&'static str> {
-    ALL.iter().map(|translator| translator.name()).collect()
+    ALL.iter()
+        .filter(|translator| translator.client() != AdapterClient::Chatbox)
+        .map(|translator| translator.name())
+        .collect()
 }

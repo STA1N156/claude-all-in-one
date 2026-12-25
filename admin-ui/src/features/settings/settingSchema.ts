@@ -128,7 +128,7 @@ export const GUARD_SETTING_FIELDS: SettingField[] = [
       reject: 'settings.unknownClientPolicy.reject',
       allow: 'settings.unknownClientPolicy.allow',
     },
-    description: '全局一份，所有账号同一个值。拒绝 = 认不出的客户端带系统提示或工具的请求直接拒绝（防批量脚本）；放行 = 照常接单并按兜底处理，它的系统提示按上一项设定丢弃或保留。',
+    description: '拒绝时，未识别的客户端请求会被拦截，仅放行固定格式的 New API 渠道测试。Chatbox 始终拒绝。',
     descriptionKey: 'settings.unknownClientPolicyHint',
   },
   integer('batch_guard_volume_threshold', '单轮量阈值', '同一终端用户窗口内短请求达到该数量即判定。', 2, 100000),

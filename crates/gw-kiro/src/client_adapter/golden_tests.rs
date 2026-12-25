@@ -707,7 +707,11 @@ fn new_client_upstream(case: &NewClientGolden) -> (Value, String) {
     let mut account = account(ConvertWire::Responses);
     account.account_id = format!("golden-new-client-{}", case.name);
     let request: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
-    let adapter = AdapterContext::for_account(&account, &body, &request).unwrap();
+    let adapter = if case.client == super::AdapterClient::Chatbox {
+        AdapterContext::for_test(&account, &body, &request)
+    } else {
+        AdapterContext::for_account(&account, &body, &request).unwrap()
+    };
     assert_eq!(adapter.client, case.client);
     let conversion = converter::convert_request_for_upstream_adapted(
         &request,

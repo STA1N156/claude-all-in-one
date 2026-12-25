@@ -94,7 +94,7 @@ const CHATBOX_RULES: &[StaticRule] = &[
 
 pub(crate) const CHATBOX_AGENT_PREFIX: &str = "You are Chatbox agent, running inside the Chatbox client.";
 pub(crate) const CHATBOX_RUNTIME_MARKER: &str = "out-of-band runtime metadata from Chatbox";
-/// Chatbox 的两种非标题辅助请求:不带工具、只认这两个精确开头,认出来按 Chatbox 放行,不改写。
+/// Chatbox 的两种非标题辅助请求：无工具时也可识别并拦截。
 pub(crate) const CHATBOX_AGENT_MODE_AUX_PREFIX: &str =
     "Decide whether this first user message should be answered in Agent Mode.";
 pub(crate) const CHATBOX_WEB_SEARCH_AUX_PREFIX: &str =

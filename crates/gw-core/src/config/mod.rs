@@ -1003,7 +1003,7 @@ pub struct SystemConfig {
     /// 认得出的客户端不受它影响。见 [`crate::clients::ClientSystemPolicy`]。
     #[serde(default)]
     pub client_system_policy: String,
-    /// 认不出的客户端带 system 或带工具的请求拒不拒,全局一份(所有线路、所有账号同一个值)。
+    /// 是否拒绝未识别的客户端（全局一份）。
     /// 空 / `allow` = 放行(默认);`reject` = 拒绝。
     /// 见 [`crate::clients::UnknownClientPolicy`]。
     #[serde(default)]

@@ -146,7 +146,9 @@ pub(crate) fn render_kiro_payload(
         crate::catalog_reasoning::client_explicit_reasoning(&messages_req);
     crate::thinking_policy::override_thinking_from_model_name(&mut messages_req);
     // 已知第三方客户端的起标题请求改写成 Kiro IDE 原生标题请求。
+    let mut title_client = None;
     if let Some(title) = crate::client_adapter::title::rewrite_third_party_title(&messages_req) {
+        title_client = Some(title.client);
         messages_req = title.request;
     }
     // 上游 conversationId 按**账号**加盐:换号必须换 ID,否则同一个 conversationId
@@ -163,7 +165,9 @@ pub(crate) fn render_kiro_payload(
     );
     let classification = crate::protocol::classify_request(&messages_req);
     let adapter =
-        match crate::client_adapter::AdapterContext::for_account(account, &req.body, &messages_req)
+        match crate::client_adapter::AdapterContext::for_account_with_title_client(
+            account, &req.body, &messages_req, title_client,
+        )
         {
             Ok(adapter) => adapter.read_only(),
             Err(error) => return format!("<{error}>"),
@@ -450,16 +454,21 @@ pub(crate) async fn chat_stream(
     crate::thinking_policy::override_thinking_from_model_name(&mut messages_req);
     // 已知第三方客户端的起标题请求改写成 Kiro IDE 原生标题请求。
     let mut title_output = None;
+    let mut title_client = None;
     if let Some(title) = crate::client_adapter::title::rewrite_third_party_title(&messages_req) {
         title_output = Some(title.output);
+        title_client = Some(title.client);
         messages_req = title.request;
     }
 
     // auto/generate/responses 先按需取同一份 feature 快照，再同时决定协议、UA 和 metadata。
     let classification = crate::protocol::classify_request(&messages_req);
-    let adapter = crate::client_adapter::AdapterContext::for_account(&account, &req.body, &messages_req)
+    let adapter = crate::client_adapter::AdapterContext::for_account_with_title_client(
+        &account, &req.body, &messages_req, title_client,
+    )
         .map_err(|error| {
-            tracing::warn!(account = %account.account_id, client = crate::client_adapter::recognize_client(&messages_req).as_str(), error = %error, "Kiro 客户端白名单拒绝");
+            let client = title_client.unwrap_or_else(|| crate::client_adapter::recognize_client(&messages_req));
+            tracing::warn!(account = %account.account_id, client = client.as_str(), error = %error, "Kiro 客户端白名单拒绝");
             UpstreamError::bad_request_visible(error)
         })?;
     let session_key = if session_id.is_empty() {

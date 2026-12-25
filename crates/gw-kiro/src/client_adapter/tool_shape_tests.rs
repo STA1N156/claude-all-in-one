@@ -874,6 +874,36 @@ fn 认不出的客户端默认放行且可显式拒绝() {
     );
 }
 
+#[test]
+fn 严格限制只放行固定渠道测试() {
+    let probe = json!({
+        "model": "claude-sonnet-5", "max_tokens": 16, "stream": false,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let check = |body: &Value| {
+        let req = serde_json::from_value(body.clone()).unwrap();
+        AdapterContext::for_account_with_unknown_policy(
+            &account(), body, &req, UnknownClientPolicy::Reject,
+        )
+    };
+    assert!(check(&probe).is_ok());
+    let mut with_blocks = probe.clone();
+    with_blocks["stream"] = json!(true);
+    with_blocks["messages"][0]["content"] = json!([{"type": "text", "text": "hi"}]);
+    assert!(check(&with_blocks).is_ok());
+    with_blocks["max_tokens"] = json!(8192);
+    with_blocks["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+    with_blocks["output_config"] = json!({"effort": "high"});
+    assert!(check(&with_blocks).is_ok());
+
+    let mut chat = probe.clone();
+    chat["messages"][0]["content"] = json!("帮我看看日志");
+    assert_eq!(check(&chat).unwrap_err(), UNKNOWN_CLIENT_REJECTION);
+    let mut with_system = probe;
+    with_system["system"] = json!("Answer briefly.");
+    assert_eq!(check(&with_system).unwrap_err(), UNKNOWN_CLIENT_REJECTION);
+}
+
 /// allow:带 system、无工具的认不出客户端放行;`client_system_policy=drop_unknown` 时 system 一句都不上行。
 #[test]
 fn 放行时认不出客户端的system按全局设定丢弃() {

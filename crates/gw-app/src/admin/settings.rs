@@ -638,7 +638,7 @@ async fn put_settings(
             }
             continue;
         }
-        // unknown_client_policy:认不出的客户端带 system 或带工具的请求拒不拒,全局一份。
+        // unknown_client_policy：是否拒绝未识别的客户端，全局一份。
         // 只接受已知取值,落规范写法;空串 = 清掉 overlay 回基线(默认 reject)。
         if k == gw_core::clients::UNKNOWN_CLIENT_POLICY_KEY {
             match v.as_str() {

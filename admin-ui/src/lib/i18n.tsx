@@ -1408,7 +1408,7 @@ const zh = {
   'settings.clientSystemPolicy.keep': '照发上游（应急）',
   'settings.unknownClientPolicy': '认不出的客户端',
   'settings.unknownClientPolicyHint':
-    '全局一份，所有账号同一个值。拒绝 = 认不出的客户端带系统提示或工具的请求直接拒绝（防批量脚本）；放行 = 照常接单并按兜底处理，它的系统提示按上一项设定丢弃或保留。',
+    '拒绝时，未识别的客户端请求会被拦截，仅放行固定格式的 New API 渠道测试。Chatbox 始终拒绝。',
   'settings.unknownClientPolicy.reject': '拒绝',
   'settings.unknownClientPolicy.allow': '放行（默认）',
   'accounts.gp.sectionTitle': '第三方 Agent 通道 (3P)',
@@ -2900,7 +2900,7 @@ const en: Record<I18nKey, string> = {
   'settings.clientSystemPolicy.keep': 'Send upstream (emergency)',
   'settings.unknownClientPolicy': 'Unrecognized clients',
   'settings.unknownClientPolicyHint':
-    'One global value for every account. Reject = requests from unrecognized clients that carry a system prompt or tools are rejected outright (anti-batching). Allow = served as usual through the fallback path; their system prompt is dropped or kept per the previous setting.',
+    'Reject blocks unrecognized clients except for the fixed New API channel test. Chatbox is always blocked.',
   'settings.unknownClientPolicy.reject': 'Reject',
   'settings.unknownClientPolicy.allow': 'Allow (default)',
   'accounts.gp.sectionTitle': '3P Agent Lane (Google Plan 3P)',

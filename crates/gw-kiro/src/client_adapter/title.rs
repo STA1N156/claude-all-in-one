@@ -59,6 +59,7 @@ impl TitleOutput {
 pub(crate) struct TitleRewrite {
     pub(crate) request: MessagesRequest,
     pub(crate) output: TitleOutput,
+    pub(crate) client: super::AdapterClient,
 }
 
 /// 识别到已知的第三方标题请求时,返回改写后的 Kiro 原生标题请求及回包格式;否则 `None`。
@@ -68,10 +69,13 @@ pub(crate) fn rewrite_third_party_title(req: &MessagesRequest) -> Option<TitleRe
     }
     let system = system_text(req);
     let system = system.trim();
-    let template = super::clients::TITLE_TRANSLATORS
+    let (client, template) = super::clients::TITLE_TRANSLATORS
         .iter()
-        .flat_map(|translator| translator.title_templates())
-        .find(|template| (template.detect)(req, system))?;
+        .flat_map(|translator| {
+            let client = translator.client();
+            translator.title_templates().iter().map(move |template| (client, template))
+        })
+        .find(|(_, template)| (template.detect)(req, system))?;
     // 附加条件不满足(例如 Claude Code 新版没带只要求 title 的结构化输出,格式要求不明)→ 不改写。
     if template.accepts.is_some_and(|accepts| !accepts(req)) {
         return None;
@@ -106,6 +110,7 @@ pub(crate) fn rewrite_third_party_title(req: &MessagesRequest) -> Option<TitleRe
             context_management: None,
         },
         output: template.output,
+        client,
     })
 }
 
@@ -461,6 +466,7 @@ mod tests {
     #[test]
     fn chatbox起名抽取反引号内第一段人类消息() {
         let rewrite = rewrite_third_party_title(&chatbox_req(CHATBOX_USER)).unwrap();
+        assert_eq!(rewrite.client, crate::client_adapter::AdapterClient::Chatbox);
         assert_rewrite(rewrite, "修一下 fetch.ts 的重试逻辑", TitleOutput::Plain);
     }
 

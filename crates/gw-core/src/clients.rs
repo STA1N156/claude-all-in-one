@@ -293,7 +293,7 @@ impl ClientSystemPolicy {
     }
 }
 
-/// 系统热设置的键名:认不出的客户端带 system 或带工具的请求拒不拒(全局一份,所有线路、所有账号同一个值)。
+/// 系统热设置的键名：是否拒绝未识别的客户端（全局一份）。
 ///
 /// 取值 `reject` 或 `allow`(默认)。是**全局设定**,不是账号 extra。
 pub const UNKNOWN_CLIENT_POLICY_KEY: &str = "unknown_client_policy";
@@ -305,13 +305,13 @@ pub const UNKNOWN_CLIENT_POLICY_ALLOW: &str = "allow";
 
 /// 认不出的客户端请求是否放行。
 ///
-/// `Reject` = 认不出的客户端带 system 或带工具时拒绝。
+/// `Reject` = 拒绝未识别的客户端，固定的 New API 渠道测试除外。
 /// `Allow` = 不再因为「无法识别来源客户端」拒绝,请求走兜底处理:system 去留照旧看
 /// [`ClientSystemPolicy`],工具走现有 Unknown 的处理路径(没有方言,按现有延迟资源 / 虚拟工具规则)。
 /// 账号级访问限制和 DeepSeek Harness 的 system 处理由各自规则控制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnknownClientPolicy {
-    /// 认不出的客户端带 system 或带工具时拒绝。
+    /// 拒绝未识别的客户端。
     Reject,
     /// 放行并走通用适配(默认)。
     #[default]

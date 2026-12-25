@@ -167,9 +167,18 @@ impl AdapterContext {
         body: &Value,
         req: &MessagesRequest,
     ) -> Result<Self, String> {
+        Self::for_account_with_title_client(account, body, req, None)
+    }
+
+    pub(crate) fn for_account_with_title_client(
+        account: &Account,
+        body: &Value,
+        req: &MessagesRequest,
+        title_client: Option<AdapterClient>,
+    ) -> Result<Self, String> {
         let mode = KiroSystemMode::for_account(account);
         let (client, recognized_by) = recognize_client_with_source(req);
-        authorize(account, mode, client, req)?;
+        authorize(account, mode, title_client.unwrap_or(client), body, req)?;
         let profile = ProfileOptions::for_account(account, body, mode);
         Ok(Self {
             client,
@@ -190,7 +199,7 @@ impl AdapterContext {
     ) -> Result<Self, String> {
         let mode = KiroSystemMode::for_account(account);
         let (client, recognized_by) = recognize_client_with_source(req);
-        authorize_with_unknown_policy(account, mode, client, req, unknown_policy)?;
+        authorize_with_unknown_policy(account, mode, client, body, req, unknown_policy)?;
         let profile = ProfileOptions::for_account(account, body, mode);
         Ok(Self {
             client,
@@ -321,12 +330,14 @@ fn authorize(
     account: &Account,
     mode: KiroSystemMode,
     client: AdapterClient,
+    body: &Value,
     req: &MessagesRequest,
 ) -> Result<(), String> {
     authorize_with_unknown_policy(
         account,
         mode,
         client,
+        body,
         req,
         gw_core::clients::UnknownClientPolicy::current(),
     )
@@ -338,9 +349,22 @@ fn authorize_with_unknown_policy(
     account: &Account,
     mode: KiroSystemMode,
     client: AdapterClient,
+    body: &Value,
     req: &MessagesRequest,
     unknown_policy: gw_core::clients::UnknownClientPolicy,
 ) -> Result<(), String> {
+    if client == AdapterClient::Chatbox {
+        return Err(UNKNOWN_CLIENT_REJECTION.into());
+    }
+    if client == AdapterClient::Unknown
+        && unknown_policy == gw_core::clients::UnknownClientPolicy::Reject
+    {
+        return if is_new_api_channel_test(body, req) {
+            Ok(())
+        } else {
+            Err(UNKNOWN_CLIENT_REJECTION.into())
+        };
+    }
     let no_tools = req.tools.as_ref().is_none_or(|tools| tools.is_empty());
     let no_system = req
         .system
@@ -355,15 +379,45 @@ fn authorize_with_unknown_policy(
         return Ok(());
     }
     if client == AdapterClient::Unknown && allow_plain && !account.extra.contains_key(CLIENT_ALLOWLIST_KEY) {
-        if unknown_policy == gw_core::clients::UnknownClientPolicy::Allow {
-            return Ok(());
-        }
-        return Err(UNKNOWN_CLIENT_REJECTION.into());
+        return Ok(());
     }
     if !allowed_clients(account).contains(&client.as_str()) {
         return Err(rejection(mode, client, "不在账号白名单内"));
     }
     Ok(())
+}
+
+/// New API 的渠道测试是一条固定问候。兼容 Claude 直传和自动转换的默认思考参数。
+fn is_new_api_channel_test(body: &Value, req: &MessagesRequest) -> bool {
+    let [message] = req.messages.as_slice() else {
+        return false;
+    };
+    let text_only = match &message.content {
+        Value::String(text) => text == "hi",
+        Value::Array(blocks) => matches!(blocks.as_slice(), [block]
+            if block.as_object().is_some_and(|fields| fields.len() == 2)
+                && block["type"] == "text" && block["text"] == "hi"),
+        _ => false,
+    };
+    message.role == "user"
+        && matches!(req.max_tokens, 16 | 8192)
+        && text_only
+        && body["messages"][0].as_object().is_some_and(|fields| fields.len() == 2)
+        && body.as_object().is_some_and(|object| {
+            object.iter().all(|(key, value)| match key.as_str() {
+                "model" | "max_tokens" | "messages" | "stream" => true,
+                "system" | "tools" => value.is_null()
+                    || value.as_array().is_some_and(Vec::is_empty)
+                    || (key == "system" && value.as_str() == Some("")),
+                "thinking" if req.max_tokens == 8192 => {
+                    value == &serde_json::json!({"type": "enabled", "budget_tokens": 6553})
+                        || value == &serde_json::json!({"type": "adaptive", "display": "summarized"})
+                }
+                "output_config" => value == &serde_json::json!({"effort": "high"}),
+                "temperature" => value.as_f64() == Some(1.0),
+                _ => false,
+            })
+        })
 }
 
 fn rejection(mode: KiroSystemMode, client: AdapterClient, reason: &str) -> String {
@@ -399,6 +453,7 @@ fn allowed_clients(account: &Account) -> Vec<&'static str> {
     names
         .iter()
         .filter_map(|name| AdapterClient::from_name(name).map(|client| client.as_str()))
+        .filter(|name| *name != AdapterClient::Chatbox.as_str())
         .collect()
 }
 
@@ -529,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn 新增四类真实布局均可识别且账号白名单可独立关闭() {
+    fn 支持的客户端可用账号白名单独立关闭() {
         let cases = [
             (
                 include_str!("data/client_grok_build.json"),
@@ -539,10 +594,6 @@ mod tests {
             (
                 include_str!("data/client_deepseek_harness.json"),
                 AdapterClient::DeepSeekHarness,
-            ),
-            (
-                include_str!("data/client_chatbox.json"),
-                AdapterClient::Chatbox,
             ),
         ];
         for (raw, expected) in cases {
@@ -564,14 +615,23 @@ mod tests {
             assert!(error.contains("不在账号白名单"), "{error}");
             assert!(error.contains(expected.as_str()), "{error}");
         }
+    }
 
+    #[test]
+    fn chatbox不在白名单且账号配置不能放行() {
         let mut plain: Value =
             serde_json::from_str(include_str!("data/client_chatbox.json")).unwrap();
         plain.as_object_mut().unwrap().remove("tools");
         plain["messages"] = json!([{"role":"user","content":"hello"}]);
         let req: MessagesRequest = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(recognize_client(&req), AdapterClient::Chatbox);
-        assert!(AdapterContext::for_account(&account("kiro_ide"), &plain, &req).is_ok());
+        assert!(!supported_clients().contains(&"chatbox"));
+        let mut acct = account("kiro_ide");
+        acct.extra.insert(CLIENT_ALLOWLIST_KEY.into(), json!(["chatbox"]));
+        assert_eq!(
+            AdapterContext::for_account(&acct, &plain, &req).unwrap_err(),
+            UNKNOWN_CLIENT_REJECTION,
+        );
     }
 
     #[test]
@@ -599,9 +659,10 @@ mod tests {
         for body in bodies {
             let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
             assert_eq!(recognize_client(&req), AdapterClient::Chatbox);
-            let context = AdapterContext::for_account(&account, &body, &req)
-                .expect("辅助请求应按 Chatbox 放行");
-            assert_eq!(context.client, AdapterClient::Chatbox);
+            assert_eq!(
+                AdapterContext::for_account(&account, &body, &req).unwrap_err(),
+                UNKNOWN_CLIENT_REJECTION,
+            );
             // 辅助请求不是标题请求,不改写。
             assert!(crate::client_adapter::title::rewrite_third_party_title(&req).is_none());
         }

@@ -1037,7 +1037,11 @@ fn convert_new_client(body: &Value, case: &NewClientCase) -> converter::Conversi
     let mut account = account("kiro_ide", "responses");
     account.account_id = format!("acct-adapter-{}", case.name);
     let req: MessagesRequest = serde_json::from_value(body.clone()).unwrap();
-    let adapter = AdapterContext::for_account(&account, body, &req).unwrap();
+    let adapter = if case.client == AdapterClient::Chatbox {
+        AdapterContext::for_test(&account, body, &req)
+    } else {
+        AdapterContext::for_account(&account, body, &req).unwrap()
+    };
     assert_eq!(adapter.client, case.client);
     converter::convert_request_for_upstream_adapted(
         &req,
@@ -1194,7 +1198,7 @@ fn chatbox源码布局多轮前缀与工具往返() {
 }
 
 #[test]
-fn chatbox带系统无工具纯聊天也按chatbox放行() {
+fn chatbox转换器处理带系统无工具的聊天() {
     let cases = new_client_cases();
     let case = &cases[3];
     let mut body: Value = serde_json::from_str(case.raw).unwrap();
